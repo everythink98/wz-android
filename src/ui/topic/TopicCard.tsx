@@ -8,7 +8,7 @@ import {
   type ComponentProps,
   type ReactNode
 } from 'react';
-import { Pressable, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
+import { Platform, Pressable, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
 import { useMappingHelper } from '@shopify/flash-list';
 import { Eye, MessageCircle, Pin } from 'lucide-react-native';
 import type { SearchTopic, Topic } from '@/domain/forum/models';
@@ -36,6 +36,7 @@ import { Avatar } from '@/ui/avatar/Avatar';
 import { ContentLoadingPlaceholder, SkeletonBlock } from '@/ui/controls/ContentLoadingPlaceholder';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { topicKey } from '@/domain/reader/readerData';
+import { NativeListIcon } from '@/ui/list/NativeListIcon';
 
 const TOPIC_CARD_TAG_LIMIT = 3;
 const TOPIC_OPEN_GUARD_MS = 500;
@@ -224,6 +225,7 @@ export function TopicCard({
     text: topic.title,
     query: highlightQuery
   };
+  const useNativeStatsIcons = Platform.OS === 'android' && scene === 'history';
   const footer = (
     <View style={styles.topicFooterRow}>
       <View style={styles.topicAuthorChip}>
@@ -255,7 +257,11 @@ export function TopicCard({
           ) : null}
           {showReplyCount ? (
             <View style={styles.topicStatItem}>
-              <MessageCircle size={14} color={theme.muted} strokeWidth={1.9} accessible={false} />
+              {useNativeStatsIcons ? (
+                <NativeListIcon accessible={false} icon="reply" color={theme.muted} style={styles.topicStatIcon} />
+              ) : (
+                <MessageCircle size={14} color={theme.muted} strokeWidth={1.9} accessible={false} />
+              )}
               <Text accessibilityLabel={`回复 ${topic.replyCount}`} style={styles.topicStatText} numberOfLines={1}>
                 {topic.replyCount}
               </Text>
@@ -263,7 +269,11 @@ export function TopicCard({
           ) : null}
           {topic.viewCount ? (
             <View style={styles.topicStatItem}>
-              <Eye size={14} color={theme.muted} strokeWidth={1.9} accessible={false} />
+              {useNativeStatsIcons ? (
+                <NativeListIcon accessible={false} icon="view" color={theme.muted} style={styles.topicStatIcon} />
+              ) : (
+                <Eye size={14} color={theme.muted} strokeWidth={1.9} accessible={false} />
+              )}
               <Text accessibilityLabel={`浏览 ${topic.viewCount}`} style={styles.topicStatText} numberOfLines={1}>
                 {topic.viewCount}
               </Text>
@@ -597,6 +607,7 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
       gap: 10
     },
     topicStatItem: { flexShrink: 1, minWidth: 0, alignItems: 'center', flexDirection: 'row', gap: 4 },
+    topicStatIcon: { width: 14, height: 14 },
     topicStatText: {
       flexShrink: 1,
       color: theme.muted,

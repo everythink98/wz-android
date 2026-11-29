@@ -66,6 +66,7 @@
     "android": "expo run:android",
     "prerelease:android": "npm run build:composer",
     "release:android": "node scripts/release-android.mjs",
+    "profile:android": "node scripts/performance/android-baseline-profile.mjs",
     "presmoke:android": "npm run build:composer",
     "smoke:android": "node scripts/smoke-android.mjs",
     "pretypecheck": "npm run build:composer",

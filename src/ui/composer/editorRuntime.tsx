@@ -201,6 +201,7 @@ const ForumExpressionNode = TiptapNode.create<Record<string, never>, ExpressionS
 });
 
 type ExpressionPreview = { imageUrl: string; label: string; presentation: 'emoji' | 'sticker' };
+const emojiUrlsByCatalog = new WeakMap<RuntimeConfig['discourseEmoji'], Map<string, string>>();
 
 function expressionPreview(config: RuntimeConfig | null, raw: string): ExpressionPreview | null {
   if (config?.site === 'nodeseek') {
@@ -208,9 +209,18 @@ function expressionPreview(config: RuntimeConfig | null, raw: string): Expressio
     return sticker ? { imageUrl: sticker.imageUrl, label: sticker.label, presentation: 'sticker' } : null;
   }
   if (config?.site === 'linuxdo') {
+    const catalog = config.discourseEmoji;
+    let urls = emojiUrlsByCatalog.get(catalog);
+    if (!urls) {
+      urls = new Map();
+      for (const { name, url } of catalog) {
+        if (!urls.has(name)) urls.set(name, url);
+      }
+      emojiUrlsByCatalog.set(catalog, urls);
+    }
     const name = raw.slice(1, -1);
-    const emoji = config.discourseEmoji.find((item) => item.name === name);
-    return emoji ? { imageUrl: emoji.url, label: name.replace(/_/g, ' '), presentation: 'emoji' } : null;
+    const imageUrl = urls.get(name);
+    return imageUrl ? { imageUrl, label: name.replace(/_/g, ' '), presentation: 'emoji' } : null;
   }
   return null;
 }
@@ -1689,18 +1699,21 @@ function ComposerToolbarState({
 function TableContextMenu({ editor }: { editor: TiptapEditor }) {
   const tableState = useEditorState({
     editor,
-    selector: ({ editor: currentEditor }) => ({
-      alignment: (currentEditor?.getAttributes('tableCell').align ||
-        currentEditor?.getAttributes('tableHeader').align ||
-        'left') as TableAlignment,
-      canAddColumnAfter: Boolean(currentEditor?.can().addColumnAfter()),
-      canAddColumnBefore: Boolean(currentEditor?.can().addColumnBefore()),
-      canAddRowAfter: Boolean(currentEditor?.can().addRowAfter()),
-      canAddRowBefore: Boolean(currentEditor?.can().addRowBefore()),
-      canDeleteColumn: Boolean(currentEditor?.can().deleteColumn()),
-      canDeleteRow: Boolean(currentEditor?.can().deleteRow()),
-      canDeleteTable: Boolean(currentEditor?.can().deleteTable())
-    })
+    selector: ({ editor: currentEditor }) => {
+      if (!currentEditor || !selectToolbarState({ editor: currentEditor }).table) return null;
+      return {
+        alignment: (currentEditor.getAttributes('tableCell').align ||
+          currentEditor.getAttributes('tableHeader').align ||
+          'left') as TableAlignment,
+        canAddColumnAfter: currentEditor.can().addColumnAfter(),
+        canAddColumnBefore: currentEditor.can().addColumnBefore(),
+        canAddRowAfter: currentEditor.can().addRowAfter(),
+        canAddRowBefore: currentEditor.can().addRowBefore(),
+        canDeleteColumn: currentEditor.can().deleteColumn(),
+        canDeleteRow: currentEditor.can().deleteRow(),
+        canDeleteTable: currentEditor.can().deleteTable()
+      };
+    }
   });
   const focusEditor = () => {
     if (!editor.isFocused) editor.commands.focus();
@@ -2341,7 +2354,10 @@ export function ComposerEditorRuntime() {
       const snapshotMode = forcedMode || modeRef.current;
       const markdown =
         snapshotMode === 'source' ? sourceViewRef.current?.state.doc.toString() || '' : getRichMarkdown();
-      const polls = snapshotMode === 'source' ? pollsForSource(markdown) : readPollsFromEditor(editorRef.current);
+      let polls: PendingNodeSeekPoll[] = [];
+      if (runtimeDocument.config?.site === 'nodeseek') {
+        polls = snapshotMode === 'source' ? pollsForSource(markdown) : readPollsFromEditor(editorRef.current);
+      }
       const issues = validate(markdown);
       return {
         revision: revisionRef.current,
@@ -2352,7 +2368,7 @@ export function ComposerEditorRuntime() {
         pendingNodeSeekPolls: polls
       };
     },
-    [editorRef, getRichMarkdown, validate]
+    [editorRef, getRichMarkdown, runtimeDocument, validate]
   );
 
   const postSnapshot = useCallback(

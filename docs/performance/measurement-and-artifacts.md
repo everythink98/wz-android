@@ -83,6 +83,16 @@
 
 **以后继续：** 只有新存活引用或持续增长指向该 peer 才重开。先以锁定依赖版本的真实 JNI 小实验验证正常、异常、后继 callback 的析构次数、线程与顺序，再评估应用收益。Mock 析构计数不代替真实 JNI 或帧时。
 
+## 7. 匹配实际刷新与编译状态
+
+先绑定安装包 SHA、签名、设备与 ABI、Hermes、R8、内容、账号状态和当前 ART 编译态。同版本可能有不同源码、ABI、DEX 布局或规则。覆盖安装核对 UID 和 `firstInstallTime`，使用普通 Release 做常规侧载验收。两组使用同一编译状态可比较新增项目规则，同一 APK 分别使用 `verify` 和 `speed-profile` 可估计整体预编译影响。 [Baseline Profile 规程](../operator-runbook.md#android-baseline-profile)
+
+Windows 上的隔离 prebuild 曾因 CMake 对象路径超过 260 字符而失败。在本次生成目录中缩短 `buildStagingDirectory` 后成功构建，Expo 插件、签名、Release flags 和规则输入沿用原配置。核对 Profile 时仍应解码最终 APK，而后对实际同签名侧载验收。 [普通 Release 核验](android-perfetto-execution.md#2026-11-30-常规-release-启用六条路径)
+
+模拟器用于跑通真实内容、校准采集和摸底。在 PHK110 验收 120 Hz 时，匹配真实抬手或抬键、应用帧及实际呈现。单次转向只有一个 App 缓冲时，结合转向时的 SurfaceFlinger 调度和该帧前后的 Composer 硬件周期。单列刷新未证实、站点验证、缺页尾或 Perfetto 丢包的轮次。站点成功、帧数据与录像各有独立的有效样本数。 [正式采样规程](../operator-runbook.md#release-性能回归) · [Perfetto FrameTimeline](https://perfetto.dev/docs/data-sources/frametimeline)
+
+用轻量轨迹完成正式批次，详细调度、GPU、录屏与探针另采。搜索的单次转向连续超期与跨转向相邻采样分开统计。重图返回拆开首个绘制目标和首个实际呈现，历史首开另核对相同内容的下半屏。换包、重启 AVD 或中断重接后，从身份、编译态和显示状态重新核对，保留已完整的批次与无法判读的样本。 [流畅度验收记录](android-fluidity-acceptance.md) · [模拟器取证偏差](android-host-chain.md#重追踪会放大图形提交耗时)
+
 ## 可复用入口与保留边界
 
 - 构建、安装和设备身份：[维护手册](../operator-runbook.md)；生成物来源：[架构说明](../architecture.md)。

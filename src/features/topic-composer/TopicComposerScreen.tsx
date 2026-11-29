@@ -394,6 +394,21 @@ const IMAGE_EXTENSIONS = new Set([
 ]);
 type Controller = ReturnType<typeof useTopicComposerController>;
 
+function visibleTopicKeyboardHeight(
+  keyboard: KeyboardSource | null,
+  foreground: SharedValue<boolean>,
+  retainedWhileBackground: SharedValue<boolean>,
+  ignoreOldKeyboard: SharedValue<boolean>,
+  resumedKeyboardHeight: SharedValue<number>
+) {
+  'worklet';
+  const animatedHeight = keyboard?.height.value ?? 0;
+  if (!foreground.value) return retainedWhileBackground.value ? animatedHeight : 0;
+  return ignoreOldKeyboard.value && keyboard?.state.value !== KeyboardState.OPENING
+    ? resumedKeyboardHeight.value
+    : animatedHeight;
+}
+
 function TopicComposerKeyboardObserver({
   bottomInset,
   publish,
@@ -477,25 +492,58 @@ export function TopicComposerScreen({
   // The Modal has its own window. Its native completion owns IME readiness;
   // reuse the handoff's UI-frame check without subscribing the Activity again.
   const modalPickerReady = useSharedValue(true);
-  const { foreground, retainedWhileBackground, ignoreOldKeyboard, resumedKeyboardHeight, onImeInsets } =
-    useComposerKeyboardAdmission();
-  const visibleKeyboardHeight = () => {
-    'worklet';
-    const animatedHeight = keyboard?.height.value ?? 0;
-    if (!foreground.value) return retainedWhileBackground.value ? animatedHeight : 0;
-    return ignoreOldKeyboard.value && keyboard?.state.value !== KeyboardState.OPENING
-      ? resumedKeyboardHeight.value
-      : animatedHeight;
-  };
+  const {
+    foreground,
+    retainedWhileBackground,
+    ignoreOldKeyboard,
+    resumedKeyboardHeight,
+    focusedWindowEpoch,
+    onImeInsets
+  } = useComposerKeyboardAdmission();
   useAnimatedReaction(
-    () => visibleKeyboardHeight() > insets.bottom,
+    () =>
+      keyboard && {
+        epoch: focusedWindowEpoch.value,
+        foreground: foreground.value,
+        state: keyboard.state.value,
+        height: keyboard.height.value
+      },
+    (frame, previous) => {
+      if (!ignoreOldKeyboard.value || !frame?.foreground || !previous?.foreground || frame.epoch === null) return;
+      const moving = frame.state === KeyboardState.OPENING || frame.state === KeyboardState.CLOSING;
+      if (!moving || (frame.state === previous.state && frame.height === previous.height)) return;
+      // A first opening frame can arrive together with the returning window focus.
+      const startsOpening =
+        frame.state === KeyboardState.OPENING &&
+        (previous.state === KeyboardState.CLOSED || previous.state === KeyboardState.UNKNOWN) &&
+        previous.height === 0;
+      if (frame.epoch === previous.epoch || startsOpening) ignoreOldKeyboard.set(false);
+    }
+  );
+  // Each mapper must capture the shared inputs itself to receive native IME frames.
+  useAnimatedReaction(
+    () =>
+      visibleTopicKeyboardHeight(
+        keyboard,
+        foreground,
+        retainedWhileBackground,
+        ignoreOldKeyboard,
+        resumedKeyboardHeight
+      ) > insets.bottom,
     (shown, previous) => {
       if (shown !== previous) runOnJS(setKeyboardShown)(shown);
     }
   );
-  const keyboardStyle = useAnimatedStyle(() => ({
-    paddingBottom: Math.max(0, visibleKeyboardHeight() - insets.bottom)
-  }));
+  const keyboardStyle = useAnimatedStyle(() => {
+    const height = visibleTopicKeyboardHeight(
+      keyboard,
+      foreground,
+      retainedWhileBackground,
+      ignoreOldKeyboard,
+      resumedKeyboardHeight
+    );
+    return { paddingBottom: Math.max(0, height - insets.bottom) };
+  });
   const metadataCollapsed =
     !titleEditing && !titleMetadataExpanded && (keyboardShown || editorPanelOpen || editorFocusPending);
   const [panelFlow] = useState(createTopicComposerPanels);

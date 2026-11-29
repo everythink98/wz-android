@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { AppState, ToastAndroid, useWindowDimensions, type LayoutChangeEvent } from 'react-native';
 import { focusManager } from '@tanstack/react-query';
 import type { UserActivityTab, UserReference } from '@/domain/forum/models';
@@ -9,7 +9,6 @@ import { openHttpUrl } from '@/ui/navigation/openHttpUrl';
 import { LOGIN_WEBVIEW_ALLOWED_HOSTS, shouldOpenLoginWebViewUrl } from '@/platform/network/loginWebViewNavigation';
 import type { Screen } from '@/ui/navigation/types';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
-import { useCommitRefValue } from '@/ui/hooks/useCommittedRef';
 import { useAppDeepLinkNavigation } from './useAppDeepLinkNavigation';
 import { currentRecoveryRoute, navigationRef, pushUserRoute } from './appNavigation';
 import { beginDiagnosticTrace, finishDiagnosticTrace } from '@/platform/diagnostics/diagnostics';
@@ -19,26 +18,45 @@ import { recordUserInteraction } from '@/platform/network/userPresence';
 
 export function useAppLifecycleRuntime() {
   const { height, width } = useWindowDimensions();
-  const [screen, setScreen] = useState<Screen>('feed');
   const [appActive, setAppActive] = useState(
     () => AppState.currentState !== 'background' && AppState.currentState !== 'inactive'
   );
-  const [recoveryRoute, setRecoveryRoute] = useState<ReturnType<typeof currentRecoveryRoute>>();
   const [tabBarHeight, setTabBarHeight] = useState<number>();
   const onBottomTabBarLayout = useCallback(({ nativeEvent }: LayoutChangeEvent) => {
     const barHeight = nativeEvent.layout.height;
     setTabBarHeight(barHeight > 0 ? barHeight : undefined);
   }, []);
-  const screenRef = useRef<Screen>('feed');
-  const screenRouteKeyRef = useRef('');
+  const navigationSnapshot = useRef<{
+    screen: Screen;
+    routeKey: string;
+    recoveryRoute: ReturnType<typeof currentRecoveryRoute>;
+  }>({ screen: 'feed', routeKey: '', recoveryRoute: undefined });
+  const [navigationListeners] = useState(() => new Set<() => void>());
   const onNavigationReady = useAppDeepLinkNavigation();
   const initialForeground = useInitialForegroundRuntime();
-  useCommitRefValue(screenRef, screen);
+  const { feedContentReady } = initialForeground;
+
+  const subscribeNavigation = useCallback(
+    (listener: () => void) => {
+      navigationListeners.add(listener);
+      return () => {
+        navigationListeners.delete(listener);
+      };
+    },
+    [navigationListeners]
+  );
+  const getCurrentScreen = useCallback(() => navigationSnapshot.current.screen, []);
+  const getPublishedRecoveryRoute = useCallback(() => navigationSnapshot.current.recoveryRoute, []);
+  const getSharedScreen = useCallback(() => {
+    const screen = getCurrentScreen();
+    // The tabs share catalog policy once Feed has displayed its initial content.
+    return feedContentReady && screen === 'search' ? 'feed' : screen;
+  }, [feedContentReady, getCurrentScreen]);
+  const sharedScreen = useSyncExternalStore(subscribeNavigation, getSharedScreen);
 
   const notify = useCallback((message: string) => {
     if (message) ToastAndroid.show(message, ToastAndroid.SHORT);
   }, []);
-  const getCurrentScreen = useCallback(() => screenRef.current, []);
   const openUserRoute = useCallback(
     async (user: UserReference, initialTab?: UserActivityTab) => {
       const normalized = normalizeUserReference(user);
@@ -60,43 +78,55 @@ export function useAppLifecycleRuntime() {
     },
     [openExternalUrl]
   );
-  const onScreenChange = useCallback((nextScreen: Screen, routeKey: string) => {
-    const previousScreen = screenRef.current;
-    const route = navigationRef.getCurrentRoute();
-    const recoveryRoute = currentRecoveryRoute();
-    setRecoveryRoute((previous) => (previous?.key === recoveryRoute?.key ? previous : recoveryRoute));
-    const topicDestination = route?.name === 'Topic' ? (route.params as RootStackParamList['Topic']) : undefined;
-    const userDestination = route?.name === 'User' ? (route.params as RootStackParamList['User']) : undefined;
-    const topic = topicDestination?.topic;
-    const user = userDestination?.user;
-    const fields: DiagnosticFields = {
-      previousState: previousScreen,
-      nextState: nextScreen,
-      routeKind: route?.name === nextScreen ? 'tab' : 'stack',
-      ...(topic
-        ? {
-            source: topic.source,
-            topicRef: diagnosticRef('topic', `${topic.source}:${topic.id}`),
-            hasTargetReply: topicDestination?.location?.kind === 'reply'
-          }
-        : user
+  const onScreenChange = useCallback(
+    (nextScreen: Screen, routeKey: string) => {
+      const previous = navigationSnapshot.current;
+      const previousScreen = previous.screen;
+      const route = navigationRef.getCurrentRoute();
+      const recoveryRoute = currentRecoveryRoute();
+      const previousRecoveryRoute = previous.recoveryRoute;
+      const sameRecoveryRoute =
+        previousRecoveryRoute?.key === recoveryRoute?.key &&
+        previousRecoveryRoute?.tab === recoveryRoute?.tab &&
+        previousRecoveryRoute?.reading === recoveryRoute?.reading;
+      const topicDestination = route?.name === 'Topic' ? (route.params as RootStackParamList['Topic']) : undefined;
+      const userDestination = route?.name === 'User' ? (route.params as RootStackParamList['User']) : undefined;
+      const topic = topicDestination?.topic;
+      const user = userDestination?.user;
+      const fields: DiagnosticFields = {
+        previousState: previousScreen,
+        nextState: nextScreen,
+        routeKind: route?.name === nextScreen ? 'tab' : 'stack',
+        ...(topic
           ? {
-              source: user.source,
-              userRef: diagnosticRef('user', `${user.source}:${user.id || user.username}`)
+              source: topic.source,
+              topicRef: diagnosticRef('topic', `${topic.source}:${topic.id}`),
+              hasTargetReply: topicDestination?.location?.kind === 'reply'
             }
-          : {})
-    };
-    const trace = beginDiagnosticTrace('navigation', 'screen-change', fields);
-    const sameRoute = previousScreen === nextScreen && screenRouteKeyRef.current === routeKey;
-    screenRouteKeyRef.current = routeKey;
-    if (sameRoute) {
-      finishDiagnosticTrace(trace, 'noop', { ...fields, state: 'same-screen' });
-      return;
-    }
-    screenRef.current = nextScreen;
-    if (previousScreen !== nextScreen) setScreen(nextScreen);
-    finishDiagnosticTrace(trace, 'success', { ...fields, state: 'applied' });
-  }, []);
+          : user
+            ? {
+                source: user.source,
+                userRef: diagnosticRef('user', `${user.source}:${user.id || user.username}`)
+              }
+            : {})
+      };
+      const trace = beginDiagnosticTrace('navigation', 'screen-change', fields);
+      const sameRoute = previousScreen === nextScreen && previous.routeKey === routeKey;
+      if (!sameRoute || !sameRecoveryRoute) {
+        navigationSnapshot.current = {
+          screen: nextScreen,
+          routeKey,
+          recoveryRoute: sameRecoveryRoute ? previousRecoveryRoute : recoveryRoute
+        };
+      }
+      finishDiagnosticTrace(trace, sameRoute ? 'noop' : 'success', {
+        ...fields,
+        state: sameRoute ? 'same-screen' : 'applied'
+      });
+      if (!sameRoute || !sameRecoveryRoute) navigationListeners.forEach((listener) => listener());
+    },
+    [navigationListeners]
+  );
 
   useEffect(() => {
     const initialActive = AppState.currentState !== 'background' && AppState.currentState !== 'inactive';
@@ -119,8 +149,9 @@ export function useAppLifecycleRuntime() {
     appActive,
     onUserInteraction: recordUserInteraction,
     getCurrentScreen,
+    getPublishedRecoveryRoute,
     height,
-    feedContentReady: initialForeground.feedContentReady,
+    feedContentReady,
     initialForegroundReady: initialForeground.initialForegroundReady,
     loginNavigation: {
       linuxdo: (request: LoginNavigationRequest) => handleLoginNavigation(request, LOGIN_WEBVIEW_ALLOWED_HOSTS.linuxdo),
@@ -136,10 +167,10 @@ export function useAppLifecycleRuntime() {
     onReady: onNavigationReady,
     onScreenChange,
     onBottomTabBarLayout,
-    recoveryRoute,
+    subscribeNavigation,
     tabBarHeight,
     openUserRoute,
-    screen,
+    sharedScreen,
     width
   };
 }

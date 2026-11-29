@@ -213,6 +213,7 @@ export function ReplyItem({
   pollSelections,
   query,
   reply,
+  authorLevelLabel = reply.authorLevelLabel,
   replyFloor,
   repliesByFloor,
   section,
@@ -239,6 +240,7 @@ export function ReplyItem({
   onToggleReplyQuote
 }: {
   actionBusy: boolean;
+  authorLevelLabel?: string;
   bodyContent?: ReplyRenderableContent;
   decisionFor: TopicActionDecisionFor;
   contentWidth: number;
@@ -565,12 +567,12 @@ export function ReplyItem({
                   <Text style={styles.replyAuthor} numberOfLines={1}>
                     {reply.author || '未知作者'}
                   </Text>
-                  {reply.authorLevelLabel ? (
+                  {authorLevelLabel ? (
                     <Text
                       style={[styles.replyContextBadge, topicStatusBadgeColorStyle('neutral', theme)]}
                       numberOfLines={1}
                     >
-                      {reply.authorLevelLabel}
+                      {authorLevelLabel}
                     </Text>
                   ) : null}
                   {isTopicAuthorReply ? <Text style={styles.replyOpBadge}>OP</Text> : null}
@@ -835,17 +837,21 @@ export function ReplyItem({
               ) : null}
               {(canReply || canEdit || canLike) && source === 'nodeseek' ? (
                 <View style={styles.replyActionRow}>
-                  <DetailActionButton
-                    alignStart
-                    compact
-                    accessibilityLabel="回复"
-                    icon={MessageCircle}
-                    label="回复"
-                    styles={styles}
-                    theme={theme}
-                    disabled={actionBusy}
-                    onPress={() => onReplyToFloor(reply)}
-                  />
+                  {canReply ? (
+                    <DetailActionButton
+                      alignStart
+                      compact
+                      accessibilityLabel="回复"
+                      icon={MessageCircle}
+                      label="回复"
+                      styles={styles}
+                      theme={theme}
+                      disabled={actionBusy}
+                      onPress={() => onReplyToFloor(reply)}
+                    />
+                  ) : (
+                    <NodeSeekActionPlaceholder styles={styles} />
+                  )}
                   {canEdit ? (
                     <DetailActionButton
                       alignStart
@@ -1047,6 +1053,7 @@ function sameReplyItemSection(previous: ReplyItemSection | undefined, next: Repl
 export const MemoizedReplyItem = memo(ReplyItem, (previous, next) => {
   if (
     previous.actionBusy !== next.actionBusy ||
+    previous.authorLevelLabel !== next.authorLevelLabel ||
     previous.bodyContent !== next.bodyContent ||
     previous.decisionFor !== next.decisionFor ||
     previous.contentWidth !== next.contentWidth ||

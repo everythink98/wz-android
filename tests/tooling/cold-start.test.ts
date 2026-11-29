@@ -21,11 +21,35 @@ describe('cold startup evidence', () => {
     expect(timingSummary([undefined, 100, 200, 300, 400])).toEqual({ count: 4, median: 250, p90: 400, worst: 400 });
     expect(timingSummary([undefined])).toEqual({ count: 0 });
   });
+
+  it('fills only missing phases from a complete process timing summary', () => {
+    const buildId = 'a'.repeat(32);
+    const processSessionId = `process-${'b'.repeat(32)}`;
+    const terminal = {
+      operation: 'startup-timing',
+      buildId,
+      processSessionId,
+      state: 'feed-terminal',
+      elapsedMs: 2500
+    };
+    const summary = {
+      operation: 'startup-timing-summary',
+      buildId,
+      processSessionId,
+      phases: { 'page-ready': 625, 'feed-terminal': 2500 }
+    };
+    const log = `I WzStartup: ${JSON.stringify(terminal)}\nI WzStartupSummary: ${JSON.stringify(summary)}`;
+    expect(startupEvents(log)).toEqual([terminal, { ...terminal, state: 'page-ready', elapsedMs: 625 }]);
+    expect(
+      startupEvents(`I WzStartupSummary: ${JSON.stringify({ ...summary, phases: { 'feed-terminal': 2500 } })}`)
+    ).toEqual([]);
+  });
 });
 
 it.each([
   'complete',
   'delayed-terminal',
+  'summary-after-terminal',
   'empty',
   'error',
   'warm',
@@ -76,6 +100,26 @@ it.each([
         logReads += 1;
         const processSessionId = `process-${String(scenario === 'reused-process' ? 1 : launches).padStart(32, '0')}`;
         const buildId = (scenario === 'changed-build' && launches > 1 ? 'b' : 'a').repeat(32);
+        if (scenario === 'summary-after-terminal') {
+          expect(args).toContain('WzStartupSummary:I');
+          const terminal = {
+            operation: 'startup-timing',
+            buildId,
+            processSessionId,
+            state: 'feed-terminal',
+            elapsedMs: 12
+          };
+          const summary = {
+            operation: 'startup-timing-summary',
+            buildId,
+            processSessionId,
+            phases: { 'page-ready': 10, 'feed-content': 11, 'feed-terminal': 12 }
+          };
+          return [
+            `I WzStartup: ${JSON.stringify(terminal)}`,
+            ...(logReads >= 3 ? [`I WzStartupSummary: ${JSON.stringify(summary)}`] : [])
+          ].join('\n');
+        }
         const outcome = scenario === 'empty' ? 'feed-empty' : scenario === 'error' ? 'feed-error' : 'feed-content';
         return [
           'page-ready',
@@ -114,8 +158,7 @@ it.each([
       '2'
     ];
     const running = import('../../scripts/check-cold-start.mjs');
-    const succeeds =
-      scenario === 'complete' || scenario === 'delayed-terminal' || scenario === 'empty' || scenario === 'error';
+    const succeeds = ['complete', 'delayed-terminal', 'summary-after-terminal', 'empty', 'error'].includes(scenario);
     if (succeeds) await running;
     else {
       await expect(running).rejects.toThrow(
@@ -155,7 +198,7 @@ it.each([
       expect(
         saved.summaries.map((summary: { feedContentMs: { count: number } }) => summary.feedContentMs.count)
       ).toEqual(scenario === 'empty' || scenario === 'error' ? [0, 0] : [2, 2]);
-      expect(logReads).toBe(scenario === 'delayed-terminal' ? 3 : 1);
+      expect(logReads).toBe(scenario === 'delayed-terminal' || scenario === 'summary-after-terminal' ? 3 : 1);
     } else {
       const firstRunFailed = scenario === 'warm' || scenario === 'pending-feed' || scenario === 'exited-process';
       expect(saved.samples).toHaveLength(scenario === 'changed-installation' ? 2 : firstRunFailed ? 0 : 1);

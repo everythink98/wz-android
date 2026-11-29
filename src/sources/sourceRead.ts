@@ -30,6 +30,7 @@ import type {
   UserDetails
 } from '@/domain/forum/models';
 import { type Fetcher } from '@/platform/network/request';
+import type { BrowserFetchIntent } from '@/platform/network/browserFetchIntent';
 import type { DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 import { dispatchSourceRead } from './readAggregation';
 export function getTopic({
@@ -187,6 +188,7 @@ export type UserReadOptions = {
   nodeSeekAuthenticated?: boolean;
   nodeSeekUserAgent?: string;
   discourseAuth?: LinuxDoReadAuth;
+  browserFetchIntent?: BrowserFetchIntent;
   signal?: AbortSignal;
   timeoutMs?: number;
 };

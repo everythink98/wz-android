@@ -492,6 +492,22 @@ function renderSearchScreen(overrides: SearchFixtureProps = {}) {
 }
 
 describe('Search state', () => {
+  it.each(['light', 'dark'] as const)('uses a soft search selection with visible handles in %s mode', async (mode) => {
+    const settings = resolveReaderStyleSettings({ ...createEmptyReaderData().settings, theme: mode });
+    const theme = createTheme(settings);
+    const view = await render(
+      <ReaderStyleProvider value={{ settings, theme }}>
+        <SearchScreen {...createSearchScreenProps({ query: 'search selection' })} />
+      </ReaderStyleProvider>
+    );
+
+    expect(view.getByTestId('search-query').props).toMatchObject({
+      selectionColor: theme.primarySoft,
+      cursorColor: theme.primaryStrong,
+      selectionHandleColor: theme.primaryStrong
+    });
+  });
+
   it('makes the search field available before admitting saved history after layout', async () => {
     const props = createSearchScreenProps({ query: '', submittedQuery: '', recentSearches: ['Android', 'codex'] });
     const view = await renderNative(<SearchScreen {...props} />, { wrapper: QueryTestWrapper });

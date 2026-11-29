@@ -86,7 +86,7 @@ export function useAppRuntime() {
     onReady: handleNavigationReady,
     onScreenChange: publishNavigationScreen,
     openUserRoute,
-    screen,
+    sharedScreen,
     width
   } = lifecycle;
   const { commitReaderData, readerData, readerDataLoaded, readerStatus, readerDataRef, importBackup, exportBackup } =
@@ -138,12 +138,13 @@ export function useAppRuntime() {
     openUser: openUserRoute,
     ready: readerDataLoaded,
     recoveryNavigation: {
-      route: lifecycle.recoveryRoute,
+      getPublishedRoute: lifecycle.getPublishedRecoveryRoute,
       getRoute: currentRecoveryRoute,
       hasRoute: hasAppRoute,
+      subscribe: lifecycle.subscribeNavigation,
       tabBarHeight: lifecycle.tabBarHeight
     },
-    screen,
+    screen: sharedScreen,
     webViewBlockMessage: networkProxyWebViewBlockMessage
   });
   const updateRuntime = useAppUpdateRuntime({
@@ -257,8 +258,9 @@ export function useAppRuntime() {
   );
 
   const forumCatalog: ForumCatalogRuntimeOptions = {
-    active: settingsTrusted && sessionsReady && (screen === 'feed' || screen === 'search') && !showLinuxDoPanel,
-    deferSecondary: screen === 'feed' && !feedContentReady,
+    active:
+      settingsTrusted && sessionsReady && (sharedScreen === 'feed' || sharedScreen === 'search') && !showLinuxDoPanel,
+    deferSecondary: sharedScreen === 'feed' && !feedContentReady,
     enabledFeedSources,
     onSettled: readerDataLoaded && sessionsReady ? onCatalogSettled : undefined,
     readGateway,
@@ -270,9 +272,10 @@ export function useAppRuntime() {
     appUpdateBusy,
     dimensions: { height, width },
     fontScale,
+    getCurrentScreen,
     proxyEnabled: networkProxyState.enabled,
-    screen,
     statusBusy,
+    subscribeNavigation: lifecycle.subscribeNavigation,
     themeDark: theme.dark
   });
 

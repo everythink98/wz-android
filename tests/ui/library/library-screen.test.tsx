@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { act, fireEvent, render, within } from '../render';
 import React, { useMemo, useState } from 'react';
-import { Alert, Dimensions, View } from 'react-native';
+import { Alert, Dimensions, Platform, StyleSheet, View } from 'react-native';
 import type { LibraryTab } from '@/domain/forum/feed';
 import { createEmptyReaderData, type FollowedUserRecord, type TopicRecord } from '@/domain/reader/readerData';
 import { LibraryScreen } from '@/features/library/LibraryScreen';
@@ -12,6 +12,7 @@ import type { Source } from '@/domain/forum/sourceCatalog';
 import { PillRail } from '@/ui/controls/SelectionControls';
 import { renderHook } from '@testing-library/react-native';
 import { useRecyclerViewController } from '@shopify/flash-list/dist/recyclerview/hooks/useRecyclerViewController';
+import { RecyclerViewManager } from '@shopify/flash-list/dist/recyclerview/RecyclerViewManager';
 import type { LibraryListItem } from '@/features/library/libraryScreenItems';
 
 let mockFlashListMountCount = 0;
@@ -39,6 +40,7 @@ jest.mock('@shopify/flash-list', () => {
         maintainVisibleContentPosition,
         onLoad,
         renderItem,
+        staggerInitialLayout,
         testID
       }: {
         data?: unknown[];
@@ -50,6 +52,7 @@ jest.mock('@shopify/flash-list', () => {
         maintainVisibleContentPosition?: { disabled?: boolean };
         onLoad?: (info: { elapsedTimeInMs: number }) => void;
         renderItem?: (info: { item: unknown; index: number }) => React.ReactNode;
+        staggerInitialLayout?: boolean;
         testID?: string;
       },
       ref: React.ForwardedRef<{ scrollToOffset: (options: { animated: boolean; offset: number }) => void }>
@@ -84,9 +87,13 @@ jest.mock('@shopify/flash-list', () => {
       ReactModule.useImperativeHandle(ref, () => ({ scrollToOffset: mockFlashListScrollToOffset }));
       return ReactModule.createElement(
         NativeView,
-        { contentContainerStyle, drawDistance, maintainVisibleContentPosition, testID } as React.ComponentProps<
-          typeof NativeView
-        >,
+        {
+          contentContainerStyle,
+          drawDistance,
+          maintainVisibleContentPosition,
+          staggerInitialLayout,
+          testID
+        } as React.ComponentProps<typeof NativeView>,
         manager.shouldMaintainVisibleContentPosition()
           ? ReactModule.createElement(
               NativeView,
@@ -207,6 +214,7 @@ const allTestSources: readonly Source[] = ['v2ex', 'linuxdo', 'nodeseek', 'yaohu
 
 function LibraryHarness({
   active = true,
+  initialTab = 'favorites',
   loaded = true,
   enabledSources = allTestSources,
   libraryCategories = categories,
@@ -221,6 +229,7 @@ function LibraryHarness({
   onRemoveUser = noopUserProfile
 }: {
   active?: boolean;
+  initialTab?: LibraryTab;
   loaded?: boolean;
   enabledSources?: readonly Source[];
   libraryCategories?: Category[];
@@ -234,7 +243,7 @@ function LibraryHarness({
   onRemove?: (topic: Topic, section: 'favorites' | 'history') => void;
   onRemoveUser?: (user: UserProfile) => void;
 } = {}) {
-  const [libraryTab, setLibraryTab] = useState<LibraryTab>('favorites');
+  const [libraryTab, setLibraryTab] = useState<LibraryTab>(initialTab);
   const [filters, setFilters] = useState(allLibraryFilters);
   const { source, category, categoryItems } = useMemo(
     () => resolveLibraryFilters(filters, enabledSources, libraryCategories, true),
@@ -308,9 +317,45 @@ describe('Library presentation', () => {
 
   it('does not publish a zero count while the collection is still loading', async () => {
     const view = await render(<LibraryHarness loaded={false} favoriteRecords={[]} />);
-    expect(view.getByRole('status', { name: '加载中', busy: true })).toBeVisible();
+    const placeholder = view.getByRole('status', { name: '加载中', busy: true });
+    expect(placeholder).toBeVisible();
+    expect(placeholder.children).toHaveLength(3);
     expect(view.queryByText('加载中')).toBeNull();
     expect(view.queryByText('0 条')).toBeNull();
+  });
+
+  it('fills the Android history viewport with at most two extra rows in the opening window', async () => {
+    jest.replaceProperty(Platform, 'OS', 'android');
+    const view = await render(<LibraryHarness initialTab="history" />);
+    const { drawDistance } = view.getByTestId('library-history-ready').props;
+    const rows = Array.from({ length: 12 }, (_, index) => index);
+    const props = { data: rows, drawDistance, renderItem: () => null };
+    const manager = new RecyclerViewManager(props);
+    manager.updateProps(props);
+    manager.updateLayoutParams({ width: 360, height: 395 }, 0);
+    manager.modifyChildrenLayout(
+      rows.map((index) => ({ index, dimensions: { width: 360, height: 100 } })),
+      rows.length
+    );
+    manager.updateScrollOffset(0);
+
+    const visible = manager.computeVisibleIndices().toArray();
+    const engaged = manager.getEngagedIndices().toArray();
+    expect(visible).toEqual([0, 1, 2, 3]);
+    expect(engaged).toEqual([0, 1, 2, 3, 4, 5]);
+    manager.dispose();
+  });
+
+  it('paces a newly loaded Android history viewport and measures cached rows synchronously on reopen', async () => {
+    jest.replaceProperty(Platform, 'OS', 'android');
+    const cold = await render(<LibraryHarness initialTab="history" loaded={false} historyRecords={[]} />);
+    await cold.rerender(<LibraryHarness initialTab="history" />);
+    expect(cold.getByTestId('library-history-ready').props.staggerInitialLayout).toBe(true);
+    await cold.unmount();
+
+    const cached = await render(<LibraryHarness initialTab="history" />);
+    expect(cached.getByTestId('library-history-ready').props.staggerInitialLayout).toBe(false);
+    await cached.unmount();
   });
 
   it('distinguishes same-named categories across sources and in the selected summary', async () => {
@@ -580,13 +625,24 @@ describe('Library presentation', () => {
     ).toBe(firstHistoryData);
   });
 
-  it('changes viewport visibility without rendering either populated FlashList again', async () => {
+  it('changes viewport visibility without reordering or rendering any populated FlashList again', async () => {
     const view = await render(<LibraryHarness />);
     await fireEvent.press(view.getByTestId('library-tab-history'));
+    await fireEvent.press(view.getByTestId('library-tab-users'));
     await fireEvent.press(view.getByTestId('library-tab-favorites'));
     mockFlashListRenders.length = 0;
+    const viewportOrder = () =>
+      ['favorites', 'history', 'users'].map(
+        (tab) =>
+          StyleSheet.flatten(view.getByTestId(`library-${tab}-viewport`, { includeHiddenElements: true }).props.style)
+            .zIndex
+      );
+    const initialOrder = viewportOrder();
 
     await fireEvent.press(view.getByTestId('library-tab-history'));
+    expect(viewportOrder()).toEqual(initialOrder);
+    await fireEvent.press(view.getByTestId('library-tab-users'));
+    expect(viewportOrder()).toEqual(initialOrder);
     await fireEvent.press(view.getByTestId('library-tab-favorites'));
 
     expect(mockFlashListRenders).toHaveLength(0);
@@ -904,6 +960,19 @@ describe('Library presentation', () => {
     expect(onClearHistory).not.toHaveBeenCalled();
     clearButtons?.find((button) => button.text === '清空')?.onPress?.();
     expect(onClearHistory).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses one native image in each Android history delete button', async () => {
+    jest.replaceProperty(Platform, 'OS', 'android');
+    const view = await render(<LibraryHarness />);
+    await fireEvent.press(view.getByTestId('library-tab-history'));
+    const button = view.getAllByRole('button', { name: '删除' })[0];
+    const glyphs = button.children.filter((node) => typeof node !== 'string' && node.type === 'WzSearchHistoryIcon');
+    expect(glyphs).toHaveLength(1);
+    const glyph = glyphs[0];
+    if (!glyph || typeof glyph === 'string') throw new Error('Missing native delete glyph');
+    expect(glyph.props).toMatchObject({ accessible: false, icon: 'delete' });
+    expect(StyleSheet.flatten(glyph.props.style)).toMatchObject({ width: 18, height: 18 });
   });
 
   it('applies single-item history and follow removals without opening the row', async () => {

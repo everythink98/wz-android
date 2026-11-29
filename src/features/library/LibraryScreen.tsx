@@ -3,6 +3,7 @@ import { createLibraryStyles, type LibraryStyles } from './styles';
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactElement, type RefObject } from 'react';
 import {
   Alert,
+  Platform,
   Pressable,
   ScrollView,
   Text,
@@ -31,6 +32,7 @@ import { PillRail } from '@/ui/controls/SelectionControls';
 import { TOUCH_HIT_SLOP } from '@/ui/controls/touchTarget';
 import { Avatar } from '@/ui/avatar/Avatar';
 import { TopicListCard, TopicListPlaceholder } from '@/ui/topic/TopicCard';
+import { NativeListIcon } from '@/ui/list/NativeListIcon';
 import { TOPIC_LIST_PERFORMANCE_PROPS } from '@/ui/list/performance';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 import {
@@ -67,6 +69,7 @@ function LibraryRowAction({ label, styles, onPress }: { label: string; styles: L
 
 function LibraryIconAction({
   icon,
+  androidIcon,
   label,
   tone = 'primary',
   filled = false,
@@ -75,6 +78,7 @@ function LibraryIconAction({
   onPress
 }: {
   icon: LucideIcon;
+  androidIcon?: 'delete';
   label: string;
   tone?: 'primary' | 'danger' | 'favorite';
   filled?: boolean;
@@ -92,7 +96,11 @@ function LibraryIconAction({
       style={styles.libraryIconAction}
       onPress={(event) => pressLibraryAction(event, onPress)}
     >
-      <Icon size={18} color={color} fill={filled ? color : 'none'} strokeWidth={1.9} />
+      {Platform.OS === 'android' && androidIcon ? (
+        <NativeListIcon accessible={false} icon={androidIcon} color={color} style={styles.libraryActionGlyph} />
+      ) : (
+        <Icon size={18} color={color} fill={filled ? color : 'none'} strokeWidth={1.9} />
+      )}
     </Pressable>
   );
 }
@@ -125,6 +133,8 @@ const LibraryViewportList = memo(function LibraryViewportList({
   onLoadMore: (tab: LibraryTab) => void;
 }) {
   const { bottom } = useSafeAreaInsets();
+  const androidHistory = tab === 'history' && Platform.OS === 'android';
+  const [staggerInitialLayout] = useState(() => androidHistory && data.length === 0);
   const contentStyle = useMemo(() => ({ ...styles.libraryContentInner, paddingBottom: bottom + 16 }), [bottom, styles]);
   const positionOptions = useMemo(
     () =>
@@ -147,7 +157,9 @@ const LibraryViewportList = memo(function LibraryViewportList({
       keyExtractor={(item) => libraryDataItemKey(item, tab)}
       getItemType={(item) => libraryDataItemType(item, tab)}
       {...TOPIC_LIST_PERFORMANCE_PROPS}
-      drawDistance={250}
+      // At the top, FlashList adds both sides of the buffer below the visible rows.
+      drawDistance={androidHistory ? 80 : 250}
+      staggerInitialLayout={staggerInitialLayout}
       maintainVisibleContentPosition={positionOptions}
       ListHeaderComponent={header}
       ListEmptyComponent={empty}
@@ -383,7 +395,8 @@ export const LibraryScreen = memo(function LibraryScreen({
     },
     [bindConfirmation, onRemove]
   );
-  const confirmClearHistory = useCallback(() => {
+  const confirmClearHistory = useLatestCallback(() => {
+    if (libraryTab !== 'history' || historyCountToClear <= 0) return;
     Alert.alert(
       '清空历史？',
       `将清空所有来源的 ${historyCountToClear} 条本机历史记录，包括已停用来源。清空后无法恢复。`,
@@ -392,7 +405,7 @@ export const LibraryScreen = memo(function LibraryScreen({
         { text: '清空', style: 'destructive', onPress: bindConfirmation(onClearHistory) }
       ]
     );
-  }, [bindConfirmation, historyCountToClear, onClearHistory]);
+  });
   const renderFavoriteTrailingAction = useCallback(
     (topic: Topic) => (
       <LibraryIconAction
@@ -411,6 +424,7 @@ export const LibraryScreen = memo(function LibraryScreen({
     (topic: Topic) => (
       <LibraryIconAction
         icon={Trash2}
+        androidIcon="delete"
         label="删除"
         tone="danger"
         styles={styles}
@@ -512,7 +526,7 @@ export const LibraryScreen = memo(function LibraryScreen({
                 onChange={changeLibraryTab}
               />
             </View>
-            {viewportTab === 'history' && loaded && historyCountToClear > 0 ? (
+            {viewportTab === 'history' && historyCountToClear > 0 ? (
               <AppButton compact icon={Trash2} label="清空历史" variant="ghost" onPress={confirmClearHistory} />
             ) : null}
           </View>
@@ -592,7 +606,6 @@ export const LibraryScreen = memo(function LibraryScreen({
       confirmClearHistory,
       categoryFilter,
       sourceFilter,
-      loaded,
       openCategoryMenu,
       onRetryCategories,
       selectCategory,
@@ -605,14 +618,13 @@ export const LibraryScreen = memo(function LibraryScreen({
   const favoriteHeader = useMemo(() => renderHeader('favorites'), [renderHeader]);
   const historyHeader = useMemo(() => renderHeader('history'), [renderHeader]);
   const userHeader = useMemo(() => renderHeader('users'), [renderHeader]);
-  const animatedEmptyTab = !loaded && !error && active ? libraryTab : null;
 
   const renderEmpty = useCallback(
     (viewportTab: LibraryTab, recordCount: number) => {
       if (!loaded && !error) {
-        const animating = viewportTab === animatedEmptyTab;
+        // The highlight would mount a second skeleton while the local collection is loading.
         return viewportTab === 'users' ? (
-          <ContentLoadingPlaceholder label="加载中" animating={animating}>
+          <ContentLoadingPlaceholder label="加载中" animating={false}>
             {(['43%', '31%', '49%'] as const).map((width) => (
               <View key={width} style={styles.libraryUserRow}>
                 <SkeletonBlock style={{ width: 42, height: 42, borderRadius: 21 }} />
@@ -624,7 +636,7 @@ export const LibraryScreen = memo(function LibraryScreen({
             ))}
           </ContentLoadingPlaceholder>
         ) : (
-          <TopicListPlaceholder label="加载中" animating={animating} />
+          <TopicListPlaceholder label="加载中" animating={false} />
         );
       }
       return (
@@ -657,7 +669,6 @@ export const LibraryScreen = memo(function LibraryScreen({
       );
     },
     [
-      animatedEmptyTab,
       changeSourceFilter,
       categoryFilter,
       sourceFilter,
@@ -708,7 +719,7 @@ export const LibraryScreen = memo(function LibraryScreen({
         accessibilityElementsHidden={!current}
         importantForAccessibility={current ? 'auto' : 'no-hide-descendants'}
         pointerEvents={current ? 'auto' : 'none'}
-        style={[styles.libraryViewport, current ? styles.activeLibraryViewport : styles.hiddenLibraryViewport]}
+        style={[styles.libraryViewport, !current && styles.hiddenLibraryViewport]}
       >
         <LibraryViewportList
           readyTestID={loaded ? readyTestID : undefined}

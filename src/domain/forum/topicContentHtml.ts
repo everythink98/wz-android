@@ -14,8 +14,8 @@ import { isNodeSeekHost, sourceCatalog } from './sourceCatalog';
 
 export const FORUM_REPLY_REFERENCE_TAG = 'forum-reply-reference';
 const FORUM_USER_MENTION_CLASS = 'forum-user-mention';
-const NODESEEK_MENTION_CLASS = 'forum-mention-link';
-const NODESEEK_FLOOR_CLASS = 'forum-floor-link';
+const REPLY_MENTION_CLASS = 'forum-mention-link';
+const REPLY_FLOOR_CLASS = 'forum-floor-link';
 
 function addHtmlClass(attributes: string, className: string) {
   if (new RegExp(`\\b${className}\\b`).test(attributes)) {
@@ -120,6 +120,8 @@ export function markV2exReplyReferenceNodes(root: HTMLElement, topicId?: string)
             const username = url.pathname.match(/^\/member\/([^/]+)\/?$/)?.[1];
             if (/^https?:$/.test(url.protocol) && /^(?:www\.)?v2ex\.com$/i.test(url.hostname) && username) {
               previousMention = decodeURIComponent(username);
+              child.classList.remove(FORUM_USER_MENTION_CLASS);
+              child.classList.add(REPLY_MENTION_CLASS);
             }
           } catch {
             /* Invalid member links remain ordinary content. */
@@ -146,13 +148,13 @@ export function markV2exReplyReferenceNodes(root: HTMLElement, topicId?: string)
         if (match[1]) {
           const mention = new HTMLElement('a', {});
           mention.setAttribute('href', `${sourceCatalog.v2ex.baseUrl}/member/${encodeURIComponent(username)}`);
-          mention.setAttribute('class', FORUM_USER_MENTION_CLASS);
+          mention.setAttribute('class', REPLY_MENTION_CLASS);
           mention.set_content(escapeHtmlText(`@${username}`));
           children.push(mention, new TextNode(escapeHtmlText(match[2])));
         }
         const link = new HTMLElement('a', {});
         link.setAttribute('href', topicUrl);
-        link.setAttribute('class', NODESEEK_FLOOR_CLASS);
+        link.setAttribute('class', REPLY_FLOOR_CLASS);
         link.setAttribute('data-forum-reply-floor', String(floor));
         link.setAttribute('data-forum-reply-author', username);
         link.set_content(escapeHtmlText(match[3]));
@@ -346,7 +348,7 @@ export function markNodeSeekReplyReferenceNodes(root: ReturnType<typeof parseHtm
   links.forEach((link) => {
     const info = linkReferenceInfo(link, baseUrl, linkText, false);
     if (!info) return;
-    appendClass(link, info.type === 'mention' ? NODESEEK_MENTION_CLASS : NODESEEK_FLOOR_CLASS);
+    appendClass(link, info.type === 'mention' ? REPLY_MENTION_CLASS : REPLY_FLOOR_CLASS);
     changed = true;
   });
   return changed;

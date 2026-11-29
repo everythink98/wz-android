@@ -665,7 +665,7 @@ AVD 真实重启后也可能由 Expo TaskBroadcastReceiver 先创建后台进程
 node scripts/check-cold-start.mjs --serial <serial> --apk <匹配的本地APK路径> --output .codex-tmp/<任务目录>/startup-results.json
 ```
 
-输出父目录须已存在，文件必须是 `.codex-tmp` 内的新路径。默认三批、每批十次；工具不安装或清数据，只 force-stop 指定 App 并通过 launcher 启动。每轮校验 COLD 启动、新进程身份和阶段所属 buildId，以进程启动以来的 Native 单调毫秒记录 `page-ready`、本机恢复及首批 Feed；`TotalTime` 单列为系统显示指标，不与 Native 毫秒相加。Feed 空态、失败和三十五秒内缺少内容阶段不补零，不算帖子成功。各轮等本轮内容终态或采样截止后再间隔五秒，保持请求波顺序执行。工具不会清 logcat；仅读取当前 PID 的固定 `WzStartup` 阶段。
+输出父目录须已存在，文件必须是 `.codex-tmp` 内的新路径。默认三批、每批十次；工具不安装或清数据，只 force-stop 指定 App 并通过 launcher 启动。每轮校验 COLD 启动、新进程身份和阶段所属 buildId，以进程启动以来的 Native 单调毫秒记录 `page-ready`、本机恢复及首批 Feed；`TotalTime` 单列为系统显示指标，不与 Native 毫秒相加。Feed 空态、失败和三十五秒内缺少内容阶段不补零，不算帖子成功。各轮等本轮内容终态或采样截止后再间隔五秒，保持请求波顺序执行。工具仅读取当前 PID 的 `WzStartup` 与 `WzStartupSummary`。原生在 `page-ready` 和 `feed-terminal` 均已记录后输出一次进程摘要，采样工具用相同 buildId 和进程身份的摘要补齐丢失的单条阶段记录。
 
 首次覆盖安装、旧版迁移和设备重启后的启动单独观察，不纳入普通冷启动。前后保持来源设置、资料规模、设备、电源状态和构建类型一致；计时期间不运行构建、测试、Hermes sampling 或其他设备操作。报告三批中位数、p90、最慢值，以及首次详情/公式/编辑器和通知/深链接的独立结果；页面就绪信号不能代替实际交互或首批帖子。退出、缺少页面就绪、构建或安装身份变化立即停止并保留结果。原生图标视觉必须使用 Release 包检查，开发客户端不作效果证据。
 
@@ -762,7 +762,7 @@ Runner 不构建或安装；它核对已安装 APK SHA、UID、首次安装时�
 
 ### Release 性能回归
 
-正式门槛使用与当前 revision、APK SHA、PID 和主登录态 AVD 匹配的 Release `FrameTimeline/gfxinfo` 与 `meminfo`。返回呈现的普通批用轻量 Perfetto 同时记录输入与 FrameTimeline。加入调度、视图、渲染或堆采样的详细轨迹、Hermes sampling 以及录屏各自单独运行。每个页面把首次挂载与预热路径分开统计，PSS 以同一 PID 的 Feed 静置基线计算增量。2026-11-27 的基线、诊断对照和普通包结果见[全应用流畅度验收记录](performance/android-fluidity-acceptance.md)。
+正式门槛使用与当前 revision、APK SHA、PID 和主登录态 AVD 匹配的 Release `FrameTimeline/gfxinfo` 与 `meminfo`。返回呈现的普通批用轻量 Perfetto 同时记录输入与 FrameTimeline。核对每次切页或返回后的首页可读，仍打开的站点验证浮层按验证场景留证。加入调度、视图、渲染或堆采样的详细轨迹、Hermes sampling 以及录屏各自单独运行。每个页面把首次挂载与预热路径分开统计，PSS 以同一 PID 的 Feed 静置基线计算增量。2026-11-27 的基线、诊断对照和普通包结果见[全应用流畅度验收记录](performance/android-fluidity-acceptance.md)。
 
 比较两份 APK 时，保留各批宿主 CPU 采样、同时运行的构建或其他模拟器、进程起点与实际刷新周期。若早晚结果相差很大，可在相邻的安静时段换回旧包，再测候选包，保持帖子、手势、冷暖访问顺序和取样方式一致。分别报告候选是否达标、两版同条件下的差值。测自然驻留时用系统侧 `dumpsys meminfo --local -s` 连续观察，最后再做会请求 App GC 的常规 `dumpsys meminfo`。两种采样分别注明时点和增量。
 
@@ -780,7 +780,7 @@ Runner 不构建或安装；它核对已安装 APK SHA、UID、首次安装时�
 
 `displayPacing` 从已匹配的 DOWN 到最后一次原生滚动回调，将 SurfaceFlinger 实际呈现 MainActivity 新画面的时刻排序、去重。两次呈现相隔 ≥50 ms 且期间仍有滚动回调时，记一次显示间隔命中。报告每百手势命中数、实际覆盖数、录屏各段的目标刷新周期，以及间隔两侧确有同向像素运动的手势。判定正文位置停顿还需中间画面一直停在原处的像素证据。
 
-Search 空态固定执行三批、每批 10 次 Feed → Search → Feed：每次转向前重置 `gfxinfo`，同时报告两个方向和整批的 p95、worst、missed deadline。门槛为每批 p95 `<=25ms`、worst `<=35ms`，且不得有相邻两条有效 App 帧记录均 missed deadline；若这两条记录的 `IntendedVsync` 跨多个显示周期，另报间隔，不描述成连续显示周期掉帧。另取原始分辨率截图与 Native tree：最近记录仍须保持单张圆角分组面板、hairline 分隔和互不重叠的 `48dp` 点击区，最多 20 条记录不得作为 Header 子树整体常驻。节点减少但 traversal/draw 仍稳定在 21–26 ms 时，只 profile Header 控件；不得叠加全局 memo、延时或预挂载 workaround。
+Search 空态固定执行三批，每批 10 次 Feed → Search → Feed。每次转向前重置 `gfxinfo`，同时报告两个方向和整批的 p95、worst、missed deadline。门槛为每批 p95 `<=25ms`、worst `<=35ms`。手册的严格口径把同批有效 App 帧按 `IntendedVsync` 合并，要求相邻记录同时超期为 0 对。[流畅度验收记录](performance/android-fluidity-acceptance.md#搜索暖切)采用同一次转向内的相邻记录。两种口径均需报告，跨转向的对数及间隔单列。相邻记录指采样中的记录顺序，连续显示周期掉帧需核对目标周期和实际呈现。另取原始分辨率截图和 Native tree，确认最近记录保持单张圆角分组面板、hairline 分隔和互不重叠的 `48dp` 点击区，最多 20 条记录按列表项挂载。节点减少但 traversal/draw 仍稳定在 21–26 ms 时，只 profile Header 控件，避免叠加全局 memo、延时或预挂载。
 
 每次测量须等上一转向及原生延迟淡出完全结束后再重置 `gfxinfo`；重置时间不能当作真实点击时间，逐帧判断页面归属须另取实际输入时序。当前 API 35 每次转向完成后至少保留 3 秒完整采样窗口，以覆盖已观察到的晚帧；若独立归因证明仍有更晚帧，应延长窗口并保留全部有效帧，不得裁剪晚帧、关闭滚动条或修改系统动画来满足门槛。
 
@@ -791,6 +791,43 @@ Search 空态固定执行三批、每批 10 次 Feed → Search → Feed：每�
 Glide 5.0.5 与详情 FlashList 回收池 40 是当前固定基线，不再循环测试 5.0.9 或 32/24。已确认的 viewport、稳定 lease、尺寸元数据和 Native resize 竞争分别按自己的行为 oracle 修复；整体 PSS 改善不明显但行为正确且性能中性的修复继续保留。只有 Perfetto/heapprofd 证明同一 identity 重复解码、base 回滚解码或正文原图目标尺寸过大时，才分别增加有界 viewport 滞后、正文 base `memory-disk` 或受限 `useImage(maxWidth/maxHeight)` 原型；不提交清全局图片缓存、低色深、`largeHeap`、页面特判或新图片库。
 
 每个正式候选完成构建并覆盖安装后，先核对包名、版本、签名、APK SHA 和未变化的 `firstInstallTime`，再等待 `cmd package wait-for-handler --timeout 60000`、执行 `adb shell sync` 并静置，随后关闭同一 `WZ_Pixel_API_35`，确认原 emulator/qemu 进程已退出，再用 `-no-snapshot-load -no-snapshot-save` 冷启动并等待系统稳定；禁止 Quick Boot/快照恢复、切换其他 AVD、wipe data、卸载或清 App 数据。恢复后重新核对 AVD 名称、包版本、APK SHA、`firstInstallTime` 与登录态，身份不一致就停止设备变更。模拟器卡死也只执行这一流程。
+
+### Android Baseline Profile
+
+生成、测量和常规打包共用 Expo prebuild。常规 `:app:assembleRelease` 从 [`baseline-prof.txt`](../dev/android-baseline-profile/profile/baseline-prof.txt) 读取六条使用路径生成的规则，与依赖规则合并，使用 ProfileInstaller `1.4.1`。生成和测量通过 `wzProfileTools` 按需接入 AndroidX 模块。常规构建无需该参数或规则覆盖参数，`profileable` 仅供基准构建使用。Startup Profile 继续单独测量。
+
+#### 生成规则
+
+1. 完成 `npx expo prebuild --platform android --clean --no-install`。在 `android/` 内运行 `java -jar gradle/wrapper/gradle-wrapper.jar :app:assembleNonMinifiedRelease -PwzProfileTools=generate -PreactNativeArchitectures=x86_64`。将该 APK 安装到专用 `WZ_BaselineProfile_Test_API35`，保留该 AVD 已有安装身份。
+2. 在仓库根目录运行 `npm run profile:android -- fixture --output .codex-tmp/profile-fixture`。将生成的「reader-profile-fixture.json」放入专用 AVD 的 Downloads，在「我的 → 备份 / 恢复」导入。首次进入历史须看到测试记录。通过搜索界面提交 Android、Kotlin、Perfetto 三个公用关键词，清除输入后确认最近搜索行出现。夹具启用 V2EX 和 NodeSeek，以验证有内容的首页与原重图公开帖。
+3. 运行 `npm run profile:android -- generate --serial <专用 AVD serial> --output .codex-tmp/profile-generated`。使用独立 prebuild 目录时加 `--android-project <目录>`。采集桌面冷启动、首页列表滚动、搜索暖切、非空历史首开下半屏与滚动，以及验收帖的连续下翻、回翻和独立的系统返回。输出 `profile/baseline-prof.txt` 和仅冷启动的 `startup-prof.txt`。首轮只给构建传入 `profile/`，固定 DEX 布局。调整 React Native、Expo、Kotlin 或更改采集路径后，重新生成并核验 APK。 [Google 生成指南](https://developer.android.com/topic/performance/baselineprofiles/create-baselineprofile) · [Meta 工程实践](https://engineering.fb.com/2025/10/01/android/accelerating-our-android-apps-with-baseline-profiles/)
+
+#### 构建和测量
+
+- 在同一次 prebuild 上运行 `:app:assembleBenchmarkRelease :baselineprofile:assembleBenchmarkRelease -PwzProfileTools=measure`。仅依赖规则用 `-PwzAppBaselineProfile=off`，候选用 `-PwzAppBaselineProfile=<生成的 profile 目录绝对路径>`。每次构建后把 APK 和 R8 `mapping.txt` 保存到各自的 ignored 目录。验收真机使用匹配已安装包的签名和 `arm64-v8a`，沿用覆盖安装规程。通过 `scripts/android-release-apk.gradle` 和现有签名环境构建本地对照包。
+- 运行 `python -B scripts/performance/verify_android_baseline_profile.py --apk <候选 APK> --mapping <候选 mapping.txt> --project-profile <baseline-prof.txt> --control-apk <仅依赖 APK> --control-mapping <仅依赖 mapping.txt>`。工具解码二进制 Profile，核对新增的项目规则及两包的 DEX 与 Hermes 内容。
+- 每个测量批次使用一个新的目录。`npm run profile:android -- measure --serial <serial> --apk <已安装目标 APK> --test-apk <baselineprofile APK> --scenario <路径> --compilation <none|profile> --iterations 10 --output .codex-tmp/<批次>`。路径为 `startup`、`startupLayout`、`searchCold`、`searchWarm`、`historyCold`、`historyScroll`、`heavyTopicBack`、`feedScroll` 或 `longTopicScroll`。`none` 对应 `verify`，`profile` 对应 `speed-profile`。每次运行把实际编译状态、Macrobenchmark JSON 和轨迹留在输出目录。冷启同时核对原有 `page-ready`、`feed-content` 与 `feed-terminal`。
+- PHK110 沿用已登录状态，按每个场景、每个条件约 10 次采样。在同一包上先测完本组场景，再覆盖安装下一组。历史冷首开使用新进程，两次启动至少间隔 20 秒。站点重复触发验证时先确认账号与内容可用性，再放慢节奏。在同一候选 APK 上比较 `none`/`profile` 可估计 ART 编译收益，在两份 APK 都使用 `profile` 时比较项目规则增量。测搜索暖切时，保留每次转向的 3 秒晚帧窗口和本章原有 25/35 ms 口径。
+- PHK110 的 ColorOS 会在屏幕亮着时冻结独立测量 App。到 `com.wz.reader.baselineprofile` 的「应用详情 → 耗电管理 → 耗电行为控制」选「完全允许后台行为」，再用同一候选跑满 10 次确认。仅执行 `adb shell cmd deviceidle whitelist +com.wz.reader.baselineprofile` 仍会触发 ColorOS 冻结。排查时按测量 App 的 PID 对照 `OplusHansManager` 的冻结事件和最后一个 Macrobenchmark 阶段。设置已生效时，`StrictMode` 仍可能临时冻结测量进程。等待 `exit strictMode` 后复跑受影响批次。
+- 每批采样前，确认阅坛首页读到当前站点的内容。若出现站点验证，先按阅坛正常流程完成，再确认读取恢复。退出预检使用的 UI 自动化会话后再开始计时，以免与 Macrobenchmark 争用 `UiAutomation`。跑批中遇到验证面板时，将该轮标为无效并立即停止本批。测量命令返回退出码 `2`，尽量保留中止前的轨迹。完成验证后，使用新输出目录重采受影响的批次。常规排障在确认连接故障后才换节点。按当次指定的其他节点复验时另开一组，同组对照使用同一节点。
+- 仪器批次超时时保留已收到的输出，可用 1–2 次的短批复验冷启动。完整批次和有效样本数均须在结果中标出。
+- 历史冷首开和搜索暖切运行 `python -B scripts/performance/android_baseline_frames.py <measurement.json> --hz 120 --processor <trace_processor>`。检查实际输入、App 帧和 SurfaceFlinger 关联，单列混合刷新率、验证页阻断、缺失轨迹和无法关联的轮次。搜索暖切同时报告两个方向的帧数据，以及单次转向内和跨转向的相邻超期。历史正式门槛仍用 App 帧 35 ms 和既有实际呈现口径。另录同一条历史冷首开，按[历史页对照](regression-corpus.md#reg-library-005-非空浏览历史首开的文字图集上传与卡片挂载)的画面起点核对首条标题和下半屏填充，录像与普通采样分开。
+- 打开重图帖会更新本机浏览历史。历史首开与录像对照前，先对齐两组首屏条目的内容和顺序。在两组之间安排重图回放时，测前重新核对历史首屏。录像对齐实际列表文字和位置，再比较填充时点。
+- 保留的搜索页和首页可能每次切换只提交一帧。目标帧间隔不足时，可用 Composer 在转向期间的硬件 VSync 核实周期。硬件脉冲稀疏时，需同时拿到呈现前后的同周期硬件脉冲、转向期间的 SurfaceFlinger `VSYNC-app` 调度节奏，以及该 App 帧的实际呈现。切换前后留足轨迹长度，便于捕获两侧的硬件脉冲。[Perfetto 帧时间线](https://perfetto.dev/docs/data-sources/frametimeline) · [Android 刷新率策略](https://source.android.com/docs/core/graphics/multiple-refresh-rate)
+- 重图返回用 `heavyTopicBack` 场景，沿现有只读深链对齐同一重图正文，同进程执行固定滑动和系统 Back。用同一帧分析命令和设备的实际 `--hz`，报告 Back 抬键到首页首次实际呈现，以及相邻目标周期连续超期。沿用本章原有 50 ms 与相邻超期门槛。
+- 首页滚动用 `feedScroll`，确认首卡移出视口并在回翻后重新出现。长帖用 `longTopicScroll`，在固定 NodeSeek 帖子中连续下翻和回翻，确认两段都改变了正文视口。两项用 `FrameTimingMetric` 做同配置对照。有账号资料的模拟器可先用真实内容复现动作并定位慢帧，PHK110 负责实际 120 Hz 性能验收。 [Google 编译态对照](https://developer.android.com/topic/performance/baselineprofiles/measure-baselineprofile)
+
+#### 单独测量 Startup Profile
+
+两份包使用同一份 `baseline-prof.txt`。对照输入目录只有该文件，候选输入目录同时放入同次生成的 `startup-prof.txt`。两次构建各用 `-PwzAppBaselineProfile=<输入目录>`，保持签名、Hermes 和 R8 的其他配置一致。R8 消费启动规则，重排启动代码在 DEX 中的位置。用上面的 APK 校验命令加 `--startup-profile <startup-prof.txt>`，核对两包的 Hermes、共同保留的项目规则和主 DEX 的启动类数量。[Android Startup Profile 指南](https://developer.android.com/topic/performance/startupprofiles/dex-layout-optimizations)
+
+两份已安装包均用 `--scenario startupLayout --compilation profile` 测桌面冷启。这个场景到 `page-ready` 结束，同时保留 `StartupTimingMetric` 的首次显示时间。Feed 首批和请求终态继续用 `startup` 场景。交错顺序并重复同一配置，记录自然波动和无效轮次。
+
+#### 验证常规侧载
+
+用干净 prebuild 构建普通 `:app:assembleRelease`。核对合并 manifest、签名和 Hermes，再用前述脚本及匹配的 R8 `mapping.txt` 解码 APK 内的 `baseline.prof` 和 `baseline.profm`，确认包内有项目规则。通过同签名覆盖安装和桌面正常启动，让 ProfileInstaller 自动写入。等待系统后台 dexopt，或运行 `adb shell cmd package compile -r bg-dexopt com.wz.reader`，用 `adb shell pm art dump com.wz.reader` 核对主 ABI 进入 `speed-profile`。记录覆盖后的初始状态、正常启动和编译结果。强制广播的实验结果单独保存。 [Android 侧载和二进制校验指南](https://developer.android.com/topic/performance/baselineprofiles/manually-create-measure)
+
+默认启用的范围为桌面冷启动、首页列表滚动、搜索首开和暖切、非空历史首开和滚动、长图帖下翻与回翻、重图帖系统返回。搜索暂停进一步优化，已有结果保留供回归复现。更新规则时，按受影响路径比较启动 `page-ready`、`frameOverrunMs`、实际呈现或首屏可读时间，记录自然波动和可复现的退化。设备收尾核对安装身份和登录态，恢复本批临时刷新率与常亮设置。实验包测完覆盖回原包，验证过的常规包可按当次安排保留。 [首轮采用结果](performance/android-perfetto-execution.md#2026-11-30-常规-release-启用六条路径)
 
 ### 本机模拟器日常配置
 

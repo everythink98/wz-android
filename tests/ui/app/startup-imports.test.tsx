@@ -27,6 +27,16 @@ describe('startup module evaluation', () => {
     modules.forEach((name) => jest.dontMock(name));
   });
 
+  it('does not evaluate the single-site filter sheet when opening the search route module', () => {
+    const loadFilter = jest.fn(() => ({}));
+    jest.isolateModules(() => {
+      jest.doMock('@/features/search/SearchFilterSheet', loadFilter);
+      require('@/features/search/SearchRoute');
+      expect(loadFilter).not.toHaveBeenCalled();
+    });
+    jest.dontMock('@/features/search/SearchFilterSheet');
+  });
+
   it('does not evaluate the bundled editor document when importing the editor', () => {
     const loadDocument = jest.fn(() => ({ html: '<html>editor</html>' }));
     jest.isolateModules(() => {

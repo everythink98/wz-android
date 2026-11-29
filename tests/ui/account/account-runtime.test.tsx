@@ -142,7 +142,11 @@ afterEach(() => {
 describe('LDC website authorization', () => {
   async function renderCreditHosts(
     fetcher: Fetcher = async () => Response.json({ current_user: { id: 7, username: 'alice' } }),
-    wireCredit = false
+    wireCredit = false,
+    options: {
+      recoveryNavigation?: Parameters<typeof useAccountRuntime>[0]['recoveryNavigation'];
+      transactions?: boolean;
+    } = {}
   ) {
     await saveAccountSessionSnapshot(seedLinuxDoAccount());
     const notify = jest.fn();
@@ -159,6 +163,7 @@ describe('LDC website authorization', () => {
         nodeSeekRecoveryThreshold: 1,
         openUser: async () => undefined,
         ready: true,
+        recoveryNavigation: options.recoveryNavigation,
         screen,
         webViewBlockMessage: blockedMessage
       });
@@ -170,7 +175,8 @@ describe('LDC website authorization', () => {
         username: user?.username || '',
         sessionEpoch: runtime.read.forumSessionEpochs.linuxdo,
         connectSilently: runtime.center.linuxDoCredit.connectSilently,
-        connecting: runtime.center.linuxDoCredit.busy
+        connecting: runtime.center.linuxDoCredit.busy,
+        transactions: options.transactions
       });
       return runtime.hosts.element;
     }
@@ -963,6 +969,149 @@ describe('LDC website authorization', () => {
     expect(appQueryClient.getQueryState(transactions)?.isInvalidated).toBe(true);
     expect(appQueryClient.getQueryState(unrelated)?.isInvalidated).toBe(false);
   });
+
+  it.each([false, true])(
+    'verifies the forum and refreshes LDC after completion (transactions: %s)',
+    async (transactions) => {
+      jest.useFakeTimers();
+      const forumUrl = 'https://linux.do/session/current.json';
+      const creditUrl = 'https://credit.linux.do/api/v1/oauth/user-info';
+      const transactionsUrl = 'https://credit.linux.do/api/v1/order/transactions';
+      const challengeUrl = 'https://cdk.linux.do/login';
+      const forumPageUrl = 'https://linux.do/latest';
+      let challenged = false;
+      let balance = '1.00';
+      const requests: string[] = [];
+      const fetcher: Fetcher = async (url) => {
+        if (url === 'https://linux.do/cdn-cgi/trace') return new Response('', { status: 503 });
+        requests.push(String(url));
+        if (url === forumUrl) {
+          return challenged
+            ? new Response('<title>Just a moment...</title>', {
+                status: 429,
+                headers: { 'content-type': 'text/html', 'cf-mitigated': 'challenge' }
+              })
+            : Response.json({ current_user: { id: 7, username: 'alice' } });
+        }
+        if (url === creditUrl) {
+          return Response.json({
+            error_msg: '',
+            data: { id: '7', username: 'alice', available_balance: balance, pending_balance: '0.10' }
+          });
+        }
+        if (url === transactionsUrl) {
+          return Response.json({ error_msg: '', data: { orders: [], page: 1, page_size: 20, total: 0 } });
+        }
+        throw new Error('Unexpected request');
+      };
+      const { view, runtime, credit, notify } = await renderCreditHosts(fetcher, true, { transactions });
+      try {
+        await waitFor(() => expect(credit().account?.availableBalance).toBe('1.00'));
+        if (transactions) await waitFor(() => expect(credit().loaded).toBe(true));
+        await act(async () => runtime().center.linuxDoCredit.open());
+        const epoch = runtime().read.forumSessionEpochs.linuxdo;
+        challenged = true;
+        balance = '12.34';
+        requests.length = 0;
+
+        await fireEvent.press(view.getByLabelText('完成并刷新'));
+        await waitFor(() => expect(runtime().hosts.linuxDoVerificationVisible).toBe(true));
+        await waitFor(() => expect(view.getByTestId('login-webview').props.source.uri).toBe('https://cdk.linux.do/'));
+        expect(runtime().hosts.surfaces.linuxdoCredit).toBe(false);
+        expect(requests).toEqual([forumUrl]);
+        expect(runtime().read.readGateway.getReadPlan('linuxdo', 'account-data').state).toBe('blocked');
+        expect(credit().account).toBeUndefined();
+        expect(notify).not.toHaveBeenCalledWith(expect.stringContaining('可稍后重试账号核对'));
+
+        const verification = view.getByTestId('login-webview');
+        await fireEvent(verification, 'loadStart', { nativeEvent: { url: challengeUrl, loading: true } });
+        await fireEvent(verification, 'loadEnd', { nativeEvent: { url: challengeUrl } });
+        await fireEvent(verification, 'message', {
+          nativeEvent: {
+            url: 'https://cdk.linux.do',
+            data: JSON.stringify({
+              type: 'linuxdo-webview',
+              documentKey: `${challengeUrl}:1`,
+              status: 'logged-out',
+              hasChallengeMarker: false
+            })
+          }
+        });
+        const forum = view.getByTestId('login-webview');
+        expect(forum.props.source.uri).toBe(forumPageUrl);
+        await fireEvent(forum, 'loadStart', { nativeEvent: { url: forumPageUrl, loading: true } });
+        await fireEvent(forum, 'loadEnd', { nativeEvent: { url: forumPageUrl } });
+        challenged = false;
+        await fireEvent(forum, 'message', {
+          nativeEvent: {
+            url: 'https://linux.do',
+            data: JSON.stringify({
+              type: 'linuxdo-webview',
+              documentKey: `${forumPageUrl}:2`,
+              status: 'logged-in',
+              userAgent: 'fixture-agent',
+              hasSessionInitialization: true,
+              hasChallengeMarker: false
+            })
+          }
+        });
+        await act(async () => jest.advanceTimersByTimeAsync(5_000));
+        await waitFor(() => expect(credit().account?.availableBalance).toBe('12.34'));
+        if (transactions) {
+          await waitFor(() => {
+            expect(requests).toContain(transactionsUrl);
+            expect(credit()).toMatchObject({ loaded: true, busy: false, error: null });
+          });
+        }
+        expect(runtime().hosts.linuxDoVerificationVisible).toBe(false);
+        expect(runtime().read.forumSessionEpochs.linuxdo).toBe(epoch);
+        expect(requests.slice(0, 2)).toEqual([forumUrl, forumUrl]);
+        const reads = [forumUrl, creditUrl, ...(transactions ? [forumUrl, creditUrl, transactionsUrl] : [])];
+        expect(requests.slice(2).sort()).toEqual(reads.sort());
+        expect(events.filter((event) => event.verificationAction === 'auto-check')).toHaveLength(1);
+      } finally {
+        await view.unmount();
+        jest.useRealTimers();
+      }
+    }
+  );
+
+  it.each(['close', 'silent', 'rate-limit', 'navigation', 'background'] as const)(
+    'does not open forum verification after LDC %s',
+    async (scenario) => {
+      const response = Promise.withResolvers<Response>();
+      const fetcher = jest.fn(() => response.promise);
+      let route = { key: 'credit', tab: false, reading: false };
+      const getRoute = () => route;
+      const { view, runtime, rerender, notify } = await renderCreditHosts(fetcher, false, {
+        recoveryNavigation: { getPublishedRoute: getRoute, getRoute, hasRoute: () => true, subscribe: () => () => {} }
+      });
+      if (scenario === 'silent') {
+        await act(async () => {
+          void runtime().center.linuxDoCredit.connectSilently();
+        });
+        const browser = await view.findByTestId('login-webview', { includeHiddenElements: true });
+        await fireEvent(browser, 'message', authMessage('complete'));
+      } else {
+        await act(async () => runtime().center.linuxDoCredit.open());
+        await fireEvent.press(view.getByLabelText(scenario === 'close' ? '关闭' : '完成并刷新'));
+      }
+      await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
+      if (scenario === 'navigation') route = { key: 'more', tab: true, reading: false };
+      if (scenario === 'background') await rerender({ appActive: false });
+      await act(async () => {
+        response.resolve(
+          scenario === 'rate-limit'
+            ? Response.json({ error: 'rate limited' }, { status: 429 })
+            : new Response('', { status: 429, headers: { 'cf-mitigated': 'challenge' } })
+        );
+      });
+      await waitFor(() => expect(notify).toHaveBeenCalledWith(expect.stringContaining('可稍后重试账号核对')));
+      expect(runtime().hosts.linuxDoVerificationVisible).toBe(false);
+      expect(view.queryByTestId('login-webview', { includeHiddenElements: true })).toBeNull();
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    }
+  );
 
   it('waits for a pending cookie preparation after cancel and never mounts its late document', async () => {
     const fetcher = jest.fn(async () => Response.json({ current_user: { id: 7, username: 'alice' } }));
@@ -4469,6 +4618,19 @@ it('keeps a dedicated read verification on its originating tab with the measured
   const getRoute = () => focusedRoute;
   const hasRoute = (key: string) => key === 'feed-origin' || key === 'search-other';
   let focusedRoute = { key: 'feed-origin', tab: true, reading: false };
+  let publishedRoute = focusedRoute;
+  const routeListeners = new Set<() => void>();
+  const subscribe = (listener: () => void) => {
+    routeListeners.add(listener);
+    return () => {
+      routeListeners.delete(listener);
+    };
+  };
+  const publishFocus = () => {
+    publishedRoute = focusedRoute;
+    routeListeners.forEach((listener) => listener());
+  };
+  const getPublishedRoute = () => publishedRoute;
   const getScreen = (): 'feed' | 'search' => (focusedRoute.key === 'feed-origin' ? 'feed' : 'search');
   const closeComposer = jest.fn();
   const changePresentation = jest.fn();
@@ -4495,7 +4657,7 @@ it('keeps a dedicated read verification on its originating tab with the measured
       nodeSeekRecoveryThreshold: 1,
       openUser: async () => undefined,
       ready: true,
-      recoveryNavigation: { route: focusedRoute, getRoute, hasRoute, tabBarHeight: 68 },
+      recoveryNavigation: { getPublishedRoute, getRoute, hasRoute, subscribe, tabBarHeight: 68 },
       screen: getScreen(),
       webViewBlockMessage: ''
     });
@@ -4535,7 +4697,7 @@ it('keeps a dedicated read verification on its originating tab with the measured
       const previousFeedRead = { ...recovery, queryKey: ['feed-background-result'] };
       lateAccepted = await runtime.hosts.showLinuxDoVerification('late feed result', previousFeedRead);
     });
-    await view.rerender(<Harness />);
+    await act(async () => publishFocus());
     expect(view.queryByTestId('linuxdo-read-recovery')).toBeNull();
     expect(lateAccepted).toBe(false);
     expect(view.getByTestId('linuxdo-read-recovery', { includeHiddenElements: true }).props.pointerEvents).toBe('none');
@@ -4543,7 +4705,7 @@ it('keeps a dedicated read verification on its originating tab with the measured
     expect(runtime.hosts.closeTopmostSurface()).toBeNull();
 
     focusedRoute = { ...focusedRoute, key: 'feed-origin' };
-    await view.rerender(<Harness />);
+    await act(async () => publishFocus());
     expect(view.getByTestId('login-webview').props.postMessageMock).toBe(postMessage);
     changePresentation.mockClear();
     await act(async () => {
@@ -4563,7 +4725,7 @@ it('keeps a dedicated read verification on its originating tab with the measured
     expect(resume).not.toHaveBeenCalled();
 
     focusedRoute = { ...focusedRoute, key: 'search-other' };
-    await view.rerender(<Harness />);
+    await act(async () => publishFocus());
     const gate = Promise.withResolvers<void>();
     const saveMarker = accountSessionStore.markAccountSessionHandoffPending;
     const mark = jest

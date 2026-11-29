@@ -43,6 +43,15 @@ function creditClosing(state: CreditAuthState['closing']) {
   return state.phase === 'settling' ? state : null;
 }
 
+export function invalidateLinuxDoCreditQueries(refetchType: 'active' | 'none' = 'active') {
+  for (const kind of ['ldc-account', 'ldc-transactions'] as const) {
+    void appQueryClient.invalidateQueries({
+      queryKey: forumQueryKeys.accountDataPrefix('linuxdo', kind),
+      refetchType
+    });
+  }
+}
+
 export function useLinuxDoCreditAuthController({
   appActive,
   beginSurface,
@@ -112,12 +121,7 @@ export function useLinuxDoCreditAuthController({
               runtime.identityKey !== siteSessionIdentityKey(result.session)
             )
               return;
-            void appQueryClient.invalidateQueries({
-              queryKey: forumQueryKeys.accountDataPrefix('linuxdo', 'ldc-account')
-            });
-            void appQueryClient.invalidateQueries({
-              queryKey: forumQueryKeys.accountDataPrefix('linuxdo', 'ldc-transactions')
-            });
+            invalidateLinuxDoCreditQueries();
           })
           .catch(() => undefined)
           .finally(() => {

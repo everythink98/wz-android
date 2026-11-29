@@ -1,5 +1,6 @@
 import {
   createContext,
+  use,
   useContext,
   useEffect,
   useLayoutEffect,
@@ -8,24 +9,25 @@ import {
   useState,
   type Dispatch,
   type ReactNode,
-  type RefObject,
   type SetStateAction
 } from 'react';
-import { Platform, StyleSheet, View } from 'react-native';
+import { findNodeHandle, Platform, StyleSheet, View } from 'react-native';
 import { NavigationContext } from '@react-navigation/native';
 import { BlurTargetView, BlurView } from 'expo-blur';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { alphaColor, readerRadii, type ReaderTheme } from '@/ui/theme/tokens';
 
-const NavigationBackdropContext = createContext<{
-  target: RefObject<View | null>;
-  setTarget: Dispatch<SetStateAction<View | null>>;
-} | null>(null);
+type NavigationBackdrop = { current: View; androidTag: number | null };
+const NavigationBackdropContext = createContext<NavigationBackdrop | null>(null);
+const SetNavigationBackdropContext = createContext<Dispatch<SetStateAction<NavigationBackdrop | null>> | null>(null);
 
 export function NavigationBackdropProvider({ children }: { children: ReactNode }) {
-  const [target, setTarget] = useState<View | null>(null);
-  const value = useMemo(() => ({ target: { current: target }, setTarget }), [target]);
-  return <NavigationBackdropContext.Provider value={value}>{children}</NavigationBackdropContext.Provider>;
+  const [target, setTarget] = useState<NavigationBackdrop | null>(null);
+  return (
+    <SetNavigationBackdropContext.Provider value={setTarget}>
+      <NavigationBackdropContext.Provider value={target}>{children}</NavigationBackdropContext.Provider>
+    </SetNavigationBackdropContext.Provider>
+  );
 }
 
 export function NavigationBackdropTarget({
@@ -43,7 +45,7 @@ export function NavigationBackdropTarget({
 }) {
   const target = useRef<View | null>(null);
   const navigation = useContext(NavigationContext);
-  const setTarget = useContext(NavigationBackdropContext)?.setTarget;
+  const setTarget = useContext(SetNavigationBackdropContext);
   const { theme } = useReaderThemeStyles(createStyles);
   // Suspense disconnects layout effects while a frozen route still owns its native blur target.
   useEffect(() => {
@@ -51,7 +53,7 @@ export function NavigationBackdropTarget({
     const view = target.current;
     const clearIfCurrent = (current: View | null) => (current === view ? null : current);
     return () => {
-      setTarget?.(clearIfCurrent);
+      setTarget?.((current) => (current?.current === view ? null : current));
       setLocalTarget?.(clearIfCurrent);
     };
   }, [setLocalTarget, setTarget]);
@@ -59,7 +61,12 @@ export function NavigationBackdropTarget({
     if (!active || (!setTarget && !setLocalTarget)) return;
     const view = target.current;
     const activate = () => {
-      setTarget?.(view);
+      if (setTarget && view) {
+        const androidTag = Platform.OS === 'android' ? findNodeHandle(view) : null;
+        setTarget((current) =>
+          current?.current === view && current.androidTag === androidTag ? current : { current: view, androidTag }
+        );
+      }
       setLocalTarget?.(view);
     };
     if (!navigation || navigation.isFocused()) activate();
@@ -102,9 +109,9 @@ export function NavigationGlass({
   sampleBackdrop?: boolean;
   variant?: 'navigation' | 'toolbar' | 'surface' | 'media' | 'control';
 }) {
-  const backdrop = useContext(NavigationBackdropContext);
+  const sharedTarget = sampleBackdrop && backdropView === undefined ? use(NavigationBackdropContext) : null;
   const localBlurTarget = useMemo(() => ({ current: backdropView ?? null }), [backdropView]);
-  const blurTarget = backdropView === undefined ? backdrop?.target : localBlurTarget;
+  const blurTarget = backdropView === undefined ? sharedTarget : localBlurTarget;
   const { styles, theme } = useReaderThemeStyles(createStyles);
   const testID = variant === 'navigation' ? 'navigation-glass' : `navigation-glass-${variant}`;
   const fill = (
@@ -137,6 +144,7 @@ export function NavigationGlass({
       pointerEvents="none"
       accessible={false}
       blurTarget={blurTarget}
+      resolvedBlurTargetId={sharedTarget?.androidTag ?? undefined}
       pauseWhenHidden={Platform.OS === 'android' ? pauseWhenHidden : undefined}
       blurMethod={cropToViewport ? 'dimezisViewport' : 'dimezisBlurViewSdk31Plus'}
       intensity={40}

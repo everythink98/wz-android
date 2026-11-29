@@ -148,6 +148,12 @@ run01、run02 均在后一次 CDP snapshot 超时，伴随 ADB 短暂离线。�
 
 继续入口：[原生键盘 owner](../../tests/native/ComposerKeyboardTest.kt)、[共享 viewport owner](../../tests/ui/topic/composer-keyboard-viewport.test.tsx)。重开时须同时确认实际 IME 已显示、同次更新是否被 skip、原生布局是否变化及画面是否可见；只看 pause 调用不足以归因。现役结论仍只读 `REG-WRITE-087/121`，不将旧全局开关实验复刻成本轮默认方案。
 
+## 发布页收键盘后工具栏悬空
+
+11 月 29 日复现了 NodeSeek 发布页收键盘后工具栏仍高于导航区 938–940 px。原生 IME 和 UI 运行时的高度均已归零。发布页布局 worklet 经内层函数读取共享值，Reanimated 未订阅该共享值，布局只能等下一次 React 提交顺带刷新。修复让布局和标题状态直接订阅，并让窗口恢复后的下一次 IME 动画驱动全程，避免滞后的窗口高度覆盖动画末帧。测试向实际编译的 worklet 输入逐帧高度，旧版末帧仍有 312 dp 底部 padding，修复后归零。 [发布页根因与逐帧断言](../regression-corpus.md#reg-write-088-新版-webview-重复避让与-activity-返回后的旧动画样式残留)
+
+PHK110 普通包覆盖系统 Back、通知栏、格式面板、附件或草稿界面返回、桌面切回。7 个键盘隐藏端点的工具栏距导航区均为 0 px。两次收起和一次重开录到 277 帧，三个过渡均可追踪工具栏且无反向位移。另在 Gboard 隔离环境验证 NodeSeek 和 linux.do 的 100 行合成稿与面板返回，隐藏端点均为 0 px。重开此问题时，同时核对原生高度、真实 worklet 订阅、布局高度、屏幕像素与草稿保留。发布页证据限于上述入口。 [设备记录](../regression-corpus.md#reg-write-088-新版-webview-重复避让与-activity-返回后的旧动画样式残留)
+
 ## 仍未覆盖的范围
 
 - 当前候选在普通真机上的编辑响应、物理输入延迟、连续帧率与长期内存，没有由上述工作量计数证明。

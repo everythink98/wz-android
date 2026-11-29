@@ -3,12 +3,15 @@
 from collections import defaultdict
 from importlib.util import find_spec
 from pathlib import Path
+import sqlite3
 import struct
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts" / "performance"))
-from android_fluidity import analyze_scroll, deadline_windows, phase_boundaries, return_round, target_cadence
+from android_fluidity import analyze_scroll, deadline_windows, gesture_events, phase_boundaries, return_round, target_cadence
+from android_baseline_frames import hardware_vsync
 from android_return_pixels import first_feed_frame, frame_times_ns
 from android_scroll_pixels import classify, counts, present_gaps, vertical_offset
 
@@ -22,6 +25,69 @@ def frame(token, start, expected, shown, app_type="Late Present"):
 
 
 class FluidityTests(unittest.TestCase):
+    def test_sparse_search_cadence_requires_hardware_anchors_and_live_dispatch(self):
+        period = 8_333_333
+        up = 5_000_000_000
+        present = up + 7 * period
+
+        def counter(name, offsets, value):
+            return [{"name": name, "ts": str(up + offset * period), "value": str(value),
+                     "track": "1" if name == "VsyncPeriod" else "2"} for offset in offsets]
+
+        before = counter("VsyncPeriod", range(-81, -75), period)
+        after = counter("VsyncPeriod", range(320, 326), period)
+        dispatch = counter("VSYNC-app", range(-12, 21), 0)
+        cases = (
+            (before + after + dispatch, True),
+            (before + dispatch, False),
+            (before + after, False),
+            (before + after + dispatch + counter("VsyncPeriod", [2], 16_666_667), False),
+            (before + after + counter("VSYNC-app", range(-12, 21, 2), 0), False),
+        )
+        for rows, expected in cases:
+            with self.subTest(expected=expected, rows=len(rows)), patch("android_baseline_frames.query", return_value=rows):
+                self.assertEqual(hardware_vsync(None, None, up, period, last_present=present)["fixedPeriodVerified"], expected)
+
+    def test_return_pairs_back_and_touch_on_both_android_input_channel_formats(self):
+        sql_file = Path(__file__).resolve().parents[2] / "scripts/performance/android_return_frames.sql"
+        sql = sql_file.read_text(encoding="utf-8").format(markers="(1,100,7)")
+        windows = (("com.wz.reader.MainActivity (server)", ""),
+                   ("com.wz.reader/com.wz.reader.MainActivity", ", seq=148061"))
+        for window, suffix in windows:
+            with self.subTest(window=window), sqlite3.connect(":memory:") as database:
+                database.executescript("""
+                    CREATE TABLE slice(id, ts, track_id, name);
+                    CREATE TABLE thread_track(id, utid);
+                    CREATE TABLE thread(utid, tid, upid);
+                    CREATE TABLE process(upid, pid, name);
+                    CREATE TABLE actual_frame_timeline_slice(
+                        upid, layer_name, display_frame_token, surface_frame_token,
+                        ts, dur, present_type, jank_type
+                    );
+                    CREATE TABLE expected_frame_timeline_slice(upid, surface_frame_token, ts);
+                    CREATE TABLE trace_bounds(start_ts, end_ts);
+                    INSERT INTO trace_bounds VALUES (0, 2000000000);
+                """)
+                events = [
+                    (1, 110, 1, f"publishKeyEvent(inputChannel=5d0583d {window}, action=DOWN, keyCode=BACK)"),
+                    (2, 123, 1, f"publishKeyEvent(inputChannel=5d0583d {window}, action=UP, keyCode=BACK)"),
+                    (3, 124, 1, "publishKeyEvent(inputChannel=PointerEventDispatcher0, action=UP, keyCode=BACK)"),
+                    (4, 125, 1, "publishKeyEvent(inputChannel=ClientState{mPid=7}, action=UP, keyCode=BACK)"),
+                    (5, 140, 1, f"publishMotionEvent(inputChannel=5d0583d {window}, action=DOWN{suffix})"),
+                    (6, 142, 1, f"publishMotionEvent(inputChannel=5d0583d {window}, action=UP{suffix})"),
+                    (7, 144, 1, "publishMotionEvent(inputChannel=other.package/other.package.MainActivity, action=UP)"),
+                    (8, 145, 1, f"publishMotionEvent(inputChannel=5d0583d {window}, action=POINTER_UP{suffix})"),
+                    (9, 146, 1, f"publishMotionEvent(inputChannel=5d0583d {window}, action=CANCEL{suffix})"),
+                ]
+                database.executemany("INSERT INTO slice VALUES (?,?,?,?)", events)
+                database.row_factory = sqlite3.Row
+                row = database.execute(sql).fetchone()
+                self.assertEqual((row["inputs"], row["back_ns"], row["touch_ups"], row["touch_up_ns"],
+                                  row["touch_down_ns"]), (1, 123, 1, 142, 140))
+                with patch("android_fluidity.query", side_effect=lambda _processor, _trace, query: database.execute(query).fetchall()):
+                    observed = gesture_events(None, None, 7)
+                self.assertEqual((observed["down"], observed["up"], observed["cancel"]), ([140], [142], [146]))
+
     def test_long_scroll_frames_identify_the_gesture_even_with_a_later_deadline(self):
         ms = 1_000_000
         first = {"IntendedVsync": 100 * ms, "FrameDeadline": 210 * ms, "FrameCompleted": 150 * ms,

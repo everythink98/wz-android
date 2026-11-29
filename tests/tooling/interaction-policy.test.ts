@@ -24,7 +24,7 @@ describe('ordinary interaction policy', () => {
     );
 
     const navigator = readFileSync(path.join(process.cwd(), 'src/app/AppNavigator.tsx'), 'utf8');
-    expect(navigator).toContain('tabBarButton: QuietTabBarButton');
+    expect(navigator).toContain('tabBarButton: (props) => <QuietTabBarButton');
     expect(navigator).toContain('headerLeft:');
   });
 

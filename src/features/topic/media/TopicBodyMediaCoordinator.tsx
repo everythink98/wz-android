@@ -485,12 +485,15 @@ class TopicBodyMediaCoordinator {
           entry.state.phase !== 'displayed'
       )
       .sort((left, right) => {
-        const leftRetained = left.state.phase === 'running' ? 0 : 1;
-        const rightRetained = right.state.phase === 'running' ? 0 : 1;
+        const leftRunning = left.state.phase === 'running';
+        const rightRunning = right.state.phase === 'running';
+        const leftVisibleRunning = leftRunning && visibleRows.has(left.rowKey);
+        const rightVisibleRunning = rightRunning && visibleRows.has(right.rowKey);
         return (
           PRIORITY_ORDER[left.priority] - PRIORITY_ORDER[right.priority] ||
+          Number(rightVisibleRunning) - Number(leftVisibleRunning) ||
           (rowOrder.get(left.rowKey) ?? 0) - (rowOrder.get(right.rowKey) ?? 0) ||
-          leftRetained - rightRetained ||
+          Number(rightRunning) - Number(leftRunning) ||
           left.sequence - right.sequence
         );
       });

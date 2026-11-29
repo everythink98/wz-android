@@ -867,7 +867,8 @@ export function normalizePostData(
     disliked: optionalBoolean(first.disliked),
     collectionCount: optionalInteger(data.collectionCount),
     collected: optionalBoolean(data.collected),
-    locked: optionalBoolean(data.locked),
+    closed: optionalBoolean(data.locked),
+    ...(optionalBoolean(data.pined ?? data.pinned) ? { pinned: true } : {}),
     ...(accessRequirement ? { accessRequirement } : {}),
     replies,
     replyHasMore: hasLocalRemainder,
@@ -942,7 +943,7 @@ export function mergeRenderedNodeSeekTopic(rendered: TopicDetail, embedded?: Top
     disliked: rendered.disliked ?? embedded.disliked,
     collectionCount: rendered.collectionCount ?? embedded.collectionCount,
     collected: rendered.collected ?? embedded.collected,
-    locked: rendered.locked ?? embedded.locked,
+    closed: rendered.closed ?? embedded.closed,
     ...(typeof embedded.replyCount === 'number'
       ? { replyCount: embedded.replyCount }
       : typeof rendered.replyCount === 'number'

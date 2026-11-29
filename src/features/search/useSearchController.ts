@@ -179,6 +179,8 @@ function searchPlanUsesExternalBrowser(
   return plan.state === 'ready' && plan.lane === 'public' && isExternalForumSearchSource(plan.source);
 }
 
+const NO_AGGREGATE_QUERY_SOURCES: readonly Source[] = [];
+
 export function useSearchController({
   active,
   categories,
@@ -518,12 +520,13 @@ export function useSearchController({
 
   const aggregatePlans = aggregateSources.map((source) => readGateway.getReadPlan(source, 'search'));
   const externalSearchSources = aggregatePlans.filter(searchPlanUsesExternalBrowser).map((plan) => plan.source);
-  const aggregateExternalSearchUrls = aggregatePlans.map((plan) =>
-    externalSearchUrlForPlan(plan, submittedSearch?.query || '')
-  );
+  const aggregateQuerySources = submittedSearch ? aggregateSources : NO_AGGREGATE_QUERY_SOURCES;
+  const aggregateExternalSearchUrls = submittedSearch
+    ? aggregatePlans.map((plan) => externalSearchUrlForPlan(plan, submittedSearch.query))
+    : [];
   const aggregateExternalSearchKey = aggregateExternalSearchUrls.join('\u0000');
-  const aggregateSorts = aggregateSources.map((source) => remoteSearchSort(source, DEFAULT_SEARCH_FILTERS));
-  const aggregateKeys = aggregateSources.map((source, index) => {
+  const aggregateSorts = aggregateQuerySources.map((source) => remoteSearchSort(source, DEFAULT_SEARCH_FILTERS));
+  const aggregateKeys = aggregateQuerySources.map((source, index) => {
     const plan = aggregatePlans[index];
     return forumQueryKeys.search({
       source,
@@ -535,7 +538,7 @@ export function useSearchController({
       scope: sessionEpochs
     });
   });
-  const aggregatePageKeys = aggregateSources.map((source, index) => {
+  const aggregatePageKeys = aggregateQuerySources.map((source, index) => {
     const plan = aggregatePlans[index];
     return forumQueryKeys.search({
       source,
@@ -557,7 +560,7 @@ export function useSearchController({
   }, [searchActive, searchReadScope]);
   const searchReadIsCurrent = useCallback(() => activeSearchRead.current === searchReadScope, [searchReadScope]);
   const aggregateQueries = useQueries({
-    queries: aggregateSources.map((source, index) => ({
+    queries: aggregateQuerySources.map((source, index) => ({
       queryKey: aggregateKeys[index],
       enabled: Boolean(
         searchActive &&
@@ -656,7 +659,7 @@ export function useSearchController({
 
   const aggregateGroups = useMemo(
     () =>
-      aggregateSources.map((source, index): SearchGroup => {
+      aggregateQuerySources.map((source, index): SearchGroup => {
         const externalSearchUrl = aggregateExternalSearchUrls[index];
         if (externalSearchUrl) {
           return {
@@ -701,7 +704,7 @@ export function useSearchController({
     [
       aggregateExternalSearchKey,
       aggregateQueries,
-      aggregateSources,
+      aggregateQuerySources,
       searchActive,
       submittedSearch?.query,
       submittedSearch?.source

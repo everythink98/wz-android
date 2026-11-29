@@ -245,25 +245,33 @@ object DiagnosticJournal {
   private fun recordApp(operation: String, outcome: String, fields: Map<String, Any>) =
     pendingBatch.enqueue("native", event(operation, outcome, fields).toString())
 
-  private enum class StartupPhaseRecord { UNRECORDED, RECORDED }
   private val startupPhases = listOf(
     "diagnostics-start", "diagnostics-read", "diagnostics-written", "network-start", "network-client",
     "glide-start", "glide-ready", "image-loader-ready", "network-ready", "js-entry", "react-mounted",
     "reader-start", "reader-read", "reader-parsed", "reader-cleaned", "reader-serialized", "reader-ready",
     "sessions-start", "sessions-read", "sessions-ready", "navigation-ready", "page-layout", "page-ready",
     "splash-hidden", "feed-content", "feed-terminal", "feed-empty", "feed-error"
-  ).associateWith { StartupPhaseRecord.UNRECORDED }.toMutableMap()
+  ).associateWith<String, Long?> { null }.toMutableMap()
 
   @Synchronized
   fun recordStartupPhase(phase: String): Boolean {
-    if (startupPhases[phase] != StartupPhaseRecord.UNRECORDED) return false
-    startupPhases[phase] = StartupPhaseRecord.RECORDED
+    if (phase !in startupPhases || startupPhases[phase] != null) return false
+    val elapsedMs = SystemClock.elapsedRealtime() - Process.getStartElapsedRealtime()
+    startupPhases[phase] = elapsedMs
     try {
-      val fields = mapOf<String, Any>("state" to phase,
-        "elapsedMs" to (SystemClock.elapsedRealtime() - Process.getStartElapsedRealtime()))
+      val fields = mapOf<String, Any>("state" to phase, "elapsedMs" to elapsedMs)
       val line = event("startup-timing", "success", fields).toString()
       // Only closed phase names and build/process identity enter logcat, never user data.
       Log.i("WzStartup", line)
+      if ((phase == "page-ready" || phase == "feed-terminal") &&
+        startupPhases["page-ready"] != null && startupPhases["feed-terminal"] != null
+      ) {
+        // Some devices omit individual log records. Emit the observed times together once.
+        val summary = JSONObject(context())
+          .put("operation", "startup-timing-summary")
+          .put("phases", JSONObject(startupPhases.filterValues { it != null }))
+        Log.i("WzStartupSummary", summary.toString())
+      }
       if (storage != null) pendingBatch.enqueue("native", line)
     } catch (_: Exception) { /* Timing must not change startup. */ }
     return true

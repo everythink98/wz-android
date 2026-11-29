@@ -9,6 +9,7 @@ import android.view.animation.AnimationUtils;
 import android.view.animation.Transformation;
 import android.widget.FrameLayout;
 import android.widget.ScrollView;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
@@ -94,10 +95,73 @@ public class FeedPopAnimationTest {
     assertNotNull(select(true, "Topic-id", "MainTabs-id", detachedTabs));
   }
 
+  @Test public void standardLibraryPushAlignsBothSidesUsingTheOriginalTiming() {
+    assertNull(FeedPopAnimation.selectLibraryPush(false, "MainTabs-id", "Library-id", 1080, null));
+    assertNull(FeedPopAnimation.selectLibraryPush(true, "Topic-id", "Library-id", 1080, null));
+    assertNull(FeedPopAnimation.selectLibraryPush(true, "MainTabs-id", "Search-id", 1080, null));
+    assertNull(FeedPopAnimation.selectLibraryPush(true, "MainTabs-id", "Library-id", 0, null));
+    FeedPopAnimation pair = FeedPopAnimation.selectLibraryPush(true, "MainTabs-id", "Library-id", 1080, null);
+    assertNotNull(pair);
+
+    int enter = R.anim.rns_slide_in_from_right;
+    int exit = R.anim.rns_slide_out_to_left;
+    Animation rawIn = AnimationUtils.loadAnimation(context, enter);
+    Animation rawOut = AnimationUtils.loadAnimation(context, exit);
+    Animation in = load(pair, true, enter);
+    Animation out = load(pair, false, exit);
+    reset(1080, rawIn, rawOut, in, out);
+    assertEquals(rawIn.getDuration(), in.getDuration());
+    assertEquals(rawOut.getDuration(), out.getDuration());
+    for (long time = 1000; time <= 1000 + in.getDuration(); time++) {
+      float incoming = x(in, time);
+      float outgoing = x(out, time);
+      assertEquals((float)Math.round(incoming), incoming, 0f);
+      assertEquals(x(rawIn, time), incoming, 0.50001f);
+      assertEquals(x(rawOut, time), outgoing, 0.50001f);
+      assertEquals(1080f, incoming - outgoing, 0f);
+    }
+    assertEquals(0f, x(in, 1000 + in.getDuration()), 0f);
+    assertEquals(-1080f, x(out, 1000 + out.getDuration()), 0f);
+  }
+
   @Test public void changedAnimationResourceReturnsBothSidesToFragmentManager() {
     FeedPopAnimation pair = select(true, "Topic-id", "MainTabs-id", tabs(true));
     assertNull(pair.load(context, true, exit));
     assertNull(pair.load(context, false, exit));
+  }
+
+  @Test public void libraryExitCanSuppressContentOnlyOnceBothSidesLeaveNoVisibleOldPixels() {
+    AtomicInteger hidden = new AtomicInteger();
+    Runnable onHidden = hidden::incrementAndGet;
+    FeedPopAnimation pair = FeedPopAnimation.selectLibraryPush(true, "MainTabs-id", "Library-id", 1080, onHidden);
+    Animation in = load(pair, true, R.anim.rns_slide_in_from_right);
+    Animation out = load(pair, false, R.anim.rns_slide_out_to_left);
+    reset(1080, in, out);
+    long half = 1000 + out.getDuration() / 2;
+    long end = 1000 + out.getDuration();
+    x(in, half);
+    assertTrue(x(out, half) > -1080f);
+    assertEquals(0, hidden.get());
+    x(in, end);
+    assertEquals(-1080f, x(out, end), 0f);
+    x(out, end + 16);
+    assertEquals(1, hidden.get());
+
+    FeedPopAnimation incompatible = FeedPopAnimation.selectLibraryPush(true, "MainTabs-id", "Library-id", 1080, onHidden);
+    Animation mismatchedIn = load(incompatible, true, R.anim.rns_slide_in_from_right);
+    Animation normalOut = load(incompatible, false, R.anim.rns_slide_out_to_left);
+    reset(997, mismatchedIn);
+    reset(1080, normalOut);
+    x(normalOut, end);
+    assertEquals(1, hidden.get());
+  }
+
+  @Test public void retainedTransparentFeedUsesTheOriginalAnimation() {
+    FrameLayout retainedTabs = tabs(true);
+    retainedTabs.getChildAt(0).setAlpha(0f);
+    assertNull(select(true, "Topic-id", "MainTabs-id", retainedTabs));
+    retainedTabs.getChildAt(0).setAlpha(1f);
+    assertNotNull(select(true, "Topic-id", "MainTabs-id", retainedTabs));
   }
 
   @Test public void unexpectedWidthUsesOriginalFractionalTranslation() {

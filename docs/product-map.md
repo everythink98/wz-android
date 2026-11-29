@@ -97,7 +97,9 @@ Modal、BottomSheet、WebView、系统浏览器、文件选择器、系统分享
 
 `NAV-01/02/03`：列表进入详情时，仍挂载的来源页面保留已绘制的模糊背景目标，不能因失焦先把底栏背景换成实底。新活动页面或来源接管所属 Provider 的目标；页面卸载只清除自身仍占用的目标，不能清掉后来接管的页面，最后目标卸载后使用主题实底。嵌套 Provider 各自隔离，冻结 Tab 返回仍通过 focus 事件恢复目标；读取、媒体和私有访问继续使用原有活动门禁。Canonical owners 为 `tests/ui/app/app-navigator.test.tsx` 与 `tests/ui/shared/topic-and-more-controls.test.tsx`。匹配普通 APK 的 Feed All 首帖两进两返已有连续编码帧复核，捕获画面中不再出现静止底栏先变实底；缓存命中路径和录像未捕获的刷新不在此证据范围，记录见 `REG-NAV-021`。
 
-`NAV-01`、`FEED-01/02`、`SEARCH-01/02`：主 Tab 按首次访问懒挂载，`detachInactiveScreens=false` 保留已访问页面的原生附着，最多驻留首页、搜索、消息、我的四个 Tab，不预挂载 Search。Feed/Search 关闭 `freezeOnBlur`，允许隐藏页继续结算 React 更新；消息/我的与外层 native stack 继续冻结。隐藏页不接收触摸或无障碍焦点，Route 的焦点、Query、候选读取和媒体 gate 保持生效。返回不重新附着整棵 Tab，但驻留可能增加内存，因此验收同时记录切页帧时与同 PID 往返前后的 PSS。性能关闭条件由 `docs/operator-runbook.md` 的 Search Release 回归拥有；真实导航的懒挂载、四页状态、嵌套返回及无障碍边界由 `tests/ui/app/app-navigator.test.tsx` 与 Feed/Search 既有 controller owner 承接。
+`NAV-01`、`FEED-01/02`、`SEARCH-01/02`：主 Tab 按首次访问懒挂载，`detachInactiveScreens=false` 保留已访问页面的原生附着，最多驻留首页、搜索、消息、我的四个 Tab，不预挂载 Search。Feed/Search 关闭 `freezeOnBlur`，允许隐藏页继续结算 React 更新。Android 用透明度隐藏这两个场景，保留绘制记录，并关闭隐藏页的触摸、原生焦点和无障碍焦点。消息/我的与外层 native stack 继续冻结。Route 的焦点、Query、候选读取和媒体 gate 保持生效。返回时原生树保持附着，验收同时记录切页帧时与同 PID 往返前后的 PSS。性能关闭条件由 `docs/operator-runbook.md` 的 Search Release 回归拥有。真实导航的懒挂载、四页状态、嵌套返回及无障碍边界由 `tests/ui/app/app-navigator.test.tsx` 与 Feed/Search 既有 controller owner 承接。
+
+`NAV-03`：Android 从首页打开一层普通 Topic 时保留 `MainTabs` 的原生 Fragment 视图。被覆盖时暂停 Fragment 并关闭焦点和无障碍访问。返回时恢复原视图，沿用整像素横移。其他 Tab、嵌套主题和弹层走原生栈原有路径。`tests/native/screens/RetainedFeedStackTest.java` 验证 Fragment 视图、焦点和栈深边界。
 
 | ID | 用户入口与行为契约 | 主要代码入口 | 自动测试 | 模拟器路径 |
 | --- | --- | --- | --- | --- |
@@ -192,6 +194,8 @@ Modal、BottomSheet、WebView、系统浏览器、文件选择器、系统分享
 
 `SEARCH-02/04`：AI Query 取消后可仍为 pending，失焦只暂停 AI 加载指示器，不伪造成功或清掉普通结果；恢复焦点后沿原状态继续。`tests/ui/search/search-screen.test.tsx` 经过真实 Route、controller 与 Query 验证该边界。
 
+`NAV-01/SEARCH-01/ACCOUNT-02`：Feed 首批布局完成后，首页与搜索暖切共用目录启用状态。首批布局前进入搜索仍立即读取分类。页面诊断与打开中的站点验证按实际路由跟踪，验证面板在返回原入口时恢复。对应 `tests/ui/app/app-navigator.test.tsx`、`tests/ui/app/app-runtime-startup.test.tsx` 和 `tests/ui/account/account-runtime.test.tsx`。
+
 `TOPIC-02`：共享 Expo Image 进度允许在 RN 帧队列中合并同 target 的连续中间值，加载开始、完成、显示和错误仍为独立的顺序屏障。JS 媒体 coordinator 只在进度可能改变最近 deadline 时重算单一 timer，严格递增、attempt、身份与 30 秒无进展规则保持；同毫秒或非最早且不提前的更新不扫描全部 entry。Native delegate/UIEvent owner 与 `tests/ui/topic/topic-media-coordinator.test.tsx` 分别验证事件及 deadline，不以减少事件消费推断图片已解码或整体帧率提升。
 
 | ID | 用户入口与行为契约 | 主要代码入口 | 自动测试 | 模拟器路径 |
@@ -236,6 +240,8 @@ Modal、BottomSheet、WebView、系统浏览器、文件选择器、系统分享
 `FEED-01/USER-01` 的共享 Avatar 在 NodeSeek 头像返回 SVG 时复用同一会话和 URL 的进行中请求。容量逐出后的旧请求失败，不得删除同键的新请求归属或引发额外读取；HTTP 临时失败和网络异常均由 `src/platform/media/avatarImages.test.ts` 的真实缓存 owner 验证。普通 bitmap、请求头、超时与带 signal 的取消路径保持原行为。
 
 ### SEARCH：搜索
+
+`SEARCH-01` 顶栏搜索框的文字选区随浅色、深色主题使用柔和强调色。光标和选区手柄使用高对比强调色。投影由 `tests/ui/search/search-screen.test.tsx` 核对。
 
 V2EX 的节点目录只在节点选择页订阅。返回筛选页会取消无人使用的在途读取，重新打开可复用已完成的目录。SOV2EX 返回空页时结束当前结果集。V2EX「最新」保留同一原站页中超过本次显示数量的主题。linux.do 用户主题按服务端给出的前向页码继续，重复页码就结束。聚合 Feed 继续展示当前来源可用的缓冲记录，排除异源或格式无效的行，并在缓冲和可请求的下一页都耗尽时结束。归属为 `SEARCH-02/03`、`FEED-01/04`、`USER-01`。
 
@@ -289,6 +295,12 @@ Android 最近搜索行的 History/X 装饰图标使用 `modules/forum-platform/
 `SEARCH-02`、`NAV-01` 的等价运行时更新应保留搜索输入头、已结算列表和既有请求。`useSearchController` 为标签和作者分别持有读取计划，候选查询键和延迟回调均取自对应计划。SearchRoute 的来源切换入口调用最新 controller，AppComposition 的路由通知函数也调用最新处理函数。`tests/ui/search/search-screen.test.tsx` 和 `tests/ui/app/app-composition.test.tsx` 核对 React 提交次数与请求次数，切页帧时另行实测。
 
 ### TOPIC：主题详情与阅读
+
+`TOPIC-01`、`WRITE-01` 以 NodeSeek 原站锁帖状态决定是否可回复。详情按原站给出的状态显示置顶或已关闭，锁定时隐藏主帖和楼层回复入口。正文、已有回复和独立获准的互动仍可用。见 `REG-TOPIC-240`。
+
+`TOPIC-01` 在 NodeSeek 主帖和可见回复的作者名旁显示资料返回的等级，保留原有角色标记。按数字用户 ID 复用资料 Query，缓存仍按读取权限和会话隔离。等级缺失时保留原有作者信息。见 `REG-TOPIC-241`。
+
+`TOPIC-02/03` 的 V2EX @ 提及和楼层链接复用 NodeSeek 的相应链接样式，保留原文、复制顺序及站内用户和楼层定位。正文转换由 `src/domain/forum/topicContentSplit.test.ts` 核对。
 
 `TOPIC-01/03` 的阅读、楼层定位和普通翻页复用已返回的楼层。回复缺少 Markdown 时，点编辑才读取该楼原文并核对身份与编辑许可。找楼的失败或取消按当次定位请求结算，随后普通分页可补入该楼内容。
 
@@ -443,7 +455,7 @@ Canonical evidence：`src/domain/forum/discourseReading.test.ts`、`src/platform
 
 `TOPIC-01/03`、`NAV-02/03`：主楼引用的 summary 与展开正文共享同一引用实例 scope。summary→body 和同一 body continuation rows 之间 separator 为 0，外框按 top/continuation/bottom 连续显示；展开、收起、引用缓存、同主题当前楼层优先和正文虚拟化语义不变。
 
-`TOPIC-02`：正文媒体调度窗口改变时，当前排序前四个不同 request identity 才能持有运行 permit；仍在 warm window 但已排到其后的旧 row 请求必须让位给新进入 viewport 的媒体。并发上限、同 identity 去重、最多一个原图和暂停语义不变；已显示的 base/frame 保留，自动原图只随当前 viewport/prefetch row window 驻留。
+`TOPIC-02` 的正文媒体按请求优先级调度。同优先级内，仍可见的在途请求优先完成，离开可见范围后按调度窗口中的行顺序参与排序。当前排序前四个不同 request identity 可以运行，其中最多一个原图请求。暂停时只保留符合调度条件的在途请求。已显示的 base/frame 保留，自动原图只随当前 viewport/prefetch row window 驻留。
 
 `TOPIC-01/02/03`、`NAV-03`：同主题主楼引用同时存在当前页 floor 1 投影和引用 Query 缓存时，`replyForQuotedPost` 只在当前页对象可直接渲染时保持本地优先；若本地投影没有预编译计划而缓存对象已有计划，展开必须使用缓存。普通同主题回复继续优先当前页，跨主题继续只使用目标缓存，主楼投影的回复目标与作者解析职责不变。
 
@@ -603,6 +615,10 @@ linux.do summary 的 `post_count` 是排除主题首帖的回复数，直接映�
 
 `LIBRARY-01..03` 从「我的」的收藏、关注、历史入口分别携带 `initialTab` 进入同一原生 Library route；省略参数默认收藏。初始只读取对应集合，返回保留「我的」账号选择与设置展开状态。快捷入口接线由 `tests/ui/more/more-screen.test.tsx`、`src/app/AppNavigator.test.ts` 和 `tests/ui/library/library-route.test.tsx` 承接。
 
+Android 从「我的」标准入栈进入 Library 时，两个页面沿原生动画曲线以整物理像素移动。离场页完全移出屏幕后停止绘制子树，原生转场和移除回调继续运行。浏览历史的浏览数、回复数与删除图标复用搜索的主题位图缓存，按同一资源、颜色和密度共享像素。历史首开与位置恢复分别见 `REG-LIBRARY-005` 和 `REG-LIBRARY-002`。
+
+Android 历史列表的屏外绘制距离为 80 dp。挂载时仍在等待本机数据的 viewport 在首屏测量批次之间等待下一动画帧。已有缓存记录时同步测量。首屏测量完成后才填充屏外范围，退出时取消待执行的首屏批次。自动验证见 `tests/ui/library/history-initial-layout.test.tsx` 和 `tests/ui/library/library-screen.test.tsx`。
+
 `LIBRARY-01..03` 的分页和重试事件保持稳定，并读取最新已提交查询；失焦、隐藏标签和正在请求时仍拒绝不合适的分页。分类结算、数据与筛选条件不变时，Route 的无关更新不重新执行三个已访问列表。`tests/ui/library/library-route.test.tsx` 覆盖真实 Route 到 Screen 的组合，screen owner 覆盖各列表数据引用与返回位置；必要的分类查询结算不算冗余渲染。
 
 `LIBRARY-01`、`TOPIC-01`：主题顶栏收藏优先保存同来源、同主题的已加载摘要，链接入口的占位信息不能覆盖真实标题、作者、分类和统计。详情缺失或失配时保留当前路由摘要；新增与取消使用同一主题键。既有 `topicSummary` 白名单在提交与落盘边界排除正文、回复和凭据。四站共用入口的 canonical owner 为 `tests/ui/topic/topic-route-external-links.test.tsx`。
@@ -645,7 +661,7 @@ linux.do summary 的 `post_count` 是排除主题首帖的回复数，直接映�
 
 `ACCOUNT-04`、`ACCOUNT-01/02` 与 `NAV-01`：linux.do 本人资料的账号统计之后、低频资料操作之前，以两行入口展示 LDC 可用余额及待到账金额，点击余额或收支明细区域进入 `LinuxDoCredit` 原生收支页。明细按官网顺序分页，事项左对齐、金额右对齐，单位集中标注，收支方向保留正负号与完整无障碍名称；交易类型、对方、时间和状态以辅助文字展示。资料页不重复提供刷新图标，明细支持下拉刷新及显式加载更多，不用当前页推算总收入或总支出。金额保留十进制字符串；待支付、失败、退款原单、测试及未知交易不冒充已发生的收支。数据独立使用 `ldc-account`、`ldc-transactions` 私有 Query，绑定主站身份、session epoch 和 ReadPlan scope；换号、来源停用或身份不匹配时不展示旧数据。
 
-LDC 使用 [Linux DO Credit 官方服务](https://github.com/linux-do/credit) 的 `/api/v1/oauth/user-info` 与只读 `POST /api/v1/order/transactions`；它有独立会话。余额读取发现 LDC 未登录或需要官网验证时，自动使用共享 Cookie，在 Account 管理的隐藏 WebView 中先打开官网首页并检查已有 LDC 会话；只有确认未登录才发起官网 OAuth。允许网站在 30 秒总限时内自行完成非交互验证，成功后完成 Cookie 交接与主站身份核对并刷新余额，无须展示登录页。同一次 App 运行中，同一身份和会话只自动尝试一次，失败不循环打开页面。网站仍要求授权确认、主站登录或无法自动完成验证时，保留可见官网连接入口，由用户完成后点击「完成并刷新」。App 不自动点击允许、勾选条款或设置支付密码，不保存第三方 token；仅查询余额和明细不要求先设置支付密码。LDC 401 不失效论坛账号。协议、精度与账号隔离的 canonical evidence 为 `src/sources/linuxdo/credit.test.ts`、`src/sources/readGatewayLinuxDoCredit.test.ts`；后台登录脚本由 `src/platform/network/linuxDoCreditAuthScript.test.ts`、生命周期与 Cookie 交接由 `tests/ui/account/account-runtime.test.tsx` 承接；分页和缓存由 `tests/ui/more/linuxdo-credit.test.tsx` 承接，展示由 `tests/ui/more/linuxdo-credit-screen.test.tsx` 承接。Connect 是否免确认取决于服务端当前行为，已有授权不作为免确认保证。真实 Cookie、首次授权及实际余额需匹配 APK 的只读验收，mock 测试不能作为 `LIVE_PASS`。
+LDC 使用 [Linux DO Credit 官方服务](https://github.com/linux-do/credit) 的 `/api/v1/oauth/user-info` 与只读 `POST /api/v1/order/transactions`；它有独立会话。余额读取发现 LDC 未登录或需要官网验证时，自动使用共享 Cookie，在 Account 管理的隐藏 WebView 中先打开官网首页并检查已有 LDC 会话；只有确认未登录才发起官网 OAuth。允许网站在 30 秒总限时内自行完成非交互验证，成功后完成 Cookie 交接与主站身份核对并刷新余额，无须展示登录页。同一次 App 运行中，同一身份和会话只自动尝试一次，失败不循环打开页面。网站仍要求授权确认、主站登录或无法自动完成验证时，保留可见官网连接入口，由用户完成后点击「完成并刷新」。如果 L 站账号核对要求完成 Cloudflare 验证，App 直接打开 L 站安全验证页。验证通过后，App 自动核对当前账号，再刷新 LDC 余额及已打开的收支明细。App 不自动点击允许、勾选条款或设置支付密码，不保存第三方 token；仅查询余额和明细不要求先设置支付密码。LDC 401 不失效论坛账号。协议、精度与账号隔离的 canonical evidence 为 `src/sources/linuxdo/credit.test.ts`、`src/sources/readGatewayLinuxDoCredit.test.ts`；后台登录脚本由 `src/platform/network/linuxDoCreditAuthScript.test.ts`、生命周期与 Cookie 交接由 `tests/ui/account/account-runtime.test.tsx` 承接；分页和缓存由 `tests/ui/more/linuxdo-credit.test.tsx` 承接，展示由 `tests/ui/more/linuxdo-credit-screen.test.tsx` 承接。Connect 是否免确认取决于服务端当前行为，已有授权不作为免确认保证。真实 Cookie、首次授权及实际余额需匹配 APK 的只读验收，mock 测试不能作为 `LIVE_PASS`。
 
 `ACCOUNT-01/02` 与 `NOTIFY-01`：NodeSeek 本人的通知列表及未读数量接口返回 HTTP 500、且 JSON `message/error` 精确为 `USER NOT FOUND` 时，显示重新确认登录的提示，并按请求 epoch 发起现有权威账号核对。并发通知读取复用一次核对；核对中保留原身份，只有明确匿名结果才切换为未登录或已验证访客并隔离该站旧私有数据，同身份或核对失败不清除账号。公开读取和其他来源继续使用各自状态，登录恢复不重放写入。会话对方不存在、普通 500/404/503 和 CF 验证不触发此判断。Canonical owner 为 `src/sources/nodeseek/notifications.test.ts`、`src/sources/notificationGateway.test.ts` 与 `tests/ui/account/account-runtime.test.tsx`。
 
@@ -655,7 +671,7 @@ LDC 使用 [Linux DO Credit 官方服务](https://github.com/linux-do/credit) �
 
 `ACCOUNT-01/02`：三站显式清除跨原生 Cookie 与旧 SecureStore 清理时，同时受 Cookie write generation、session epoch 和 AccountStatus probe generation 保护。Runtime 在开始清除时捕获 probe guard，linux.do 在 Cookie response barrier 等待前捕获；新核对（含同一身份）、新登录 surface、终态或新清除替换后，旧成功或失败均不得覆盖当前账号。Canonical owner 为 `tests/ui/account/session-controller-browser-flow.test.tsx`、`tests/ui/account/account-status-controller.test.tsx` 与 `tests/ui/account/account-runtime.test.tsx`。
 
-`ACCOUNT-01/04`：三站核心统计始终保留四个固定位置，首次读取、读取受限或字段缺失时使用「—」占位，不把未知值补成 0；已取得的 0 正常显示，刷新保留已有值。主题、回复和两种流水始终通过同一统计项进入，不在数据返回前后切换入口。无障碍区分加载中与暂无数据。展示与入口证据由 `tests/ui/more/more-screen.test.tsx` 承接，缓存与读取门禁仍由既有 lifecycle owner 维护。
+`ACCOUNT-01/04`：三站核心统计始终保留四个固定位置，首次读取、读取受限或字段缺失时使用「—」占位，不把未知值补成 0；已取得的 0 正常显示，刷新保留已有值。主题、回复和两种流水始终通过同一统计项进入，不在数据返回前后切换入口。无障碍区分加载中与暂无数据。NodeSeek 统计下方另显示当前账号资料中的等级，有效的 Lv0 正常显示。展示与入口证据由 `tests/ui/more/more-screen.test.tsx` 承接，缓存与读取门禁仍由既有 lifecycle owner 维护。
 
 `ACCOUNT-01/04` 与 `NAV-01/02/03` 共享 Android 动画更新入口：Reanimated 4.5.1 的 source patch 回补上游 [PR #10435](https://github.com/software-mansion/react-native-reanimated/pull/10435)，在 RN 0.86 反射同步更新前检查 Fabric view 是否存在。缺失视图跳过当次原生更新，属性继续留在 registry，由正常 React commit 应用；不清空待处理属性、不关闭动画，也不回到会污染 settled props 的旧同步路径。未知异常保留简短日志。可安装性由 `tests/tooling/patch-artifacts.test.ts` 拥有；最低运行证据为匹配 Release 的实际切站、展开和页面进退，核对同步更新异常与长帧，不能用依赖文本检查代替。
 

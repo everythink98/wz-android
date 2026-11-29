@@ -96,7 +96,8 @@ jest.mock('@/app/useAppLifecycleRuntime', () => ({
     const ReactModule = require('react') as typeof React;
     const value = {
       appActive: true,
-      getCurrentScreen: jest.fn(() => 'feed'),
+      getCurrentScreen: jest.fn(() => mockScreen),
+      getPublishedRecoveryRoute: jest.fn(),
       height: 800,
       initialForegroundReady: mockInitialForegroundReady,
       feedContentReady: mockFeedContentReady,
@@ -107,7 +108,8 @@ jest.mock('@/app/useAppLifecycleRuntime', () => ({
       onReady: mockHandleNavigationReady,
       onScreenChange: jest.fn(),
       openUserRoute: jest.fn(),
-      screen: mockScreen,
+      sharedScreen: mockScreen,
+      subscribeNavigation: () => () => undefined,
       width: 400
     };
     const stable = ReactModule.useRef(value);

@@ -49,6 +49,8 @@ import { resolveReaderStyleSettings, createTheme, readerRadii } from '@/ui/theme
 import type { InteractionType } from '@/domain/forum/topicActionState';
 import { decideTopicAction, type TopicActionDecisionFor } from '@/features/topic/actions/topicActionDecision';
 import { createSiteSessionStates } from '@/domain/session/siteSessionState';
+import type { ReadGateway } from '@/sources/readGateway';
+import type { NodeSeekAuthorProfiles } from '@/features/topic/useNodeSeekTopicAuthorLevels';
 import type { TopicActionsController } from '@/features/topic/actions/useTopicActionsController';
 import type { useTopicController } from '@/features/topic/useTopicController';
 import {
@@ -848,6 +850,7 @@ function TopicFilterHarness({
   loadingQuotedFloors = {},
   mediaSessionIdentity,
   nodeSeekUserId = null,
+  nodeSeekAuthorProfiles,
   onLocateReply = jest.fn(async () => 'completed'),
   onCancelReplyLocation = jest.fn(),
   onOpenTopic = jest.fn(),
@@ -907,6 +910,7 @@ function TopicFilterHarness({
   loadingQuotedFloors?: Record<string, boolean>;
   mediaSessionIdentity?: string;
   nodeSeekUserId?: number | null;
+  nodeSeekAuthorProfiles?: NodeSeekAuthorProfiles;
   onLoadMoreReplies?: (options?: { silent?: boolean }) => void | Promise<void>;
   onLoadPreviousReplies?: (options?: { silent?: boolean }) => void | Promise<void>;
   onInteract?: (type: InteractionType, commentId?: number) => void;
@@ -1024,6 +1028,7 @@ function TopicFilterHarness({
     votePoll: async (poll: TopicPoll, optionIds: string[]) => onVotePoll(poll, optionIds)
   } satisfies TopicActionsController;
   const read = {
+    nodeSeekAuthorProfiles,
     readingRuntime,
     readingEntry,
     newReplyFloorStart,
@@ -1842,7 +1847,7 @@ describe('Topic reply filters', () => {
     expect(view.queryByLabelText('写回复')).toBeNull();
     expect(view.queryByText('暂无回复')).toBeNull();
   });
-  it('hides new-reply controls when a LinuxDo topic closes while preserving reading and reopening', async () => {
+  it('shows NodeSeek ranks beside the opening author and visible reply authors', async () => {
     const replies = jest.requireMock<typeof import('@/features/topic/components/ReplyItem')>(
       '@/features/topic/components/ReplyItem'
     );
@@ -1850,53 +1855,130 @@ describe('Topic reply filters', () => {
       '@/features/topic/components/ReplyItem'
     );
     const renderer = jest.spyOn(replies, 'MemoizedReplyItem').mockImplementation(actual.ReplyItem);
+    const topicDetail: TopicDetail = {
+      ...topic,
+      source: 'nodeseek',
+      authorId: '17',
+      authorLevelLabel: '管理',
+      url: 'https://www.nodeseek.com/post-42-1',
+      contentHtml: '<p>Opening text</p>'
+    };
+    const topicReplies = sourceReplies.map((reply, index) => ({ ...reply, authorId: index === 1 ? '21' : '20' }));
+    const getUserDetails = jest.fn<ReadGateway['getUserDetails']>(async ({ id }) => ({
+      source: 'nodeseek',
+      id,
+      username: `member-${id}`,
+      displayName: `Member ${id}`,
+      url: `https://www.nodeseek.com/space/${id}`,
+      levelLabel: id === '17' ? 'Lv4' : 'Lv0'
+    }));
+    const nodeSeekAuthorProfiles: NodeSeekAuthorProfiles = {
+      gateway: {
+        getUserDetails,
+        getReadPlan: (source, operation) => ({
+          source,
+          operation,
+          state: 'ready',
+          lane: 'public',
+          transport: 'native-clearance-only',
+          cacheScope: 'public:omit'
+        })
+      },
+      sessionEpochs: initialForumSessionEpochs
+    };
     try {
-      const opening: TopicDetail = {
-        ...topic,
-        source: 'linuxdo',
-        url: 'https://linux.do/t/topic/42',
-        closed: false,
-        canCreatePost: true,
-        contentHtml: '<p>Still readable opening</p>'
-      };
-      const tree = (closed: boolean) => (
+      const view = await render(
         <TopicFilterHarness
-          canUseLinuxDoActions
-          selectedTopic={opening}
-          topicDetail={{ ...opening, closed }}
-          topicReplies={sourceReplies}
+          nodeSeekAuthorProfiles={nodeSeekAuthorProfiles}
+          selectedTopic={topicDetail}
+          topicDetail={topicDetail}
+          topicReplies={topicReplies}
         />
       );
-      const view = await render(tree(false));
-      expect(view.getByLabelText('写回复')).toBeTruthy();
-      expect(
-        within(view.getByLabelText('写回复')).getByTestId('navigation-glass').props.blurTarget.current
-      ).toBeTruthy();
-      expect(within(view.getByTestId('topic-glass-content')).queryByLabelText('写回复')).toBeNull();
-      expect(within(view.getByLabelText('跳到楼层')).getByTestId('navigation-glass-control')).toBeTruthy();
-      expect(within(view.getByTestId('topic-glass-content')).queryByTestId('navigation-glass-control')).toBeNull();
-      expect(view.getAllByLabelText('回复')).toHaveLength(sourceReplies.length);
-
-      await view.rerender(tree(true));
-
-      expect(view.getByText('已关闭')).toBeTruthy();
-      expect(view.queryByLabelText('写回复')).toBeNull();
-      expect(view.queryByTestId('navigation-glass')).toBeNull();
-      expect(view.queryAllByLabelText('回复')).toHaveLength(0);
-      expect(view.getByText(/Still readable opening/)).toBeTruthy();
-      expect(view.getByText(/second needle/)).toBeTruthy();
-      expect(view.getByLabelText('评论内查找')).toBeTruthy();
-      expect(view.getByLabelText('回复排序，当前正序')).toBeTruthy();
-
-      await view.rerender(tree(false));
-
-      expect(view.queryByText('已关闭')).toBeNull();
-      expect(view.getByLabelText('写回复')).toBeTruthy();
-      expect(view.getAllByLabelText('回复')).toHaveLength(sourceReplies.length);
+      expect(await view.findByText('Lv4 · 管理')).toBeTruthy();
+      expect(getUserDetails.mock.calls.map(([input]) => input.id)).toEqual(['17']);
+      const items: TopicListItem[] = lastFlashListProps.data;
+      await act(() =>
+        lastFlashListProps.onViewableItemsChanged({
+          viewableItems: items.flatMap((item, index) =>
+            (item.type === 'reply' || item.type === 'replyStart') && item.reply.authorId === '20'
+              ? [{ item, index, isViewable: true }]
+              : []
+          )
+        })
+      );
+      await waitFor(() => expect(view.getAllByText('Lv0')).toHaveLength(2));
+      expect(getUserDetails.mock.calls.map(([input]) => input.id)).toEqual(['17', '20']);
     } finally {
       renderer.mockRestore();
     }
   });
+
+  it.each([
+    { source: 'linuxdo', url: 'https://linux.do/t/topic/42' },
+    { source: 'nodeseek', url: 'https://www.nodeseek.com/post-42-1' }
+  ] as const)(
+    'hides new-reply controls when a $source topic closes while preserving reading and reopening',
+    async ({ source, url }) => {
+      const replies = jest.requireMock<typeof import('@/features/topic/components/ReplyItem')>(
+        '@/features/topic/components/ReplyItem'
+      );
+      const actual = jest.requireActual<typeof import('@/features/topic/components/ReplyItem')>(
+        '@/features/topic/components/ReplyItem'
+      );
+      const renderer = jest.spyOn(replies, 'MemoizedReplyItem').mockImplementation(actual.ReplyItem);
+      try {
+        const opening: TopicDetail = {
+          ...topic,
+          source,
+          url,
+          pinned: true,
+          closed: false,
+          canCreatePost: true,
+          contentHtml: '<p>Still readable opening</p>'
+        };
+        const tree = (closed: boolean) => (
+          <TopicFilterHarness
+            canUseLinuxDoActions
+            canUseNodeSeekActions
+            selectedTopic={opening}
+            topicDetail={{ ...opening, closed }}
+            topicReplies={sourceReplies}
+          />
+        );
+        const view = await render(tree(false));
+        expect(view.getByText('置顶')).toBeTruthy();
+        expect(view.getByLabelText('写回复')).toBeTruthy();
+        expect(
+          within(view.getByLabelText('写回复')).getByTestId('navigation-glass').props.blurTarget.current
+        ).toBeTruthy();
+        expect(within(view.getByTestId('topic-glass-content')).queryByLabelText('写回复')).toBeNull();
+        expect(within(view.getByLabelText('跳到楼层')).getByTestId('navigation-glass-control')).toBeTruthy();
+        expect(within(view.getByTestId('topic-glass-content')).queryByTestId('navigation-glass-control')).toBeNull();
+        expect(view.getAllByLabelText('回复')).toHaveLength(sourceReplies.length);
+
+        await view.rerender(tree(true));
+
+        expect(view.getByText('置顶')).toBeTruthy();
+        expect(view.getByText('已关闭')).toBeTruthy();
+        expect(view.queryByLabelText('写回复')).toBeNull();
+        expect(view.queryByTestId('navigation-glass')).toBeNull();
+        expect(view.queryAllByLabelText('回复')).toHaveLength(0);
+        expect(view.getByText(/Still readable opening/)).toBeTruthy();
+        expect(view.getByText(/second needle/)).toBeTruthy();
+        expect(view.getByLabelText('评论内查找')).toBeTruthy();
+        expect(view.getByLabelText('回复排序，当前正序')).toBeTruthy();
+
+        await view.rerender(tree(false));
+
+        expect(view.queryByText('已关闭')).toBeNull();
+        expect(view.getByLabelText('写回复')).toBeTruthy();
+        expect(view.getAllByLabelText('回复')).toHaveLength(sourceReplies.length);
+      } finally {
+        renderer.mockRestore();
+      }
+    }
+  );
   it('keeps an authorized LinuxDo edit visible on a closed topic without permission to like its opening', async () => {
     const closedTopic: TopicDetail = { ...topic, source: 'linuxdo', closed: true, canLike: false, liked: false };
     const editableReply: Reply = { ...sourceReplies[0], commentId: 101, canEdit: true, contentMarkdown: 'edit draft' };

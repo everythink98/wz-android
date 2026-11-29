@@ -127,9 +127,11 @@ Reanimated 的成对提交修复已经存在。上游 [性能指南](https://git
 
 SQLite 已启用 WAL、3 秒 busy timeout 与 `synchronous=FULL`，启动已有 bootstrap 与记录分页；不是先把数据库改成另一套缓存。用查询计数、`EXPLAIN QUERY PLAN` 和耗时找全表扫描、无效读取与重复序列化。只为实测热点加索引或复用 prepared statement，并关闭资源；保持串行事务、故障恢复和读写隔离，不能通过降低持久化保证提速。通知和更新已推迟到首屏终态，重点检查后台/前台交接中的实际重复任务。
 
-Baseline/Startup Profiles 放在最后：若 Native 类加载、ART 编译或磁盘代码布局占主要成本，参考 [官方 profile generator](https://github.com/android/performance-samples/blob/main/MacrobenchmarkSample/macrobenchmark/src/main/kotlin/com/example/macrobenchmark/baselineprofile/SampleBaselineProfileGenerator.kt) 做有/无 profile 的同包类型对照。它不会减少网站 RTT，也不能把 Hermes JS 当作 ART 方法优化。长期配置只放 `plugins/`、`app.json` 或受管源码，不能只改生成的 `android/`。
+常规 Android Release 已接入 Baseline Profile，用于提前编译走到的 ART 方法。网站 RTT 和 Hermes JS 执行继续沿各自链路优化。Startup Profile 优化 DEX 布局，独立保留实验入口。Expo 插件和受管规则负责重建接线。 [官方生成样例](https://github.com/android/performance-samples/blob/main/MacrobenchmarkSample/macrobenchmark/src/main/kotlin/com/example/macrobenchmark/baselineprofile/SampleBaselineProfileGenerator.kt) · [常规包验证](android-perfetto-execution.md#2026-11-30-常规-release-启用六条路径)
 
-**验收：** 先给出确切慢查询/编译证据，再验证读写正确性、崩溃恢复和资料保留；APK 必须含目标 profile，且普通启动比较有收益才保留。已有启动/存储时间很小时该项可不改。
+规则覆盖桌面冷启动、首页列表滚动、搜索首开和暖切、非空历史首开和滚动、长图帖连续下翻与回翻、重图帖系统返回。用有账号资料的模拟器先验证真实内容和动作，真机按目标周期验收。重图返回沿用 50 ms 与相邻超期门槛，历史还要核实下半屏可读。搜索目前暂停进一步优化，保留已有回归口径。 [生成与测量规程](../operator-runbook.md#android-baseline-profile)
+
+存储改动先给出慢查询证据，再验证读写正确性、崩溃恢复和资料保留。Profile 改动核对 APK 中的项目规则，以及同签名覆盖安装并正常启动后的 ART 状态。按同条件对照记录各路径收益和自然波动。
 
 ## 交付与停止条件
 
@@ -141,4 +143,4 @@ Baseline/Startup Profiles 放在最后：若 Native 类加载、ART 编译或磁
 
 推荐交给执行者的任务说明：
 
-> 按本计划连续完成 Android 性能优化，先核对当前分支未提交改动和已安装普通 APK，再建立可复用测量链。优先处理冷启动实际请求前的等待、网络重复工作和已知 Search 慢帧，随后按真实热点覆盖详情、媒体、编辑器和存储。复用 Perfetto/现有诊断，必要时接入官方 Perfetto AI skill；每个根因给原始证据和最小修复，无收益或缺少前提的候选记录后跳过。保持登录、资料、权限、内容完整性与既有测试门槛，最后一次集成交付，不提交、不推送、不合并。不要为减少状态数量重写生命周期，不做 iOS 工作。
+> 先核对工作区和已安装普通 APK，再按真实热点检查启动、网络、列表、详情、媒体、编辑器和存储。复用 Perfetto 与现有诊断，在同次采样中定位根因，实施最小修复，按受影响入口验证登录、资料、权限、内容与帧数据。记录缺少前提或收益不足的候选后停止。是否提交或发布按当次授权执行。

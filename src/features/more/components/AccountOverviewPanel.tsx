@@ -22,6 +22,7 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
     placeholder: { color: theme.muted, fontWeight: '400' },
     label: { fontSize: Math.round(12 * settings.uiFontScale), lineHeight: Math.round(17 * settings.uiFontScale) },
     linkedLabel: { color: theme.primary },
+    levelRow: { alignItems: 'baseline', flexDirection: 'row', flexWrap: 'wrap', gap: 8, paddingVertical: 8 },
     details: { gap: 4, paddingBottom: 4 },
     detailsActions: {
       borderTopColor: theme.line,
@@ -75,6 +76,7 @@ export function AccountOverviewPanel({
   const { styles: localStyles, theme, settings } = useReaderThemeStyles(createStyles);
   const largeText = settings.uiFontScale * fontScale >= 1.35 || width < 360;
   const profile = data.profile;
+  const nodeSeekLevel = site === 'nodeseek' ? profile?.levelLabel || user.levelLabel : undefined;
   const overview = data.overview;
   const ns = overview?.source === 'nodeseek' ? overview : undefined;
   const yh = overview?.source === 'yaohuo' ? overview : undefined;
@@ -143,6 +145,12 @@ export function AccountOverviewPanel({
       </View>
       {children}
       <View style={[localStyles.section, styles.morePageInset]}>
+        {nodeSeekLevel ? (
+          <View accessible accessibilityLabel={`NodeSeek 等级 ${nodeSeekLevel}`} style={localStyles.levelRow}>
+            <Text style={styles.meta}>NodeSeek 等级</Text>
+            <Text style={styles.menuLabel}>{nodeSeekLevel}</Text>
+          </View>
+        ) : null}
         {yh?.memberLabel ? (
           <Text style={styles.meta}>
             {yh.memberLabel}

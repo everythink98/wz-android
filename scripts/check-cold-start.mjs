@@ -7,23 +7,51 @@ import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
 
 export function startupEvents(log) {
-  return log.split(/\r?\n/u).flatMap((line) => {
-    const json = line.match(/WzStartup\s*:\s*(\{.*\})/u)?.[1];
-    if (!json) return [];
+  const events = [];
+  const fallbackEvents = [];
+  const isElapsedTime = (value) => Number.isFinite(value) && value >= 0;
+  for (const line of log.split(/\r?\n/u)) {
+    const match = line.match(/\b(WzStartup|WzStartupSummary)\s*:\s*(\{.*\})/u);
+    if (!match) continue;
     try {
+      const [, tag, json] = match;
       const event = JSON.parse(json);
-      return event.operation === 'startup-timing' &&
-        /^[a-f0-9]{32}$/u.test(event.buildId) &&
-        /^process-[a-f0-9]{32}$/u.test(event.processSessionId) &&
-        typeof event.state === 'string' &&
-        Number.isFinite(event.elapsedMs) &&
-        event.elapsedMs >= 0
-        ? [event]
-        : [];
+      const { buildId, processSessionId } = event;
+      if (!/^[a-f0-9]{32}$/u.test(buildId) || !/^process-[a-f0-9]{32}$/u.test(processSessionId)) continue;
+      if (tag === 'WzStartup') {
+        if (event.operation === 'startup-timing' && typeof event.state === 'string' && isElapsedTime(event.elapsedMs))
+          events.push(event);
+        continue;
+      }
+      const { phases } = event;
+      if (
+        event.operation !== 'startup-timing-summary' ||
+        !phases ||
+        Array.isArray(phases) ||
+        !isElapsedTime(phases['page-ready']) ||
+        !isElapsedTime(phases['feed-terminal'])
+      )
+        continue;
+      const entries = Object.entries(phases);
+      if (!entries.every(([state, elapsedMs]) => /^[a-z-]+$/u.test(state) && isElapsedTime(elapsedMs))) continue;
+      for (const [state, elapsedMs] of entries) {
+        fallbackEvents.push({ operation: 'startup-timing', buildId, processSessionId, state, elapsedMs });
+      }
     } catch {
-      return [];
+      // Ignore incomplete log lines.
     }
-  });
+  }
+  const timingKey = ({ buildId, processSessionId, state, elapsedMs }) =>
+    `${buildId}:${processSessionId}:${state}:${elapsedMs}`;
+  const seen = new Set(events.map(timingKey));
+  for (const event of fallbackEvents) {
+    const key = timingKey(event);
+    if (!seen.has(key)) {
+      events.push(event);
+      seen.add(key);
+    }
+  }
+  return events;
 }
 
 export function timingSummary(values) {
@@ -108,8 +136,12 @@ async function main() {
       let events;
       const deadline = performance.now() + 35_000;
       do {
-        events = startupEvents(adb('logcat', '-d', `--pid=${pid}`, '-s', 'WzStartup:I', '*:S'));
-        if (events.some((event) => event.state === 'feed-terminal')) break;
+        events = startupEvents(adb('logcat', '-d', `--pid=${pid}`, '-s', 'WzStartup:I', 'WzStartupSummary:I', '*:S'));
+        if (
+          events.some((event) => event.state === 'feed-terminal') &&
+          events.some((event) => event.state === 'page-ready')
+        )
+          break;
         await delay(500);
       } while (performance.now() < deadline);
       const processIds = new Set(events.map((event) => event.processSessionId));

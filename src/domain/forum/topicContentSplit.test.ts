@@ -300,6 +300,29 @@ it('makes explicit V2EX floors navigable without changing mention text or copy o
     ['@bob', undefined, undefined],
     ['# 105', '105', 'bob']
   ]);
+  expect(root.querySelectorAll('a').map((link) => link.getAttribute('class'))).toEqual([
+    'forum-mention-link',
+    'forum-floor-link',
+    'forum-mention-link',
+    'forum-floor-link'
+  ]);
+});
+
+it('uses the shared mention style for a V2EX member link without a floor', () => {
+  const compilation = compileForumContent({
+    html: '<p>Thanks @<a href="/member/alice">alice</a>.</p>',
+    source: 'v2ex',
+    role: 'opening',
+    topicId: '945124'
+  });
+  const root = parseHtml(
+    renderedContentRows(compilation)
+      .map((row) => row.html)
+      .join('')
+  );
+
+  expect(root.textContent).toBe('Thanks @alice.');
+  expect(root.querySelector('a')?.getAttribute('class')).toBe('forum-mention-link');
 });
 
 it('does not trust source navigation attributes when parsing falls back', async () => {

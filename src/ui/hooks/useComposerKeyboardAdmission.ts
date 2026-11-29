@@ -8,7 +8,8 @@ export function useComposerKeyboardAdmission() {
   const retainedWhileBackground = useSharedValue(false);
   const ignoreOldKeyboard = useSharedValue(false);
   const resumedKeyboardHeight = useSharedValue(0);
-  const latestWindowEpoch = useRef(-1);
+  const focusedWindowEpoch = useSharedValue<number | null>(null);
+  const latestWindowFocus = useRef({ epoch: -1, focused: false });
   const hasWindowInsets = Platform.OS === 'android' && Number(Platform.Version) >= 30;
 
   useEffect(() => {
@@ -33,12 +34,23 @@ export function useComposerKeyboardAdmission() {
     ({ nativeEvent }: ComposerImeInsetsEvent) => {
       const { focusEpoch, focused, keyboardBottom } = nativeEvent;
       // Only the Android window advances this epoch. A split-screen Activity may resume in the same window.
-      if (focusEpoch < latestWindowEpoch.current) return;
-      latestWindowEpoch.current = focusEpoch;
+      const previous = latestWindowFocus.current;
+      if (focusEpoch < previous.epoch) return;
       if (!focused) ignoreOldKeyboard.set(true);
       resumedKeyboardHeight.set(focused ? keyboardBottom : 0);
+      if (focusEpoch !== previous.epoch || focused !== previous.focused) {
+        latestWindowFocus.current = { epoch: focusEpoch, focused };
+        focusedWindowEpoch.set(focused ? focusEpoch : null);
+      }
     },
-    [ignoreOldKeyboard, resumedKeyboardHeight]
+    [focusedWindowEpoch, ignoreOldKeyboard, resumedKeyboardHeight]
   );
-  return { foreground, retainedWhileBackground, ignoreOldKeyboard, resumedKeyboardHeight, onImeInsets };
+  return {
+    foreground,
+    retainedWhileBackground,
+    ignoreOldKeyboard,
+    resumedKeyboardHeight,
+    focusedWindowEpoch,
+    onImeInsets
+  };
 }

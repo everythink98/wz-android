@@ -559,36 +559,52 @@ index 837b7fe..f8f09fc 100644
  
      View(ExpoBlurTargetView::class) {
 diff --git a/node_modules/expo-blur/build/BlurView.js b/node_modules/expo-blur/build/BlurView.js
-index 427247c4..ac4306b4 100644
+index 427247c..8e8ce96 100644
 --- a/node_modules/expo-blur/build/BlurView.js
 +++ b/node_modules/expo-blur/build/BlurView.js
-@@ -36,7 +36,7 @@ export default class BlurView extends React.Component {
+@@ -22,22 +22,25 @@ export default class BlurView extends React.Component {
+         return this.blurViewRef?.current;
+     }
+     componentDidMount() {
+-        this._updateBlurTargetId();
++        if (this.props.resolvedBlurTargetId === undefined)
++            this._updateBlurTargetId();
+         this._maybeWarnAboutBlurMethod();
+         if (this.props.experimentalBlurMethod != null) {
+             console.warn('The `experimentalBlurMethod` prop has been depracated. Please use the `blurMethod` prop instead.');
+         }
+     }
+     componentDidUpdate(prevProps) {
+-        if (prevProps.blurTarget?.current !== this.props.blurTarget?.current) {
++        if (this.props.resolvedBlurTargetId === undefined &&
++            (prevProps.resolvedBlurTargetId !== undefined || prevProps.blurTarget?.current !== this.props.blurTarget?.current)) {
+             this._updateBlurTargetId();
+         }
+     }
      _maybeWarnAboutBlurMethod() {
          const blurMethod = this._getBlurMethod();
          if (Platform.OS === 'android' &&
 -            (blurMethod === 'dimezisBlurView' || blurMethod === 'dimezisBlurViewSdk31Plus') &&
+-            !this.props.blurTarget) {
 +            blurMethod !== 'none' &&
-             !this.props.blurTarget) {
++            !this.props.blurTarget &&
++            this.props.resolvedBlurTargetId === undefined) {
              // The fallback happens on the native side
              console.warn(`You have selected the "${blurMethod}" blur method, but the \`blurTarget\` prop has not been configured. The blur view will fallback to "none" blur method to avoid errors. You can learn more about the new BlurView API at: https://docs.expo.dev/versions/latest/sdk/blur-view/`);
-@@ -54,11 +54,11 @@ export default class BlurView extends React.Component {
+         }
+@@ -54,8 +57,8 @@ export default class BlurView extends React.Component {
          return providedMethod ?? 'none';
      }
      render() {
 -        const { tint = 'default', intensity = 50, blurReductionFactor = 4, style, children, ...props } = this.props;
 -        return (_jsxs(View, { ...props, style: [styles.container, style], children: [_jsx(NativeBlurView, { blurTargetId: this.state.blurTargetId, ref: this.blurViewRef, tint: tint, intensity: intensity, blurReductionFactor: blurReductionFactor, blurMethod: this._getBlurMethod(), style: StyleSheet.absoluteFill }), children] }));
-+        const { tint = 'default', intensity = 50, blurReductionFactor = 4, pauseWhenHidden, style, children, ...props } = this.props;
-+        return (_jsxs(View, { ...props, style: [styles.container, style], children: [_jsx(NativeBlurView, { blurTargetId: this.state.blurTargetId, ref: this.blurViewRef, tint: tint, intensity: intensity, blurReductionFactor: blurReductionFactor, blurMethod: this._getBlurMethod(), ...(Platform.OS === 'android' && pauseWhenHidden !== undefined ? { pauseWhenHidden } : {}), style: StyleSheet.absoluteFill }), children] }));
++        const { tint = 'default', intensity = 50, blurReductionFactor = 4, pauseWhenHidden, resolvedBlurTargetId, style, children, ...props } = this.props;
++        return (_jsxs(View, { ...props, style: [styles.container, style], children: [_jsx(NativeBlurView, { blurTargetId: resolvedBlurTargetId ?? this.state.blurTargetId, ref: this.blurViewRef, tint: tint, intensity: intensity, blurReductionFactor: blurReductionFactor, blurMethod: this._getBlurMethod(), ...(Platform.OS === 'android' && pauseWhenHidden !== undefined ? { pauseWhenHidden } : {}), style: StyleSheet.absoluteFill }), children] }));
      }
  }
  const styles = StyleSheet.create({
-     container: { backgroundColor: 'transparent' },
- });
--//# sourceMappingURL=BlurView.js.map
-\ No newline at end of file
-+//# sourceMappingURL=BlurView.js.map
 diff --git a/node_modules/expo-blur/build/BlurView.types.d.ts b/node_modules/expo-blur/build/BlurView.types.d.ts
-index 0b48f682..f2b0f8fd 100644
+index 0b48f68..e52b7b2 100644
 --- a/node_modules/expo-blur/build/BlurView.types.d.ts
 +++ b/node_modules/expo-blur/build/BlurView.types.d.ts
 @@ -11,7 +11,7 @@ import type { ViewProps, View } from 'react-native';
@@ -600,37 +616,69 @@ index 0b48f682..f2b0f8fd 100644
  /**
   * @hidden
   * @deprecated Use `BlurMethod` instead
-@@ -25,6 +25,8 @@ export type BlurViewProps = {
+@@ -25,6 +25,10 @@ export type BlurViewProps = {
       * @platform android
       */
      blurTarget?: RefObject<View | null>;
++    /** @hidden Native tag resolved after the target was committed. */
++    resolvedBlurTargetId?: number;
 +    /** Pause automatic backdrop updates when the native view is hidden on Android. */
 +    pauseWhenHidden?: boolean;
      /**
       * A tint mode which will be applied to the view.
       * @default 'default'
 diff --git a/node_modules/expo-blur/src/BlurView.tsx b/node_modules/expo-blur/src/BlurView.tsx
-index b37ba336..3984220e 100644
+index b37ba33..e3e5ac9 100644
 --- a/node_modules/expo-blur/src/BlurView.tsx
 +++ b/node_modules/expo-blur/src/BlurView.tsx
-@@ -52,7 +52,7 @@ export default class BlurView extends React.Component<BlurViewProps, BlurViewSta
+@@ -32,7 +32,7 @@ export default class BlurView extends React.Component<BlurViewProps, BlurViewSta
+   }
+ 
+   componentDidMount(): void {
+-    this._updateBlurTargetId();
++    if (this.props.resolvedBlurTargetId === undefined) this._updateBlurTargetId();
+     this._maybeWarnAboutBlurMethod();
+ 
+     if (this.props.experimentalBlurMethod != null) {
+@@ -43,7 +43,8 @@ export default class BlurView extends React.Component<BlurViewProps, BlurViewSta
+   }
+ 
+   componentDidUpdate(prevProps: Readonly<BlurViewProps>): void {
+-    if (prevProps.blurTarget?.current !== this.props.blurTarget?.current) {
++    if (this.props.resolvedBlurTargetId === undefined &&
++      (prevProps.resolvedBlurTargetId !== undefined || prevProps.blurTarget?.current !== this.props.blurTarget?.current)) {
+       this._updateBlurTargetId();
+     }
+   }
+@@ -52,8 +53,9 @@ export default class BlurView extends React.Component<BlurViewProps, BlurViewSta
      const blurMethod = this._getBlurMethod();
      if (
        Platform.OS === 'android' &&
 -      (blurMethod === 'dimezisBlurView' || blurMethod === 'dimezisBlurViewSdk31Plus') &&
+-      !this.props.blurTarget
 +      blurMethod !== 'none' &&
-       !this.props.blurTarget
++      !this.props.blurTarget &&
++      this.props.resolvedBlurTargetId === undefined
      ) {
        // The fallback happens on the native side
-@@ -80,6 +80,7 @@ export default class BlurView extends React.Component<BlurViewProps, BlurViewSta
+       console.warn(
+@@ -80,6 +82,8 @@ export default class BlurView extends React.Component<BlurViewProps, BlurViewSta
        tint = 'default',
        intensity = 50,
        blurReductionFactor = 4,
 +      pauseWhenHidden,
++      resolvedBlurTargetId,
        style,
        children,
        ...props
-@@ -93,6 +94,7 @@ export default class BlurView extends React.Component<BlurViewProps, BlurViewSta
+@@ -87,12 +91,13 @@ export default class BlurView extends React.Component<BlurViewProps, BlurViewSta
+     return (
+       <View {...props} style={[styles.container, style]}>
+         <NativeBlurView
+-          blurTargetId={this.state.blurTargetId}
++          blurTargetId={resolvedBlurTargetId ?? this.state.blurTargetId}
+           ref={this.blurViewRef}
+           tint={tint}
            intensity={intensity}
            blurReductionFactor={blurReductionFactor}
            blurMethod={this._getBlurMethod()}
@@ -639,7 +687,7 @@ index b37ba336..3984220e 100644
          />
          {children}
 diff --git a/node_modules/expo-blur/src/BlurView.types.ts b/node_modules/expo-blur/src/BlurView.types.ts
-index b80d44aa..ed0dc377 100644
+index b80d44a..56dd890 100644
 --- a/node_modules/expo-blur/src/BlurView.types.ts
 +++ b/node_modules/expo-blur/src/BlurView.types.ts
 @@ -12,7 +12,7 @@ import type { ViewProps, View } from 'react-native';
@@ -651,10 +699,12 @@ index b80d44aa..ed0dc377 100644
  
  /**
   * @hidden
-@@ -28,6 +28,8 @@ export type BlurViewProps = {
+@@ -28,6 +28,10 @@ export type BlurViewProps = {
     * @platform android
     */
    blurTarget?: RefObject<View | null>;
++  /** @hidden Native tag resolved after the target was committed. */
++  resolvedBlurTargetId?: number;
 +  /** Pause automatic backdrop updates when the native view is hidden on Android. */
 +  pauseWhenHidden?: boolean;
    /**

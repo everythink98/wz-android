@@ -42,20 +42,21 @@ import { moreBadgeAccessibilityLabel, type MoreBadgeState } from '@/ui/navigatio
 const Stack = createNativeStackNavigator<RootStackParamList>();
 const Tab = createBottomTabNavigator<MainTabParamList>();
 const MIN_TAB_BAR_BOTTOM_PADDING = 8;
-const renderEmptyTabBarIcon = () => null;
-const hiddenTabBarIcon = { display: 'none' } as const;
-const RetainedTabScene = requireNativeComponent<ViewProps & { inactive?: boolean }>('WzRetainedTabScene');
+const RetainedTabScene = requireNativeComponent<ViewProps & { sceneState?: 'active' | 'retained' | 'hidden' }>(
+  'WzRetainedTabScene'
+);
 const MainTabScreen = forwardRef<ComponentRef<typeof InnerScreen>, ComponentPropsWithoutRef<typeof InnerScreen>>(
   function MainTabScreen(props, ref) {
     if (Platform.OS !== 'android' || props.enabled !== false || typeof props.activityState !== 'number') {
       return <InnerScreen {...props} ref={ref} />;
     }
     const inactive = props.activityState === 0;
+    const sceneState = !inactive ? 'active' : props.freezeOnBlur ? 'hidden' : 'retained';
     return (
       <RetainedTabScene
         ref={ref}
         style={props.style}
-        inactive={inactive}
+        sceneState={sceneState}
         pointerEvents={inactive ? 'none' : props.pointerEvents}
         importantForAccessibility={inactive ? 'no-hide-descendants' : 'auto'}
       >
@@ -81,7 +82,9 @@ function RouteBackdrop({ children }: { children: ReactNode }) {
   );
 }
 
-function QuietTabBarButton(props: BottomTabBarButtonProps) {
+function QuietTabBarButton(
+  props: BottomTabBarButtonProps & { item: (typeof tabNavItems)[number]; showBadge: boolean }
+) {
   return (
     <Pressable
       role={props.role}
@@ -95,7 +98,11 @@ function QuietTabBarButton(props: BottomTabBarButtonProps) {
       onLongPress={props.onLongPress}
       onPress={props.onPress}
     >
-      {props.children}
+      {Platform.OS === 'android' ? (
+        <TabBarItemContent focused={props['aria-selected'] === true} item={props.item} showBadge={props.showBadge} />
+      ) : (
+        props.children
+      )}
     </Pressable>
   );
 }
@@ -139,13 +146,10 @@ function MainTabsHost({
             headerTitleStyle: styles.headerTitle,
             headerTitleAllowFontScaling: true,
             tabBarLabelPosition: 'below-icon',
-            // Android selection changes immediately, so one icon can keep its native view across focus changes.
-            tabBarLabel: ({ focused }: { focused: boolean }) =>
-              Platform.OS === 'android' ? (
-                <TabBarItemContent focused={focused} item={item} showBadge={showBadge} />
-              ) : (
-                <TabBarLabel focused={focused} label={item.label} />
-              ),
+            tabBarLabel:
+              Platform.OS === 'android'
+                ? undefined
+                : ({ focused }) => <TabBarLabel focused={focused} label={item.label} />,
             tabBarStyle: [styles.nav, styles.navOverlay],
             tabBarBackground: () => (
               <View style={StyleSheet.absoluteFill} onLayout={onBottomTabBarLayout}>
@@ -153,7 +157,7 @@ function MainTabsHost({
               </View>
             ),
             tabBarItemStyle: styles.navItem,
-            tabBarButton: QuietTabBarButton,
+            tabBarButton: (props) => <QuietTabBarButton {...props} item={item} showBadge={showBadge} />,
             tabBarButtonTestID: `main-tab-${item.value}`,
             tabBarAccessibilityLabel:
               item.value === 'more'
@@ -161,11 +165,9 @@ function MainTabsHost({
                 : item.value === 'notifications' && (moreBadgeState === 'messages' || moreBadgeState === 'both')
                   ? '消息，有新消息'
                   : item.label,
-            // Android draws its single icon alongside the custom label. An omitted icon draws MissingIcon.
-            tabBarIconStyle: Platform.OS === 'android' ? hiddenTabBarIcon : undefined,
             tabBarIcon:
               Platform.OS === 'android'
-                ? renderEmptyTabBarIcon
+                ? undefined
                 : ({ focused }: { focused: boolean }) => (
                     <TabBarIcon focused={focused} icon={item.icon} showBadge={showBadge} />
                   )

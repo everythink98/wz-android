@@ -1,0 +1,57 @@
+def profileTools = providers.gradleProperty('wzProfileTools').orNull
+def profileInput = providers.gradleProperty('wzAppBaselineProfile').orNull
+def approvedProfile = rootProject.file('../dev/android-baseline-profile/profile')
+def profileDirectory = profileInput == null ? approvedProfile : file(profileInput)
+def useProjectProfile = profileInput != 'off' && new File(profileDirectory, 'baseline-prof.txt').isFile()
+def startupProfile = new File(profileDirectory, 'startup-prof.txt')
+def useStartupProfile = useProjectProfile && startupProfile.isFile()
+
+if (profileInput != null && profileInput != 'off' && !useProjectProfile) {
+    throw new GradleException('wzAppBaselineProfile must point to a directory containing baseline-prof.txt')
+}
+if (profileInput != 'off' && startupProfile.exists() && !useStartupProfile) {
+    throw new GradleException('Startup Profile must be a file alongside the project Baseline Profile')
+}
+
+if (profileTools != null || useProjectProfile) {
+    dependencies.add('implementation', 'androidx.profileinstaller:profileinstaller:1.4.1')
+}
+
+if (profileTools != null) {
+    if (!(profileTools in ['generate', 'measure'])) {
+        throw new GradleException('wzProfileTools must be generate or measure')
+    }
+    apply plugin: 'androidx.baselineprofile'
+    androidComponents.finalizeDsl { extension ->
+        // AndroidX 1.5.0 copies a Kotlin source provider as a literal path with AGP 8.12.
+        def releaseKotlinDirs = extension.sourceSets.getByName('release').kotlin.srcDirs
+        ['nonMinifiedRelease', 'benchmarkRelease'].each { name ->
+            def kotlin = extension.sourceSets.getByName(name).kotlin
+            def placeholder = file('provider(?)')
+            if (kotlin.srcDirs.contains(placeholder)) {
+                kotlin.setSrcDirs((kotlin.srcDirs - placeholder) + releaseKotlinDirs)
+            }
+        }
+    }
+    // Keep the producer output out of the benchmark and the release source sets used for comparison.
+    def output = "build/outputs/wz-baseline-profile-${profileTools}"
+    if (profileTools == 'measure' && file(output).exists()) {
+        throw new GradleException('Remove the unexpected producer output from the measurement build')
+    }
+    baselineProfile {
+        automaticGenerationDuringBuild = false
+        saveInSrc = true
+        mergeIntoMain = false
+        dexLayoutOptimization = useStartupProfile
+        baselineProfileOutputDir = "../../${output}"
+    }
+    if (profileTools == 'generate') dependencies.add('baselineProfile', project(':baselineprofile'))
+}
+
+if (useProjectProfile) {
+    androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+        if (variant.buildType in ['release', 'benchmarkRelease']) {
+            variant.sources.baselineProfiles.addStaticSourceDirectory(profileDirectory.absolutePath)
+        }
+    }
+}

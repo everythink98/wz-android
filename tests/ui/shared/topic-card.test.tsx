@@ -1,7 +1,7 @@
 import { describe, expect, it, jest } from '@jest/globals';
 import { act, fireEvent, render, within } from '../render';
 import React from 'react';
-import { Pressable, StyleSheet, Text } from 'react-native';
+import { Platform, Pressable, StyleSheet, Text } from 'react-native';
 import { createEmptyReaderData, type ReaderSettings } from '@/domain/reader/readerData';
 import { useAppTheme } from '@/app/useAppTheme';
 import { MemoizedTopicCard, TopicCard } from '@/ui/topic/TopicCard';
@@ -121,6 +121,42 @@ describe('Topic card visible behavior', () => {
     expect(StyleSheet.flatten(cachedTitle.props.style).color).toBe(scene === 'favorites' ? theme.ink : theme.muted);
     expect(view.getByRole('button', { name: /真实自动化覆盖卡片.*未读.*回复 23.*浏览 456/ })).toBeTruthy();
   });
+
+  it.each(['android', 'ios'] as const)(
+    'preserves readable history counts on %s using the expected glyphs',
+    async (os) => {
+      const platform = jest.replaceProperty(Platform, 'OS', os);
+      mockIconCommits.mockClear();
+      try {
+        const view = await render(
+          <TopicCard
+            topic={topic}
+            readerState={{ favorite: false, read: true, listDensity: 'standard' }}
+            scene="history"
+            onOpenTopic={jest.fn()}
+          />
+        );
+        expect(mockIconCommits.mock.calls).toEqual(os === 'android' ? [] : [['MessageCircle'], ['Eye']]);
+        for (const [label, icon] of [
+          ['回复 23', 'reply'],
+          ['浏览 456', 'view']
+        ]) {
+          const text = view.getByLabelText(label);
+          const glyph = text.parent?.children
+            .filter((node) => typeof node !== 'string')
+            .find((node) => node.type === 'WzSearchHistoryIcon');
+          if (os === 'android') {
+            expect(glyph?.props).toMatchObject({ accessible: false, icon, color: theme.muted });
+            expect(StyleSheet.flatten(glyph?.props.style)).toMatchObject({ width: 14, height: 14 });
+          } else {
+            expect(glyph).toBeUndefined();
+          }
+        }
+      } finally {
+        platform.restore();
+      }
+    }
+  );
 
   it.each([
     {

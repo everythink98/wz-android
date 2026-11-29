@@ -15,25 +15,26 @@ export function useAppDiagnosticsRuntime({
   appUpdateBusy,
   dimensions,
   fontScale,
+  getCurrentScreen,
   proxyEnabled,
-  screen,
   statusBusy,
+  subscribeNavigation,
   themeDark
 }: {
   accountSessionViewModels: SiteSessionViewModels;
   appUpdateBusy: boolean;
   dimensions: { height: number; width: number };
   fontScale: number;
+  getCurrentScreen: () => Screen;
   proxyEnabled: boolean;
-  screen: Screen;
   statusBusy: boolean;
+  subscribeNavigation: (listener: () => void) => () => void;
   themeDark: boolean;
 }) {
   const metadata = useMemo(
     () => ({
       androidApiLevel: typeof Platform.Version === 'number' ? Platform.Version : undefined,
       appVersion: CURRENT_APP_VERSION,
-      currentScreen: screen,
       deviceModel: Platform.OS === 'android' ? Platform.constants.Model : undefined,
       expoVersion: CURRENT_EXPO_VERSION,
       fontScale,
@@ -47,26 +48,31 @@ export function useAppDiagnosticsRuntime({
       versionCode: CURRENT_ANDROID_VERSION_CODE,
       yaohuoSession: accountSessionViewModels.yaohuo.status
     }),
-    [accountSessionViewModels, dimensions.height, dimensions.width, fontScale, proxyEnabled, screen, themeDark]
+    [accountSessionViewModels, dimensions.height, dimensions.width, fontScale, proxyEnabled, themeDark]
   );
   const pageStateRef = useRef('');
 
   useEffect(() => {
-    const isBusy = screen === 'more' && (appUpdateBusy || statusBusy);
-    const emptyReason = screen === 'more' ? 'none' : 'route-owned';
-    const stateKey = `${screen}:${isBusy}:false:1:${emptyReason}`;
-    if (pageStateRef.current === stateKey) return;
-    pageStateRef.current = stateKey;
-    const trace = beginDiagnosticTrace('app', 'page-state', {
-      screen,
-      isBusy,
-      hasError: false,
-      itemCount: 1,
-      emptyReason
-    });
-    markDiagnosticStage(trace, 'apply', { state: 'summary' });
-    finishDiagnosticTrace(trace, 'success');
-  }, [appUpdateBusy, screen, statusBusy]);
+    const recordPageState = () => {
+      const screen = getCurrentScreen();
+      const isBusy = screen === 'more' && (appUpdateBusy || statusBusy);
+      const emptyReason = screen === 'more' ? 'none' : 'route-owned';
+      const stateKey = `${screen}:${isBusy}:false:1:${emptyReason}`;
+      if (pageStateRef.current === stateKey) return;
+      pageStateRef.current = stateKey;
+      const trace = beginDiagnosticTrace('app', 'page-state', {
+        screen,
+        isBusy,
+        hasError: false,
+        itemCount: 1,
+        emptyReason
+      });
+      markDiagnosticStage(trace, 'apply', { state: 'summary' });
+      finishDiagnosticTrace(trace, 'success');
+    };
+    recordPageState();
+    return subscribeNavigation(recordPageState);
+  }, [appUpdateBusy, getCurrentScreen, statusBusy, subscribeNavigation]);
 
   return { metadata };
 }

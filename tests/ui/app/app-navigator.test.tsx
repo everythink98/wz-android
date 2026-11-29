@@ -3,7 +3,7 @@ import { cleanup } from '@testing-library/react-native';
 import { CommonActions, DefaultTheme, useIsFocused, useScrollToTop } from '@react-navigation/native';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { createContext, useContext, useEffect, useRef, useState } from 'react';
-import { Linking, NativeModules, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
+import { Animated, Linking, NativeModules, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
 import { AppNavigator } from '@/app/AppNavigator';
 import { useAppLifecycleRuntime } from '@/app/useAppLifecycleRuntime';
@@ -292,6 +292,60 @@ async function renderNavigator(moreHasBadge = false) {
 }
 
 describe('App navigator UI state', () => {
+  it('switches the retained Android tabs without starting instant native animations', async () => {
+    const timing = jest.spyOn(Animated, 'timing');
+    const instantAnimations = () =>
+      timing.mock.calls.filter(([, config]) => config.useNativeDriver && config.duration === 0).length;
+    try {
+      const view = await renderNavigator();
+      timing.mockClear();
+
+      await fireEvent.press(view.getByTestId('main-tab-search'));
+      expect(view.getByText('搜索 focused')).toBeTruthy();
+      const cold = instantAnimations();
+      timing.mockClear();
+
+      await fireEvent.press(view.getByTestId('main-tab-feed'));
+      expect(view.getByText('首页 focused')).toBeTruthy();
+      expect({ cold, warm: instantAnimations() }).toEqual({ cold: 0, warm: 0 });
+    } finally {
+      timing.mockRestore();
+    }
+  });
+
+  it('mounts only the visible Android tab content when the button draws its own icon', async () => {
+    const view = await renderNavigator();
+    const tab = view.getByTestId('main-tab-feed');
+    expect(within(tab).getByText('首页')).toBeTruthy();
+    expect(tab.queryAll((node) => StyleSheet.flatten(node.props.style)?.display === 'none')).toHaveLength(0);
+  });
+
+  it('publishes both warm feed and search routes without committing the shared runtime again', async () => {
+    const commit = jest.fn();
+    let lifecycle!: ReturnType<typeof useAppLifecycleRuntime>;
+    function Harness() {
+      const current = useAppLifecycleRuntime();
+      useEffect(() => {
+        lifecycle = current;
+        commit();
+      });
+      return <Navigator onScreenChange={current.onScreenChange} />;
+    }
+
+    const view = await render(<Harness />);
+    await waitFor(() => expect(view.getByText('首页 focused')).toBeTruthy());
+    await act(async () => lifecycle.onFeedInitialContentReady());
+    commit.mockClear();
+
+    await fireEvent.press(view.getByTestId('main-tab-search'));
+    await waitFor(() => expect(view.getByText('搜索 focused')).toBeTruthy());
+    expect(lifecycle.getCurrentScreen()).toBe('search');
+    await fireEvent.press(view.getByTestId('main-tab-feed'));
+    await waitFor(() => expect(view.getByText('首页 focused')).toBeTruthy());
+    expect(lifecycle.getCurrentScreen()).toBe('feed');
+    expect(commit).not.toHaveBeenCalled();
+  });
+
   it.each([
     [0, 8],
     [24, 24],

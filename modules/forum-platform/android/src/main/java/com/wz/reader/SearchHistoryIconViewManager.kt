@@ -25,7 +25,7 @@ class SearchHistoryIconView(context: Context) : ImageView(context) {
 }
 
 class SearchHistoryIconViewManager : SimpleViewManager<SearchHistoryIconView>() {
-  private val tintedIcons by lazy { LruCache<SearchHistoryIconStyle, Bitmap>(4) }
+  private val tintedIcons by lazy { LruCache<SearchHistoryIconStyle, Bitmap>(8) }
 
   override fun getName(): String = "WzSearchHistoryIcon"
 
@@ -41,7 +41,10 @@ class SearchHistoryIconViewManager : SimpleViewManager<SearchHistoryIconView>() 
       null, "" -> 0
       "history" -> R.drawable.wz_search_history
       "close" -> R.drawable.wz_search_close
-      else -> throw JSApplicationIllegalArgumentException("Unknown search history icon: $icon")
+      "reply" -> R.drawable.wz_history_reply
+      "view" -> R.drawable.wz_history_view
+      "delete" -> R.drawable.wz_history_delete
+      else -> throw JSApplicationIllegalArgumentException("Unknown list icon: $icon")
     }
   }
 

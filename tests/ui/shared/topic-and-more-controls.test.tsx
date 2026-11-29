@@ -82,6 +82,76 @@ describe('Topic and More controls', () => {
     expect(StyleSheet.flatten(view.getByTestId('confirm').props.style).backgroundColor).toBe(theme.primaryStrong);
   });
 
+  it('switches the shared backdrop without committing its existing publisher or a local glass', async () => {
+    const publisherCommits = jest.fn();
+    const localGlassCommits = jest.fn();
+    const sharedGlassCommits = jest.fn();
+    const ExistingScene = React.memo(function ExistingScene() {
+      return (
+        <>
+          <React.Profiler id="existing-target" onRender={publisherCommits}>
+            <NavigationBackdropTarget active>
+              <View />
+            </NavigationBackdropTarget>
+          </React.Profiler>
+          <React.Profiler id="local-glass" onRender={localGlassCommits}>
+            <NavigationGlass backdropView={null} variant="control" />
+          </React.Profiler>
+        </>
+      );
+    });
+    function NextScene() {
+      const [visible, setVisible] = React.useState(false);
+      return (
+        <>
+          <AppButton label="切换背景" onPress={() => setVisible(true)} />
+          {visible ? (
+            <NavigationBackdropTarget active>
+              <View />
+            </NavigationBackdropTarget>
+          ) : null}
+        </>
+      );
+    }
+    const native = jest.requireActual<typeof import('react-native')>('react-native');
+    const findNodeHandle = jest.spyOn(native, 'findNodeHandle').mockReturnValueOnce(42).mockReturnValueOnce(44);
+    try {
+      const view = await render(
+        <NavigationBackdropProvider>
+          <ExistingScene />
+          <NextScene />
+          <React.Profiler id="shared-glass" onRender={sharedGlassCommits}>
+            <NavigationGlass />
+          </React.Profiler>
+        </NavigationBackdropProvider>
+      );
+      const target = () => view.getByTestId('navigation-glass').props.blurTarget?.current;
+      const initial: unknown = target();
+      expect(initial).toBeTruthy();
+      expect(findNodeHandle).toHaveBeenCalledWith(initial);
+      publisherCommits.mockClear();
+      localGlassCommits.mockClear();
+      sharedGlassCommits.mockClear();
+
+      await fireEvent.press(view.getByRole('button', { name: '切换背景' }));
+
+      expect(target()).toBeTruthy();
+      expect(target() === initial).toBe(false);
+      expect(findNodeHandle).toHaveBeenCalledWith(target());
+      expect({
+        publisher: publisherCommits.mock.calls.length,
+        localGlass: localGlassCommits.mock.calls.length,
+        sharedGlass: sharedGlassCommits.mock.calls.length
+      }).toEqual({
+        publisher: 0,
+        localGlass: 0,
+        sharedGlass: 1
+      });
+    } finally {
+      findNodeHandle.mockRestore();
+    }
+  });
+
   it('keeps the mounted blur target while its screen is suspended and releases it on removal', async () => {
     const contentReady = Promise.withResolvers<{ default: typeof View }>();
     const DeferredBody = React.lazy(() => contentReady.promise);

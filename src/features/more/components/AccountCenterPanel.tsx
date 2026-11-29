@@ -608,7 +608,10 @@ export function AccountCenterPanel({
   const primary = primaryCommand(selectedView);
   const waitingForForm = pendingFillSite === selectedView.site;
   const loggedIn = selectedView.isLoggedIn;
-  const levelLabel = profile?.levelLabel || selectedView.user?.levelLabel;
+  const levelLabel =
+    selectedView.site === 'nodeseek' && renderOverview
+      ? undefined
+      : profile?.levelLabel || selectedView.user?.levelLabel;
   const renderSettings = siteSettings?.[selectedView.site];
   const primaryLabel = waitingForForm
     ? '等待登录表单'

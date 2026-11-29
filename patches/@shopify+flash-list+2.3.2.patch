@@ -1,8 +1,18 @@
 diff --git a/node_modules/@shopify/flash-list/dist/FlashListProps.d.ts b/node_modules/@shopify/flash-list/dist/FlashListProps.d.ts
-index 5e90a5c..c423c18 100644
+index 5e90a5c..afaaf05 100644
 --- a/node_modules/@shopify/flash-list/dist/FlashListProps.d.ts
 +++ b/node_modules/@shopify/flash-list/dist/FlashListProps.d.ts
-@@ -294,6 +294,8 @@ export interface FlashListProps<TItem> extends Omit<ScrollViewProps, "maintainVi
+@@ -103,6 +103,9 @@ export interface FlashListProps<TItem> extends Omit<ScrollViewProps, "maintainVi
+      * Draw distance for advanced rendering (in dp/px)
+      */
+     drawDistance?: number;
++
++    /** Yield to the next animation frame between initial item measurement batches. */
++    staggerInitialLayout?: boolean;
+     /**
+      * A marker property for telling the list to re-render (since it implements PureComponent).
+      * If any of your `renderItem`, Header, Footer, etc. functions depend on anything outside of the `data` prop,
+@@ -294,6 +297,8 @@ export interface FlashListProps<TItem> extends Omit<ScrollViewProps, "maintainVi
           * maintainVisibleContentPosition is enabled by default.
           */
          disabled?: boolean;
@@ -12,10 +22,31 @@ index 5e90a5c..c423c18 100644
           * When content is added at the top, automatically scroll to maintain position if the user is within this threshold of the top
           */
 diff --git a/node_modules/@shopify/flash-list/dist/recyclerview/RecyclerView.js b/node_modules/@shopify/flash-list/dist/recyclerview/RecyclerView.js
-index 6799c8a..3c210c5 100644
+index 6799c8a..e2ebead 100644
 --- a/node_modules/@shopify/flash-list/dist/recyclerview/RecyclerView.js
 +++ b/node_modules/@shopify/flash-list/dist/recyclerview/RecyclerView.js
-@@ -59,13 +59,13 @@ const RecyclerViewComponent = (props, ref) => {
+@@ -28,7 +28,7 @@ import { RenderTimeTracker } from "./helpers/RenderTimeTracker";
+ const RecyclerViewComponent = (props, ref) => {
+     var _a, _b, _c, _d, _e;
+     // Destructure props and initialize refs
+-    const { horizontal, renderItem, data, extraData, onLoad, CellRendererComponent, overrideProps, refreshing, onRefresh, progressViewOffset, ListEmptyComponent, ListHeaderComponent, ListHeaderComponentStyle, ListFooterComponent, ListFooterComponentStyle, ItemSeparatorComponent, renderScrollComponent, style, stickyHeaderIndices, maintainVisibleContentPosition, onCommitLayoutEffect, onChangeStickyIndex, stickyHeaderConfig, inverted, ...rest } = props;
++    const { horizontal, renderItem, data, extraData, onLoad, CellRendererComponent, overrideProps, staggerInitialLayout, refreshing, onRefresh, progressViewOffset, ListEmptyComponent, ListHeaderComponent, ListHeaderComponentStyle, ListFooterComponent, ListFooterComponentStyle, ItemSeparatorComponent, renderScrollComponent, style, stickyHeaderIndices, maintainVisibleContentPosition, onCommitLayoutEffect, onChangeStickyIndex, stickyHeaderConfig, inverted, ...rest } = props;
+     const [renderTimeTracker] = useState(() => new RenderTimeTracker());
+     renderTimeTracker.startTracking();
+     // Sticky header config
+@@ -54,18 +54,25 @@ const RecyclerViewComponent = (props, ref) => {
+     // State for managing layout and render updates
+     const [_, setLayoutTreeId] = useLayoutState(0);
+     const [__, setRenderId] = useState(0);
++    const initialBatchFrame = useRef(null);
++    useLayoutEffect(() => () => {
++        const pendingFrame = initialBatchFrame.current;
++        if (pendingFrame !== null)
++            cancelAnimationFrame(pendingFrame);
++        initialBatchFrame.current = null;
++    }, []);
+     const [currentStickyIndex, setCurrentStickyIndex] = useState(-1);
+     // Map to store refs for each item in the list
      const refHolder = useMemo(() => new Map(), []);
      // Initialize core RecyclerView manager and content offset management
      const { recyclerViewManager, velocityTracker } = useRecyclerViewManager(props);
@@ -31,7 +62,33 @@ index 6799c8a..3c210c5 100644
      const isHorizontalRTL = I18nManager.isRTL && horizontal;
      /**
       * Initialize the RecyclerView by measuring and setting up the window size
-@@ -146,36 +146,47 @@ const RecyclerViewComponent = (props, ref) => {
+@@ -101,7 +108,7 @@ const RecyclerViewComponent = (props, ref) => {
+     // eslint-disable-next-line react-hooks/exhaustive-deps
+     useLayoutEffect(() => {
+         var _a, _b;
+-        if (pendingChildIds.size > 0) {
++        if (pendingChildIds.size > 0 || initialBatchFrame.current !== null) {
+             return;
+         }
+         const layoutInfo = Array.from(refHolder, ([index, viewHolderRef]) => {
+@@ -127,8 +134,14 @@ const RecyclerViewComponent = (props, ref) => {
+         }
+         if (recyclerViewManager.modifyChildrenLayout(layoutInfo, (_a = data === null || data === void 0 ? void 0 : data.length) !== null && _a !== void 0 ? _a : 0) &&
+             !hasExceededMaxRendersWithoutCommit) {
+-            // Trigger re-render if layout modifications were made
+-            setRenderId((prev) => prev + 1);
++            if (staggerInitialLayout && layoutInfo.length > 0 && !recyclerViewManager.getIsFirstLayoutComplete()) {
++                initialBatchFrame.current = requestAnimationFrame(() => {
++                    initialBatchFrame.current = null;
++                    setRenderId((prev) => prev + 1);
++                });
++            } else {
++                setRenderId((prev) => prev + 1);
++            }
+         }
+         else {
+             (_b = viewHolderCollectionRef.current) === null || _b === void 0 ? void 0 : _b.commitLayout();
+@@ -146,36 +159,47 @@ const RecyclerViewComponent = (props, ref) => {
      /**
       * Scroll event handler that manages scroll position, velocity, and RTL support
       */
@@ -95,7 +152,7 @@ index 6799c8a..3c210c5 100644
          checkBounds();
          // Record interaction and compute item visibility
          // Skip recording interaction during programmatic initial scroll
-@@ -185,12 +196,13 @@ const RecyclerViewComponent = (props, ref) => {
+@@ -185,12 +209,13 @@ const RecyclerViewComponent = (props, ref) => {
          }
          recyclerViewManager.computeItemViewability();
          // Call user-provided onScroll handler
@@ -111,7 +168,7 @@ index 6799c8a..3c210c5 100644
          recyclerViewManager,
          velocityTracker,
      ]);
-@@ -309,8 +321,9 @@ const RecyclerViewComponent = (props, ref) => {
+@@ -309,8 +334,9 @@ const RecyclerViewComponent = (props, ref) => {
      const shouldMaintainVisibleContentPosition = recyclerViewManager.shouldMaintainVisibleContentPosition();
      const maintainVisibleContentPositionInternal = useMemo(() => {
          if (shouldMaintainVisibleContentPosition) {
@@ -122,7 +179,7 @@ index 6799c8a..3c210c5 100644
                  minIndexForVisible: 0,
              };
          }
-@@ -354,7 +367,33 @@ const RecyclerViewComponent = (props, ref) => {
+@@ -354,7 +380,33 @@ const RecyclerViewComponent = (props, ref) => {
                      recyclerViewContext.layout();
                  }
              } },
@@ -157,7 +214,7 @@ index 6799c8a..3c210c5 100644
                  scrollAnchor,
                  isHorizontalRTL && viewToMeasureBoundedSize,
                  renderHeader,
-@@ -398,4 +437,3 @@ RecyclerViewComponent.displayName = "FlashList";
+@@ -398,4 +450,3 @@ RecyclerViewComponent.displayName = "FlashList";
  // Create and export the memoized, forwarded ref component
  const RecyclerView = React.memo(forwardRef(RecyclerViewComponent));
  export { RecyclerView };
@@ -1269,10 +1326,20 @@ index 67e342b..5a31429 100644
              if (listSize === undefined || !this.shouldListenToVisibleIndices) {
                  return;
 diff --git a/node_modules/@shopify/flash-list/src/FlashListProps.ts b/node_modules/@shopify/flash-list/src/FlashListProps.ts
-index 1dba06c..881dfcb 100644
+index 1dba06c..841a2d3 100644
 --- a/node_modules/@shopify/flash-list/src/FlashListProps.ts
 +++ b/node_modules/@shopify/flash-list/src/FlashListProps.ts
-@@ -389,6 +389,8 @@ export interface FlashListProps<TItem>
+@@ -165,6 +165,9 @@ export interface FlashListProps<TItem>
+    */
+   drawDistance?: number;
+ 
++  /** Yield to the next animation frame between initial item measurement batches. */
++  staggerInitialLayout?: boolean;
++
+   /**
+    * A marker property for telling the list to re-render (since it implements PureComponent).
+    * If any of your `renderItem`, Header, Footer, etc. functions depend on anything outside of the `data` prop,
+@@ -389,6 +392,8 @@ export interface FlashListProps<TItem>
       * maintainVisibleContentPosition is enabled by default.
       */
      disabled?: boolean;
@@ -1282,10 +1349,31 @@ index 1dba06c..881dfcb 100644
       * When content is added at the top, automatically scroll to maintain position if the user is within this threshold of the top
       */
 diff --git a/node_modules/@shopify/flash-list/src/recyclerview/RecyclerView.tsx b/node_modules/@shopify/flash-list/src/recyclerview/RecyclerView.tsx
-index 3c25e7e..2b451a5 100644
+index 3c25e7e..ed75048 100644
 --- a/node_modules/@shopify/flash-list/src/recyclerview/RecyclerView.tsx
 +++ b/node_modules/@shopify/flash-list/src/recyclerview/RecyclerView.tsx
-@@ -137,6 +137,11 @@ const RecyclerViewComponent = <T,>(
+@@ -71,6 +71,7 @@ const RecyclerViewComponent = <T,>(
+     onLoad,
+     CellRendererComponent,
+     overrideProps,
++    staggerInitialLayout,
+     refreshing,
+     onRefresh,
+     progressViewOffset,
+@@ -125,6 +126,12 @@ const RecyclerViewComponent = <T,>(
+   // State for managing layout and render updates
+   const [_, setLayoutTreeId] = useLayoutState(0);
+   const [__, setRenderId] = useState(0);
++  const initialBatchFrame = useRef<number | null>(null);
++  useLayoutEffect(() => () => {
++    const pendingFrame = initialBatchFrame.current;
++    if (pendingFrame !== null) cancelAnimationFrame(pendingFrame);
++    initialBatchFrame.current = null;
++  }, []);
+   const [currentStickyIndex, setCurrentStickyIndex] = useState(-1);
+ 
+   // Map to store refs for each item in the list
+@@ -137,6 +144,11 @@ const RecyclerViewComponent = <T,>(
    const { recyclerViewManager, velocityTracker } =
      useRecyclerViewManager(props);
    const {
@@ -1297,7 +1385,7 @@ index 3c25e7e..2b451a5 100644
      applyOffsetCorrection,
      computeFirstVisibleIndexForOffsetCorrection,
      applyInitialScrollIndex,
-@@ -155,7 +160,11 @@ const RecyclerViewComponent = <T,>(
+@@ -155,7 +167,11 @@ const RecyclerViewComponent = <T,>(
    useOnListLoad(recyclerViewManager, onLoad);
  
    // Hook to detect when scrolling reaches list bounds
@@ -1310,7 +1398,33 @@ index 3c25e7e..2b451a5 100644
  
    const isHorizontalRTL = I18nManager.isRTL && horizontal;
  
-@@ -260,43 +269,63 @@ const RecyclerViewComponent = <T,>(
+@@ -202,7 +218,7 @@ const RecyclerViewComponent = <T,>(
+    */
+   // eslint-disable-next-line react-hooks/exhaustive-deps
+   useLayoutEffect(() => {
+-    if (pendingChildIds.size > 0) {
++    if (pendingChildIds.size > 0 || initialBatchFrame.current !== null) {
+       return;
+     }
+     const layoutInfo = Array.from(refHolder, ([index, viewHolderRef]) => {
+@@ -238,8 +254,14 @@ const RecyclerViewComponent = <T,>(
+       recyclerViewManager.modifyChildrenLayout(layoutInfo, data?.length ?? 0) &&
+       !hasExceededMaxRendersWithoutCommit
+     ) {
+-      // Trigger re-render if layout modifications were made
+-      setRenderId((prev) => prev + 1);
++      if (staggerInitialLayout && layoutInfo.length > 0 && !recyclerViewManager.getIsFirstLayoutComplete()) {
++        initialBatchFrame.current = requestAnimationFrame(() => {
++          initialBatchFrame.current = null;
++          setRenderId((prev) => prev + 1);
++        });
++      } else {
++        setRenderId((prev) => prev + 1);
++      }
+     } else {
+       viewHolderCollectionRef.current?.commitLayout();
+       applyOffsetCorrection();
+@@ -260,43 +282,63 @@ const RecyclerViewComponent = <T,>(
    /**
     * Scroll event handler that manages scroll position, velocity, and RTL support
     */
@@ -1395,7 +1509,7 @@ index 3c25e7e..2b451a5 100644
              setRenderId((prev) => prev + 1);
            }
          }
-@@ -318,10 +347,11 @@ const RecyclerViewComponent = <T,>(
+@@ -318,10 +360,11 @@ const RecyclerViewComponent = <T,>(
        recyclerViewManager.props.onScroll?.(event);
      },
      [
@@ -1408,7 +1522,7 @@ index 3c25e7e..2b451a5 100644
        recyclerViewManager,
        velocityTracker,
      ]
-@@ -488,8 +518,10 @@ const RecyclerViewComponent = <T,>(
+@@ -488,8 +531,10 @@ const RecyclerViewComponent = <T,>(
  
    const maintainVisibleContentPositionInternal = useMemo(() => {
      if (shouldMaintainVisibleContentPosition) {
@@ -1420,7 +1534,7 @@ index 3c25e7e..2b451a5 100644
          minIndexForVisible: 0,
        };
      }
-@@ -568,6 +600,64 @@ const RecyclerViewComponent = <T,>(
+@@ -568,6 +613,64 @@ const RecyclerViewComponent = <T,>(
            horizontal={horizontal}
            ref={scrollViewRef}
            onScroll={animatedEvent}

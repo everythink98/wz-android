@@ -174,6 +174,32 @@ describe('Library route database query lifecycle', () => {
     }
   });
 
+  it('keeps the loaded history action mounted while a different collection is loading', async () => {
+    mockInitialTab = 'history';
+    const favorites = Promise.withResolvers<ReaderPage>();
+    query.mockImplementation((request) =>
+      request.collection === 'favorites' ? favorites.promise : Promise.resolve(page('first'))
+    );
+    const data = createEmptyReaderState();
+    data.history = { 'nodeseek:123': true };
+    data.counts.history = 1;
+    const view = await mount(['nodeseek'], data);
+    try {
+      await waitFor(() => expect(view.getByTestId('library-history-ready')).toBeTruthy());
+      const clearHistory = view.getByText('清空历史');
+      await fireEvent.press(view.getByTestId('library-tab-favorites'));
+      expect(view.queryByText('清空历史')).toBeNull();
+      expect(view.getByText('清空历史', { includeHiddenElements: true })).toBe(clearHistory);
+
+      await act(async () => favorites.resolve(page('favorite')));
+      await fireEvent.press(view.getByTestId('library-tab-history'));
+      expect(view.getByText('清空历史')).toBe(clearHistory);
+    } finally {
+      await view.unmount();
+      view.client.clear();
+    }
+  });
+
   it('preserves loaded pages when only the enabled source order changes', async () => {
     const cursor = { time: 123, ordinal: 50 };
     query.mockImplementation(async (request) => (request.after ? page('second') : page('first', cursor)));

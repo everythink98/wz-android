@@ -1,4 +1,13 @@
-import { createElement, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+  createElement,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore
+} from 'react';
 import { DeviceEventEmitter } from 'react-native';
 import { CancelledError, isCancelledError } from '@tanstack/react-query';
 import type { WebView } from 'react-native-webview';
@@ -29,7 +38,8 @@ import {
   releaseAuthSurface,
   showAuthSurface,
   type AuthSurface,
-  type AuthSurfaceCloseReason
+  type AuthSurfaceCloseReason,
+  type AuthSurfaceTicket
 } from '@/domain/session/authSurfaceCoordinator';
 import type {
   AccountReconcileResult,
@@ -61,7 +71,7 @@ import { useAccountController } from './useAccountController';
 import { useAccountCredentialController } from './useAccountCredentialController';
 import type { LoginWebViewFailureReason } from './credentialDiagnostics';
 import { useNodeImageAuthController } from './useNodeImageAuthController';
-import { useLinuxDoCreditAuthController } from './useLinuxDoCreditAuthController';
+import { invalidateLinuxDoCreditQueries, useLinuxDoCreditAuthController } from './useLinuxDoCreditAuthController';
 import { useNodeSeekCheckInController } from './useNodeSeekCheckInController';
 import { useSessionController } from './useSessionController';
 import { useSessionReadGateway } from './useSessionReadGateway';
@@ -173,12 +183,14 @@ function useNodeSeekRecoveryIntent() {
 
 export type LinuxDoRecoveryRoute = { key: string; tab: boolean; reading: boolean };
 type LinuxDoRecoveryNavigation = {
-  route?: LinuxDoRecoveryRoute;
+  getPublishedRoute: () => LinuxDoRecoveryRoute | undefined;
   getRoute: () => LinuxDoRecoveryRoute | undefined;
   hasRoute: (key: string) => boolean;
+  subscribe: (listener: () => void) => () => void;
   tabBarHeight?: number;
 };
 
+const subscribeToNoRecoveryRoute = () => () => undefined;
 let mediaRecheckSequence = 0;
 
 export function useAccountRuntime({
@@ -308,8 +320,11 @@ export function useAccountRuntime({
   const showYaohuoLoginPanel = visibleAuthSurface === 'yaohuo-login';
   const showLinuxDoPanel = visibleAuthSurface === 'linuxdo-login';
   const linuxDoPanelOpen = showLinuxDoPanel || recoveryPanel.phase !== 'idle';
-  const recoveryRoute = recoveryNavigation?.route;
-  const renderedRecoveryRouteKey = useCommittedRef(recoveryRoute?.key);
+  const getPublishedRecoveryRoute = recoveryNavigation?.getPublishedRoute;
+  const recoveryRoute = useSyncExternalStore(recoveryNavigation?.subscribe ?? subscribeToNoRecoveryRoute, () => {
+    const route = getPublishedRecoveryRoute?.();
+    return recoveryPanel.routeKey || route?.reading ? route : undefined;
+  });
   const tabBarHeight = recoveryNavigation?.tabBarHeight;
   const inlineRecovery = recoveryPanel.routeKey
     ? {
@@ -551,14 +566,18 @@ export function useAccountRuntime({
   const awaitLinuxDoCookieHandoff = useCallback(() => linuxDoCookies.settled(), [linuxDoCookies]);
   const readingVerificationRef = useRef<(recovery: LinuxDoReadingRecovery) => void>(() => undefined);
   const finishAuthSurfaceTicket = useCallback(
-    (surface: AuthSurface, reason: AuthSurfaceCloseReason, parentTraceId?: string) => {
+    (
+      surface: AuthSurface,
+      reason: AuthSurfaceCloseReason,
+      options?: { parentTraceId?: string; onVerificationRequired?: (ticket: AuthSurfaceTicket) => boolean }
+    ) => {
       const wasVisible = isAuthSurfaceVisible(authSurfaceRegistryRef.current, surface);
       const ticket = finishAuthSurface(authSurfaceRegistryRef.current, surface, reason, true);
       if (!ticket && !wasVisible) return null;
       refreshAuthSurfaces((revision) => revision + 1);
       if (!ticket?.shouldReconcile) {
         if (surface === 'linuxdo-login' || surface === 'linuxdo-credit')
-          void handoffLinuxDoCookies(parentTraceId).catch((error) => {
+          void handoffLinuxDoCookies(options?.parentTraceId).catch((error) => {
             if (!isCancelledError(error)) notify('登录会话交接未完成，请刷新账号页面重试。');
           });
         return null;
@@ -590,6 +609,7 @@ export function useAccountRuntime({
         } else if (result.status === 'anonymous') {
           notify('已退出登录，已切换为匿名模式');
         } else if (result.status === 'unknown') {
+          if (result.errorInfo.kind === 'verification-required' && options?.onVerificationRequired?.(ticket)) return;
           notify('登录状态暂时无法确认；写入已暂停，可稍后重试账号核对');
         }
       });
@@ -1063,35 +1083,12 @@ export function useAccountRuntime({
     (mode: 'manual' | 'silent') => beginAuthSurfaceTicket('linuxdo-credit', 'linuxdo', false, mode === 'manual'),
     [beginAuthSurfaceTicket]
   );
-  const finishLinuxDoCreditSurface = useCallback(
-    (reason: AuthSurfaceCloseReason) =>
-      finishAuthSurfaceTicket('linuxdo-credit', reason) ??
-      handoffLinuxDoCookies().then(() => ({ status: 'stale' }) as const),
-    [finishAuthSurfaceTicket, handoffLinuxDoCookies]
-  );
   const canStartLinuxDoCreditSilent = useCallback(() => authSurfaceRegistryRef.current.visible === null, []);
   const prepareLinuxDoCreditSurface = useCallback(() => prepareAuthSurfaceOpenRef.current('linuxdo-credit'), []);
   const readLinuxDoCreditRuntime = useCallback(
     () => readSessionRuntimeSnapshot('linuxdo'),
     [readSessionRuntimeSnapshot]
   );
-  const linuxDoCredit = useLinuxDoCreditAuthController({
-    appActive,
-    beginSurface: beginLinuxDoCreditSurface,
-    canStartSilent: canStartLinuxDoCreditSilent,
-    finishSurface: finishLinuxDoCreditSurface,
-    getUserAgent: getLinuxDoUserAgent,
-    notify,
-    prepareCookieBarrier: prepareLinuxDoCookieResponseBarrier,
-    prepareSurfaceOpen: prepareLinuxDoCreditSurface,
-    readRuntime: readLinuxDoCreditRuntime,
-    screenActive: screen === 'more',
-    surfaceVisible: showLinuxDoCreditPanel
-  });
-  const mountedLinuxDoCreditWebView = Boolean(linuxDoCredit.panel.document) && !webViewBlockMessage;
-  useLayoutEffect(() => {
-    linuxDoCookies.observeMount(mountLinuxDoWebView || mountedLinuxDoCreditWebView);
-  }, [linuxDoCookies, mountLinuxDoWebView, mountedLinuxDoCreditWebView]);
   const getRecoveryRoute = recoveryNavigation?.getRoute;
   const hasRecoveryRoute = recoveryNavigation?.hasRoute;
   const isRecoveryRouteFocused = useCallback((key: string) => getRecoveryRoute?.()?.key === key, [getRecoveryRoute]);
@@ -1135,7 +1132,7 @@ export function useAccountRuntime({
       const reconciliation = finishAuthSurfaceTicket(
         'linuxdo-login',
         authoritativeResult ? 'authoritative-recovery' : reason,
-        parentTraceId
+        { parentTraceId }
       );
       const credit = authSurfaceRegistryRef.current.active['linuxdo-credit'];
       if (initializationIncomplete) {
@@ -1186,16 +1183,74 @@ export function useAccountRuntime({
     updateLinuxDoSession: session.updateLinuxDoSession,
     updateNodeSeekSession: session.updateNodeSeekSession
   });
+  const changeLinuxDoPanel = verification.changeLinuxDoPanel;
+  const screenRef = useCommittedRef(screen);
+  const finishLinuxDoCreditSurface = useCallback(
+    (reason: AuthSurfaceCloseReason) => {
+      const registry = authSurfaceRegistryRef.current;
+      const owner = authSurfaceLifetimeRef.current.signal;
+      const routeKey = getRecoveryRoute?.()?.key;
+      const manualSuccess = reason === 'success' && isAuthSurfaceVisible(registry, 'linuxdo-credit');
+      return (
+        finishAuthSurfaceTicket('linuxdo-credit', reason, {
+          onVerificationRequired: (ticket) => {
+            const current = readLinuxDoCreditRuntime();
+            if (
+              !manualSuccess ||
+              owner.aborted ||
+              screenRef.current !== 'more' ||
+              routeKey !== getRecoveryRoute?.()?.key ||
+              registry.visible !== null ||
+              registry.generation !== ticket.generation ||
+              registry.active['linuxdo-credit']?.phase !== 'reconciling' ||
+              current.identityKey !== ticket.identityKey ||
+              current.sessionEpoch !== ticket.sessionEpoch ||
+              !changeLinuxDoPanel(true, true)
+            )
+              return false;
+            // The account barrier keeps these queries paused until the verified identity is saved.
+            invalidateLinuxDoCreditQueries('none');
+            return true;
+          }
+        }) ?? handoffLinuxDoCookies().then(() => ({ status: 'stale' }) as const)
+      );
+    },
+    [
+      changeLinuxDoPanel,
+      finishAuthSurfaceTicket,
+      getRecoveryRoute,
+      handoffLinuxDoCookies,
+      readLinuxDoCreditRuntime,
+      screenRef
+    ]
+  );
+  const linuxDoCredit = useLinuxDoCreditAuthController({
+    appActive,
+    beginSurface: beginLinuxDoCreditSurface,
+    canStartSilent: canStartLinuxDoCreditSilent,
+    finishSurface: finishLinuxDoCreditSurface,
+    getUserAgent: getLinuxDoUserAgent,
+    notify,
+    prepareCookieBarrier: prepareLinuxDoCookieResponseBarrier,
+    prepareSurfaceOpen: prepareLinuxDoCreditSurface,
+    readRuntime: readLinuxDoCreditRuntime,
+    screenActive: screen === 'more',
+    surfaceVisible: showLinuxDoCreditPanel
+  });
+  const mountedLinuxDoCreditWebView = Boolean(linuxDoCredit.panel.document) && !webViewBlockMessage;
+  useLayoutEffect(() => {
+    linuxDoCookies.observeMount(mountLinuxDoWebView || mountedLinuxDoCreditWebView);
+  }, [linuxDoCookies, mountLinuxDoWebView, mountedLinuxDoCreditWebView]);
   const openLinuxDoVerification = verification.showLinuxDoVerification;
   const showLinuxDoVerification = useCallback(
     (message?: string, request?: LinuxDoVerificationRequest) => {
       const route = request ? getRecoveryRoute?.() : undefined;
+      const publishedKey = getPublishedRecoveryRoute?.()?.key;
       // During a navigation commit the previous page may still own its read callback.
-      if (route && renderedRecoveryRouteKey.current && renderedRecoveryRouteKey.current !== route.key)
-        return Promise.resolve(false);
+      if (route && publishedKey && publishedKey !== route.key) return Promise.resolve(false);
       return openLinuxDoVerification(message, request, route && !isAccountCenterFocused?.() ? route.key : undefined);
     },
-    [getRecoveryRoute, isAccountCenterFocused, openLinuxDoVerification, renderedRecoveryRouteKey]
+    [getPublishedRecoveryRoute, getRecoveryRoute, isAccountCenterFocused, openLinuxDoVerification]
   );
 
   const deferredReadingRecovery = useRef<LinuxDoReadingRecovery | null>(null);

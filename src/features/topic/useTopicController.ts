@@ -2069,6 +2069,7 @@ export function useTopicController({
       : undefined;
   return {
     ...(newReplyFloorStart !== undefined ? { newReplyFloorStart } : {}),
+    ...(selectedSource === 'nodeseek' ? { nodeSeekAuthorProfiles: { gateway: readGateway, sessionEpochs } } : {}),
     readingEntry,
     readingRuntime: ordinaryLinuxDoTopic ? readGateway.reading : undefined,
     hasNewReplies:

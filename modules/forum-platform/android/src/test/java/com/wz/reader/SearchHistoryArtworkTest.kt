@@ -50,6 +50,30 @@ class SearchHistoryArtworkTest {
   }
 
   @Test
+  @Config(qualifiers = "xxxhdpi")
+  fun browsingHistoryIconsKeepTheirSizesAndShareTintedPixels() {
+    val application = RuntimeEnvironment.getApplication()
+    val context = ThemedReactContext(BridgeReactContext(application), application, "Library", 1)
+    val manager = SearchHistoryIconViewManager()
+    val muted = Color.rgb(145, 151, 160)
+    val danger = Color.rgb(219, 59, 63)
+
+    for ((name, size) in mapOf("reply" to 56, "view" to 56, "delete" to 72)) {
+      val color = if (name == "delete") danger else muted
+      val props = ReactStylesDiffMap(JavaOnlyMap.of("icon", name, "color", color))
+      val first = manager.createView(3, context, props, null, null)
+      val second = manager.createView(5, context, props, null, null)
+      val bitmap = (first.drawable as BitmapDrawable).bitmap
+
+      assertEquals(size, bitmap.width)
+      assertEquals(size, bitmap.height)
+      assertEquals(Color.TRANSPARENT, bitmap.getPixel(0, 0))
+      assertEquals(color, opaquePixel(bitmap))
+      assertSame(bitmap, (second.drawable as BitmapDrawable).bitmap)
+    }
+  }
+
+  @Test
   fun rowFramesKeepRoundOuterCornersAndSquareJoins() {
     val application = RuntimeEnvironment.getApplication()
     val context = ThemedReactContext(BridgeReactContext(application), application, "Search", 1)

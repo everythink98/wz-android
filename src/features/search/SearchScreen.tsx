@@ -49,6 +49,7 @@ import { AppButton, IconButton } from '@/ui/controls/ButtonControls';
 import { AuthNoticeBox, EmptyText, LoadingState, RecoverableEmptyState } from '@/ui/controls/FeedbackStates';
 import { PillRail } from '@/ui/controls/SelectionControls';
 import { TopicListCard, TopicListPlaceholder, TopicListSeparator } from '@/ui/topic/TopicCard';
+import { NativeListIcon } from '@/ui/list/NativeListIcon';
 import { TOPIC_LIST_PERFORMANCE_PROPS } from '@/ui/list/performance';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 
@@ -70,9 +71,6 @@ const SEARCH_PAGINATION_VIEWABILITY_CONFIG = {
   minimumViewTime: 0,
   waitForInteraction: true
 };
-const NativeRecentIcon = requireNativeComponent<ViewProps & { icon: 'history' | 'close'; color: ColorValue }>(
-  'WzSearchHistoryIcon'
-);
 const NativeRecentFrame = requireNativeComponent<
   ViewProps & {
     surfaceColor: ColorValue;
@@ -119,6 +117,9 @@ function SearchInputField({
       onChangeText={onQueryChange}
       placeholder="输入关键词"
       placeholderTextColor={theme.muted}
+      selectionColor={theme.primarySoft}
+      cursorColor={theme.primaryStrong}
+      selectionHandleColor={theme.primaryStrong}
       autoCapitalize="none"
       autoCorrect={false}
       returnKeyType="search"
@@ -574,7 +575,7 @@ export const SearchScreen = memo(function SearchScreen({
               onPress={() => submitSearch(item.query)}
             >
               {android ? (
-                <NativeRecentIcon
+                <NativeListIcon
                   icon="history"
                   color={theme.muted}
                   accessible={false}
@@ -596,12 +597,7 @@ export const SearchScreen = memo(function SearchScreen({
               }}
             >
               {android ? (
-                <NativeRecentIcon
-                  icon="close"
-                  color={theme.muted}
-                  accessible={false}
-                  style={{ width: 16, height: 16 }}
-                />
+                <NativeListIcon icon="close" color={theme.muted} accessible={false} style={{ width: 16, height: 16 }} />
               ) : (
                 <X size={16} color={theme.muted} strokeWidth={2.2} />
               )}

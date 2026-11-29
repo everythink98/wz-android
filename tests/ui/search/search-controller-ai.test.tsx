@@ -391,6 +391,47 @@ describe('linux.do AI search controller', () => {
     await waitFor(() => expect(hook.result.current.searchBusy).toBe(false));
   });
 
+  it('creates aggregate preview queries only after the first search is submitted', async () => {
+    const searchTopics = jest.fn<ReadGateway['searchTopics']>(async ({ source }) => ({
+      items: source === 'linuxdo' ? [standardTopic] : [],
+      errors: {},
+      hasMore: false,
+      nextPage: null
+    }));
+    const hook = await renderSearchController(
+      createGateway({ searchTopics }),
+      jest.fn(),
+      jest.fn(),
+      () => initialForumSessionEpochs,
+      loggedInYaohuoSessions
+    );
+    const aggregatePreviewQueries = appQueryClient
+      .getQueryCache()
+      .getAll()
+      .filter(({ queryKey }) => {
+        const details = queryKey[3];
+        return (
+          queryKey[2] === 'search' &&
+          typeof details === 'object' &&
+          details !== null &&
+          'lane' in details &&
+          details.lane === 'preview'
+        );
+      });
+    expect(aggregatePreviewQueries.map(({ queryKey }) => queryKey[1])).toEqual([]);
+
+    await act(async () => {
+      await hook.result.current.runSearch({ query: 'codex', source: 'all' });
+    });
+
+    await waitFor(() => expect(searchTopics).toHaveBeenCalledTimes(4));
+    await waitFor(() =>
+      expect(hook.result.current.searchGroups.find(({ source }) => source === 'linuxdo')?.items).toEqual([
+        standardTopic
+      ])
+    );
+  });
+
   it('exposes a same-key source refetch as busy until the replacement settles', async () => {
     const replacement = Promise.withResolvers<SearchResponse>();
     const searchTopics = jest

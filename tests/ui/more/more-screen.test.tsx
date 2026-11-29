@@ -1087,6 +1087,7 @@ describe('More screen state and actions', () => {
     const bottomGlass = view.getByTestId('navigation-glass');
     expect(topGlass.props.blurTarget.current).toBeTruthy();
     expect(topGlass.props.blurTarget.current).toBe(bottomGlass.props.blurTarget.current);
+    expect(topGlass.props.blurMethod).toBe('dimezisViewport');
     await fireEvent(header, 'layout', { nativeEvent: { layout: { height: 104 } } });
     expect(StyleSheet.flatten(view.getByTestId('more-scroll').props.contentContainerStyle).paddingTop).toBe(104);
   });
@@ -2205,6 +2206,7 @@ describe('More screen state and actions', () => {
     };
     const profile = {
       ...user,
+      levelLabel: 'Lv0',
       topicCount: 0,
       replyCount: 8,
       bio: '我的简介',
@@ -2263,6 +2265,7 @@ describe('More screen state and actions', () => {
     expect(getNodeSeekAttendanceBoard).toHaveBeenCalledTimes(1);
 
     await waitFor(() => expect(view.getByLabelText('鸡腿 0')).toBeTruthy());
+    expect(view.getByLabelText('NodeSeek 等级 Lv0')).toBeTruthy();
     expect(view.getByLabelText('主题 0')).toBeTruthy();
     expect(view.getByLabelText('星辰 2')).toBeTruthy();
     expect(view.queryByText('读取通道自愈阈值')).toBeNull();

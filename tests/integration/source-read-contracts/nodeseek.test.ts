@@ -435,6 +435,23 @@ describe('Android local sources', () => {
     expect(feed.items.map((item) => item.replyCount)).toEqual([0, 3]);
   });
 
+  it.each([true, false])('projects the NodeSeek reply lock separately from pinning (%s)', async (locked) => {
+    const payload = Buffer.from(
+      JSON.stringify({
+        postData: {
+          postId: 204,
+          title: 'NodeSeek pinned topic',
+          pined: true,
+          locked: Number(locked),
+          comments: [{ floorIndex: 0, poster: { name: 'alice' }, markdown: '正文' }]
+        }
+      })
+    ).toString('base64');
+    const topic = await getNodeSeekTopic('204', { fetcher: async () => html(`<script>${payload}</script>`) });
+
+    expect(topic).toMatchObject({ pinned: true, closed: locked });
+  });
+
   it('keeps NodeSeek detail reply metadata from embedded comments', async () => {
     const payload = Buffer.from(
       JSON.stringify({
@@ -521,7 +538,7 @@ describe('Android local sources', () => {
       category: '日常',
       collectionCount: 4,
       collected: false,
-      locked: false
+      closed: false
     });
     expect(topic.authorId).toBe('9891');
     expect(topic.authorLevelLabel).toBe('管理');

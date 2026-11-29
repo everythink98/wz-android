@@ -1,6 +1,7 @@
 package com.wz.reader
 
 import android.view.View
+import android.view.ViewGroup
 import android.view.inputmethod.InputMethodManager
 import com.facebook.react.uimanager.annotations.ReactProp
 import com.facebook.react.views.view.ReactViewGroup
@@ -9,18 +10,26 @@ import com.facebook.react.views.view.ReactViewManager
 class RetainedTabSceneManager : ReactViewManager() {
   override fun getName() = "WzRetainedTabScene"
 
-  @ReactProp(name = "inactive", defaultBoolean = false)
-  fun setInactive(view: ReactViewGroup, inactive: Boolean) {
+  @ReactProp(name = "sceneState")
+  fun setSceneState(view: ReactViewGroup, state: String?) {
+    val retainDrawing = state == "retained"
+    val hidden = state == "hidden"
+    val inactive = retainDrawing || hidden
+    view.descendantFocusability = if (inactive) ViewGroup.FOCUS_BLOCK_DESCENDANTS else ViewGroup.FOCUS_BEFORE_DESCENDANTS
     if (inactive) {
-      val editor = view.findFocus()
-      if (editor != null && editor.onCheckIsTextEditor() && view.rootView.findFocus() === editor) {
-        // Cancel the editor's pending IME show before hiding the scene clears its focus.
-        editor.windowToken?.let { token ->
-          editor.context.getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(token, 0)
+      val focused = view.findFocus()
+      if (focused != null && view.rootView.findFocus() === focused) {
+        if (focused.onCheckIsTextEditor()) {
+          // Cancel an editor's pending IME show before removing its focus.
+          focused.windowToken?.let { token ->
+            focused.context.getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(token, 0)
+          }
         }
-        editor.clearFocus()
+        focused.clearFocus()
       }
     }
-    view.visibility = if (inactive) View.INVISIBLE else View.VISIBLE
+    // INVISIBLE discards this scene's RenderNode and can evict all of its child display lists.
+    view.alpha = if (retainDrawing) 0f else 1f
+    view.visibility = if (hidden) View.INVISIBLE else View.VISIBLE
   }
 }

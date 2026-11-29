@@ -9,7 +9,7 @@ import { dispatchFocusedRoute, dispatchTopicRoute, manageContentSourcesAction } 
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 import type { SearchListItem } from './listItems';
 import { SearchScreen } from './SearchScreen';
-import { SearchFilterSheet, type SearchFilterPlacement } from './SearchFilterSheet';
+import type { SearchFilterPlacement } from './SearchFilterSheet';
 import { useSearchController } from './useSearchController';
 import { useSearchRouteRuntime } from './SearchRouteRuntime';
 
@@ -67,23 +67,27 @@ export function SearchRoute() {
     searchDiscourseUsers
   } = controller;
   const renderFilters = useCallback(
-    (placement: SearchFilterPlacement) => (
-      <SearchFilterSheet
-        {...placement}
-        active={active}
-        onApply={(source, filter) => {
-          if (navigation.isFocused()) placement.onApply(source, filter);
-        }}
-        categories={runtime.catalogCategories}
-        sessionEpochs={runtime.account.sessionEpochs}
-        readPlanScopes={searchCandidateReadPlanScopes}
-        requestsEnabled={searchCandidateRequestsEnabled}
-        searchFilters={searchFilters}
-        onLoadV2exNodes={loadV2exNodes}
-        onSearchDiscourseTags={searchDiscourseTags}
-        onSearchDiscourseUsers={searchDiscourseUsers}
-      />
-    ),
+    (placement: SearchFilterPlacement) => {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports -- The all-sites view never uses the single-site sheet.
+      const { SearchFilterSheet }: typeof import('./SearchFilterSheet') = require('./SearchFilterSheet');
+      return (
+        <SearchFilterSheet
+          {...placement}
+          active={active}
+          onApply={(source, filter) => {
+            if (navigation.isFocused()) placement.onApply(source, filter);
+          }}
+          categories={runtime.catalogCategories}
+          sessionEpochs={runtime.account.sessionEpochs}
+          readPlanScopes={searchCandidateReadPlanScopes}
+          requestsEnabled={searchCandidateRequestsEnabled}
+          searchFilters={searchFilters}
+          onLoadV2exNodes={loadV2exNodes}
+          onSearchDiscourseTags={searchDiscourseTags}
+          onSearchDiscourseUsers={searchDiscourseUsers}
+        />
+      );
+    },
     [
       active,
       loadV2exNodes,

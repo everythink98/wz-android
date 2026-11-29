@@ -97,10 +97,9 @@ export function createLibraryStyles(theme: ReaderTheme, settings: ReaderStyleSet
       flex: 1
     },
     libraryViewport: {
-      ...StyleSheet.absoluteFill
-    },
-    activeLibraryViewport: {
-      zIndex: 1
+      ...StyleSheet.absoluteFill,
+      // Keep the native stacking context across visibility changes.
+      zIndex: 0
     },
     hiddenLibraryViewport: {
       opacity: 0
@@ -127,6 +126,7 @@ export function createLibraryStyles(theme: ReaderTheme, settings: ReaderStyleSet
       ...textSizeStyle(fontSize(12)),
       fontWeight: '500'
     },
+    libraryActionGlyph: { width: 18, height: 18 },
     libraryIconAction: {
       alignItems: 'center',
       flexShrink: 0,

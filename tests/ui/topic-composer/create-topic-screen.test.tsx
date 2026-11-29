@@ -691,6 +691,76 @@ describe('Create topic screen', () => {
       expect(padding()).toBe(expectedPadding);
     }
   });
+  it('applies keyboard closing frames without waiting for a React render', async () => {
+    const view = await render(<Harness initialDraft={draftFor('nodeseek')} />);
+    await keyboardFrame(336);
+    const [keyboard] = mockKeyboardStreams;
+    const styles = [view.getByTestId('create-topic-keyboard-viewport').props.style].flat(Infinity);
+    const update = styles.map((style) => mockKeyboardStyles.get(style)).find(Boolean)! as (() => {
+      paddingBottom?: number;
+    }) & { __closure?: Record<string, unknown> };
+    // The native mapper follows shared values inside plain objects, but never enters another worklet's closure.
+    const subscribesToHeight = (input: unknown): boolean =>
+      input === keyboard.height ||
+      (typeof input === 'object' &&
+        input !== null &&
+        (Array.isArray(input) || Object.getPrototypeOf(input) === Object.prototype) &&
+        Object.values(input).some(subscribesToHeight));
+    const updatesWithKeyboard = subscribesToHeight(update.__closure);
+    let padding = update().paddingBottom;
+    expect(padding).toBe(312);
+    const closingFrames = [
+      [140, KeyboardState.CLOSING],
+      [0, KeyboardState.CLOSED]
+    ].map(([height, state]) => {
+      keyboard.height.value = height;
+      keyboard.state.value = state;
+      if (updatesWithKeyboard) padding = update().paddingBottom;
+      return padding;
+    });
+    expect(closingFrames).toEqual([116, 0]);
+  });
+  it('follows a fresh keyboard cycle after window focus returns even if its window inset events lag', async () => {
+    const view = await render(<Harness initialDraft={draftFor('nodeseek')} />);
+    const padding = () => {
+      const styles = [view.getByTestId('create-topic-keyboard-viewport').props.style].flat(Infinity);
+      const read = styles.map((style) => mockKeyboardStyles.get(style)).find(Boolean)!;
+      return read().paddingBottom;
+    };
+    const windowInsets = (focusEpoch: number, focused: boolean, keyboardBottom: number) =>
+      fireEvent(view.getByTestId('topic-keyboard-host'), 'imeInsets', {
+        nativeEvent: { bottom: keyboardBottom, keyboardBottom, focusEpoch, focused }
+      });
+    await windowInsets(1, false, 0);
+    await windowInsets(2, true, 0);
+
+    const frames: (number | undefined)[] = [];
+    await keyboardFrame(180, KeyboardState.OPENING);
+    frames.push(padding());
+    await keyboardFrame(336, KeyboardState.OPEN);
+    frames.push(padding());
+    await windowInsets(2, true, 336);
+    frames.push(padding());
+    await keyboardFrame(140, KeyboardState.CLOSING);
+    frames.push(padding());
+    await keyboardFrame(0, KeyboardState.CLOSED);
+    frames.push(padding());
+    expect(frames).toEqual([156, 312, 312, 116, 0]);
+
+    await windowInsets(2, true, 336);
+    expect(padding()).toBe(0);
+    await windowInsets(3, false, 0);
+    await keyboardFrame(320, KeyboardState.CLOSING);
+    await windowInsets(4, true, 290);
+    await keyboardFrame(320, KeyboardState.OPEN);
+    expect(padding()).toBe(266);
+    await keyboardFrame(100, KeyboardState.CLOSING);
+    expect(padding()).toBe(76);
+    await keyboardFrame(0, KeyboardState.CLOSED);
+    await windowInsets(3, true, 336);
+    expect(padding()).toBe(0);
+  });
+
   it('releases the page keyboard viewport while a modal or another activity owns input', async () => {
     mockUseRealEditor = true;
     const view = await render(<Harness initialDraft={draftFor('nodeseek')} />);

@@ -77,7 +77,7 @@ export const MoreScreen = memo(function MoreScreen({
           style={styles.moreGlassHeader}
           onLayout={(event) => setHeaderHeight(event.nativeEvent.layout.height)}
         >
-          <NavigationGlass variant="toolbar" />
+          <NavigationGlass variant="toolbar" cropToViewport />
           <View style={styles.moreHeaderHost}>
             <PortalHost name="more-account-header" />
           </View>

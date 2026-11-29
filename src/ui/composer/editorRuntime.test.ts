@@ -3884,6 +3884,73 @@ describe('Composer editor runtime codec', () => {
     await act(async () => stickerPanel?.querySelector<HTMLButtonElement>('button[aria-label="关闭"]')?.click());
   });
 
+  it('simulates table commands only for a selection inside a table', async () => {
+    const originalCan = Editor.prototype.can;
+    const simulateAddColumn = vi.fn();
+    vi.spyOn(Editor.prototype, 'can').mockImplementation(function (this: Editor) {
+      const commands = originalCan.call(this);
+      return {
+        ...commands,
+        addColumnAfter: () => {
+          simulateAddColumn();
+          return commands.addColumnAfter();
+        }
+      };
+    });
+    const { host, toolbarAction } = await mountRuntime({ markdown: '普通段落' });
+    await toolbarAction('bold');
+    expect(simulateAddColumn).not.toHaveBeenCalled();
+
+    await toolbarAction('table');
+    expect(host.querySelector('table')).not.toBeNull();
+    expect(simulateAddColumn).toHaveBeenCalled();
+  });
+
+  it('reuses the emoji lookup for rich previews and honors a new catalog', async () => {
+    const first = { name: 'smile', url: 'https://linux.do/first.png' };
+    const duplicate = { name: first.name, url: 'https://linux.do/second.png' };
+    const { host, send } = await mountRuntime({ markdown: ':smile:', discourseEmoji: [first, duplicate] });
+    const editor = host.querySelector<HTMLElement & { editor: Editor }>('.composer-document')!.editor;
+    const storage: unknown = Reflect.get(editor.storage, 'forumExpression');
+    if (!storage || typeof storage !== 'object' || !('config' in storage)) {
+      throw new Error('Expected the mounted expression extension');
+    }
+    const { config } = storage;
+    if (
+      !config ||
+      typeof config !== 'object' ||
+      !('discourseEmoji' in config) ||
+      !Array.isArray(config.discourseEmoji)
+    ) {
+      throw new Error('Expected a catalog on the mounted expression extension');
+    }
+    const scanCatalog = vi.spyOn(config.discourseEmoji, 'find');
+    await act(async () => {
+      editor.commands.insertContent({ type: 'forumExpression', attrs: { raw: ':smile:' } });
+    });
+    const currentImages = () => [...host.querySelectorAll<HTMLImageElement>('.expression-emoji img')];
+    expect(currentImages().map((image) => image.src)).toEqual([first.url, first.url]);
+    expect(scanCatalog).not.toHaveBeenCalled();
+
+    await send({ type: 'COMMAND', payload: { name: 'set-discourse-emoji', discourseEmoji: [duplicate] } });
+    expect(currentImages().map((image) => image.src)).toEqual([duplicate.url, duplicate.url]);
+  });
+
+  it('takes a linux.do snapshot without walking the document for NodeSeek polls', async () => {
+    const markdown = '普通段落';
+    const { host, postMessage, send } = await mountRuntime({ markdown });
+    const editor = host.querySelector<HTMLElement & { editor: Editor }>('.composer-document')!.editor;
+    const walkDocument = vi.spyOn(editor.state.doc, 'descendants');
+
+    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'linuxdo-no-poll-traversal' } });
+
+    const message = postMessage.mock.calls
+      .map(([raw]) => JSON.parse(String(raw)))
+      .findLast((event) => event.type === 'SNAPSHOT' && event.payload.requestId === 'linuxdo-no-poll-traversal');
+    expect(message?.payload.snapshot).toMatchObject({ markdown, pendingNodeSeekPolls: [] });
+    expect(walkDocument).not.toHaveBeenCalled();
+  });
+
   it('keeps table commands contextual and the document strict GFM', async () => {
     const { host, postMessage, send, toolbarAction, toolbarState } = await mountRuntime({
       nodeSeekMemberId: null,

@@ -271,10 +271,13 @@ def analyze_returns(data, period, trace, processor):
 
 def gesture_events(processor, trace, pid):
     rows = query(processor, trace, f"""
-      SELECT s.ts, CASE WHEN s.name GLOB '*action=DOWN)' THEN 'down'
-                        WHEN s.name GLOB '*action=UP)' THEN 'up' ELSE 'cancel' END AS event
-      FROM slice s WHERE s.name GLOB 'publishMotionEvent(inputChannel=*com.wz.reader.MainActivity (server), action=*)'
-        AND (s.name GLOB '*action=DOWN)' OR s.name GLOB '*action=UP)' OR s.name GLOB '*action=CANCEL)')
+      SELECT s.ts, CASE WHEN s.name GLOB '*, action=DOWN[),]*' THEN 'down'
+                        WHEN s.name GLOB '*, action=UP[),]*' THEN 'up' ELSE 'cancel' END AS event
+      FROM slice s
+      WHERE (s.name GLOB 'publishMotionEvent(inputChannel=*com.wz.reader.MainActivity (server), action=*)'
+        OR s.name GLOB 'publishMotionEvent(inputChannel=*com.wz.reader/com.wz.reader.MainActivity, action=*)')
+        AND (s.name GLOB '*, action=DOWN[),]*' OR s.name GLOB '*, action=UP[),]*'
+          OR s.name GLOB '*, action=CANCEL[),]*')
       UNION ALL
       SELECT s.ts, 'scroll' FROM slice s JOIN thread_track tt ON tt.id=s.track_id
         JOIN thread t USING (utid) JOIN process p USING (upid)

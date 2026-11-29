@@ -311,7 +311,6 @@ export interface TopicDetail extends Topic {
   bookmarked?: boolean;
   collectionCount?: number;
   collected?: boolean;
-  locked?: boolean;
   reactionSummary?: ReactionSummary[];
   currentUserReaction?: CurrentUserReaction | null;
 }

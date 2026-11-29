@@ -4,16 +4,22 @@ input AS (
   SELECT m.*, COUNT(s.id) AS inputs, MIN(s.ts) AS back_ns
   FROM markers m LEFT JOIN slice s
     ON s.ts BETWEEN m.marker AND m.marker + 250000000
-    AND s.name GLOB 'publishKeyEvent(inputChannel=*com.wz.reader.MainActivity (server), action=UP, keyCode=BACK)*'
+    AND (
+      s.name GLOB 'publishKeyEvent(inputChannel=*com.wz.reader.MainActivity (server), action=UP, keyCode=BACK)*'
+      OR s.name GLOB 'publishKeyEvent(inputChannel=*com.wz.reader/com.wz.reader.MainActivity, action=UP, keyCode=BACK)*'
+    )
   GROUP BY m.round
 ),
 probe AS (
-  SELECT i.round, COUNT(CASE WHEN s.name GLOB '*action=UP)' THEN 1 END) AS touch_ups,
-    MIN(CASE WHEN s.name GLOB '*action=UP)' THEN s.ts END) AS touch_up_ns,
-    MIN(CASE WHEN s.name GLOB '*action=DOWN)' THEN s.ts END) AS touch_down_ns
+  SELECT i.round, COUNT(CASE WHEN s.name GLOB '*, action=UP[),]*' THEN 1 END) AS touch_ups,
+    MIN(CASE WHEN s.name GLOB '*, action=UP[),]*' THEN s.ts END) AS touch_up_ns,
+    MIN(CASE WHEN s.name GLOB '*, action=DOWN[),]*' THEN s.ts END) AS touch_down_ns
   FROM input i LEFT JOIN slice s ON s.ts>=i.back_ns AND s.ts<i.back_ns+1100000000
-    AND s.name GLOB 'publishMotionEvent(inputChannel=*com.wz.reader.MainActivity (server), action=*)'
-    AND (s.name GLOB '*action=UP)' OR s.name GLOB '*action=DOWN)')
+    AND (
+      s.name GLOB 'publishMotionEvent(inputChannel=*com.wz.reader.MainActivity (server), action=*)'
+      OR s.name GLOB 'publishMotionEvent(inputChannel=*com.wz.reader/com.wz.reader.MainActivity, action=*)'
+    )
+    AND (s.name GLOB '*, action=UP[),]*' OR s.name GLOB '*, action=DOWN[),]*')
   GROUP BY i.round
 ),
 transition_events AS (

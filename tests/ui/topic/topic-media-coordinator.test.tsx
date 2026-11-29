@@ -1017,8 +1017,13 @@ describe('TopicBodyMediaCoordinator', () => {
   });
 
   it('preempts retained behind-row requests for newly visible media', async () => {
-    const tree = (viewportRowKeys: readonly string[]) => (
-      <TopicBodyMediaCoordinatorProvider active paused={false} viewportRowKeys={viewportRowKeys}>
+    const tree = (viewportRowKeys: readonly string[], visibleRowKeys = viewportRowKeys) => (
+      <TopicBodyMediaCoordinatorProvider
+        active
+        paused={false}
+        viewportRowKeys={viewportRowKeys}
+        visibleRowKeys={visibleRowKeys}
+      >
         <TopicBodyMediaRowBoundary rowKey="behind-row">
           {Array.from({ length: 4 }, (_, index) => (
             <MediaProbe id={`behind-${index}`} key={index} />
@@ -1034,10 +1039,42 @@ describe('TopicBodyMediaCoordinator', () => {
     expect(view.getAllByText('admitted')).toHaveLength(4);
     expect(view.getByTestId('media-new-visible-running').props.children).toBe('idle');
 
-    await view.rerender(tree(['visible-row', 'behind-row']));
+    await view.rerender(tree(['visible-row', 'behind-row'], ['visible-row']));
 
     expect(view.getByTestId('media-new-visible-running').props.children).toBe('admitted');
     expect(view.getAllByText('admitted')).toHaveLength(4);
+  });
+
+  it('keeps still-visible media attempts when another row enters ahead of them', async () => {
+    const tree = (rows: readonly string[]) => (
+      <TopicBodyMediaCoordinatorProvider active paused={false} viewportRowKeys={rows} visibleRowKeys={rows}>
+        <TopicBodyMediaRowBoundary rowKey="retained-row">
+          {Array.from({ length: 4 }, (_, index) => (
+            <MediaProbe id={`retained-${index}`} key={index} />
+          ))}
+        </TopicBodyMediaRowBoundary>
+        <TopicBodyMediaRowBoundary rowKey="incoming-row">
+          <MediaProbe id="incoming" />
+        </TopicBodyMediaRowBoundary>
+      </TopicBodyMediaCoordinatorProvider>
+    );
+    const view = await render(tree(['retained-row']));
+    const attempts = Array.from(
+      { length: 4 },
+      (_, index) => view.getByTestId(`attempt-retained-${index}`).props.children
+    );
+    expect(view.getAllByText('admitted')).toHaveLength(4);
+
+    await view.rerender(tree(['incoming-row', 'retained-row']));
+
+    expect(view.getByTestId('media-incoming').props.children).toBe('idle');
+    expect(view.getAllByText('admitted')).toHaveLength(4);
+    for (let index = 0; index < attempts.length; index += 1) {
+      expect(view.getByTestId(`attempt-retained-${index}`).props.children).toBe(attempts[index]);
+    }
+
+    await fireEvent.press(view.getByLabelText('display-retained-0'));
+    expect(view.getByTestId('media-incoming').props.children).toBe('admitted');
   });
 
   it('never exposes the old admitted snapshot after a recycled renderer changes identity', async () => {

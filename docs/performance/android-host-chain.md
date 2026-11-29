@@ -51,6 +51,12 @@ API 35 固定 [gfxstream Tracing.cpp](https://android.googlesource.com/platform/
 
 普通 v5 Release 原有三组十轮切页仍分别为 p95 26.446 / 26.862 / 26.401 ms，worst 45.526 / 54.990 / 45.365 ms，三组均 FAIL。重追踪的 HPET 根因不能关闭这些普通慢帧，`REG-PERF-024` 保持 OPEN。
 
+## 模拟器 fence 时间戳和实际呈现
+
+后续在 Windows OpenGL 主 AVD 对齐了 10 个 90 Hz 暖切帧的 `gfxinfo`、原生 fence 和 SurfaceFlinger 呈现。宿主 GPU 从提交到完成为 0.54–1.21 ms，guest 中断处理约 16–60 µs，第一次查询 fence 又晚了 6.71–12.94 ms。Goldfish 在查询时记录的时间会把这段间隔算进帧耗时，10 帧均准时呈现。同进程的独立 EGL 诊断也出现了立即等待约 0.7 ms、延后查询几乎立即返回的差别。 [Goldfish 同步实现](https://android.googlesource.com/kernel/common-modules/virtual-device/+/refs/heads/android-mainline/goldfish_drivers/goldfish_sync.c) · [Android 15 HWUI](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android15-release/libs/hwui/renderthread/CanvasContext.cpp)
+
+另一次 OpenGL/Vulkan 对照的 `gfxinfo` 超期计数分别为 60/60 与 0/60，实际抬手至显示中位数都约 23 ms，Vulkan 出现一次约 34.58 ms 的独立晚呈现。实验后恢复原 OpenGL。排查同类分歧时，先记录运行中的实际渲染器，按帧号对齐 guest 帧、合成与呈现，再用独立诊断核对宿主完成。保留两套原始指标与采集配置，最后用真机确认目标刷新周期。 [流畅度判读](android-fluidity-acceptance.md#怎样判读用户看到的卡顿) · [正式采样规程](../operator-runbook.md#release-性能回归)
+
 ## App 重复恢复代理会取消首屏请求
 
 最终 legacy 后端第一次自然启动还抓到独立的 App 问题。前台先应用「未启用代理」，随后正常首屏开始读取；后台通知任务再次恢复同一配置，Native 仍执行 beginTransition，调用 `blockNetworkRequests`、取消 dispatcher 请求并清连接池。该窗口四个前台请求在 339～343 ms 被取消，首屏出现两个来源错误和回退等待。同期 L 站 TCP 11 ms、TLS 152 ms 已完成，不能把这次取消命名为 TLS reset。

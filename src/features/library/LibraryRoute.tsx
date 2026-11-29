@@ -133,14 +133,15 @@ export function LibraryRoute() {
   );
   const { query: pages, records } = libraryTab === 'favorites' ? favorites : libraryTab === 'history' ? history : users;
   const { history: historyKeys, counts } = runtime.reader.data;
+  const historyPageLoaded = runtime.reader.loaded && history.query.data !== undefined;
   const historyCountToClear = useMemo(() => {
-    if (libraryTab !== 'history' || !counts.history || !runtime.enabledSources.length) return 0;
+    if (!historyPageLoaded || !counts.history || !runtime.enabledSources.length) return 0;
     if (runtime.enabledSources.length === sourceValues.length) return counts.history;
     for (const key in historyKeys) {
       if (runtime.enabledSources.some((source) => key.startsWith(`${source}:`))) return counts.history;
     }
     return 0;
-  }, [libraryTab, counts.history, runtime.enabledSources, historyKeys]);
+  }, [historyPageLoaded, counts.history, runtime.enabledSources, historyKeys]);
   const currentTabRef = useCommittedRef(active ? libraryTab : undefined);
   const readingAttempts = useRef(new Set<string>());
   const readingScope = runtime.readingGateway?.reading?.scope();
