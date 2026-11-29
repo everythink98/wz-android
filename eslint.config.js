@@ -6,6 +6,7 @@ const globals = require('globals');
 module.exports = defineConfig([
   globalIgnores([
     'android/**',
+    'dev/android-baseline-profile/build/**',
     'modules/*/android/build/**',
     '.codex-tmp/**',
     '.expo/**',

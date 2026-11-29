@@ -6,14 +6,17 @@ from pathlib import Path
 import sqlite3
 import struct
 import sys
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts" / "performance"))
 from android_fluidity import analyze_scroll, deadline_windows, gesture_events, phase_boundaries, return_round, target_cadence
-from android_baseline_frames import hardware_vsync
+from android_baseline_frames import hardware_vsync, search_summary
 from android_return_pixels import first_feed_frame, frame_times_ns
 from android_scroll_pixels import classify, counts, present_gaps, vertical_offset
+import verify_android_baseline_profile as verify_profile
 
 
 def frame(token, start, expected, shown, app_type="Late Present"):
@@ -252,6 +255,92 @@ class FluidityTests(unittest.TestCase):
             first_feed_frame(topic, feed, topic + feed + topic + feed, times, 1_800_000)
         with self.assertRaises(ValueError):
             frame_times_ns(mp4[:-1])
+
+    def test_search_summary_requires_consecutive_refresh_periods_for_adjacent_misses(self):
+        ms = 1_000_000
+        period = 1_000_000_000 / 120
+        step = round(period)
+        # Two separate turns 5.8s apart each miss once; another turn misses twice 500ms apart.
+        separated = [
+            {"gfxFrames": [(1_000 * ms, 1_020 * ms, 1_016 * ms)]},
+            {"gfxFrames": [(6_800 * ms, 6_822 * ms, 6_816 * ms)]},
+            {"gfxFrames": [(12_000 * ms, 12_021 * ms, 12_016 * ms), (12_500 * ms, 12_521 * ms, 12_516 * ms)]},
+        ]
+        summary = search_summary(separated, period)
+        self.assertEqual(summary["missedDeadlines"], 4)
+        self.assertEqual(summary["adjacentDeadlinePairs"], 0)
+        self.assertEqual(summary["withinTurnAdjacentMissPairs"], 0)
+        self.assertEqual(summary["crossTurnAdjacentMissGapsMs"], [])
+
+        # Consecutive 120 Hz misses within one turn count once; an intervening on-time frame breaks adjacency.
+        t0 = 1_000 * ms
+        within = [{
+            "gfxFrames": [
+                (t0, t0 + 18 * ms, t0 + 16 * ms),
+                (t0 + step, t0 + step + 18 * ms, t0 + step + 16 * ms),
+                (t0 + 2 * step, t0 + 2 * step + 5 * ms, t0 + 2 * step + 16 * ms),
+                (t0 + 3 * step, t0 + 3 * step + 18 * ms, t0 + 3 * step + 16 * ms),
+            ]
+        }]
+        within_summary = search_summary(within, period)
+        self.assertEqual(within_summary["adjacentDeadlinePairs"], 1)
+        self.assertEqual(within_summary["withinTurnAdjacentMissPairs"], 1)
+        self.assertEqual(within_summary["crossTurnAdjacentMissGapsMs"], [])
+
+        # Back-to-back turns only count as cross-turn adjacent if they fall in consecutive refresh periods.
+        cross = [
+            {"gfxFrames": [(t0, t0 + 18 * ms, t0 + 16 * ms)]},
+            {"gfxFrames": [(t0 + step, t0 + step + 18 * ms, t0 + step + 16 * ms)]},
+        ]
+        cross_summary = search_summary(cross, period)
+        self.assertEqual(cross_summary["adjacentDeadlinePairs"], 1)
+        self.assertEqual(cross_summary["withinTurnAdjacentMissPairs"], 0)
+        self.assertEqual(cross_summary["crossTurnAdjacentMissGapsMs"], [round(step / ms, 3)])
+
+    def test_verify_android_baseline_profile_validates_binary_headers_and_rules(self):
+        hermes_magic = bytes.fromhex("c61fbc03c103191f") + b"\x00" * 16
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            rules_file = root / "baseline-prof.txt"
+            rules_file.write_text(
+                "# comment\n\nLcom/wz/reader/MainActivity;\nHSPLcom/wz/reader/App;->onCreate()V\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                verify_profile.rules_from(rules_file),
+                {"Lcom/wz/reader/MainActivity;", "Lcom/wz/reader/App;->onCreate()V"},
+            )
+
+            def make_apk(name, profile=b"pro\0abc", metadata=b"prm\0abc", bundle=hermes_magic):
+                apk = root / name
+                with zipfile.ZipFile(apk, "w") as archive:
+                    archive.writestr(verify_profile.PROFILE, profile)
+                    archive.writestr(verify_profile.METADATA, metadata)
+                    archive.writestr(verify_profile.BUNDLE, bundle)
+                    archive.writestr("classes.dex", b"dex\n039\0")
+                return apk
+
+            mapping = root / "mapping.txt"
+            mapping.write_text("", encoding="utf-8")
+            profgen = root / "profgen.jar"
+            profgen.write_bytes(b"")
+
+            with self.assertRaises(ValueError):
+                verify_profile.inspect(make_apk("bad-profile.apk", profile=b"bad\0"), mapping, profgen)
+            with self.assertRaises(ValueError):
+                verify_profile.inspect(make_apk("bad-bundle.apk", bundle=b"console.log(1)"), mapping, profgen)
+
+            def fake_profgen(cmd, check):
+                self.assertTrue(check)
+                out_path = Path(cmd[cmd.index("--output") + 1])
+                out_path.write_text("HSPLcom/wz/reader/MainActivity;->onCreate()V\n", encoding="utf-8")
+
+            with patch.object(verify_profile.subprocess, "run", side_effect=fake_profgen):
+                code, decoded, size = verify_profile.inspect(make_apk("valid.apk"), mapping, profgen)
+            self.assertEqual(size, 7)
+            self.assertIn("classes.dex", code)
+            self.assertIn(verify_profile.BUNDLE, code)
+            self.assertEqual(decoded, {"Lcom/wz/reader/MainActivity;->onCreate()V"})
 
 
 if __name__ == "__main__":

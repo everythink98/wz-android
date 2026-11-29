@@ -273,7 +273,11 @@ export const TopicScreen = memo(function TopicScreen({
   ) : null;
 
   const content = (
-    <View style={styles.topicScreenRoot} onLayout={onPageLayout}>
+    <View
+      style={styles.topicScreenRoot}
+      onLayout={onPageLayout}
+      testID={active && topic ? `topic-screen-${topic.source}-${topic.id}` : undefined}
+    >
       <ScreenTopBar onLayout={(event) => setTopBarHeight(event.nativeEvent.layout.height)}>
         <IconButton icon={ChevronLeft} iconSize={24} iconOnly ghost label="返回" onPress={chrome.back} />
         <ScreenTopBarTitle>

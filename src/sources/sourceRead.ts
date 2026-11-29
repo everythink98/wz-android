@@ -73,7 +73,7 @@ export function getTopic({
       timeoutMs
     });
   }
-  return dispatchSourceRead(source, {
+  return dispatchSourceRead<TopicDetail>(source, {
     nodeseek: () => getNodeSeekTopic(id, options, diagnosticTrace),
     v2ex: () => getV2exTopic(id, options)
   });

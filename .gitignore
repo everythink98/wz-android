@@ -8,6 +8,7 @@ modules/*/android/build/
 .codex-tmp/
 /android/
 /dev/android-baseline-profile/build/
+**/__pycache__/
 AGENTS.md
 memory/
 # 稳定、脱敏文档进入版本控制；模拟器基线等运行态资料继续只留本机。

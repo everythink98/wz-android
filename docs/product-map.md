@@ -671,7 +671,7 @@ LDC 使用 [Linux DO Credit 官方服务](https://github.com/linux-do/credit) �
 
 `ACCOUNT-01/02`：三站显式清除跨原生 Cookie 与旧 SecureStore 清理时，同时受 Cookie write generation、session epoch 和 AccountStatus probe generation 保护。Runtime 在开始清除时捕获 probe guard，linux.do 在 Cookie response barrier 等待前捕获；新核对（含同一身份）、新登录 surface、终态或新清除替换后，旧成功或失败均不得覆盖当前账号。Canonical owner 为 `tests/ui/account/session-controller-browser-flow.test.tsx`、`tests/ui/account/account-status-controller.test.tsx` 与 `tests/ui/account/account-runtime.test.tsx`。
 
-`ACCOUNT-01/04`：三站核心统计始终保留四个固定位置，首次读取、读取受限或字段缺失时使用「—」占位，不把未知值补成 0；已取得的 0 正常显示，刷新保留已有值。主题、回复和两种流水始终通过同一统计项进入，不在数据返回前后切换入口。无障碍区分加载中与暂无数据。NodeSeek 统计下方另显示当前账号资料中的等级，有效的 Lv0 正常显示。展示与入口证据由 `tests/ui/more/more-screen.test.tsx` 承接，缓存与读取门禁仍由既有 lifecycle owner 维护。
+`ACCOUNT-01/04`：三站核心统计始终保留四个固定位置，首次读取、读取受限或字段缺失时使用「—」占位，不把未知值补成 0；已取得的 0 正常显示，刷新保留已有值。主题、回复和两种流水始终通过同一统计项进入，不在数据返回前后切换入口。无障碍区分加载中与暂无数据。NodeSeek 当前账号等级与 linux.do、妖火一样显示在登录状态后，有效的 Lv0 正常显示。展示与入口证据由 `tests/ui/more/more-screen.test.tsx` 承接，缓存与读取门禁仍由既有 lifecycle owner 维护。
 
 `ACCOUNT-01/04` 与 `NAV-01/02/03` 共享 Android 动画更新入口：Reanimated 4.5.1 的 source patch 回补上游 [PR #10435](https://github.com/software-mansion/react-native-reanimated/pull/10435)，在 RN 0.86 反射同步更新前检查 Fabric view 是否存在。缺失视图跳过当次原生更新，属性继续留在 registry，由正常 React commit 应用；不清空待处理属性、不关闭动画，也不回到会污染 settled props 的旧同步路径。未知异常保留简短日志。可安装性由 `tests/tooling/patch-artifacts.test.ts` 拥有；最低运行证据为匹配 Release 的实际切站、展开和页面进退，核对同步更新异常与长帧，不能用依赖文本检查代替。
 

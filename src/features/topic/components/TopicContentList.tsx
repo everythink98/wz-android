@@ -2089,7 +2089,7 @@ export const TopicContentList = memo(function TopicContentList({
         <View style={[styles.article, topicColumnStyle]}>
           {topic || topicError?.reason !== 'site-notice' ? (
             <View style={styles.topicMetaStack}>
-              <Text accessibilityRole="header" selectable style={styles.articleTitle}>
+              <Text accessibilityRole="header" selectable style={styles.articleTitle} testID="topic-opening-title">
                 {item.title}
               </Text>
               <Pressable

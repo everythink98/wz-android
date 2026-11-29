@@ -1183,7 +1183,7 @@ export function useAccountRuntime({
     updateLinuxDoSession: session.updateLinuxDoSession,
     updateNodeSeekSession: session.updateNodeSeekSession
   });
-  const changeLinuxDoPanel = verification.changeLinuxDoPanel;
+  const changeLinuxDoPanelRef = useCommittedRef(verification.changeLinuxDoPanel);
   const screenRef = useCommittedRef(screen);
   const finishLinuxDoCreditSurface = useCallback(
     (reason: AuthSurfaceCloseReason) => {
@@ -1205,7 +1205,7 @@ export function useAccountRuntime({
               registry.active['linuxdo-credit']?.phase !== 'reconciling' ||
               current.identityKey !== ticket.identityKey ||
               current.sessionEpoch !== ticket.sessionEpoch ||
-              !changeLinuxDoPanel(true, true)
+              !changeLinuxDoPanelRef.current(true, true)
             )
               return false;
             // The account barrier keeps these queries paused until the verified identity is saved.
@@ -1216,7 +1216,7 @@ export function useAccountRuntime({
       );
     },
     [
-      changeLinuxDoPanel,
+      changeLinuxDoPanelRef,
       finishAuthSurfaceTicket,
       getRecoveryRoute,
       handoffLinuxDoCookies,

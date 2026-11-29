@@ -1180,6 +1180,29 @@ describe('NodeSeek reply count availability', () => {
 });
 
 describe('Topic reply filters', () => {
+  it('identifies the loaded topic independently of its title', async () => {
+    const first = {
+      ...topic,
+      source: 'nodeseek' as const,
+      id: '863650',
+      url: 'https://www.nodeseek.com/post-863650-1'
+    };
+    const next = { ...first, id: '928562', url: 'https://www.nodeseek.com/post-928562-1' };
+    const view = await render(<TopicFilterHarness selectedTopic={next} topicDetail={null} topicBusy />);
+    expect(view.queryByTestId('topic-screen-nodeseek-928562')).toBeNull();
+
+    await view.rerender(<TopicFilterHarness selectedTopic={first} topicDetail={first} />);
+    const firstScreen = within(view.getByTestId('topic-screen-nodeseek-863650'));
+    expect(firstScreen.getByTestId('topic-detail-loaded')).toBeTruthy();
+    expect(firstScreen.getByTestId('topic-opening-title')).toHaveTextContent(first.title);
+
+    await view.rerender(<TopicFilterHarness selectedTopic={next} topicDetail={next} />);
+    const nextScreen = within(view.getByTestId('topic-screen-nodeseek-928562'));
+    expect(nextScreen.getByTestId('topic-detail-loaded')).toBeTruthy();
+    expect(nextScreen.getByTestId('topic-opening-title')).toHaveTextContent(next.title);
+    expect(view.queryByTestId('topic-screen-nodeseek-863650')).toBeNull();
+  });
+
   it('shares the non-selectable HTML configuration across mounted replies', async () => {
     mockHtmlConfigMounted.mockClear();
     const detail = { ...topic, contentHtml: '' };

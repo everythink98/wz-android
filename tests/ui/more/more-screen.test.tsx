@@ -2265,7 +2265,8 @@ describe('More screen state and actions', () => {
     expect(getNodeSeekAttendanceBoard).toHaveBeenCalledTimes(1);
 
     await waitFor(() => expect(view.getByLabelText('鸡腿 0')).toBeTruthy());
-    expect(view.getByLabelText('NodeSeek 等级 Lv0')).toBeTruthy();
+    expect(view.getByText('已登录 · Lv0')).toBeTruthy();
+    expect(view.queryByLabelText('NodeSeek 等级 Lv0')).toBeNull();
     expect(view.getByLabelText('主题 0')).toBeTruthy();
     expect(view.getByLabelText('星辰 2')).toBeTruthy();
     expect(view.queryByText('读取通道自愈阈值')).toBeNull();

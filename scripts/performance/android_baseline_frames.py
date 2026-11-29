@@ -111,15 +111,17 @@ def transition_frames(processor, trace, action, hz):
             "traceErrors": errors, "gfxFrames": ordered}
 
 
-def search_summary(turns):
+def search_summary(turns, period):
     all_frames = sorted((ts, n, done, deadline) for n, turn in enumerate(turns)
                         for ts, done, deadline in turn.get("gfxFrames", []))
     costs = [(done-ts)/1e6 for ts, _, done, _ in all_frames]
-    adjacent = [(a, b) for a, b in zip(all_frames, all_frames[1:]) if a[2] > a[3] and b[2] > b[3]]
+    adjacent = [(a, b) for a, b in zip(all_frames, all_frames[1:])
+                if 0.5*period < b[0]-a[0] < 1.5*period and a[2] > a[3] and b[2] > b[3]]
     return {"turns": len(turns), "validTurns": sum("invalid" not in turn for turn in turns),
             "p95Ms": percentile(costs, .95), "worstMs": max(costs, default=None),
             "over35": sum(cost > 35 for cost in costs),
             "missedDeadlines": sum(done > deadline for _, _, done, deadline in all_frames),
+            "adjacentDeadlinePairs": len(adjacent),
             "withinTurnAdjacentMissPairs": sum(a[1] == b[1] for a, b in adjacent),
             "crossTurnAdjacentMissGapsMs": [round((b[0]-a[0])/1e6, 3) for a, b in adjacent if a[1] != b[1]]}
 
@@ -177,8 +179,9 @@ def main():
         rounds.append(frame_result)
     result = {**context, "validRounds": sum("invalid" not in item for item in rounds), "rounds": rounds}
     if search:
-        result["overall"] = search_summary(rounds)
-        result["directions"] = {direction: search_summary([turn for turn in rounds if turn["direction"] == direction])
+        period = 1e9 / args.hz
+        result["overall"] = search_summary(rounds, period)
+        result["directions"] = {direction: search_summary([turn for turn in rounds if turn["direction"] == direction], period)
                                 for direction in ("feed-to-search", "search-to-feed")}
     for item in rounds:
         item.pop("gfxFrames", None)

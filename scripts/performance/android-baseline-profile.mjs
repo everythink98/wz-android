@@ -1,9 +1,10 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { forumTopicIdentity } from '../../src/domain/forum/topicLinkIdentity.cjs';
 import { startupEvents, timingSummary } from '../check-cold-start.mjs';
 import { inspectDeviceApk, readInstalledDeviceApk, readIsolatedDeviceApk } from '../device-apk-install.mjs';
 import { aapt2FromApkSigner, findApkSignerJar, parseApkBadging } from '../device-apk-signer.mjs';
@@ -13,6 +14,8 @@ const root = fileURLToPath(new URL('../../', import.meta.url));
 const reader = 'com.wz.reader';
 const testPackage = `${reader}.baselineprofile`;
 const profileAvd = 'WZ_BaselineProfile_Test_API35';
+const defaultHeavyTopicUrl = 'https://www.nodeseek.com/post-863650-1';
+const heavyTopicScenarios = ['longTopicScroll', 'heavyTopicBack'];
 const scenarios = [
   'startup',
   'startupLayout',
@@ -21,8 +24,7 @@ const scenarios = [
   'historyCold',
   'historyScroll',
   'feedScroll',
-  'longTopicScroll',
-  'heavyTopicBack'
+  ...heavyTopicScenarios
 ];
 
 function command(executable, args, options = {}) {
@@ -34,11 +36,25 @@ function command(executable, args, options = {}) {
   });
 }
 
+function normalizeExistingBase(targetPath) {
+  const resolved = path.resolve(targetPath);
+  const tail = [];
+  let current = resolved;
+  while (!existsSync(current)) {
+    const parent = path.dirname(current);
+    if (parent === current) return resolved;
+    tail.unshift(path.basename(current));
+    current = parent;
+  }
+  return path.join(realpathSync(current), ...tail);
+}
+
 function outputDirectory(relative) {
   if (!relative) throw new Error('Specify --output under .codex-tmp');
-  const directory = path.resolve(relative);
-  const scratch = path.join(root, '.codex-tmp');
-  if (!directory.startsWith(scratch + path.sep) || existsSync(directory))
+  const scratch = normalizeExistingBase(path.join(root, '.codex-tmp'));
+  const directory = normalizeExistingBase(relative);
+  const rel = path.relative(scratch, directory);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel) || existsSync(directory))
     throw new Error('Use a new output directory under .codex-tmp');
   mkdirSync(directory, { recursive: true });
   return directory;
@@ -74,7 +90,28 @@ function fixture(output) {
   );
 }
 
-function generate(adb, serial, output, androidProject) {
+export function prepareHeavyTopicRun(flags) {
+  const customUrl = flags['heavy-topic-url'];
+  const url = URL.parse(customUrl ?? defaultHeavyTopicUrl);
+  if (url?.protocol !== 'https:' || url.username || url.password) {
+    throw new Error('--heavy-topic-url must be an https URL without credentials');
+  }
+  const topic = forumTopicIdentity(url);
+  if (!topic) throw new Error('--heavy-topic-url must identify a supported forum topic');
+  const title = flags['heavy-topic-title'] ?? (customUrl === undefined ? '整活帖' : undefined);
+  // adb shell joins its arguments before the device shell parses them.
+  const payload = Buffer.from(JSON.stringify({ url: url.href, ...topic, title }), 'utf8').toString('base64url');
+  return { topic, runnerArgs: [['wzHeavyTopic', payload]] };
+}
+
+export function hasHeavyTopicEvidence(transcript, topic) {
+  const observed = [...transcript.matchAll(/^INSTRUMENTATION_STATUS: wzHeavyTopic=([^\r\n]*)\r?$/gmu)];
+  const expected = `${topic.source} ${topic.id}`;
+  return observed.length > 0 && observed.every(([, value]) => value === expected);
+}
+
+function generate(adb, serial, output, flags, heavyTopicRun) {
+  const androidProject = flags['android-project'];
   if (!/^emulator-\d+$/u.test(serial) || adb('emu', 'avd', 'name').split(/\r?\n/u)[0].trim() !== profileAvd) {
     throw new Error(`Generation requires the isolated ${profileAvd} AVD`);
   }
@@ -95,6 +132,7 @@ function generate(adb, serial, output, androidProject) {
       '-PwzProfileTools=generate',
       '-PwzAppBaselineProfile=off',
       `-Pandroid.testInstrumentationRunnerArguments.class=${testPackage}.ReaderProfileGenerator`,
+      ...heavyTopicRun.runnerArgs.map(([key, value]) => `-Pandroid.testInstrumentationRunnerArguments.${key}=${value}`),
       '-Pandroid.injected.androidTest.leaveApksInstalledAfterRun=true',
       '-Pandroid.experimental.testOptions.uninstallIncompatibleApks=false'
     ],
@@ -118,7 +156,7 @@ function generate(adb, serial, output, androidProject) {
   copyFileSync(path.join(generated, 'startup-prof.txt'), path.join(output, 'startup-prof.txt'));
   writeFileSync(
     path.join(output, 'generation.json'),
-    JSON.stringify({ serial, startedAt, apkSha256: after.apkSha256 }, null, 2)
+    JSON.stringify({ serial, startedAt, apkSha256: after.apkSha256, heavyTopic: heavyTopicRun.topic }, null, 2)
   );
 }
 
@@ -133,7 +171,7 @@ function assertInstallation(adb, expected) {
   }
 }
 
-function measure(adb, serial, output, flags) {
+function measure(adb, serial, output, flags, heavyTopicRun) {
   const { apk, 'test-apk': testApk, scenario, compilation } = flags;
   const iterations = Number(flags.iterations);
   if (
@@ -189,7 +227,8 @@ function measure(adb, serial, output, flags) {
     String(iterations),
     '-e',
     'additionalTestOutputDir',
-    remote
+    remote,
+    ...(heavyTopicRun?.runnerArgs ?? []).flatMap(([key, value]) => ['-e', key, value])
   ];
   if (emulator) args.push('-e', 'androidx.benchmark.suppressErrors', 'EMULATOR');
   let transcript;
@@ -256,7 +295,12 @@ function measure(adb, serial, output, flags) {
     rejectedPreparations > 0 ||
     startup.some((sample) => sample.invalidReason === 'verification-blocked') ||
     transcript.includes('Site verification overlay blocked the Reader journey');
-  const passed = !verificationBlocked && /\bOK \(1 test\)/u.test(transcript);
+  const testPassed = !verificationBlocked && /\bOK \(1 test\)/u.test(transcript);
+  const heavyTopicEvidence = heavyTopicRun && {
+    heavyTopic: heavyTopicRun.topic,
+    heavyTopicVerified: hasHeavyTopicEvidence(transcript, heavyTopicRun.topic)
+  };
+  const passed = testPassed && heavyTopicEvidence?.heavyTopicVerified !== false;
   const result = {
     serial,
     scenario,
@@ -264,6 +308,7 @@ function measure(adb, serial, output, flags) {
     iterations,
     emulator,
     observedFilter,
+    ...heavyTopicEvidence,
     passed,
     verificationBlocked,
     rejectedPreparations,
@@ -292,6 +337,8 @@ function measure(adb, serial, output, flags) {
     return;
   }
   if (!passed) {
+    if (testPassed)
+      throw new Error('The device did not confirm the selected heavy topic. Check the instrumentation APK and report.');
     if (transcript.includes('UiAutomationService') && transcript.includes('already registered!')) {
       throw new Error('Android UiAutomation is occupied. Close the UI inspection session before retrying.');
     }
@@ -340,6 +387,8 @@ function main() {
       scenario: { type: 'string' },
       compilation: { type: 'string' },
       'android-project': { type: 'string' },
+      'heavy-topic-url': { type: 'string' },
+      'heavy-topic-title': { type: 'string' },
       iterations: { type: 'string', default: '10' }
     }
   });
@@ -347,16 +396,21 @@ function main() {
   if (action !== 'fixture' && (!values.serial || !/^[\w.:-]+$/u.test(values.serial)))
     throw new Error('An explicit --serial is required');
   if (values['android-project'] && action !== 'generate') throw new Error('--android-project requires generate');
+  const runsHeavyTopic =
+    action === 'generate' || (action === 'measure' && heavyTopicScenarios.includes(values.scenario));
+  const heavyTopicRun = runsHeavyTopic ? prepareHeavyTopicRun(values) : undefined;
   const adb = (...params) => command('adb', ['-s', values.serial, ...params], { timeout: 40 * 60_000 });
   const output = outputDirectory(values.output);
   if (action === 'fixture') fixture(output);
-  if (action === 'generate') generate(adb, values.serial, output, values['android-project']);
-  if (action === 'measure') measure(adb, values.serial, output, values);
+  if (action === 'generate') generate(adb, values.serial, output, values, heavyTopicRun);
+  if (action === 'measure') measure(adb, values.serial, output, values, heavyTopicRun);
 }
 
-try {
-  main();
-} catch (error) {
-  console.error(error.message);
-  process.exitCode = 1;
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    main();
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = 1;
+  }
 }

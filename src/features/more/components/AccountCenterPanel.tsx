@@ -608,10 +608,8 @@ export function AccountCenterPanel({
   const primary = primaryCommand(selectedView);
   const waitingForForm = pendingFillSite === selectedView.site;
   const loggedIn = selectedView.isLoggedIn;
-  const levelLabel =
-    selectedView.site === 'nodeseek' && renderOverview
-      ? undefined
-      : profile?.levelLabel || selectedView.user?.levelLabel;
+  const levelLabel = profile?.levelLabel || selectedView.user?.levelLabel;
+  const identityStatus = levelLabel ? `${selectedView.statusLabel} · ${levelLabel}` : selectedView.statusLabel;
   const renderSettings = siteSettings?.[selectedView.site];
   const primaryLabel = waitingForForm
     ? '等待登录表单'
@@ -675,7 +673,7 @@ export function AccountCenterPanel({
       <Pressable
         accessibilityRole={primary ? 'button' : undefined}
         accessibilityLabel={primary ? primaryLabel : undefined}
-        accessibilityHint={primary ? `${selectedView.identityLabel}，${selectedView.statusLabel}` : undefined}
+        accessibilityHint={primary ? `${selectedView.identityLabel}，${identityStatus}` : undefined}
         accessibilityState={{ disabled: !primary || selectedView.primaryDisabled || waitingForForm }}
         disabled={!primary || selectedView.primaryDisabled || waitingForForm}
         style={[accountStyles.siteOverview, styles.morePageInset]}
@@ -697,10 +695,7 @@ export function AccountCenterPanel({
             </Text>
             {primary ? <ChevronRight size={15} color={theme.muted} strokeWidth={1.8} /> : null}
           </View>
-          <Text style={[styles.meta, accountStyles.identityMeta]}>
-            {selectedView.statusLabel}
-            {levelLabel ? ` · ${levelLabel}` : ''}
-          </Text>
+          <Text style={[styles.meta, accountStyles.identityMeta]}>{identityStatus}</Text>
           {primary && selectedView.primaryAction !== 'open-user' ? (
             <Text style={[styles.buttonText, accountStyles.actionTextQuiet]}>{primaryLabel}</Text>
           ) : null}

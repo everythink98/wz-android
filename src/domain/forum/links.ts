@@ -1,6 +1,7 @@
 import type { ReplyLocationTarget, Source, Topic, TopicLocationTarget, UserReference } from './models';
 import { topicLocationForReply } from './topicLocation';
-import { isNodeSeekHost, sourceCatalog } from './sourceCatalog';
+import { sourceCatalog } from './sourceCatalog';
+import { forumTopicIdentity, isForumHost, isNodeSeekHost, isYaohuoContentHost } from './topicLinkIdentity.cjs';
 
 const YAOHUO_CATEGORY_NAMES: Record<string, string> = {
   '177': '妖火茶馆',
@@ -15,8 +16,6 @@ const YAOHUO_CATEGORY_NAMES: Record<string, string> = {
   '288': '网站公告'
 };
 const YAOHUO_BASE_URL = sourceCatalog.yaohuo.baseUrl;
-const YAOHUO_HOST = 'www.yaohuo.me';
-const YAOHUO_BARE_HOST = 'yaohuo.me';
 
 function forumLinkUrl(value: string, baseUrl?: string) {
   try {
@@ -24,16 +23,6 @@ function forumLinkUrl(value: string, baseUrl?: string) {
   } catch {
     return null;
   }
-}
-
-function isForumHost(hostname: string, rootHost: string) {
-  const host = hostname.toLowerCase();
-  return host === rootHost || host.endsWith(`.${rootHost}`);
-}
-
-function isYaohuoContentHost(hostname: string) {
-  const host = hostname.toLowerCase();
-  return host === YAOHUO_HOST || host === YAOHUO_BARE_HOST;
 }
 
 function discourseProfileUsername(pathname: string) {
@@ -61,40 +50,21 @@ type ForumUserLinkCandidate = {
 
 export function parseForumTopicLink(href: string, baseUrl?: string): Topic | null {
   const url = forumLinkUrl(href, baseUrl);
-  if (!url || (url.protocol !== 'http:' && url.protocol !== 'https:')) {
-    return null;
+  const identity = url && forumTopicIdentity(url);
+  if (!url || !identity) return null;
+  const { source, id } = identity;
+  if (source === 'nodeseek') {
+    return internalTopic(source, id, 'NodeSeek 主题', `${sourceCatalog.nodeseek.baseUrl}/post-${id}-1`);
   }
-  const host = url.hostname.toLowerCase();
-  const pathname = url.pathname;
-  if (isNodeSeekHost(host)) {
-    const id = pathname.match(/^\/post-(\d+)-\d+(?:\/)?$/i)?.[1];
-    return id ? internalTopic('nodeseek', id, 'NodeSeek 主题', `${sourceCatalog.nodeseek.baseUrl}/post-${id}-1`) : null;
-  }
-  if (isForumHost(host, 'linux.do')) {
-    const parts = pathname.split('/').filter(Boolean);
-    const id = parts[0]?.toLowerCase() === 't' ? (/^\d+$/.test(parts[1] || '') ? parts[1] : parts[2]) : '';
-    return id && /^\d+$/.test(id)
-      ? internalTopic('linuxdo', id, 'linux.do 主题', `${sourceCatalog.linuxdo.baseUrl}/t/${id}`)
-      : null;
-  }
-  if (isForumHost(host, 'v2ex.com')) {
-    const id = pathname.match(/^\/t\/(\d+)(?:\/)?$/i)?.[1];
-    return id ? internalTopic('v2ex', id, 'V2EX 主题', `${sourceCatalog.v2ex.baseUrl}/t/${id}`) : null;
-  }
-  if (isYaohuoContentHost(host)) {
-    const id =
-      pathname.match(/^\/bbs-(\d+)\.html$/i)?.[1] ||
-      (/\/(?:view|book_re|book_view)\.aspx$/i.test(pathname) ? url.searchParams.get('id') || '' : '');
-    if (!id || !/^\d+$/.test(id)) {
-      return null;
-    }
+  if (source === 'yaohuo') {
     const categoryId = url.searchParams.get('classid') || undefined;
-    return internalTopic('yaohuo', id, '妖火主题', `${YAOHUO_BASE_URL}/bbs-${id}.html`, {
+    return internalTopic(source, id, '妖火主题', `${YAOHUO_BASE_URL}/bbs-${id}.html`, {
       categoryId,
       category: categoryId ? YAOHUO_CATEGORY_NAMES[categoryId] : undefined
     });
   }
-  return null;
+  const { baseUrl: siteUrl, label } = sourceCatalog[source];
+  return internalTopic(source, id, `${label} 主题`, `${siteUrl}/t/${id}`);
 }
 
 function positiveLocationPart(value: string | null | undefined) {

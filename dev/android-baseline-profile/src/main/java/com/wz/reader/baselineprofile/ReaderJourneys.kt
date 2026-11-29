@@ -1,20 +1,31 @@
 package com.wz.reader.baselineprofile
 
 import android.net.Uri
+import android.os.Bundle
 import android.os.SystemClock
+import android.util.Base64
 import androidx.benchmark.macro.MacrobenchmarkScope
+import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.By
 import androidx.test.uiautomator.BySelector
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.UiObject2
 import androidx.test.uiautomator.Until
+import org.json.JSONObject
 import java.util.regex.Pattern
 
 internal const val READER_PACKAGE = "com.wz.reader"
 internal const val SEARCH_SETTLE_MS = 3_000L
 private const val UI_TIMEOUT_MS = 10_000L
 private const val CONTENT_TIMEOUT_MS = 25_000L
-private const val HEAVY_TOPIC_URL = "https://www.nodeseek.com/post-863650-1"
+private data class HeavyTopic(val url: String, val source: String, val id: String, val title: String)
+
+private fun heavyTopic(): HeavyTopic {
+    val encoded = InstrumentationRegistry.getArguments().getString("wzHeavyTopic")
+        ?: return HeavyTopic("https://www.nodeseek.com/post-863650-1", "nodeseek", "863650", "整活帖")
+    val data = JSONObject(Base64.decode(encoded, Base64.URL_SAFE).toString(Charsets.UTF_8))
+    return HeavyTopic(data.getString("url"), data.getString("source"), data.getString("id"), data.optString("title"))
+}
 
 internal class VerificationOverlayBlocked : IllegalStateException("Site verification overlay blocked the Reader journey")
 
@@ -47,13 +58,22 @@ internal fun UiDevice.scrollFeed() {
 }
 
 internal fun MacrobenchmarkScope.openHeavyTopic() {
+    val topic = heavyTopic()
     val link = Uri.Builder().scheme("exp+wz-android").authority("open-topic")
-        .appendQueryParameter("url", HEAVY_TOPIC_URL).build()
+        .appendQueryParameter("url", topic.url).build()
+    val shellLink = "'${link.toString().replace("'", "'\\''")}'"
     // Preserve the populated Feed in the current task during Baseline Profile collection.
-    val result = device.executeShellCommand("am start -W -a android.intent.action.VIEW -d $link $READER_PACKAGE")
-    check(result.lineSequence().any { it.trim() == "Status: ok" }) { "Unable to open the heavy-topic link: ${result.take(300)}" }
-    device.await(By.res("topic-detail-loaded"), CONTENT_TIMEOUT_MS)
-    device.await(By.textContains("整活帖"), CONTENT_TIMEOUT_MS)
+    val result = device.executeShellCommand("am start -W -a android.intent.action.VIEW -d $shellLink $READER_PACKAGE")
+    check(result.lineSequence().any { it.trim() == "Status: ok" }) { "Unable to open ${topic.source}:${topic.id}" }
+    val expected = By.res("topic-screen-${topic.source}-${topic.id}")
+        .hasDescendant(By.res("topic-detail-loaded"))
+    if (topic.title.isNotEmpty()) {
+        expected.hasDescendant(By.res("topic-opening-title").textContains(topic.title))
+    }
+    device.await(expected, CONTENT_TIMEOUT_MS)
+    InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply {
+        putString("wzHeavyTopic", "${topic.source} ${topic.id}")
+    })
 }
 
 internal fun MacrobenchmarkScope.prepareHeavyTopicReturn() {

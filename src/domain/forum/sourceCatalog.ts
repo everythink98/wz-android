@@ -52,8 +52,6 @@ export const sourceCatalog = {
   }
 } as const;
 
-const nodeSeekRootHost = new URL(sourceCatalog.nodeseek.baseUrl).hostname.toLowerCase().replace(/^www\./, '');
-
 export type Source = keyof typeof sourceCatalog;
 export type DiscourseSource = {
   [Site in Source]: (typeof sourceCatalog)[Site]['family'] extends 'discourse' ? Site : never;
@@ -100,10 +98,7 @@ export function isNotificationSource(source: Source | null | undefined): source 
   return Boolean(source && sourceCatalog[source].notifications);
 }
 
-export function isNodeSeekHost(hostname: string) {
-  const host = hostname.toLowerCase();
-  return host === nodeSeekRootHost || host.endsWith(`.${nodeSeekRootHost}`);
-}
+export { isNodeSeekHost } from './topicLinkIdentity.cjs';
 
 export function sourceSupportsTopicAction(source: Source | null | undefined, action: TopicActionCapability) {
   return Boolean(source && (sourceCatalog[source].topicActions as readonly TopicActionCapability[]).includes(action));

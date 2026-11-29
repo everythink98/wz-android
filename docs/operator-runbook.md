@@ -780,7 +780,7 @@ Runner 不构建或安装；它核对已安装 APK SHA、UID、首次安装时�
 
 `displayPacing` 从已匹配的 DOWN 到最后一次原生滚动回调，将 SurfaceFlinger 实际呈现 MainActivity 新画面的时刻排序、去重。两次呈现相隔 ≥50 ms 且期间仍有滚动回调时，记一次显示间隔命中。报告每百手势命中数、实际覆盖数、录屏各段的目标刷新周期，以及间隔两侧确有同向像素运动的手势。判定正文位置停顿还需中间画面一直停在原处的像素证据。
 
-Search 空态固定执行三批，每批 10 次 Feed → Search → Feed。每次转向前重置 `gfxinfo`，同时报告两个方向和整批的 p95、worst、missed deadline。门槛为每批 p95 `<=25ms`、worst `<=35ms`。手册的严格口径把同批有效 App 帧按 `IntendedVsync` 合并，要求相邻记录同时超期为 0 对。[流畅度验收记录](performance/android-fluidity-acceptance.md#搜索暖切)采用同一次转向内的相邻记录。两种口径均需报告，跨转向的对数及间隔单列。相邻记录指采样中的记录顺序，连续显示周期掉帧需核对目标周期和实际呈现。另取原始分辨率截图和 Native tree，确认最近记录保持单张圆角分组面板、hairline 分隔和互不重叠的 `48dp` 点击区，最多 20 条记录按列表项挂载。节点减少但 traversal/draw 仍稳定在 21–26 ms 时，只 profile Header 控件，避免叠加全局 memo、延时或预挂载。
+Search 空态固定执行三批，每批 10 次 Feed → Search → Feed。每次转向前重置 `gfxinfo`，同时报告两个方向和整批的 p95、worst、missed deadline。门槛为每批 p95 `<=25ms`、worst `<=35ms`，且连续目标刷新周期（间隔处于目标周期的 `0.5×–1.5×` 区间内）同时超期为 0 对。[流畅度验收记录](performance/android-fluidity-acceptance.md#搜索暖切)按同一次转向内的连续刷新周期统计；跨越数秒的两次独立转向不再按记录顺序拼成相邻超期。另取原始分辨率截图和 Native tree，确认最近记录保持单张圆角分组面板、hairline 分隔和互不重叠的 `48dp` 点击区，最多 20 条记录按列表项挂载。节点减少但 traversal/draw 仍稳定在 21–26 ms 时，只 profile Header 控件，避免叠加全局 memo、延时或预挂载。
 
 每次测量须等上一转向及原生延迟淡出完全结束后再重置 `gfxinfo`；重置时间不能当作真实点击时间，逐帧判断页面归属须另取实际输入时序。当前 API 35 每次转向完成后至少保留 3 秒完整采样窗口，以覆盖已观察到的晚帧；若独立归因证明仍有更晚帧，应延长窗口并保留全部有效帧，不得裁剪晚帧、关闭滚动条或修改系统动画来满足门槛。
 
@@ -804,6 +804,8 @@ Glide 5.0.5 与详情 FlashList 回收池 40 是当前固定基线，不再循�
 
 #### 构建和测量
 
+- 生成规则时，以及测量 `heavyTopicBack`、`longTopicScroll` 时，可以用 `--heavy-topic-url <帖子链接>` 更换重图帖，再按需用 `--heavy-topic-title "标题片段"` 核对标题。测试先核对详情页实际显示的帖子来源和 ID，再执行滚动或返回。生成报告（generation.json）和这两个场景的测量报告（measurement.json）保存 `heavyTopic.source`、`heavyTopic.id`。比较两份结果时，先确认它们使用同一篇帖。
+
 - 在同一次 prebuild 上运行 `:app:assembleBenchmarkRelease :baselineprofile:assembleBenchmarkRelease -PwzProfileTools=measure`。仅依赖规则用 `-PwzAppBaselineProfile=off`，候选用 `-PwzAppBaselineProfile=<生成的 profile 目录绝对路径>`。每次构建后把 APK 和 R8 `mapping.txt` 保存到各自的 ignored 目录。验收真机使用匹配已安装包的签名和 `arm64-v8a`，沿用覆盖安装规程。通过 `scripts/android-release-apk.gradle` 和现有签名环境构建本地对照包。
 - 运行 `python -B scripts/performance/verify_android_baseline_profile.py --apk <候选 APK> --mapping <候选 mapping.txt> --project-profile <baseline-prof.txt> --control-apk <仅依赖 APK> --control-mapping <仅依赖 mapping.txt>`。工具解码二进制 Profile，核对新增的项目规则及两包的 DEX 与 Hermes 内容。
 - 每个测量批次使用一个新的目录。`npm run profile:android -- measure --serial <serial> --apk <已安装目标 APK> --test-apk <baselineprofile APK> --scenario <路径> --compilation <none|profile> --iterations 10 --output .codex-tmp/<批次>`。路径为 `startup`、`startupLayout`、`searchCold`、`searchWarm`、`historyCold`、`historyScroll`、`heavyTopicBack`、`feedScroll` 或 `longTopicScroll`。`none` 对应 `verify`，`profile` 对应 `speed-profile`。每次运行把实际编译状态、Macrobenchmark JSON 和轨迹留在输出目录。冷启同时核对原有 `page-ready`、`feed-content` 与 `feed-terminal`。
@@ -811,11 +813,11 @@ Glide 5.0.5 与详情 FlashList 回收池 40 是当前固定基线，不再循�
 - PHK110 的 ColorOS 会在屏幕亮着时冻结独立测量 App。到 `com.wz.reader.baselineprofile` 的「应用详情 → 耗电管理 → 耗电行为控制」选「完全允许后台行为」，再用同一候选跑满 10 次确认。仅执行 `adb shell cmd deviceidle whitelist +com.wz.reader.baselineprofile` 仍会触发 ColorOS 冻结。排查时按测量 App 的 PID 对照 `OplusHansManager` 的冻结事件和最后一个 Macrobenchmark 阶段。设置已生效时，`StrictMode` 仍可能临时冻结测量进程。等待 `exit strictMode` 后复跑受影响批次。
 - 每批采样前，确认阅坛首页读到当前站点的内容。若出现站点验证，先按阅坛正常流程完成，再确认读取恢复。退出预检使用的 UI 自动化会话后再开始计时，以免与 Macrobenchmark 争用 `UiAutomation`。跑批中遇到验证面板时，将该轮标为无效并立即停止本批。测量命令返回退出码 `2`，尽量保留中止前的轨迹。完成验证后，使用新输出目录重采受影响的批次。常规排障在确认连接故障后才换节点。按当次指定的其他节点复验时另开一组，同组对照使用同一节点。
 - 仪器批次超时时保留已收到的输出，可用 1–2 次的短批复验冷启动。完整批次和有效样本数均须在结果中标出。
-- 历史冷首开和搜索暖切运行 `python -B scripts/performance/android_baseline_frames.py <measurement.json> --hz 120 --processor <trace_processor>`。检查实际输入、App 帧和 SurfaceFlinger 关联，单列混合刷新率、验证页阻断、缺失轨迹和无法关联的轮次。搜索暖切同时报告两个方向的帧数据，以及单次转向内和跨转向的相邻超期。历史正式门槛仍用 App 帧 35 ms 和既有实际呈现口径。另录同一条历史冷首开，按[历史页对照](regression-corpus.md#reg-library-005-非空浏览历史首开的文字图集上传与卡片挂载)的画面起点核对首条标题和下半屏填充，录像与普通采样分开。
+- 历史冷首开和搜索暖切运行 `python -B scripts/performance/android_baseline_frames.py <measurement.json> --hz 120 --processor <trace_processor>`。检查实际输入、App 帧和 SurfaceFlinger 关联，单列混合刷新率、验证页阻断、缺失轨迹和无法关联的轮次。搜索暖切同时报告两个方向的帧数据，以及处于连续目标刷新周期内（`0.5×–1.5×` 刷新周期）的转向内与跨转向相邻超期，不将相隔数秒的独立转向拼成相邻超期。历史正式门槛仍用 App 帧 35 ms 和既有实际呈现口径。另录同一条历史冷首开，按[历史页对照](regression-corpus.md#reg-library-005-非空浏览历史首开的文字图集上传与卡片挂载)的画面起点核对首条标题和下半屏填充，录像与普通采样分开。
 - 打开重图帖会更新本机浏览历史。历史首开与录像对照前，先对齐两组首屏条目的内容和顺序。在两组之间安排重图回放时，测前重新核对历史首屏。录像对齐实际列表文字和位置，再比较填充时点。
 - 保留的搜索页和首页可能每次切换只提交一帧。目标帧间隔不足时，可用 Composer 在转向期间的硬件 VSync 核实周期。硬件脉冲稀疏时，需同时拿到呈现前后的同周期硬件脉冲、转向期间的 SurfaceFlinger `VSYNC-app` 调度节奏，以及该 App 帧的实际呈现。切换前后留足轨迹长度，便于捕获两侧的硬件脉冲。[Perfetto 帧时间线](https://perfetto.dev/docs/data-sources/frametimeline) · [Android 刷新率策略](https://source.android.com/docs/core/graphics/multiple-refresh-rate)
 - 重图返回用 `heavyTopicBack` 场景，沿现有只读深链对齐同一重图正文，同进程执行固定滑动和系统 Back。用同一帧分析命令和设备的实际 `--hz`，报告 Back 抬键到首页首次实际呈现，以及相邻目标周期连续超期。沿用本章原有 50 ms 与相邻超期门槛。
-- 首页滚动用 `feedScroll`，确认首卡移出视口并在回翻后重新出现。长帖用 `longTopicScroll`，在固定 NodeSeek 帖子中连续下翻和回翻，确认两段都改变了正文视口。两项用 `FrameTimingMetric` 做同配置对照。有账号资料的模拟器可先用真实内容复现动作并定位慢帧，PHK110 负责实际 120 Hz 性能验收。 [Google 编译态对照](https://developer.android.com/topic/performance/baselineprofiles/measure-baselineprofile)
+- 首页滚动用 `feedScroll`，确认首卡移出视口并在回翻后重新出现。长帖用 `longTopicScroll`，在指定帖子中连续下翻和回翻，确认两段都改变了正文视口。两项用 `FrameTimingMetric` 做同配置对照。有账号资料的模拟器可先用真实内容复现动作并定位慢帧，PHK110 负责实际 120 Hz 性能验收。 [Google 编译态对照](https://developer.android.com/topic/performance/baselineprofiles/measure-baselineprofile)
 
 #### 单独测量 Startup Profile
 

@@ -1593,6 +1593,7 @@
 | 历史症状与根因 | 2026-10-22 全项目检查中，既有启动测试在下载进度更新时发现 More account 引用变化。新增的 center.linuxDoCredit 对象每次 render 都重建，useAppRuntime 将整个对象直接传入并作为 memo 依赖，使不变的账号区域收到新的输入。 |
 | 当前 owner | `tests/ui/app/app-runtime-startup.test.tsx` 的 preserves More account and utility inputs through real account runtime progress renders。原引用相等断言保留；真实账号过期仍必须发布新状态。 |
 | 修复与证据 | 在既有 More account 投影内构造 open、connectSilently、busy 三字段，并依赖各字段，沿用周围能力投影方式。测试 mock 补齐新增 LDC 能力。原 seed `-358595823` 修前失败，Node 24.22.1 下整个 startup owner 16/16 通过；相关 lint、格式与 diff 检查通过。全量及普通包证据见本日修复取证记录。 |
+| 2026-11-30 复发与修复 | LDC 核对完成后的验证接入把当前验证面板回调接入 LDC 动作的依赖链，下载进度因此又重建「我的」账号输入。接入处改为调用最新已提交的验证面板回调。既有 App runtime 用例使用 seed `487684049` 修前失败、同 seed 修后通过。 |
 | 验收边界 | 关闭的是可复现的引用隔离回归，不据此推断物理设备帧率或整体下载体验。 |
 
 ## `REG-TOPIC-217` 普通图片保存误依赖读取相册权限
