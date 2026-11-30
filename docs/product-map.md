@@ -298,7 +298,7 @@ Android 最近搜索行的 History/X 装饰图标使用 `modules/forum-platform/
 
 `TOPIC-01`、`WRITE-01` 以 NodeSeek 原站锁帖状态决定是否可回复。详情按原站给出的状态显示置顶或已关闭，锁定时隐藏主帖和楼层回复入口。正文、已有回复和独立获准的互动仍可用。见 `REG-TOPIC-240`。
 
-`TOPIC-01` 在 NodeSeek 主帖和可见回复的作者名旁显示资料返回的等级，保留原有角色标记。按数字用户 ID 复用资料 Query，缓存仍按读取权限和会话隔离。等级缺失时保留原有作者信息。见 `REG-TOPIC-241`。
+`TOPIC-01` 的 NodeSeek 主帖和回复作者行只使用原站随帖子返回的角色标记。`USER-01` 的资料卡和 `ACCOUNT-01` 的账号中心继续显示用户资料里的等级。见 `REG-TOPIC-241`。
 
 `TOPIC-02/03` 的 V2EX @ 提及和楼层链接复用 NodeSeek 的相应链接样式，保留原文、复制顺序及站内用户和楼层定位。正文转换由 `src/domain/forum/topicContentSplit.test.ts` 核对。
 

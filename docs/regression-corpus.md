@@ -551,10 +551,10 @@
 | --- | --- |
 | 状态 | `RESOLVED` |
 | 能力 ID | `ACCOUNT-01/04`、`TOPIC-01`、`USER-01` |
-| 历史症状与根因 | 账号中心只在登录状态后附带 Lv，主题作者和回复作者只用来源角色标记。 |
-| 当前 owner | `tests/ui/more/more-screen.test.tsx`、`tests/ui/topic/topic-reply-filters.test.tsx` |
-| 修复与证据 | 当前账号有单独的等级行。主题按实际可见范围复用作者资料及其缓存，UI 用例核对原有角色、Lv0、同一作者的去重和视口外零请求。 |
-| 模拟器验收 | 使用 `REG-TOPIC-240` 的开发包核对「我的 → NodeSeek」、主帖和可见楼层，均从真实资料读取到等级。 |
+| 历史症状与根因 | 1.3.168 为主帖和可见回复单独请求作者资料，等级徽章在页面显示后随资料返回陆续出现。 |
+| 当前 owner | `tests/ui/topic/topic-reply-filters.test.tsx`、`tests/ui/user/user-screen.test.tsx`、`tests/ui/more/more-screen.test.tsx` |
+| 修复与证据 | 1.3.169 撤回帖子和回复的作者资料补查。作者行使用帖子自带的角色标记，资料卡和账号中心继续显示原有等级。UI 用例核对主帖和回复的角色标记及资料卡和账号中心的 Lv0。 |
+| 历史模拟器验收 | 使用 `REG-TOPIC-240` 的开发包核对「我的 → NodeSeek」、主帖和可见楼层，均从真实资料读取到等级。 |
 
 ## `REG-DATA-020` SQLite 设置格式损坏时启动崩溃
 

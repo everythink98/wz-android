@@ -211,6 +211,20 @@ describe('User screen behavior', () => {
     await view.rerender(userScreen());
     expect(view.queryByRole('button', { name: '私信' })).toBeNull();
   });
+  it('shows the NodeSeek level in the user profile card', async () => {
+    const nodeSeekProfile: UserProfile = {
+      ...profile,
+      source: 'nodeseek',
+      id: '17',
+      url: 'https://www.nodeseek.com/space/17',
+      levelLabel: 'Lv0',
+      topics: [],
+      replies: []
+    };
+    const view = await render(userScreen({ profile: nodeSeekProfile, requestedUser: nodeSeekProfile }));
+    expect(view.getByText('Lv0')).toBeTruthy();
+  });
+
   it('reuses activity rows and the profile header until their data changes', async () => {
     const view = await render(userScreen());
     const topicInputs = mockListRender.mock.calls.at(-1)![0];

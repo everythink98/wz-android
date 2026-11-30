@@ -114,7 +114,6 @@ import { MemoizedTopicContentBlock } from './TopicContentBlock';
 import { DiscourseReactionPill, MemoizedReplyItem, NodeSeekStatPill, nodeSeekTopicReactionStats } from './ReplyItem';
 import { TopicCopySurface } from './TopicCopySurface';
 import { topicStatusBadges } from '../model/topicHeaderModel';
-import { useNodeSeekTopicAuthorLevels } from '../useNodeSeekTopicAuthorLevels';
 import type { TopicActionsController } from '../actions/useTopicActionsController';
 import { markCurrentNodeSeekOwnRepliesUnlikable } from '../actions/actionHelpers';
 import type { useHtmlRenderingController } from '../rendering/useHtmlRenderingController';
@@ -884,13 +883,6 @@ export const TopicContentList = memo(function TopicContentList({
     previewImages: openingPreviewImages,
     showsAccessNotice: topicShowsAccessNotice
   } = openingContent;
-  const { levelLabelFor, observeVisibleAuthors } = useNodeSeekTopicAuthorLevels(
-    itemSource === 'nodeseek' && !topicShowsAccessNotice ? read.nodeSeekAuthorProfiles : undefined,
-    detailTopicStateKey,
-    active,
-    item ?? undefined
-  );
-  const openingAuthorLevel = item && levelLabelFor(item);
   const openingImagePreviewDescriptors = useMemo(
     () =>
       itemSource === 'linuxdo'
@@ -1254,7 +1246,6 @@ export const TopicContentList = memo(function TopicContentList({
   const listExtraData = useMemo(
     () => ({
       actionBusy,
-      levelLabelFor,
       quoteStateVersion,
       replyEndError,
       replyOrder,
@@ -1265,7 +1256,6 @@ export const TopicContentList = memo(function TopicContentList({
     }),
     [
       actionBusy,
-      levelLabelFor,
       quoteStateVersion,
       repliesError,
       repliesLoading,
@@ -1602,7 +1592,6 @@ export const TopicContentList = memo(function TopicContentList({
       readingVisibleRef.current = viewableItems
         .filter((item) => item.isViewable !== false)
         .sort((a, b) => (a.index || 0) - (b.index || 0));
-      observeVisibleAuthors(readingVisibleRef.current);
       reportViewportFloor();
       if (authorReads.current.scope !== authorReadScope)
         authorReads.current = { scope: authorReadScope, seen: new Set() };
@@ -1610,14 +1599,7 @@ export const TopicContentList = memo(function TopicContentList({
       reportReadingVisible();
       confirmTargetPosition();
     },
-    [
-      authorReadScope,
-      confirmTargetPosition,
-      observeVisibleAuthors,
-      readVisibleAuthors,
-      reportReadingVisible,
-      reportViewportFloor
-    ]
+    [authorReadScope, confirmTargetPosition, readVisibleAuthors, reportReadingVisible, reportViewportFloor]
   );
   const {
     stop: stopReplyScroll,
@@ -2110,12 +2092,12 @@ export const TopicContentList = memo(function TopicContentList({
                     <Text style={styles.replyAuthor} numberOfLines={1}>
                       {item.author || '未知作者'}
                     </Text>
-                    {openingAuthorLevel ? (
+                    {item.authorLevelLabel ? (
                       <Text
                         style={[styles.replyContextBadge, topicStatusBadgeColorStyle('neutral', theme)]}
                         numberOfLines={1}
                       >
-                        {openingAuthorLevel}
+                        {item.authorLevelLabel}
                       </Text>
                     ) : null}
                   </View>
@@ -2167,19 +2149,7 @@ export const TopicContentList = memo(function TopicContentList({
         </View>
       </View>
     );
-  }, [
-    headerError,
-    item,
-    listVisible,
-    onOpenUser,
-    openingAuthorLevel,
-    styles,
-    theme,
-    titleOnlyV2ex,
-    topic,
-    topicColumnStyle,
-    topicError
-  ]);
+  }, [headerError, item, listVisible, onOpenUser, styles, theme, titleOnlyV2ex, topic, topicColumnStyle, topicError]);
 
   const renderReplyItem = useCallback<ListRenderItem<TopicListItem>>(
     ({ index, item: listItem }) => {
@@ -2510,7 +2480,6 @@ export const TopicContentList = memo(function TopicContentList({
           >
             <MemoizedReplyItem
               actionBusy={actionBusy}
-              authorLevelLabel={levelLabelFor(listItem.reply)}
               bodyContent={listItem.type === 'reply' ? listItem.bodyContent : undefined}
               decisionFor={decisionFor}
               contentWidth={contentWidth}
@@ -2575,7 +2544,6 @@ export const TopicContentList = memo(function TopicContentList({
       genericHtmlRenderers,
       highlightedTargetKey,
       htmlRenderersProps,
-      levelLabelFor,
       listHeader,
       item?.author,
       item?.id,
