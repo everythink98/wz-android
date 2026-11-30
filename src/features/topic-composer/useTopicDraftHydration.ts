@@ -335,12 +335,13 @@ export function useTopicDraftHydration(input: {
         restored = draftFromTopicEdit(editing);
       } else if (stored) {
         bodySource = 'local';
-        restored = await verifyTopicDraftAttachments(stored);
+        restored = stored;
       } else {
         bodySource = 'fresh';
         restored = emptyTopicDraft(source, identityKey);
       }
       if (editing && stored) restored = { ...restored, id: stored.id, updatedAt: stored.updatedAt };
+      restored = await verifyTopicDraftAttachments(restored);
       if (!owns()) return;
       if (draftAttempt) restored = applyTopicEditReceipt(restored, draftAttempt);
       if (stored && JSON.stringify(restored.attachments) !== JSON.stringify(stored.attachments))

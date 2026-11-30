@@ -89,8 +89,16 @@ export function useAppRuntime() {
     sharedScreen,
     width
   } = lifecycle;
-  const { commitReaderData, readerData, readerDataLoaded, readerStatus, readerDataRef, importBackup, exportBackup } =
-    useReaderRuntime({ notify });
+  const {
+    commitReaderData,
+    committedContentSources,
+    readerData,
+    readerDataLoaded,
+    readerStatus,
+    readerDataRef,
+    importBackup,
+    exportBackup
+  } = useReaderRuntime({ notify });
 
   const { favorites, history, followedUsers, settings } = readerData;
   const readerView = useMemo(
@@ -115,6 +123,14 @@ export function useAppRuntime() {
   const contentSourceProjection = useMemo(
     () => projectContentSourcePreferences(readerData.settings.contentSources, settingsTrusted),
     [readerData.settings.contentSources, settingsTrusted]
+  );
+  const committedNotificationSources = useMemo(
+    () => ({
+      enabled: projectContentSourcePreferences(committedContentSources.preferences, settingsTrusted)
+        .notificationSources,
+      disableCounts: committedContentSources.disableCounts
+    }),
+    [committedContentSources, settingsTrusted]
   );
   const {
     enabledSources,
@@ -204,6 +220,7 @@ export function useAppRuntime() {
     appActive,
     contentSourcesReady: settingsTrusted,
     enabledNotificationSources,
+    committedNotificationSources,
     fetcher: notificationFetcher,
     getLinuxDoUserAgent,
     getNodeSeekUserAgent,

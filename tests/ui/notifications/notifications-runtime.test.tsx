@@ -25,6 +25,7 @@ import {
   type NotificationRouteRuntimeValue
 } from '@/features/notifications/NotificationRouteRuntime';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
+import * as sourceLifecycle from '@/platform/notifications/notificationSourceLifecycle';
 import {
   clearNotificationSourceForContentDisable,
   defaultNotificationState,
@@ -55,7 +56,12 @@ import { runNotificationBackgroundWorker } from '@/platform/notifications/notifi
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import { useReaderRuntime } from '@/app/useReaderRuntime';
-import { createEmptyReaderState, type ReaderState } from '@/domain/reader/readerRecordState';
+import {
+  createEmptyReaderState,
+  readerCommandChange,
+  type ReaderChange,
+  type ReaderState
+} from '@/domain/reader/readerRecordState';
 import { projectContentSourcePreferences } from '@/domain/reader/contentSourcePreferences';
 
 jest.mock('react-native-safe-area-context', () => ({
@@ -83,7 +89,9 @@ jest.mock('@/platform/network/managedCookies', () => ({
 
 const mockLoadReader = jest.fn<Promise<ReaderState>, []>();
 const mockImportReader = jest.fn<Promise<ReaderState>, []>();
+const mockCommitReader = jest.fn<Promise<ReaderChange>, []>();
 jest.mock('@/platform/storage/readerDataStore', () => ({
+  commitReaderCommand: () => mockCommitReader(),
   loadReaderState: () => mockLoadReader(),
   subscribeReaderStorageFreeze: () => jest.fn(),
   importReaderDataBackup: () => mockImportReader()
@@ -476,41 +484,46 @@ describe('notification runtime', () => {
     }
   });
 
-  it('keeps malformed storage untouched on cold start and retries when it becomes readable', async () => {
-    const corrupted = '{"version":1,"globalEnabled":true,"sources":';
-    let persisted = corrupted;
-    jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
-    jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
-      persisted = value;
-    });
-    const options = runtimeOptions(undefined, nodeSeekSessions('confirmed'), ['nodeseek', 'linuxdo', 'yaohuo']);
-    const hook = await renderHook(() => useNotificationsRuntime(options), { wrapper: QueryTestWrapper });
-    try {
-      await settleStartedRuntimeTasks(false);
-      expect(AsyncStorage.setItem).not.toHaveBeenCalled();
-      expect(persisted).toBe(corrupted);
-      expect(hook.result.current.ready).toBe(false);
-      expect(hook.result.current.initializationError).toContain('存储');
+  it.each([
+    '{"version":1,"globalEnabled":true,"sources":',
+    JSON.stringify({ ...defaultNotificationState(), version: 2 })
+  ])(
+    'keeps unreadable storage untouched on cold start and retries when it becomes readable (%#)',
+    async (corrupted) => {
+      let persisted = corrupted;
+      jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
+      jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
+        persisted = value;
+      });
+      const options = runtimeOptions(undefined, nodeSeekSessions('confirmed'), ['nodeseek', 'linuxdo', 'yaohuo']);
+      const hook = await renderHook(() => useNotificationsRuntime(options), { wrapper: QueryTestWrapper });
+      try {
+        await settleStartedRuntimeTasks(false);
+        expect(AsyncStorage.setItem).not.toHaveBeenCalled();
+        expect(persisted).toBe(corrupted);
+        expect(hook.result.current.ready).toBe(false);
+        expect(hook.result.current.initializationError).toContain('存储');
 
-      const repaired = defaultNotificationState();
-      repaired.globalEnabled = true;
-      repaired.hasOptedIn = true;
-      repaired.sources.nodeseek = {
-        intentEnabled: true,
-        identityKey: 'nodeseek:42',
-        baselineReady: true,
-        deliveredIds: ['kept']
-      };
-      persisted = JSON.stringify(repaired);
-      await act(() => hook.result.current.retryInitialization());
-      expect(hook.result.current.ready).toBe(true);
-      expect(hook.result.current.initializationError).toBe('');
-      expect(hook.result.current.state).toEqual(repaired);
-      expect(AsyncStorage.setItem).not.toHaveBeenCalled();
-    } finally {
-      await settleStartedRuntimeTasks();
+        const repaired = defaultNotificationState();
+        repaired.globalEnabled = true;
+        repaired.hasOptedIn = true;
+        repaired.sources.nodeseek = {
+          intentEnabled: true,
+          identityKey: 'nodeseek:42',
+          baselineReady: true,
+          deliveredIds: ['kept']
+        };
+        persisted = JSON.stringify(repaired);
+        await act(() => hook.result.current.retryInitialization());
+        expect(hook.result.current.ready).toBe(true);
+        expect(hook.result.current.initializationError).toBe('');
+        expect(hook.result.current.state).toEqual(repaired);
+        expect(AsyncStorage.setItem).not.toHaveBeenCalled();
+      } finally {
+        await settleStartedRuntimeTasks();
+      }
     }
-  });
+  );
 
   it('retries failed storage restoration once and preserves the persisted watermark and settings', async () => {
     const stored = defaultNotificationState();
@@ -914,6 +927,11 @@ describe('notification runtime', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    jest.replaceProperty(
+      sourceLifecycle,
+      'notificationSourceLifecycles',
+      sourceLifecycle.createNotificationSourceLifecycleRegistry()
+    );
     appQueryClient.clear();
     jest.mocked(AsyncStorage.getItem).mockResolvedValue(null);
     jest.mocked(AsyncStorage.setItem).mockResolvedValue(undefined);
@@ -930,6 +948,8 @@ describe('notification runtime', () => {
     });
     jest.mocked(syncNotificationBackgroundRegistration).mockResolvedValue(false);
   });
+
+  afterEach(() => settleStartedRuntimeTasks());
 
   it('does not read credentials or start notification work before content-source settings are ready', async () => {
     let contentSourcesReady = false;
@@ -1029,6 +1049,92 @@ describe('notification runtime', () => {
     expect(hook.result.current.notifications.state.sources.nodeseek.intentEnabled).toBe(true);
     await settleStartedRuntimeTasks();
   });
+
+  it.each(['rollback', 'commit', 'batched re-enable'] as const)(
+    'suspends reads but only clears delivery after SQLite confirms a source change (%s)',
+    async (outcome) => {
+      const initial = createEmptyReaderState();
+      mockLoadReader.mockResolvedValueOnce(initial);
+      const write = Promise.withResolvers<ReaderChange>();
+      mockCommitReader.mockReturnValueOnce(write.promise);
+      const stored = defaultNotificationState();
+      stored.globalEnabled = true;
+      stored.sources.nodeseek = {
+        intentEnabled: true,
+        identityKey: 'nodeseek:42',
+        baselineReady: true,
+        deliveredIds: ['reply:known'],
+        unreadCount: 4,
+        notificationIdentifier: 'android-id'
+      };
+      let raw = JSON.stringify(stored);
+      jest.mocked(AsyncStorage.getItem).mockImplementation(async () => raw);
+      jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
+        raw = value;
+      });
+      const options = runtimeOptions(undefined, nodeSeekSessions('confirmed'));
+      const notify = jest.fn();
+      const hook = await renderHook(
+        () => {
+          const reader = useReaderRuntime({ notify });
+          const ready = reader.readerStatus === 'ready';
+          const notifications = useNotificationsRuntime({
+            ...options,
+            contentSourcesReady: ready,
+            enabledNotificationSources: projectContentSourcePreferences(
+              reader.readerData.settings.contentSources,
+              ready
+            ).notificationSources,
+            committedNotificationSources: {
+              enabled: projectContentSourcePreferences(reader.committedContentSources.preferences, ready)
+                .notificationSources,
+              disableCounts: reader.committedContentSources.disableCounts
+            }
+          });
+          return { reader, notifications };
+        },
+        { wrapper: QueryTestWrapper }
+      );
+      await waitFor(() => expect(hook.result.current.notifications.activeSources).toContain('nodeseek'));
+      const command = {
+        type: 'settings',
+        patch: { kind: 'set-source-enabled', source: 'nodeseek', enabled: false }
+      } as const;
+      await act(async () => hook.result.current.reader.commitReaderData(command));
+      await settleStartedRuntimeTasks(false);
+      expect(hook.result.current.notifications.activeSources).not.toContain('nodeseek');
+      expect(JSON.parse(raw).sources.nodeseek).toEqual(stored.sources.nodeseek);
+      expect(dismissSourceNotification).not.toHaveBeenCalledWith('nodeseek', 'android-id', 'nodeseek:42');
+      const reenable = Promise.withResolvers<ReaderChange>();
+      if (outcome === 'batched re-enable') {
+        mockCommitReader.mockReturnValueOnce(reenable.promise);
+        await act(async () =>
+          hook.result.current.reader.commitReaderData({
+            type: 'settings',
+            patch: { ...command.patch, enabled: true }
+          })
+        );
+      }
+      await act(async () => {
+        if (outcome === 'rollback') write.reject(new Error('SQLite write failed'));
+        else write.resolve({ ...readerCommandChange(initial, command), changed: [] });
+        if (outcome === 'batched re-enable')
+          reenable.resolve({ membership: [], counts: {}, settings: initial.settings, changed: [] });
+      });
+      await settleStartedRuntimeTasks(false);
+      if (outcome === 'rollback') {
+        expect(hook.result.current.notifications.activeSources).toContain('nodeseek');
+        expect(JSON.parse(raw).sources.nodeseek).toEqual(stored.sources.nodeseek);
+        expect(dismissSourceNotification).not.toHaveBeenCalledWith('nodeseek', 'android-id', 'nodeseek:42');
+      } else {
+        expect(JSON.parse(raw).sources.nodeseek).toMatchObject({ baselineReady: false, deliveredIds: [] });
+        expect(
+          jest.mocked(dismissSourceNotification).mock.calls.filter(([source]) => source === 'nodeseek')
+        ).toHaveLength(1);
+      }
+      await settleStartedRuntimeTasks();
+    }
+  );
 
   it('clears disabled content-source delivery state while preserving notification intent and trusted identity', async () => {
     const stored = defaultNotificationState();
@@ -1605,6 +1711,7 @@ describe('notification runtime', () => {
         })
     );
     let enabledNotificationSources: readonly NotificationSource[] = ['nodeseek'];
+    let committedNotificationSources = enabledNotificationSources;
     const hook = await renderHook(
       () =>
         useNotificationsRuntime({
@@ -1614,6 +1721,7 @@ describe('notification runtime', () => {
           ),
           appActive: true,
           enabledNotificationSources,
+          committedNotificationSources: { enabled: committedNotificationSources, disableCounts: {} },
           fetcher
         }),
       { wrapper: QueryTestWrapper }
@@ -1635,6 +1743,12 @@ describe('notification runtime', () => {
 
     enabledNotificationSources = [];
     await act(async () => hook.rerender({}));
+    expect(hook.result.current.activeSources).not.toContain('nodeseek');
+    await expect(firstWorker.sourceAllowed('nodeseek')).resolves.toBe(true);
+    await expect(firstWorker.privateAccessAllowed!('nodeseek', 'nodeseek:42')).resolves.toBe(false);
+    expect(dismissSourceNotification).not.toHaveBeenCalledWith('nodeseek', 'node-digest', 'nodeseek:42');
+    committedNotificationSources = [];
+    await act(async () => hook.rerender({}));
     expect(hook.result.current.unreadTotal).toBe(0);
     await waitFor(() =>
       expect(dismissSourceNotification).toHaveBeenCalledWith('nodeseek', 'node-digest', 'nodeseek:42')
@@ -1643,6 +1757,7 @@ describe('notification runtime', () => {
     expect(hook.result.current.activeSources).not.toContain('nodeseek');
 
     enabledNotificationSources = ['nodeseek'];
+    committedNotificationSources = enabledNotificationSources;
     await act(async () => hook.rerender({}));
 
     expect(hook.result.current.activeSources).not.toContain('nodeseek');
@@ -1654,6 +1769,163 @@ describe('notification runtime', () => {
     await waitFor(() => expect(hook.result.current.activeSources).toContain('nodeseek'));
     await waitFor(() => expect(hook.result.current.state.sources.nodeseek.deliveredIds).toEqual([]));
     await settleStartedRuntimeTasks();
+  });
+
+  it.each([
+    { userId: '42', settingsReady: true },
+    { userId: '84', settingsReady: true },
+    { userId: '42', settingsReady: false }
+  ])(
+    'hands pending content-source cleanup to a replacement runtime (user $userId, settings ready $settingsReady)',
+    async ({ userId, settingsReady }) => {
+      const initial = defaultNotificationState();
+      initial.hasOptedIn = true;
+      initial.globalEnabled = true;
+      initial.sources.nodeseek = {
+        intentEnabled: true,
+        identityKey: 'nodeseek:42',
+        baselineReady: true,
+        deliveredIds: ['reply:old'],
+        unreadCount: 3,
+        notificationIdentifier: 'old-digest'
+      };
+      let persisted = JSON.stringify(initial);
+      jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
+      jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
+        persisted = value;
+      });
+      const all = ['nodeseek', 'linuxdo', 'yaohuo'] as const;
+      let enabled: readonly NotificationSource[] = all;
+      const dismissal = Promise.withResolvers<void>();
+      jest.mocked(dismissSourceNotification).mockImplementationOnce(() => dismissal.promise);
+      const oldOptions = runtimeOptions(undefined, nodeSeekSessions('confirmed', '42'));
+      const old = await renderHook(
+        () =>
+          useNotificationsRuntime({
+            ...oldOptions,
+            enabledNotificationSources: enabled,
+            committedNotificationSources: { enabled, disableCounts: {} }
+          }),
+        { wrapper: QueryTestWrapper }
+      );
+      try {
+        await waitFor(() => expect(old.result.current.ready).toBe(true));
+        enabled = ['linuxdo', 'yaohuo'];
+        await act(async () => old.rerender({}));
+        await waitFor(() =>
+          expect(dismissSourceNotification).toHaveBeenCalledWith('nodeseek', 'old-digest', 'nodeseek:42')
+        );
+        await old.unmount();
+
+        const identity = `nodeseek:${userId}`;
+        if (userId === '84') {
+          const switched = await resetNotificationSourceIdentity('nodeseek', identity);
+          const scope = readNotificationDeliveryScope(switched, 'nodeseek')!;
+          expect(
+            (
+              await recordNotificationDelivery('nodeseek', scope, ['reply:new-account'], {
+                lastSuccessAt: '2026-11-30'
+              })
+            ).committed
+          ).toBe(true);
+        }
+        const options = runtimeOptions(undefined, nodeSeekSessions('confirmed', userId), all);
+        const fetcher = jest.fn(
+          async () =>
+            new Response(JSON.stringify({ atMe: 0, reply: 7, message: 0 }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' }
+            })
+        );
+        let contentSourcesReady = settingsReady;
+        const replacement = await renderHook(
+          () =>
+            useNotificationsRuntime({
+              ...options,
+              contentSourcesReady,
+              committedNotificationSources: { enabled: all, disableCounts: {} },
+              appActive: true,
+              fetcher
+            }),
+          { wrapper: QueryTestWrapper }
+        );
+        await waitFor(() => expect(replacement.result.current.state.sources.nodeseek.identityKey).toBe(identity));
+        expect(replacement.result.current.ready).toBe(settingsReady);
+        expect(replacement.result.current.activeSources).not.toContain('nodeseek');
+        expect(replacement.result.current.unreadTotal).toBe(0);
+        expect(fetcher).not.toHaveBeenCalled();
+
+        await act(async () => dismissal.resolve());
+        await settleStartedRuntimeTasks(false);
+        if (!contentSourcesReady) {
+          contentSourcesReady = true;
+          await act(async () => replacement.rerender({}));
+        }
+        await waitFor(() => expect(replacement.result.current.unreadTotal).toBe(7));
+        await waitFor(() => expect(replacement.result.current.state.sources.nodeseek.deliveryGeneration).toBe(1));
+        await waitFor(async () =>
+          expect((await loadNotificationState()).sources.nodeseek).toMatchObject({
+            identityKey: identity,
+            deliveryGeneration: 1,
+            unreadCount: 7,
+            deliveredIds: userId === '84' ? ['reply:new-account'] : []
+          })
+        );
+        expect(
+          jest.mocked(clearNotificationSourceForContentDisable).mock.calls.filter(([site]) => site === 'nodeseek')
+        ).toHaveLength(1);
+      } finally {
+        await act(async () => dismissal.resolve());
+        await settleStartedRuntimeTasks();
+      }
+    }
+  );
+
+  it('preserves a newer source preference while the post-cleanup store read is pending', async () => {
+    const store = jest.requireActual<typeof import('@/platform/notifications/notificationStore')>(
+      '@/platform/notifications/notificationStore'
+    );
+    const initial = defaultNotificationState();
+    initial.globalEnabled = true;
+    initial.hasOptedIn = true;
+    initial.sources.nodeseek = { ...initial.sources.nodeseek, identityKey: 'nodeseek:42', intentEnabled: true };
+    let persisted = JSON.stringify(initial);
+    jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
+    jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
+      persisted = value;
+    });
+    const options = runtimeOptions(undefined, nodeSeekSessions('confirmed'), ['nodeseek', 'linuxdo', 'yaohuo']);
+    const hook = await renderHook(() => useNotificationsRuntime(options), { wrapper: QueryTestWrapper });
+    const release = Promise.withResolvers<void>();
+    const reading = jest.fn();
+    try {
+      await waitFor(() => expect(hook.result.current.ready).toBe(true));
+      jest.mocked(loadNotificationState).mockImplementationOnce(async () => {
+        const saved = await store.loadNotificationState();
+        reading();
+        await release.promise;
+        return saved;
+      });
+      await act(async () => {
+        const registry = sourceLifecycle.notificationSourceLifecycles;
+        registry.markCleaning(['nodeseek']);
+        await registry.runCleanup('nodeseek', async () => {
+          await store.clearNotificationSourceForContentDisable('nodeseek', {
+            identityKey: 'nodeseek:42',
+            deliveryGeneration: 0
+          });
+        }).operation;
+      });
+      await waitFor(() => expect(reading).toHaveBeenCalled());
+      await act(async () => hook.result.current.setSourceEnabled('nodeseek', false));
+      expect(hook.result.current.state.sources.nodeseek.deliveryGeneration).toBe(2);
+      await act(async () => release.resolve());
+      await settleStartedRuntimeTasks(false);
+      expect(hook.result.current.state.sources.nodeseek).toMatchObject({ intentEnabled: false, deliveryGeneration: 2 });
+    } finally {
+      await act(async () => release.resolve());
+      await settleStartedRuntimeTasks();
+    }
   });
 
   it('keeps a failed disable cleanup fail-closed and retries it after another explicit source change', async () => {

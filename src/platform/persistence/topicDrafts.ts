@@ -224,6 +224,17 @@ function decodeReceipt(value: unknown): TopicSubmissionReceipt {
   }
 }
 
+function decodeStoredDraft(payload: string, source: TopicCreationSource, identityKey: string, target: string) {
+  try {
+    const draft = draftSchema.parse(JSON.parse(payload));
+    if (draft.source !== source || draft.identityKey !== identityKey || topicDraftTarget(draft) !== target)
+      throw new Error('draft owner mismatch');
+    return draft;
+  } catch {
+    throw new Error('本机发帖记录已损坏，已保留原记录并阻止发送。');
+  }
+}
+
 function read(
   db: SQLiteDatabase,
   table: 'topic_drafts',
@@ -254,20 +265,17 @@ async function read(
     target
   );
   if (!row) return null;
+  if (table === 'topic_drafts') return decodeStoredDraft(row.payload, source, identityKey, target);
   try {
-    const value = (table === 'topic_drafts' ? draftSchema : attemptSchema).parse(JSON.parse(row.payload));
-    if (value.source !== source || value.identityKey !== identityKey) throw new Error('identity mismatch');
-    if (('status' in value ? value.target || 'create' : topicDraftTarget(value)) !== target)
-      throw new Error('target mismatch');
-    if ('status' in value) {
-      if (value.status === 'sending') {
-        if (value.result) throw new Error('status mismatch');
-        return { ...value, status: 'sending', result: undefined };
-      }
-      if (!value.result || value.status !== value.result.status) throw new Error('status mismatch');
-      return topicSubmissionWithReceipt(value, decodeReceipt(value.result));
+    const value = attemptSchema.parse(JSON.parse(row.payload));
+    if (value.source !== source || value.identityKey !== identityKey || (value.target || 'create') !== target)
+      throw new Error('attempt owner mismatch');
+    if (value.status === 'sending') {
+      if (value.result) throw new Error('status mismatch');
+      return { ...value, status: 'sending', result: undefined };
     }
-    return value;
+    if (!value.result || value.status !== value.result.status) throw new Error('status mismatch');
+    return topicSubmissionWithReceipt(value, decodeReceipt(value.result));
   } catch {
     throw new Error('本机发帖记录已损坏，已保留原记录并阻止发送。');
   }
@@ -291,6 +299,24 @@ async function removeDraft(db: SQLiteDatabase, draft: TopicDraft) {
 
 export function loadTopicDraft(source: TopicCreationSource, identityKey: string, target = 'create') {
   return enqueue(async () => read(await database(), 'topic_drafts', source, identityKey, target));
+}
+
+export function loadTopicDraftAttachmentUris(source: TopicCreationSource, identityKey: string) {
+  return enqueue(async () => {
+    account(source, identityKey);
+    const db = await database();
+    const rows = await db.getAllAsync<{ target: string; payload: string }>(
+      'SELECT target, payload FROM topic_drafts WHERE source=? AND identity_key=?',
+      source,
+      identityKey
+    );
+    const retained = new Set<string>();
+    for (const row of rows) {
+      const draft = decodeStoredDraft(row.payload, source, identityKey, row.target);
+      for (const attachment of draft.attachments) retained.add(attachment.uri);
+    }
+    return retained;
+  });
 }
 
 export function saveTopicDraft(

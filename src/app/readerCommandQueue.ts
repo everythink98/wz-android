@@ -1,3 +1,4 @@
+import type { Source } from '@/domain/forum/sourceCatalog';
 import {
   applyReaderChange,
   createEmptyReaderState,
@@ -41,9 +42,34 @@ export function createReaderCommandQueue() {
   let lifetime = new AbortController();
   let status: ReaderStatus = 'loading';
   let committed = createEmptyReaderState();
+  let committedContentSources: {
+    preferences: ReaderState['settings']['contentSources'];
+    disableCounts: Partial<Record<Source, number>>;
+  } = { preferences: committed.settings.contentSources, disableCounts: {} };
   let pending: Operation[] = [];
   let projection = committed;
-  let snapshot: Readonly<{ data: ReaderState; status: ReaderStatus }> = { data: projection, status };
+  const currentSnapshot = () => ({ data: projection, status, committedContentSources }) as const;
+  let snapshot = currentSnapshot();
+  const acceptCommitted = (next: ReaderState) => {
+    committed = next;
+    const preferences = next.settings.contentSources;
+    const previous = committedContentSources.preferences;
+    if (
+      preferences === previous ||
+      (preferences.length === previous.length &&
+        preferences.every(
+          (entry, index) => entry.source === previous[index]?.source && entry.enabled === previous[index]?.enabled
+        ))
+    )
+      return;
+    // React may render once for two committed writes. Keep a disable visible across a rapid re-enable.
+    let { disableCounts } = committedContentSources;
+    for (const { source, enabled } of preferences) {
+      if (!enabled && previous.some((entry) => entry.source === source && entry.enabled))
+        disableCounts = { ...disableCounts, [source]: (disableCounts[source] ?? 0) + 1 };
+    }
+    committedContentSources = { preferences, disableCounts };
+  };
   const project = () => {
     projection = pending.reduce((data, operation) => projectReaderCommand(data, operation.command), committed);
   };
@@ -64,7 +90,12 @@ export function createReaderCommandQueue() {
       return status;
     },
     get snapshot() {
-      if (snapshot.data !== projection || snapshot.status !== status) snapshot = { data: projection, status };
+      if (
+        snapshot.data !== projection ||
+        snapshot.status !== status ||
+        snapshot.committedContentSources !== committedContentSources
+      )
+        snapshot = currentSnapshot();
       return snapshot;
     },
     attached() {
@@ -77,7 +108,7 @@ export function createReaderCommandQueue() {
     },
     restored(data: ReaderState, nextStatus: 'ready' | 'recovery') {
       if (status === 'restart-required') return;
-      committed = data;
+      acceptCommitted(data);
       status = nextStatus;
       project();
     },
@@ -93,11 +124,12 @@ export function createReaderCommandQueue() {
     },
     settled(operation: Readonly<Operation>, change?: ReaderChange) {
       const previous = projection;
+      const previousContentSources = committedContentSources;
       const matches = change && pending[0] === operation && confirmsProjection(committed, operation.command, change);
       pending = pending.filter((item) => item !== operation);
-      if (change) committed = matches && !pending.length ? projection : applyReaderChange(committed, change);
+      if (change) acceptCommitted(matches && !pending.length ? projection : applyReaderChange(committed, change));
       if (!matches) project();
-      return projection !== previous;
+      return projection !== previous || committedContentSources !== previousContentSources;
     }
   };
 }

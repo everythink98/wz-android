@@ -1,12 +1,12 @@
 import type { NotificationSource } from '@/domain/forum/sourceCatalog';
 import type { NotificationDeliveryScope } from '@/platform/notifications/notificationStore';
-import type { createNotificationSourceLifecycleRegistry } from './notificationSourceLifecycle';
+import type { NotificationSourceLifecycle } from '@/platform/notifications/notificationSourceLifecycle';
 
 export type ForegroundDelivery = NotificationDeliveryScope & {
   source: NotificationSource;
   epoch: number;
   generation: number;
-  lifecycle: ReturnType<typeof createNotificationSourceLifecycleRegistry>[NotificationSource];
+  lifecycle: NotificationSourceLifecycle;
 };
 type Work = { kind: 'idle' } | { kind: 'running'; identity: object };
 

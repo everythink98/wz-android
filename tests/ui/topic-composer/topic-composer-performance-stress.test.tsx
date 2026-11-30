@@ -42,7 +42,12 @@ jest.mock('expo-file-system', () => {
       mockFiles.add(this.uri);
     }
   }
-  return { File, Paths: { cache: 'file:///synthetic-cache', document: 'file:///synthetic-documents' } };
+  class Directory extends File {
+    get exists() {
+      return [...mockFiles].some((uri) => uri.startsWith(`${this.uri}/`));
+    }
+  }
+  return { Directory, File, Paths: { cache: 'file:///synthetic-cache', document: 'file:///synthetic-documents' } };
 });
 jest.mock('react-native-reanimated', () => ({
   ...jest.requireActual<typeof import('react-native-reanimated')>('react-native-reanimated'),

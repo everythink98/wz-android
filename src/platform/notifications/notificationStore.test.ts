@@ -27,13 +27,23 @@ import {
   setGlobalNotificationIntent,
   setSourceNotificationIntent
 } from './notificationStore';
-import { notificationSources } from '@/domain/forum/sourceCatalog';
+import * as sourceCatalog from '@/domain/forum/sourceCatalog';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 
 beforeEach(() => storage.clear());
 const legacyNodeSeekScope = { identityKey: 'nodeseek:7', deliveryGeneration: 0 };
 
 describe('notification delivery state', () => {
+  it.each(['[]', 'null', '{}', '{"version":2,"sources":{}}', '{"version":1,"sources":[]}'])(
+    'preserves an unreadable stored envelope on initialization and mutation (%s)',
+    async (raw) => {
+      storage.set('wz.notifications.v1', raw);
+      await expect(loadNotificationState()).rejects.toThrow('通知存储格式损坏');
+      await expect(setGlobalNotificationIntent(true)).rejects.toThrow('通知存储格式损坏');
+      expect(storage.get('wz.notifications.v1')).toBe(raw);
+    }
+  );
+
   it('rejects invalid stored JSON and blocks writes without exposing the saved value', async () => {
     storage.set('wz.notifications.v1', 'PRIVATE_CORRUPT_JSON');
     const lines: string[] = [];
@@ -52,12 +62,27 @@ describe('notification delivery state', () => {
     );
     expect(lines.join('')).not.toContain('PRIVATE_CORRUPT_JSON');
   });
-  it('enables every notification-capable source on first opt-in', async () => {
-    const state = await setGlobalNotificationIntent(true);
-
-    expect(notificationSources.map((source) => state.sources[source].intentEnabled)).toEqual(
-      notificationSources.map(() => true)
-    );
+  it('enables only the three launch sources on first opt-in when another source gains notifications', async () => {
+    const catalog: { readonly notificationSources: readonly sourceCatalog.Source[] } = sourceCatalog;
+    const expanded = [...catalog.notificationSources, 'v2ex' as const];
+    const sources = vi.spyOn(catalog, 'notificationSources', 'get').mockReturnValue(expanded);
+    try {
+      const first = await setGlobalNotificationIntent(true);
+      expect(first.sources).toMatchObject({
+        nodeseek: { intentEnabled: true },
+        linuxdo: { intentEnabled: true },
+        yaohuo: { intentEnabled: true },
+        v2ex: { intentEnabled: false }
+      });
+      await setSourceNotificationIntent('linuxdo', false);
+      await setGlobalNotificationIntent(false);
+      expect((await setGlobalNotificationIntent(true)).sources).toMatchObject({
+        linuxdo: { intentEnabled: false },
+        v2ex: { intentEnabled: false }
+      });
+    } finally {
+      sources.mockRestore();
+    }
   });
 
   it('leaves the saved unread state intact if authority changes during the queued read', async () => {
@@ -195,7 +220,10 @@ describe('notification delivery state', () => {
     const globallyReenabled = await setGlobalNotificationIntent(true);
     expect(globallyReenabled.sources.nodeseek.deliveryGeneration).toBe(4);
     expect(globallyReenabled.sources.linuxdo.deliveryGeneration).toBe(2);
-    expect((await clearNotificationSourceForContentDisable('nodeseek')).sources.nodeseek.deliveryGeneration).toBe(5);
+    const scope = readNotificationDeliveryScope(globallyReenabled, 'nodeseek')!;
+    expect(
+      (await clearNotificationSourceForContentDisable('nodeseek', scope)).sources.nodeseek.deliveryGeneration
+    ).toBe(5);
     expect((await resetNotificationSourceIdentity('nodeseek', 'nodeseek:8')).sources.nodeseek.deliveryGeneration).toBe(
       6
     );
@@ -220,7 +248,7 @@ describe('notification delivery state', () => {
     };
     await saveNotificationState(state);
 
-    const disabled = await clearNotificationSourceForContentDisable('nodeseek');
+    const disabled = await clearNotificationSourceForContentDisable('nodeseek', legacyNodeSeekScope);
 
     expect(disabled.sources.nodeseek).toEqual({
       intentEnabled: true,

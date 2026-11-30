@@ -277,7 +277,7 @@ describe('notification delivery settlement', () => {
       try {
         await entered.promise;
         if (change === 'content source cleanup') {
-          await clearNotificationSourceForContentDisable('nodeseek');
+          await clearNotificationSourceForContentDisable('nodeseek', { identityKey, deliveryGeneration: 0 });
         } else if (change === 'identity round trip') {
           await resetNotificationSourceIdentity('nodeseek', 'nodeseek:8');
           await resetNotificationSourceIdentity('nodeseek', identityKey);

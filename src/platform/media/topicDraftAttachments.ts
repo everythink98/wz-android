@@ -1,15 +1,17 @@
 import { Directory, File, Paths } from 'expo-file-system';
 import type { TopicDraft, TopicDraftAttachment } from '@/domain/forum/topicComposer';
-import { loadTopicDraft } from '@/platform/persistence/topicDrafts';
+import { recordDiagnosticError } from '@/platform/diagnostics/diagnostics';
+import { loadTopicDraft, loadTopicDraftAttachmentUris } from '@/platform/persistence/topicDrafts';
 import { topicDraftTarget } from '@/domain/forum/topicComposer';
 
 type DraftOwner = Pick<TopicDraft, 'id' | 'source' | 'identityKey' | 'edit'>;
 const safeId = /^[A-Za-z0-9_-]{1,128}$/;
 const pickedFileUri = /^(file|content):\/\//;
+const attachmentFileName = /^attachment-[a-z0-9]+-[a-z0-9]+-[a-z0-9]+\.[a-z0-9]{1,12}$/i;
+const restoredAccounts = new Map<string, Promise<void>>();
 
-function directory(draft: DraftOwner) {
+function accountDirectory(draft: DraftOwner) {
   if (
-    !safeId.test(draft.id) ||
     !['nodeseek', 'linuxdo', 'yaohuo'].includes(draft.source) ||
     !draft.identityKey.startsWith(`${draft.source}:`) ||
     draft.identityKey === `${draft.source}:anonymous`
@@ -19,9 +21,39 @@ function directory(draft: DraftOwner) {
     Paths.document,
     'topic-draft-attachments',
     draft.source,
-    `account-${encodeURIComponent(draft.identityKey)}`,
-    draft.id
+    `account-${encodeURIComponent(draft.identityKey)}`
   );
+}
+
+function directory(draft: DraftOwner) {
+  if (!safeId.test(draft.id)) throw new Error('附件草稿身份不正确');
+  return new Directory(accountDirectory(draft), draft.id);
+}
+
+async function removeInterruptedCopies(draft: DraftOwner) {
+  const folder = accountDirectory(draft);
+  if (!folder.exists) return;
+  const candidates = folder
+    .list()
+    .flatMap((entry) =>
+      entry instanceof Directory && safeId.test(entry.name)
+        ? entry.list().filter((file): file is File => file instanceof File && attachmentFileName.test(file.name))
+        : []
+    );
+  if (!candidates.length) return;
+  const retained = await loadTopicDraftAttachmentUris(draft.source, draft.identityKey);
+  for (const file of candidates) if (!retained.has(file.uri) && file.exists) file.delete();
+}
+
+function restoreAccountAttachments(draft: DraftOwner) {
+  const owner = `${draft.source}\u0000${draft.identityKey}`;
+  let restoration = restoredAccounts.get(owner);
+  if (!restoration) {
+    // Every copy waits for this first scan. A later mount must not sweep this process's uncommitted copies.
+    restoration = removeInterruptedCopies(draft).catch((error) => recordDiagnosticError('media', 'restore', error));
+    restoredAccounts.set(owner, restoration);
+  }
+  return restoration;
 }
 
 function ownedFile(draft: DraftOwner, attachment: TopicDraftAttachment) {
@@ -67,6 +99,7 @@ export async function persistTopicDraftAttachment({
   };
   if (!safeId.test(attachment.id) || !pickedFileUri.test(attachment.uri)) throw new Error('请选择本机文件');
   const folder = directory(draft);
+  await restoreAccountAttachments(draft);
   folder.create({ intermediates: true, idempotent: true });
   const extension = attachment.name.match(/\.([a-zA-Z0-9]{1,12})$/)?.[1] || 'bin';
   const target = new File(folder, `${attachment.id}.${extension}`);
@@ -84,6 +117,7 @@ export async function persistTopicDraftAttachment({
 }
 
 export async function verifyTopicDraftAttachments(draft: TopicDraft): Promise<TopicDraft> {
+  await restoreAccountAttachments(draft);
   const attachments: TopicDraftAttachment[] = draft.attachments.map((attachment) => {
     // A confirmed remote URL remains usable after the local picked file disappears.
     if (attachment.kind !== 'yaohuo-file' && attachment.status === 'uploaded' && attachment.markup?.trim())

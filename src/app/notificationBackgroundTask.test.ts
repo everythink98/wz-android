@@ -4,7 +4,9 @@ import { notificationSources, sourceCatalog, type NotificationSource } from '@/d
 import type { AccountSessionSnapshot } from '@/domain/session/siteSessionState';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
+import { notificationSourceLifecycles } from '@/platform/notifications/notificationSourceLifecycle';
 import {
+  clearNotificationSourceForContentDisable,
   defaultNotificationState,
   loadNotificationState,
   NOTIFICATION_STORAGE_KEY,
@@ -271,6 +273,29 @@ async function prepareBackgroundDelivery(source: NotificationSource) {
 }
 
 describe('notification background task account handoff', () => {
+  it('pauses headless reads during foreground disable cleanup and rebuilds a silent baseline afterwards', async () => {
+    await prepareBackgroundDelivery('nodeseek');
+    const release = Promise.withResolvers<void>();
+    notificationSourceLifecycles.markCleaning(['nodeseek']);
+    const { operation } = notificationSourceLifecycles.runCleanup('nodeseek', async () => {
+      await release.promise;
+      await clearNotificationSourceForContentDisable('nodeseek', { identityKey: 'nodeseek:7', deliveryGeneration: 0 });
+    });
+    try {
+      await expect(mocks.task?.()).resolves.toBe('success');
+      expect(mocks.probeAccess).not.toHaveBeenCalled();
+      expect(mocks.listPage).not.toHaveBeenCalled();
+      expect((await loadNotificationState()).sources.nodeseek.deliveredIds).toEqual(['previous']);
+    } finally {
+      release.resolve();
+      await operation;
+    }
+    await expect(mocks.task?.()).resolves.toBe('success');
+    expect(mocks.listPage).toHaveBeenCalledOnce();
+    expect((await loadNotificationState()).sources.nodeseek.deliveredIds).toEqual(['new-reply']);
+    expect(mocks.presentDigest).not.toHaveBeenCalled();
+  });
+
   it('fails closed with malformed notification storage even when the account is confirmed', async () => {
     await prepareBackgroundDelivery('nodeseek');
     const corrupted = '{"version":1,"globalEnabled":true,"sources":';

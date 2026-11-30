@@ -5,6 +5,7 @@ import { accountSessionAccess } from '@/domain/session/siteSessionState';
 import { restoreBackgroundNetworkProxy } from '@/platform/network/networkProxyAuthority';
 import { notificationAdapters } from '@/sources/notificationAdapters';
 import { probeBackgroundNotificationAccess } from '@/sources/notificationBackgroundAccess';
+import { notificationSourceLifecycles } from '@/platform/notifications/notificationSourceLifecycle';
 import {
   clearNotificationSourceForContentDisable,
   loadNotificationState,
@@ -50,7 +51,7 @@ export async function runNotificationBackgroundTask(
         sourceAllowed: async (source) => (await loadEnabledNotificationSources()).includes(source),
         privateAccessAllowed: async (source, identityKey) => {
           const snapshot = await loadAccountSessionSnapshot(source).catch(() => null);
-          if (!snapshot) return false;
+          if (!snapshot || notificationSourceLifecycles.getSnapshot()[source].phase !== 'clean') return false;
           const access = accountSessionAccess(snapshot);
           return access.authenticated && access.identityTrust === 'confirmed' && access.identityKey === identityKey;
         },

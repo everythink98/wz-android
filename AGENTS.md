@@ -7,7 +7,7 @@
 - 改动产品行为或运行逻辑前，从[产品地图](docs/product-map.md)确定受影响的能力 ID，检查共用实现的其他入口。文档与实测不符时，用匹配版本的代码和运行结果核实现状，再按本次需求决定改代码还是更新文档。
 - 修复产品 Bug 时，先在能可靠复现问题的最低测试层确认断言因该缺陷失败，修复后重跑同一测试。只读验收中发现的缺陷、开发中发现的计划外缺陷，先报告实际表现、影响和证据缺口，获准后再修。
 - 按改动类型选择[测试标准](docs/testing-standard.md)规定的检查。产品改动按受影响入口报告实测结果和未验证范围。纯测试、文档或治理改动注明实际检查对象。
-- 根目录的 `android/` 由 Expo prebuild 生成。持久配置改 `app.json` 或 `plugins/`，本地原生模块源码在 `modules/forum-platform/`，第三方依赖补丁在 `patches/`。
+- 根目录的 `android/` 由 Expo prebuild 生成。持久配置改 `app.json` 或 `plugins/`。Android 平台桥接在 `modules/forum-platform/`，主楼正文连续选择在 `modules/forum-content-selection/`，第三方依赖补丁在 `patches/`。
 
 ## Git 与发布
 

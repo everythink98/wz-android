@@ -15,8 +15,12 @@ const ALLOWED_DEPENDENCIES = {
   sources: new Set(['domain', 'platform', 'sources']),
   ui: new Set(['domain', 'platform', 'ui'])
 };
-const CODE_EXTENSIONS = ['.ts', '.tsx'];
-const METRO_RESOLUTION_EXTENSIONS = ['.android.ts', '.android.tsx', '.native.ts', '.native.tsx', ...CODE_EXTENSIONS];
+const CODE_EXTENSIONS = ['.ts', '.tsx', '.cjs'];
+const METRO_RESOLUTION_EXTENSIONS = [
+  ...CODE_EXTENSIONS.map((extension) => `.android${extension}`),
+  ...CODE_EXTENSIONS.map((extension) => `.native${extension}`),
+  ...CODE_EXTENSIONS
+];
 const APP_COMPOSITION_ALLOWED_INTERNAL_IMPORTS = new Set([
   '@/ui/navigation/startupPageLayout',
   './useAppStartupRuntime',
@@ -73,8 +77,7 @@ const ACCOUNT_RUNTIME_CENTER_CAPABILITIES = new Set([
   'credentials',
   'handleAccountCenterCommand',
   'nodeImage',
-  'linuxDoCredit',
-  'webLoginUserId'
+  'linuxDoCredit'
 ]);
 const ACCOUNT_RUNTIME_HOST_CAPABILITIES = new Set([
   'closePanels',
@@ -568,7 +571,7 @@ function isInternalSpecifier(specifier) {
 }
 
 function moduleName(modulePath) {
-  const withoutExtension = modulePath.replace(/(?:\.android|\.native)?\.tsx?$/, '');
+  const withoutExtension = modulePath.replace(/(?:\.android|\.native)?\.(?:tsx?|cjs)$/, '');
   return path.posix.basename(withoutExtension);
 }
 
@@ -757,15 +760,9 @@ export function analyzeArchitecture(srcDir) {
   const graph = new Map(files.map((file) => [relativePath(resolvedSrcDir, file), new Set()]));
 
   for (const file of files) {
-    const sourceFile = ts.createSourceFile(
-      file,
-      readFileSync(file, 'utf8'),
-      ts.ScriptTarget.Latest,
-      true,
-      file.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS
-    );
+    const sourceFile = ts.createSourceFile(file, readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true);
     const fromFile = relativePath(resolvedSrcDir, file);
-    if (/\/(?:index)\.tsx?$/.test(`/${fromFile}`)) {
+    if (/\/index\.(?:tsx?|cjs)$/.test(`/${fromFile}`)) {
       issues.push({ code: 'barrel', message: `禁止 barrel 文件：${fromFile}` });
     }
     if (FORBIDDEN_LEGACY_MODULE_NAMES.has(moduleName(fromFile))) {

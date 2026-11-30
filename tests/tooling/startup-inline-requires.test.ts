@@ -7,6 +7,7 @@ import type { ConfigT } from '@expo/metro/metro-config';
 import type { transform } from '@expo/metro-config/build/transform-worker/metro-transform-worker';
 import type { NotificationAdapterAccess } from '@/sources/notificationAdapter';
 import type { NotificationWorkerDependencies } from '@/platform/notifications/notificationWorker';
+import { createNotificationSourceLifecycleRegistry } from '@/platform/notifications/notificationSourceLifecycle';
 import { createNotificationWorkerDeadline } from '@/platform/notifications/notificationWorkerDeadline';
 import { accountSessionAccess, type AccountSessionSnapshot } from '@/domain/session/siteSessionState';
 
@@ -98,6 +99,7 @@ describe('experimental startup inline requires', () => {
       '@/platform/notifications/notificationWorkerDeadline',
       '@/platform/storage/readerDataStore',
       '@/platform/storage/accountSessionStore',
+      '@/platform/notifications/notificationSourceLifecycle',
       '@/domain/session/siteSessionState',
       '@/platform/network/networkProxyAuthority',
       './networkProxy'
@@ -151,6 +153,9 @@ describe('experimental startup inline requires', () => {
             run(async () => settings)
         },
         '@/platform/storage/accountSessionStore': { loadAccountSessionSnapshot: loadAccountSnapshot },
+        '@/platform/notifications/notificationSourceLifecycle': {
+          notificationSourceLifecycles: createNotificationSourceLifecycleRegistry()
+        },
         '@/domain/session/siteSessionState': { accountSessionAccess },
         './networkProxy': {
           enabledNetworkProxyProfile: () => null,

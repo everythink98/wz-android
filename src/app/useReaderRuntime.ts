@@ -149,6 +149,7 @@ export function useReaderRuntime({ notify }: { notify: (message: string) => void
 
   return {
     commitReaderData,
+    committedContentSources: view.committedContentSources,
     readerData,
     readerStatus,
     readerDataLoaded: readerStatus !== 'loading',

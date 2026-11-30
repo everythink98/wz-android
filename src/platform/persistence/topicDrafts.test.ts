@@ -8,40 +8,16 @@ import type { TopicDraft, TopicSubmissionAttempt } from '@/domain/forum/topicCom
 
 const harness = vi.hoisted(() => ({ directory: '', connections: [] as { close(): void }[], fail: '' }));
 vi.mock('expo-sqlite', async () => {
-  const { DatabaseSync } = await import('node:sqlite');
+  const { openFileBackedSqlite } = await import('../../../tests/helpers/fileBackedSqlite');
   const { join } = await import('node:path');
   return {
     openDatabaseAsync: async (name: string) => {
-      const db = new DatabaseSync(join(harness.directory, name));
-      harness.connections.push(db);
-      const check = (sql: string) => {
+      return openFileBackedSqlite(join(harness.directory, name), harness.connections, (sql) => {
         if (harness.fail && sql.includes(harness.fail)) {
           harness.fail = '';
           throw new Error('disk unavailable');
         }
-      };
-      return {
-        execAsync: async (sql: string) => {
-          check(sql);
-          db.exec(sql);
-        },
-        runAsync: async (sql: string, ...args: (string | number | null)[]) => {
-          check(sql);
-          return db.prepare(sql).run(...args);
-        },
-        getFirstAsync: async (sql: string, ...args: (string | number | null)[]) => {
-          check(sql);
-          return db.prepare(sql).get(...args) ?? null;
-        },
-        getAllAsync: async (sql: string, ...args: (string | number | null)[]) => {
-          check(sql);
-          return db.prepare(sql).all(...args);
-        },
-        closeAsync: async () => {
-          db.close();
-          harness.connections = harness.connections.filter((item) => item !== db);
-        }
-      };
+      });
     }
   };
 });

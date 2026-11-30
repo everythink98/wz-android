@@ -70,6 +70,16 @@ test('rejects network I/O globals in domain models', () => {
   assert.ok(analyzeArchitecture(srcDir).issues.some((issue) => issue.code === 'domain-io'));
 });
 
+test('checks both directions of a dependency that crosses a CommonJS module', () => {
+  const srcDir = architectureFixture({
+    'domain/identity.cjs': "module.exports = require('@/ui/card');",
+    'ui/card.ts': "import identity from '@/domain/identity.cjs'; export const card = identity;"
+  });
+  const { issues } = analyzeArchitecture(srcDir);
+  assert.ok(issues.some((issue) => issue.code === 'dependency-direction'));
+  assert.ok(issues.some((issue) => issue.code === 'cycle'));
+});
+
 test('rejects feature WebViews that can clear process-global browser state', () => {
   const srcDir = architectureFixture({
     'ui/safe-webview.tsx':
@@ -285,6 +295,14 @@ test('keeps NodeImage credential ensure in the Account write capability', () => 
       (issue) => issue.code === 'raw-account-center-capability' && issue.message.includes('ensure')
     )
   );
+});
+
+test('rejects the retired web login user ID on the Account center surface', () => {
+  const srcDir = architectureFixture({
+    'features/account/useAccountRuntime.ts':
+      'export function useAccountRuntime() { return { read: {}, write: {}, center: { webLoginUserId: null }, hosts: {} }; }'
+  });
+  assert.ok(analyzeArchitecture(srcDir).issues.some((issue) => issue.code === 'raw-account-center-capability'));
 });
 
 test('exposes the LDC opening action while keeping its WebView state in Account', () => {

@@ -128,6 +128,7 @@ jest.mock('@/app/useReaderRuntime', () => ({
     const readerData = (mockReaderData ||= createEmptyReaderData());
     return {
       commitReaderData: jest.fn(),
+      committedContentSources: { preferences: readerData.settings.contentSources, disableCounts: {} },
       readerData,
       readerDataLoaded: mockReaderDataLoaded,
       readerStatus: mockReaderDataLoaded ? 'ready' : 'loading',
@@ -917,7 +918,11 @@ describe('app runtime startup', () => {
       expect.objectContaining({ ready: true, contentSourcesReady: false, enabledSources: [] })
     );
     expect(mockUseNotificationsRuntime).toHaveBeenLastCalledWith(
-      expect.objectContaining({ contentSourcesReady: false, enabledNotificationSources: [] })
+      expect.objectContaining({
+        contentSourcesReady: false,
+        enabledNotificationSources: [],
+        committedNotificationSources: expect.objectContaining({ enabled: [] })
+      })
     );
     expect(hook.result.current.forumCatalog).toEqual(
       expect.objectContaining({ active: false, enabledFeedSources: [] })
@@ -941,7 +946,11 @@ describe('app runtime startup', () => {
     expect(hook.result.current.routes!.moreRouteRuntime.reader.status).toBe('ready');
     expect(hook.result.current.routes!.feedRouteRuntime.enabledSources).toEqual(['nodeseek']);
     expect(mockUseNotificationsRuntime).toHaveBeenLastCalledWith(
-      expect.objectContaining({ contentSourcesReady: true, enabledNotificationSources: ['nodeseek'] })
+      expect.objectContaining({
+        contentSourcesReady: true,
+        enabledNotificationSources: ['nodeseek'],
+        committedNotificationSources: expect.objectContaining({ enabled: ['nodeseek'] })
+      })
     );
     await waitFor(() => expect(mockReadGateway.getFeed).toHaveBeenCalled());
   });
@@ -958,6 +967,29 @@ describe('app runtime startup', () => {
       'nodeseek',
       'yaohuo'
     ]);
+  });
+
+  it('keeps More source changes separate from the committed notification settings until SQLite settles', async () => {
+    mockActualReader = true;
+    const initial = createEmptyReaderState();
+    mockLoadReader.mockResolvedValueOnce(initial);
+    const write = Promise.withResolvers<ReaderChange>();
+    mockCommitReader.mockReturnValueOnce(write.promise);
+    const hook = await renderHook(() => useAppRuntime());
+    await waitFor(() => expect(hook.result.current.routes?.moreRouteRuntime.reader.status).toBe('ready'));
+    const command: ReaderCommand = {
+      type: 'settings',
+      patch: { kind: 'set-source-enabled', source: 'nodeseek', enabled: false }
+    };
+    await act(async () => hook.result.current.routes!.moreRouteRuntime.reader.commit(command));
+    const pending = mockUseNotificationsRuntime.mock.calls.at(-1)![0];
+    expect(pending.enabledNotificationSources).not.toContain('nodeseek');
+    expect(pending.committedNotificationSources?.enabled).toContain('nodeseek');
+    const settings = hook.result.current.routes!.moreRouteRuntime.reader.data.settings;
+    await act(async () => write.resolve({ membership: [], counts: {}, changed: [], settings }));
+    const committed = mockUseNotificationsRuntime.mock.calls.at(-1)![0].committedNotificationSources;
+    expect(committed?.enabled).not.toContain('nodeseek');
+    expect(committed?.disableCounts.nodeseek).toBe(1);
   });
 
   it('exposes local routes while keeping WebViews blocked during proxy load', async () => {

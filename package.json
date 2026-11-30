@@ -40,7 +40,7 @@
     "prestart": "npm run build:composer",
     "start": "expo start --dev-client",
     "visual:gallery": "node scripts/start-visual-gallery.mjs",
-    "postinstall": "patch-package && npm run build:composer",
+    "postinstall": "patch-package --error-on-fail && npm run build:composer",
     "lint": "eslint . --max-warnings=0",
     "format": "prettier --write \"**/*.{ts,tsx,mts,js,mjs,cjs,json,yml,yaml}\"",
     "format:check": "prettier --check \"**/*.{ts,tsx,mts,js,mjs,cjs,json,yml,yaml}\"",

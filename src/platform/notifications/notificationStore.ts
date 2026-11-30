@@ -4,6 +4,7 @@ import { recordDiagnosticError } from '@/platform/diagnostics/diagnostics';
 
 export const NOTIFICATION_STORAGE_KEY = 'wz.notifications.v1';
 const MAX_DELIVERED_IDS = 200;
+const firstOptInSources = new Set<NotificationSource>(['nodeseek', 'linuxdo', 'yaohuo']);
 
 interface NotificationSourceState {
   intentEnabled: boolean;
@@ -96,7 +97,17 @@ export async function loadNotificationState() {
   const raw = await AsyncStorage.getItem(NOTIFICATION_STORAGE_KEY);
   if (raw === null) return defaultNotificationState();
   try {
-    return normalizeNotificationState(JSON.parse(raw));
+    const stored = JSON.parse(raw) as Partial<NotificationState> | null;
+    if (
+      stored?.version !== 1 ||
+      typeof stored.globalEnabled !== 'boolean' ||
+      typeof stored.hasOptedIn !== 'boolean' ||
+      !stored.sources ||
+      typeof stored.sources !== 'object' ||
+      Array.isArray(stored.sources)
+    )
+      throw Object.assign(new Error('通知存储格式损坏'), { reason: 'invalid_response' });
+    return normalizeNotificationState(stored);
   } catch (error) {
     recordDiagnosticError('app', 'notification-state-load', error);
     throw Object.assign(new Error('通知存储格式损坏'), { reason: 'invalid_response' });
@@ -135,7 +146,7 @@ export function setGlobalNotificationIntent(enabled: boolean) {
       sources[source] = {
         ...previous,
         ...restartNotificationDelivery(previous),
-        intentEnabled: firstOptIn || previous.intentEnabled
+        intentEnabled: previous.intentEnabled || (firstOptIn && firstOptInSources.has(source))
       };
     }
     return {
@@ -192,18 +203,24 @@ export function confirmDisabledNotificationDismissal(
   });
 }
 
-export type NotificationContentDisableGuard = NotificationDeliveryScope & {
-  sourceStillDisabled(): Promise<boolean>;
+export type NotificationContentDisableGuard = {
+  identityKey: string | undefined;
+  deliveryGeneration: number;
+  sourceStillDisabled?(): Promise<boolean>;
 };
 
 export function clearNotificationSourceForContentDisable(
   source: NotificationSource,
-  guard?: NotificationContentDisableGuard
+  guard: NotificationContentDisableGuard
 ) {
   return updateNotificationState(async (current) => {
     const previous = current.sources[source];
     const { identityKey, intentEnabled } = previous;
-    if (guard && (!ownsNotificationDelivery(previous, guard) || !(await guard.sourceStillDisabled()))) return current;
+    if (
+      !ownsNotificationDelivery(previous, guard) ||
+      (guard.sourceStillDisabled && !(await guard.sourceStillDisabled()))
+    )
+      return current;
     return {
       ...current,
       sources: {
@@ -261,7 +278,7 @@ export function readNotificationDeliveryScope(state: NotificationState, source: 
 
 function ownsNotificationDelivery(
   sourceState: Pick<NotificationSourceState, 'identityKey' | 'deliveryGeneration'>,
-  scope: NotificationDeliveryScope
+  scope: Pick<NotificationContentDisableGuard, 'identityKey' | 'deliveryGeneration'>
 ) {
   return (
     sourceState.identityKey === scope.identityKey && (sourceState.deliveryGeneration ?? 0) === scope.deliveryGeneration
