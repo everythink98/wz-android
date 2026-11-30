@@ -29,6 +29,7 @@
 | App 内真实来源与系统验收场景 | [Agent Live](../tests/live/agent-live.md) |
 | 已确认待处理技术债务与验收缺口 | [待处理项](code-cleanup-map.md) |
 | 审查修复的批次、已验收分支与剩余边界 | [修复取证记录](review-remediation.md) |
+| 状态不变量、历史盘点对应关系、反例与证明前提 | [状态不变量复核](state-invariants.md) |
 | 当前实现和可运行行为 | 代码、配置与实际运行结果 |
 | 本机专项取证与设备历史证据 | `memory/` 与 `docs/emulator-baseline.md` |
 

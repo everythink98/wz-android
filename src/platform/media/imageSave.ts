@@ -36,6 +36,8 @@ type ImageSaveLease =
   | { kind: 'downloading'; native: NativeImageDownload; id: string }
   | { kind: 'downloaded'; native: NativeImageDownload; id: string; uri: string };
 
+let nextInlineImageId = 0;
+
 function assertCurrent(options: ImageSaveRequestOptions) {
   if (options.signal?.aborted) throw new Error('图片保存已取消');
   options.assertCurrent?.();
@@ -89,7 +91,12 @@ export async function saveImageUriToLibrary(
       if (dataImage) {
         const baseDirectory = FileSystem.cacheDirectory;
         if (!baseDirectory) throw new Error('无法创建图片文件');
-        lease = { kind: 'local-file', uri: `${baseDirectory}${safeFileName('forum-image', dataImage.extension)}` };
+        const { File } = await import('expo-file-system');
+        assertCurrent(requestOptions);
+        const name = safeFileName(`forum-image-${++nextInlineImageId}`, dataImage.extension);
+        const temporary = new File(`${baseDirectory}${name}`);
+        temporary.create({ overwrite: false });
+        lease = { kind: 'local-file', uri: temporary.uri };
         await FileSystem.writeAsStringAsync(lease.uri, dataImage.base64, { encoding: FileSystem.EncodingType.Base64 });
         assertCurrent(requestOptions);
         if (Platform.OS === 'android') {

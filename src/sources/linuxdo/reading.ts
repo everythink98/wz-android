@@ -109,11 +109,16 @@ export function createLinuxDoReadingSender({
               'Discourse-Background': 'true'
             }
           },
-          fetcher: withRequestBeforeSend((input, init) => {
-            beforePost?.();
-            delivery.state = { kind: 'posting', attempt: delivery.state.attempt };
-            return fetcher(input, init);
-          }, assertCurrent),
+          fetcher: withRequestBeforeSend(
+            (input, init) => {
+              delivery.state = { kind: 'posting', attempt: delivery.state.attempt };
+              return fetcher(input, init);
+            },
+            () => {
+              assertCurrent();
+              beforePost?.();
+            }
+          ),
           signal,
           csrfToken,
           userAgent: agent,

@@ -36,32 +36,58 @@ export type PendingNodeSeekPollCreation = {
   persistResult(result: unknown): Promise<void>;
 };
 
-export async function materializePendingNodeSeekPolls({
-  content,
-  polls,
-  identityKey,
-  assertCurrent,
-  confirmReplacement,
-  createPoll,
-  notify
-}: {
-  content: string;
-  polls: PendingNodeSeekPoll[];
-  identityKey: string;
-  assertCurrent: () => void;
-  confirmReplacement: (poll: PendingNodeSeekPoll) => Promise<boolean>;
-  createPoll: (poll: PendingNodeSeekPoll, lifecycle: PendingNodeSeekPollCreation) => Promise<unknown>;
-  notify: (message: string) => void;
-}) {
+export function preparePendingPollText(content: string) {
+  const ranges = nodeSeekPendingPollTokenRanges(content);
+  const tokenIds =
+    content.split('<!-- wz:nodeseek-poll:').length - 1 === ranges.length ? ranges.map((range) => range.localId) : null;
+  return {
+    tokenIds,
+    replace(markers: ReadonlyMap<string, string>) {
+      const parts: string[] = [];
+      let offset = 0;
+      for (const range of ranges) {
+        const token = content.slice(range.from, range.to);
+        parts.push(
+          content.slice(offset, range.from),
+          token === nodeSeekPendingPollToken(range.localId) ? markers.get(range.localId)! : token
+        );
+        offset = range.to;
+      }
+      parts.push(content.slice(offset));
+      return parts.join('');
+    }
+  };
+}
+
+export async function materializePendingNodeSeekPolls(
+  {
+    content,
+    polls,
+    identityKey,
+    assertCurrent,
+    confirmReplacement,
+    createPoll,
+    notify
+  }: {
+    content: string;
+    polls: PendingNodeSeekPoll[];
+    identityKey: string;
+    assertCurrent: () => void;
+    confirmReplacement: (poll: PendingNodeSeekPoll) => Promise<boolean>;
+    createPoll: (poll: PendingNodeSeekPoll, lifecycle: PendingNodeSeekPollCreation) => Promise<unknown>;
+    notify: (message: string) => void;
+  },
+  prepareText = preparePendingPollText
+) {
   const invalid = (message: string) => {
     notify(message);
     return new PendingNodeSeekPollError(message);
   };
-  const tokenRanges = nodeSeekPendingPollTokenRanges(content);
-  const tokenIds = tokenRanges.map((range) => range.localId);
+  const text = prepareText(content);
+  const tokenIds = text.tokenIds;
   const pollIds = new Set(polls.map((poll) => poll.localId));
   if (
-    content.split('<!-- wz:nodeseek-poll:').length - 1 !== tokenRanges.length ||
+    !tokenIds ||
     tokenIds.length !== polls.length ||
     new Set(tokenIds).size !== tokenIds.length ||
     pollIds.size !== polls.length ||
@@ -148,18 +174,7 @@ export async function materializePendingNodeSeekPolls({
       replacePendingNodeSeekPollToken(nodeSeekPendingPollToken(poll.localId), poll.localId, remoteId)
     );
   }
-  const parts: string[] = [];
-  let offset = 0;
-  for (const range of tokenRanges) {
-    const token = content.slice(range.from, range.to);
-    parts.push(
-      content.slice(offset, range.from),
-      token === nodeSeekPendingPollToken(range.localId) ? markers.get(range.localId)! : token
-    );
-    offset = range.to;
-  }
-  parts.push(content.slice(offset));
-  const markdown = parts.join('');
+  const markdown = text.replace(markers);
   if (markdown.includes('<!-- wz:nodeseek-poll:')) throw invalid('本地投票数据不完整，请移除后重新插入');
   return markdown;
 }

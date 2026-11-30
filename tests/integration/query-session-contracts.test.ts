@@ -1,10 +1,155 @@
 import { describe, expect, it, vi } from 'vitest';
+import { onlineManager, QueryObserver } from '@tanstack/react-query';
 import { accountQueryKeys, createAppQueryClient, forumQueryKeys } from '@/platform/query/serverState';
+import { resumeExactQuery } from '@/platform/query/useFirstPageInfiniteQuery';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { canonicalEnabledSourcesKey } from '@/domain/reader/contentSourcePreferences';
 import { resetForumSourceQueries } from '@/features/account/sessionQueryOwnership';
 
 describe('forum server state', () => {
+  it('lets a later cache refetch use the saved transport after the recovery owner leaves', async () => {
+    const client = createAppQueryClient();
+    const queryKey = ['recovered-cache'];
+    const owner = new AbortController();
+    const queryFn = vi.fn<() => Promise<string>>().mockResolvedValueOnce('recovered').mockResolvedValueOnce('fresh');
+    try {
+      await expect(resumeExactQuery(client, { queryKey, queryFn }, () => true, owner.signal)).resolves.toEqual({
+        kind: 'success'
+      });
+      owner.abort();
+      await client.refetchQueries({ queryKey, exact: true });
+      expect(client.getQueryData(queryKey)).toBe('fresh');
+    } finally {
+      client.clear();
+    }
+  });
+
+  it('cancels an offline recovery after invalidation changes the cached state', async () => {
+    const client = createAppQueryClient();
+    const queryKey = ['offline-recovery'];
+    const queryFn = vi.fn(async () => 'fresh');
+    const owner = new AbortController();
+    const wasOnline = onlineManager.isOnline();
+    onlineManager.setOnline(false);
+    const read = resumeExactQuery(client, { queryKey, queryFn }, () => true, owner.signal);
+    try {
+      await client.invalidateQueries({ queryKey, refetchType: 'none' });
+      expect(client.getQueryState(queryKey)).toMatchObject({ fetchStatus: 'paused', isInvalidated: true });
+      owner.abort();
+      expect(client.getQueryState(queryKey)?.fetchStatus).toBe('idle');
+      await expect(read).resolves.toEqual({ kind: 'stale' });
+      expect(queryFn).not.toHaveBeenCalled();
+    } finally {
+      await client.cancelQueries({ queryKey });
+      await read;
+      onlineManager.setOnline(wasOnline);
+      client.clear();
+    }
+  });
+
+  it('leaves a new fetch running when the completed recovery is canceled by a cache listener', async () => {
+    const client = createAppQueryClient();
+    const queryKey = ['replaced-recovery'];
+    const owner = new AbortController();
+    const next = Promise.withResolvers<string>();
+    let replacement: Promise<string> | undefined;
+    const unsubscribe = client.getQueryCache().subscribe((event) => {
+      if (event.type !== 'updated' || event.action.type !== 'success' || replacement) return;
+      replacement = client.fetchQuery({ queryKey, queryFn: () => next.promise, staleTime: 0 });
+      owner.abort();
+    });
+    try {
+      const read = await resumeExactQuery(client, { queryKey, queryFn: async () => 'first' }, () => true, owner.signal);
+      expect(read.kind).toBe('stale');
+      expect(client.getQueryState(queryKey)?.fetchStatus).toBe('fetching');
+      next.resolve('second');
+      await expect(replacement).resolves.toBe('second');
+      expect(client.getQueryData(queryKey)).toBe('second');
+    } finally {
+      unsubscribe();
+      next.resolve('second');
+      await replacement;
+      client.clear();
+    }
+  });
+
+  it('does not adopt a replacement started by the synchronous offline-pause notification', async () => {
+    const client = createAppQueryClient();
+    const queryKey = ['reentrant-pause'];
+    const owner = new AbortController();
+    const next = Promise.withResolvers<string>();
+    const wasOnline = onlineManager.isOnline();
+    onlineManager.setOnline(false);
+    let replacement: Promise<string> | undefined;
+    const unsubscribe = client.getQueryCache().subscribe((event) => {
+      if (event.type !== 'updated' || event.action.type !== 'pause') return;
+      void client.cancelQueries({ queryKey, exact: true });
+      replacement = client.fetchQuery({ queryKey, queryFn: () => next.promise, networkMode: 'always' });
+    });
+    const read = resumeExactQuery(client, { queryKey, queryFn: async () => 'old' }, () => true, owner.signal);
+    try {
+      expect(replacement).toBeDefined();
+      owner.abort();
+      expect(client.getQueryState(queryKey)?.fetchStatus).toBe('fetching');
+      next.resolve('replacement');
+      await expect(replacement).resolves.toBe('replacement');
+      await expect(read).resolves.toEqual({ kind: 'stale' });
+    } finally {
+      unsubscribe();
+      next.resolve('replacement');
+      await replacement?.catch(() => undefined);
+      await read;
+      onlineManager.setOnline(wasOnline);
+      client.clear();
+    }
+  });
+
+  it('does not credit a replacement refetch to the recovery it superseded', async () => {
+    const client = createAppQueryClient();
+    const queryKey = ['superseded-recovery'];
+    client.setQueryData(queryKey, 'cached');
+    const first = Promise.withResolvers<string>();
+    const read = resumeExactQuery(client, { queryKey, queryFn: () => first.promise }, () => true);
+    const replacement = new QueryObserver(client, { queryKey, queryFn: async () => 'replacement', enabled: false });
+    try {
+      await replacement.refetch();
+      expect(client.getQueryData(queryKey)).toBe('replacement');
+      await expect(read).resolves.toEqual({ kind: 'stale' });
+    } finally {
+      first.resolve('late');
+      await read;
+      replacement.destroy();
+      client.clear();
+    }
+  });
+
+  it('keeps the request identity when a query function starts a replacement before returning', async () => {
+    const client = createAppQueryClient();
+    const queryKey = ['reentrant-recovery'];
+    client.setQueryData(queryKey, 'cached');
+    const owner = new AbortController();
+    const next = Promise.withResolvers<string>();
+    const observer = new QueryObserver(client, { queryKey, queryFn: () => next.promise, enabled: false });
+    let replacement: ReturnType<typeof observer.refetch> | undefined;
+    try {
+      const queryFn = async () => {
+        replacement = observer.refetch();
+        return 'superseded';
+      };
+      const read = resumeExactQuery(client, { queryKey, queryFn }, () => true, owner.signal);
+      owner.abort();
+      expect(client.getQueryState(queryKey)?.fetchStatus).toBe('fetching');
+      next.resolve('replacement');
+      await expect(read).resolves.toEqual({ kind: 'stale' });
+      expect((await replacement)?.data).toBe('replacement');
+    } finally {
+      next.resolve('replacement');
+      await replacement;
+      observer.destroy();
+      client.clear();
+    }
+  });
+
   it('deduplicates concurrent reads and keeps the successful value for the same structured key', async () => {
     const client = createAppQueryClient();
     const pending = Promise.withResolvers<string>();

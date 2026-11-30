@@ -61,8 +61,12 @@ function senderProfileId(href: string) {
   return id && Number.isSafeInteger(Number(id)) && Number(id) > 0 ? id : undefined;
 }
 
-function parsePage(html: string, unreadOnly = false, categoryId = 'all'): NotificationPage {
+function parsePage(html: string, requestedPage: number, unreadOnly = false, categoryId = 'all'): NotificationPage {
   const root = parseHtml(html);
+  const marker = elementText(root.querySelector('.showpage')).match(/(\d+)\s*\/\s*(\d+)\s*页/);
+  const current = Number(marker?.[1]) || 1;
+  const total = Number(marker?.[2]) || current;
+  if (marker && Number(marker[1]) !== requestedPage) throw new Error('妖火消息分页格式不正确');
   const rows = root.querySelectorAll('.msglist-rows .msglist-row');
   const explicitEmpty = Boolean(root.querySelector('.msglist-page .msglist-empty'));
   if (!rows.length && !explicitEmpty) throw new Error('妖火消息列表格式不正确');
@@ -101,15 +105,11 @@ function parsePage(html: string, unreadOnly = false, categoryId = 'all'): Notifi
           url: `${YAOHUO_BASE_URL}/bbs/messagelist_view.aspx?id=${encodeURIComponent(id)}`
         },
         remoteGroup: categoryId,
-        remoteCursor: String(currentPage(root)),
+        remoteCursor: String(current),
         remoteReadId: id
       } satisfies ForumNotification
     ];
   });
-  const pageText = elementText(root.querySelector('.showpage'));
-  const match = pageText.match(/(\d+)\s*\/\s*(\d+)\s*页/);
-  const current = Number(match?.[1]) || 1;
-  const total = Number(match?.[2]) || current;
   const hasMore = current < total;
   return annotateSourceDiagnosticSummary(
     {
@@ -127,11 +127,6 @@ function parsePage(html: string, unreadOnly = false, categoryId = 'all'): Notifi
       hasDegradation: rows.length > items.length + filteredCount
     }
   );
-}
-
-function currentPage(root: ReturnType<typeof parseHtml>) {
-  const match = elementText(root.querySelector('.showpage')).match(/(\d+)\s*\/\s*\d+\s*页/);
-  return Number(match?.[1]) || 1;
 }
 
 function detailContent(root: ReturnType<typeof parseHtml>, detailUrl: string) {
@@ -471,7 +466,7 @@ async function readListPage(options: NotificationAdapterAccess, page: number, un
     signal: options.signal,
     timeoutMs: options.timeoutMs
   });
-  return parsePage(result.html, unreadOnly, categoryId);
+  return parsePage(result.html, page, unreadOnly, categoryId);
 }
 
 export const yaohuoNotificationAdapter = {

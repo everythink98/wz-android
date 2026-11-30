@@ -1832,13 +1832,20 @@ describe('Create topic screen', () => {
         description: ''
       }
     ];
+    draft.attachments.push({
+      ...draft.attachments[0],
+      uri: 'file:///draft/a.pdf',
+      name: 'a.pdf',
+      mimeType: 'application/pdf'
+    });
     const pickAttachments = jest.fn<Controller['pickAttachments']>(async () => undefined);
     const view = await render(<Harness initialDraft={draft} overrides={{ pickAttachments }} />);
     await openTopicMore(view);
-    await press(view.getByLabelText('文件 1'));
-    expect(view.getByText(/^随帖文件 · .* · 发布时上传$/)).toBeTruthy();
+    await press(view.getByLabelText('文件 2'));
+    expect(view.getAllByText(/^随帖文件 · .* · 发布时上传$/)).toHaveLength(2);
     expect(view.queryByLabelText('a.txt 文件说明')).toBeNull();
     await press(view.getByLabelText('添加说明 a.txt'));
+    expect(view.queryByLabelText('a.pdf 文件说明')).toBeNull();
     await fireEvent.changeText(view.getByLabelText('a.txt 文件说明'), '本地文件介绍');
     await press(view.getByLabelText('收起说明 a.txt'));
     expect(view.queryByLabelText('a.txt 文件说明')).toBeNull();
@@ -1847,10 +1854,10 @@ describe('Create topic screen', () => {
     expect(view.getByLabelText('a.txt 文件说明').props.value).toBe('本地文件介绍');
     await press(view.getByLabelText('选择本地文件'));
     expect(pickAttachments).toHaveBeenCalledWith('yaohuo-file');
-    expect(
-      JSON.parse(view.getByTestId('draft-state', { includeHiddenElements: true }).props.children).attachments[0]
-        .description
-    ).toBe('本地文件介绍');
+    const state = JSON.parse(
+      view.getByTestId('draft-state', { includeHiddenElements: true }).props.children
+    ) as TopicDraft;
+    expect(state.attachments.map((file) => file.description)).toEqual(['本地文件介绍', '']);
   });
 
   it('keeps routine saving feedback in the header and exposes save failures with retry', async () => {

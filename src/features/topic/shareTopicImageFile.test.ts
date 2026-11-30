@@ -21,6 +21,7 @@ const boundary = vi.hoisted(() => ({
   failCopy: false,
   available: true,
   randomSequence: 0,
+  beforeCopy: vi.fn(async () => {}),
   onAvailable: () => {},
   onCopied: () => {},
   share: vi.fn(async (_uri: string, _options: unknown) => {})
@@ -56,6 +57,7 @@ vi.mock('expo-file-system', async () => {
       return fs.statSync(fileURLToPath(this.uri)).size;
     }
     async copy(target: File) {
+      await boundary.beforeCopy();
       if (boundary.failCopy) {
         fs.writeFileSync(fileURLToPath(target.uri), 'partial');
         throw new Error('disk full');
@@ -106,6 +108,7 @@ beforeEach(() => {
   boundary.failCopy = false;
   boundary.available = true;
   boundary.randomSequence = 0;
+  boundary.beforeCopy.mockReset();
   boundary.onAvailable = () => {};
   boundary.onCopied = () => {};
   boundary.share.mockReset();
@@ -145,6 +148,9 @@ describe('topic image sharing', () => {
       `topic-${now + 1}-${'c'.repeat(32)}.png`,
       `topic-${now - retention - 1}-other.png`,
       `topic-${now - retention - 1}-${'d'.repeat(32)}.txt`,
+      `topic--0-${'d'.repeat(32)}.png`,
+      `topic-0001-${'d'.repeat(32)}.png`,
+      `topic--8640000000000001-${'d'.repeat(32)}.png`,
       'someone-elses.png'
     ];
     for (const name of [oldName, ...retainedNames]) writeFileSync(join(folder, name), imageBytes);
@@ -187,6 +193,55 @@ describe('topic image sharing', () => {
     expect(readdirSync(folder)).toEqual([retainedName]);
     expect(statSync(retainedPath).size).toBe(128 * 1024 * 1024);
     expect(readFileSync(fileURLToPath(original))).toEqual(imageBytes);
+  });
+
+  it.each([-1, 0])(
+    'counts a copy created at %i against the limit through its last retained millisecond',
+    async (createdAt) => {
+      const folder = join(boundary.directory, 'topic-share');
+      mkdirSync(folder);
+      const other = join(folder, `topic-${now}-${'f'.repeat(32)}.png`);
+      writeFileSync(other, '');
+      truncateSync(other, 128 * 1024 * 1024 - imageBytes.length);
+      const original = image();
+      vi.mocked(Date.now).mockReturnValue(createdAt);
+      await shareTopicImageFile(original, 'first');
+      const first = fileURLToPath(boundary.share.mock.calls[0]![0]);
+
+      vi.mocked(Date.now).mockReturnValue(createdAt + retention);
+      await expect(shareTopicImageFile(original, 'second')).rejects.toThrow('分享图片缓存已满');
+      expect(readFileSync(first)).toEqual(imageBytes);
+
+      vi.mocked(Date.now).mockReturnValue(createdAt + retention + 1);
+      await shareTopicImageFile(original, 'second');
+      expect(existsSync(first)).toBe(false);
+      expect(boundary.share).toHaveBeenCalledTimes(2);
+    }
+  );
+
+  it('reserves capacity while the native copy is waiting to create its destination', async () => {
+    const folder = join(boundary.directory, 'topic-share');
+    mkdirSync(folder);
+    const retained = join(folder, `topic-${now}-${'f'.repeat(32)}.png`);
+    writeFileSync(retained, '');
+    truncateSync(retained, 128 * 1024 * 1024 - imageBytes.length);
+    const entered = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    boundary.beforeCopy.mockImplementationOnce(() => {
+      entered.resolve();
+      return resume.promise;
+    });
+    const original = image();
+    const first = shareTopicImageFile(original, 'first');
+    try {
+      await entered.promise;
+      await expect(shareTopicImageFile(original, 'second')).rejects.toThrow('分享图片缓存已满');
+    } finally {
+      resume.resolve();
+      await first;
+    }
+    expect(boundary.beforeCopy).toHaveBeenCalledTimes(1);
+    expect(boundary.share).toHaveBeenCalledTimes(1);
   });
 
   it('removes a partial failed copy while preserving the original capture', async () => {

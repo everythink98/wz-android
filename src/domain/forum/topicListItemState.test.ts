@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
 import { createEmptyReaderData, topicKey } from '@/domain/reader/readerData';
 import {
@@ -70,6 +71,56 @@ describe('Android topic list item state', () => {
     expect(onSelected).toHaveBeenCalledTimes(1);
     expect(selected.getSnapshot().read).toBe(false);
   });
+
+  it.each([false, true])(
+    'preserves snapshot identity exactly across visible changes (private=%s)',
+    (isPrivateMessage) => {
+      const item: Topic = { ...topic, source: 'linuxdo', id: '1', url: 'https://linux.do/t/1', isPrivateMessage };
+      const key = topicKey(item);
+      const states = Array.from({ length: 32 }, (_, bits) => {
+        const favorite = Boolean(bits & 1);
+        const inHistory = Boolean(bits & 2);
+        const visited = Boolean(bits & 4);
+        const hasNewReplies = Boolean(bits & 8);
+        const listDensity = bits & 16 ? ('compact' as const) : ('standard' as const);
+        return {
+          index: {
+            favorites: favorite ? { [key]: true } : {},
+            history: inHistory ? { [key]: true } : {},
+            reading: { [item.id]: { visited, hasNewReplies } },
+            listDensity
+          },
+          visible: {
+            favorite,
+            listDensity,
+            read: inHistory || (!isPrivateMessage && visited),
+            ...(!isPrivateMessage && hasNewReplies ? { hasNewReplies: true } : {})
+          }
+        };
+      });
+
+      for (const from of states) {
+        for (const to of states) {
+          const store = createTopicListItemStateStore(from.index);
+          const selection = store.select(item);
+          const before = selection.getSnapshot();
+          let notifications = 0;
+          const unsubscribe = selection.subscribe(() => notifications++);
+          store.setIndex(to.index);
+
+          const after = selection.getSnapshot();
+          const changed = !isDeepStrictEqual(from.visible, to.visible);
+          const transition = `${JSON.stringify(from.visible)} → ${JSON.stringify(to.visible)}`;
+          expect(after, transition).toEqual(to.visible);
+          expect(after === before, transition).toBe(!changed);
+          expect(notifications, transition).toBe(changed ? 1 : 0);
+          unsubscribe();
+          store.setIndex(from.index);
+          expect(notifications, transition).toBe(changed ? 1 : 0);
+        }
+      }
+    }
+  );
 
   it('looks up topic row state without enumerating ReaderData records', () => {
     const data = createEmptyReaderData();

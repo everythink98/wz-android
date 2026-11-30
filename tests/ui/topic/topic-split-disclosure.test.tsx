@@ -1,4 +1,5 @@
 import { describe, expect, it } from '@jest/globals';
+import { act, renderHook } from '@testing-library/react-native';
 import { Profiler } from 'react';
 import { fireEvent, render } from '../render';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
@@ -116,6 +117,28 @@ const splitDetails = (label: string) =>
   ).join('')}</p></details>`;
 
 describe('typed topic disclosure state', () => {
+  it('keeps the current disclosure and tab when a callback from a retired topic arrives', async () => {
+    const hook = await renderHook(({ topic }: { topic: string }) => useTopicSplitDisclosureStore(topic), {
+      initialProps: { topic: 'first' }
+    });
+    const retired = hook.result.current;
+    for (const topic of ['second', 'first']) {
+      await hook.rerender({ topic });
+      await act(() => {
+        hook.result.current.selectTab('report', 'second');
+        hook.result.current.toggle('details', false);
+      });
+      const current = hook.result.current;
+      expect(current.activeTabByKey.report).toBe('second');
+      expect(current.expandedByKey.details).toBe(true);
+      await act(() => {
+        retired.selectTab('report', 'first');
+        retired.toggle('details', false);
+      });
+      expect(hook.result.current).toBe(current);
+    }
+  });
+
   it('does not commit when the already-visible default tab is selected', async () => {
     let commits = 0;
     const view = await render(

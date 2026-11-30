@@ -544,6 +544,31 @@ describe('User screen behavior', () => {
     expect(view.getByTestId('user-bio-text').props.numberOfLines).toBe(2);
   });
 
+  it('keeps every committed biography collapsed when switching from an expanded user', async () => {
+    const alice = { ...profile, bio: 'Alice biography' };
+    const bob = { ...profile, id: 'bob', bio: 'Bob biography' };
+    const bobLineLimits: (number | undefined)[] = [];
+    let tree: Awaited<ReturnType<typeof render>> | undefined;
+    const recordCommit = () => {
+      const text = tree?.queryByTestId('user-bio-text');
+      if (text?.props.children === bob.bio) bobLineLimits.push(text.props.numberOfLines);
+    };
+    const screen = (user: typeof alice) => (
+      <React.Profiler id="user-profile" onRender={recordCommit}>
+        {userScreen({ profile: user, requestedUser: user })}
+      </React.Profiler>
+    );
+    tree = await render(screen(alice));
+    await fireEvent(tree.getByTestId('user-bio-measure', { includeHiddenElements: true }), 'textLayout', {
+      nativeEvent: { lines: [{}, {}, {}] }
+    });
+    await fireEvent.press(tree.getByLabelText('展开简介'));
+    expect(tree.getByTestId('user-bio-text').props.numberOfLines).toBeUndefined();
+    await tree.rerender(screen(bob));
+    expect(bobLineLimits).toContain(2);
+    expect(bobLineLimits).not.toContain(undefined);
+  });
+
   it.each(['nodeseek', 'v2ex', 'linuxdo', 'yaohuo'] as const)(
     'shows zero counts and deduplicates statistics according to %s semantics',
     async (source) => {

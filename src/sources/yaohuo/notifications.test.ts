@@ -795,6 +795,34 @@ describe('Yaohuo notifications', () => {
 });
 
 describe('Yaohuo unread snapshot scan', () => {
+  it('accepts older terminal markup without a page marker', async () => {
+    const fetcher = vi.fn(async (input: string) => {
+      const page = Number(new URL(input).searchParams.get('page'));
+      return html(
+        messageListRow({ id: String(page), unread: true }) + (page === 1 ? '<div class="showpage">1/2 页</div>' : '')
+      );
+    });
+    await expect(
+      yaohuoNotificationAdapter.readUnreadSnapshot({ fetcher, identityKey: 'yaohuo:7', userId: '7' })
+    ).resolves.toMatchObject({ total: 2 });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([1, 3])(
+    'rejects an explicitly different terminal page %i instead of publishing an incomplete count',
+    async (reportedPage) => {
+      const fetcher = vi.fn(async (input: string) => {
+        const page = Number(new URL(input).searchParams.get('page'));
+        const marker = page === 1 ? '1/3' : `${reportedPage}/${reportedPage}`;
+        return html(messageListRow({ id: String(page), unread: true }) + `<div class="showpage">${marker} 页</div>`);
+      });
+      await expect(
+        yaohuoNotificationAdapter.readUnreadSnapshot({ fetcher, identityKey: 'yaohuo:7', userId: '7' })
+      ).rejects.toThrow('妖火消息分页格式不正确');
+      expect(fetcher).toHaveBeenCalledTimes(2);
+    }
+  );
+
   it('rejects a repeated continuation before treating exactly 60 unread rows as an incomplete total', async () => {
     const fetcher = vi.fn(async () =>
       html(

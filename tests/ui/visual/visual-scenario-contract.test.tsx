@@ -45,6 +45,24 @@ import { visualScenarioCatalog, VisualScenarioView } from './catalog';
 import { VisualGalleryApp } from '../../../dev/visual-gallery/VisualGalleryApp';
 
 describe('visual scenario catalog', () => {
+  it('restores the last explicitly selected scenario when a temporary filter is cleared', async () => {
+    const view = await render(
+      <SafeAreaFrameContext.Provider value={{ x: 0, y: 0, width: 390, height: 844 }}>
+        <SafeAreaInsetsContext.Provider value={{ top: 0, right: 0, bottom: 0, left: 0 }}>
+          <VisualGalleryApp />
+        </SafeAreaInsetsContext.Provider>
+      </SafeAreaFrameContext.Provider>
+    );
+    const selected = visualScenarioCatalog[1]!.id;
+    await fireEvent.press(view.getByText('下一个'));
+    expect(view.getByTestId(`visual-frame-${selected}-light-1-controls`)).toBeTruthy();
+    const search = view.getByLabelText('搜索视觉场景');
+    await fireEvent.changeText(search, 'more.proxy.failed');
+    expect(view.getByTestId('visual-frame-more.proxy.failed-light-1-controls')).toBeTruthy();
+    await fireEvent.changeText(search, '');
+    expect(view.getByTestId(`visual-frame-${selected}-light-1-controls`)).toBeTruthy();
+  });
+
   it('keeps fullscreen portals on the window while only ordinary content consumes vertical safe areas', async () => {
     const view = await render(
       <SafeAreaFrameContext.Provider value={{ x: 0, y: 0, width: 390, height: 844 }}>

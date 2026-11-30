@@ -66,10 +66,6 @@ export function VisualGalleryApp() {
   const selected = filtered[effectiveIndex];
 
   useEffect(() => {
-    if (selected?.id && selected.id !== selectedId) setSelectedId(selected.id);
-  }, [selected?.id, selectedId]);
-
-  useEffect(() => {
     if (!fullScreen) return;
     const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
       setFullScreen(false);

@@ -140,6 +140,24 @@ class DiagnosticLogStoreTest {
     assertEquals("new\n", store.read())
   }
 
+  @Test fun keepsTheWritableSegmentAcrossClockRollbackAndRestart() {
+    for (start in listOf(2000L, -99L, Long.MIN_VALUE + 1)) {
+      val directory = temporary.newFolder()
+      var now = start
+      fun reopen() = DiagnosticLogStore(directory, "js", { now }, segmentBytes = 4, segmentCount = 2, retentionMs = 100)
+      val original = reopen()
+      original.append(listOf("aaa"))
+      now = start - 1
+      original.append(listOf("b"))
+      val reopened = reopen()
+      reopened.append(listOf("c"))
+      assertEquals("clock $start", "aaa\nb\nc\n", reopened.read())
+      assertEquals(0L, reopened.rotationCount)
+      now = start + 100
+      assertEquals("clock $start after expiry", "aaa\n", reopened.read())
+    }
+  }
+
   @Test fun rejectsOversizedEventsAndReportsDiskFailuresWithoutThrowing() {
     val store = DiagnosticLogStore(temporary.newFolder(), "js", { 1000L }, 16, 4)
     store.append(listOf("x".repeat(32)))

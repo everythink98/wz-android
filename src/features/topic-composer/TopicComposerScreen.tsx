@@ -572,7 +572,7 @@ export function TopicComposerScreen({
   const [categoryQuery, setCategoryQuery] = useState('');
   const [bodyFocusSignal, setBodyFocusSignal] = useState(0);
   const [insertionError, setInsertionError] = useState('');
-  const [descriptionFileId, setDescriptionFileId] = useState<string | null>(null);
+  const [descriptionFileUri, setDescriptionFileUri] = useState<string | null>(null);
   const titleRef = useRef<TextInput>(null);
   const awaitKeyboardSettled = useCallback(async () => {
     await settleKeyboard();
@@ -733,7 +733,7 @@ export function TopicComposerScreen({
     presentPanel(null);
     setTagQuery('');
     setInsertionError('');
-    setDescriptionFileId(null);
+    setDescriptionFileUri(null);
     setTitleMetadataExpanded(false);
     setEditorPanelOpen(false);
     setEditorFocusPending(false);
@@ -1745,7 +1745,7 @@ export function TopicComposerScreen({
                         </View>
                       ) : null}
                       {visibleAttachments.map((file) => (
-                        <View key={file.id} style={styles.section}>
+                        <View key={file.uri} style={styles.section}>
                           <View style={styles.attachmentIdentity}>
                             <AttachmentThumbnail file={file} />
                             <View style={styles.attachmentInfo}>
@@ -1775,7 +1775,7 @@ export function TopicComposerScreen({
                                       }[file.status]}
                                 </Text>
                               </View>
-                              {file.description && descriptionFileId !== file.id ? (
+                              {file.description && descriptionFileUri !== file.uri ? (
                                 <Text numberOfLines={2} style={styles.muted}>
                                   {file.description}
                                 </Text>
@@ -1785,12 +1785,12 @@ export function TopicComposerScreen({
                               {file.kind === 'yaohuo-file' ? (
                                 <Pressable
                                   accessibilityRole="button"
-                                  accessibilityLabel={`${descriptionFileId === file.id ? '收起说明' : file.description ? '编辑说明' : '添加说明'} ${file.name}`}
-                                  accessibilityState={{ disabled: c.busy, expanded: descriptionFileId === file.id }}
+                                  accessibilityLabel={`${descriptionFileUri === file.uri ? '收起说明' : file.description ? '编辑说明' : '添加说明'} ${file.name}`}
+                                  accessibilityState={{ disabled: c.busy, expanded: descriptionFileUri === file.uri }}
                                   style={[styles.attachmentAction, c.busy && styles.disabled]}
                                   disabled={c.busy}
                                   onPress={panelAction(() =>
-                                    setDescriptionFileId((current) => (current === file.id ? null : file.id))
+                                    setDescriptionFileUri((current) => (current === file.uri ? null : file.uri))
                                   )}
                                 >
                                   <Pencil size={20} color={theme.muted} />
@@ -1845,7 +1845,7 @@ export function TopicComposerScreen({
                             </View>
                           </View>
                           {file.error ? <Text style={styles.error}>{file.error}</Text> : null}
-                          {file.kind === 'yaohuo-file' && descriptionFileId === file.id ? (
+                          {file.kind === 'yaohuo-file' && descriptionFileUri === file.uri ? (
                             <View style={styles.attachmentDescription}>
                               <AppTextInput
                                 accessibilityLabel={`${file.name} 文件说明`}
@@ -1859,7 +1859,7 @@ export function TopicComposerScreen({
                                   changePanelDraft((value) => ({
                                     ...value,
                                     attachments: value.attachments.map((item) =>
-                                      item.id === file.id ? { ...item, description } : item
+                                      item.uri === file.uri ? { ...item, description } : item
                                     )
                                   }))
                                 }

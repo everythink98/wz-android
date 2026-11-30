@@ -36,6 +36,40 @@ describe('compatible remote image sources', () => {
     expect(cachedCompatibleSvgArtifact(source)).toBeNull();
   });
 
+  it.each([false, true])(
+    'keeps a newer SVG acquisition when an old poster refreshes (no-store=%s)',
+    async (noStore) => {
+      const source = { uri: `https://images.example.com/changed-representation-${noStore}.svg` };
+      const renderPoster = vi.fn(async () => poster(10, 10, 'file:///cache/rebuilt.png'));
+      const acquire = (uri: string, text: string, transient = false) =>
+        recoverCompatibleSvgArtifact(
+          { uri },
+          {
+            fetcher: async () =>
+              new Response(`<svg><desc>${text}</desc></svg>`, {
+                headers: { 'content-type': 'image/svg+xml', 'cache-control': transient ? 'no-store' : 'public' }
+              }),
+            renderPoster
+          }
+        );
+      const old = await acquire(source.uri, 'old', noStore);
+      if (!noStore) {
+        for (let i = 0; i < 32; i++) await acquire(`https://images.example.com/displace-${i}.svg`, 'filler');
+      }
+      const current = await acquire(source.uri, 'current');
+      if (!old || !current) throw new Error('Missing SVG fixture');
+      expect(old.documentDataUri).not.toBe(current.documentDataUri);
+      const [oldRefresh, currentRefresh] = await Promise.all([
+        refreshCompatibleSvgPoster(old, { renderPoster }),
+        refreshCompatibleSvgPoster(current, { renderPoster })
+      ]);
+      expect(oldRefresh.documentDataUri).toBe(old.documentDataUri);
+      expect(currentRefresh.documentDataUri).toBe(current.documentDataUri);
+      await refreshCompatibleSvgPoster(old, { renderPoster });
+      expect(cachedCompatibleSvgArtifact(source)).toBe(currentRefresh);
+    }
+  );
+
   it('preserves the original complex SVG document while producing a poster artifact', async () => {
     const source = { uri: 'https://images.example.com/report.svg' };
     const fetcher = vi.fn<Fetcher>(

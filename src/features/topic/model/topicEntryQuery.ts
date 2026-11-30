@@ -12,7 +12,6 @@ import type { ReadGateway } from '@/sources/readGateway';
 import { createTopicEntryVisit, type TopicEntryVisit } from './topicEntryVisit';
 
 type PolicyAccount = Parameters<typeof captureDiscoursePolicyRead>[1];
-type TopicQueryKey = ReturnType<typeof forumQueryKeys.topic>;
 
 export function createTopicEntryRead({
   entryVisit,
@@ -83,13 +82,14 @@ export function createTopicEntryRead({
 }
 
 type Admission = {
-  queryKey: TopicQueryKey;
+  cacheKey: string;
   visit: TopicEntryVisit;
-  startedFetch: boolean;
 };
 
 export function createTopicEntryPrefetch(queryClient: QueryClient) {
   const pending = new Map<string, Admission>();
+  const startedFetches = new WeakSet<Promise<unknown>>();
+  const cache = queryClient.getQueryCache();
   return {
     start({
       routeKey,
@@ -113,25 +113,38 @@ export function createTopicEntryPrefetch(queryClient: QueryClient) {
         scope: sessionEpochs,
         readPlanScope: topicReadPlan.cacheScope
       });
-      const state = queryClient.getQueryState<TopicDetail>(queryKey);
+      const cacheKey = queryClient.defaultQueryOptions({ queryKey }).queryHash;
+      const before = cache.get<TopicDetail>(cacheKey);
+      const state = before?.state;
       if (state?.data && !state.isInvalidated) return;
       const visit = createTopicEntryVisit(hashKey(queryKey), Boolean(state?.data));
-      const startedFetch =
-        state?.fetchStatus !== 'fetching' ||
-        [...pending.values()].some((entry) => entry.startedFetch && entry.visit.key === visit.key);
-      pending.set(routeKey, { queryKey, visit, startedFetch });
-      void queryClient.prefetchQuery({
-        queryKey,
-        queryFn: createTopicEntryRead({
-          entryVisit: visit,
-          ordinaryLinuxDoTopic: topic.source === 'linuxdo' && !topic.isPrivateMessage && !state?.data?.isPrivateMessage,
-          policyAccount,
-          queryClient,
-          readGateway,
-          topic,
-          topicReadPlan
-        })
+      pending.set(routeKey, { cacheKey, visit });
+      const read = createTopicEntryRead({
+        entryVisit: visit,
+        ordinaryLinuxDoTopic: topic.source === 'linuxdo' && !topic.isPrivateMessage && !state?.data?.isPrivateMessage,
+        policyAccount,
+        queryClient,
+        readGateway,
+        topic,
+        topicReadPlan
       });
+      let admitting = true;
+      const queryFn: typeof read = (context) => {
+        if (admitting) {
+          admitting = false;
+          const fetch = cache.get(cacheKey)?.promise;
+          if (fetch) startedFetches.add(fetch);
+        }
+        return read(context);
+      };
+      void queryClient.prefetchQuery({ queryKey, queryFn });
+      if (admitting) {
+        admitting = false;
+        // An offline fetch has no transport callback yet. A joined fetch keeps its own query function.
+        const paused = cache.get(cacheKey);
+        if (paused?.state.fetchStatus === 'paused' && paused.options.queryFn === queryFn && paused.promise)
+          startedFetches.add(paused.promise);
+      }
     },
     getVisit(routeKey: string, queryHash: string) {
       const entry = pending.get(routeKey);
@@ -141,12 +154,14 @@ export function createTopicEntryPrefetch(queryClient: QueryClient) {
       for (const [routeKey, entry] of pending) {
         if (hasRoute(routeKey)) continue;
         pending.delete(routeKey);
+        const query = cache.get(entry.cacheKey);
         if (
-          entry.startedFetch &&
-          ![...pending.values()].some(({ visit }) => visit.key === entry.visit.key) &&
-          !queryClient.getQueryCache().find({ queryKey: entry.queryKey, exact: true })?.getObserversCount()
+          query?.promise &&
+          startedFetches.has(query.promise) &&
+          !query.getObserversCount() &&
+          ![...pending.values()].some(({ cacheKey }) => cacheKey === entry.cacheKey)
         )
-          void queryClient.cancelQueries({ queryKey: entry.queryKey, exact: true });
+          void query.cancel({ revert: true });
       }
     }
   };

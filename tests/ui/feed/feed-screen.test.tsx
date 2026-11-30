@@ -739,7 +739,7 @@ describe('Feed loading', () => {
     const onOpenTopic = jest.fn();
     const view = await render(renderFeed(false, [topic], { onOpenTopic }));
     const topicCard = view.getByTestId('feed-topic-first');
-    const now = jest.spyOn(Date, 'now').mockReturnValue(1_000);
+    const now = jest.spyOn(performance, 'now').mockReturnValue(1_000);
 
     await fireEvent.press(topicCard);
     await fireEvent.press(topicCard);
@@ -1158,7 +1158,7 @@ describe('Feed loading', () => {
     { wait: 500, reduced: true, fade: false }
   ])('hands off ready rows after $wait ms with reduced motion $reduced', async ({ wait, reduced, fade }) => {
     mockReducedMotion = reduced;
-    const clock = jest.spyOn(Date, 'now').mockReturnValue(1000);
+    const clock = jest.spyOn(performance, 'now').mockReturnValue(1000);
     const timing = jest.spyOn(Animated, 'timing');
     const view = await render(renderFeed(true, []));
     clock.mockReturnValue(1000 + wait);

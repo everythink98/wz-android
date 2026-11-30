@@ -16,7 +16,10 @@ const COMPATIBLE_SVG_TOTAL_TIMEOUT_MS = 30_000;
 
 const compatibleSvgArtifactCache = new Map<string, CompatibleSvgArtifact>();
 const compatibleSvgArtifactRequests = new Map<string, CompatibleSvgSharedRequest<CompatibleSvgArtifact | null>>();
-const compatibleSvgPosterRefreshes = new Map<string, CompatibleSvgSharedRequest<CompatibleSvgArtifact>>();
+const compatibleSvgPosterRefreshes = new Map<
+  CompatibleSvgArtifact,
+  CompatibleSvgSharedRequest<CompatibleSvgArtifact>
+>();
 const compatibleSvgWorkQueue: CompatibleSvgWorkItem[] = [];
 let activeCompatibleSvgWorkItems = 0;
 let nextPosterRevision = 1;
@@ -155,10 +158,7 @@ export function refreshCompatibleSvgPoster(
   if (options.signal?.aborted) {
     return Promise.reject(new Error('SVG 海报重建已取消'));
   }
-  const refreshKey = artifact.noStore
-    ? `${artifact.requestIdentity}\u0000${artifact.posterRevision}`
-    : artifact.requestIdentity;
-  const pending = compatibleSvgPosterRefreshes.get(refreshKey);
+  const pending = compatibleSvgPosterRefreshes.get(artifact);
   if (pending && !pending.settlement) {
     return subscribeCompatibleSvgRequest(pending, options.signal, () => {
       throw new Error('SVG 海报重建已取消');
@@ -168,8 +168,8 @@ export function refreshCompatibleSvgPoster(
   request = {
     consumers: new Set(),
     onEmpty: () => {
-      if (compatibleSvgPosterRefreshes.get(refreshKey) === request) {
-        compatibleSvgPosterRefreshes.delete(refreshKey);
+      if (compatibleSvgPosterRefreshes.get(artifact) === request) {
+        compatibleSvgPosterRefreshes.delete(artifact);
       }
       request.cancelWork?.();
     }
@@ -177,7 +177,7 @@ export function refreshCompatibleSvgPoster(
   const subscription = subscribeCompatibleSvgRequest(request, options.signal, () => {
     throw new Error('SVG 海报重建已取消');
   });
-  compatibleSvgPosterRefreshes.set(refreshKey, request);
+  compatibleSvgPosterRefreshes.set(artifact, request);
   const work = scheduleCompatibleSvgWork(async (deadlineAt, signal) => {
     if (signal.aborted) {
       return null;
@@ -203,7 +203,7 @@ export function refreshCompatibleSvgPoster(
       if (!refreshed) {
         throw new Error('SVG 海报重建超时');
       }
-      if (request.consumers.size > 0 && compatibleSvgPosterRefreshes.get(refreshKey) === request) {
+      if (request.consumers.size > 0 && compatibleSvgArtifactCache.get(artifact.requestIdentity) === artifact) {
         rememberCompatibleSvgArtifact(artifact.requestIdentity, refreshed);
       }
       return refreshed;
@@ -213,8 +213,8 @@ export function refreshCompatibleSvgPoster(
       (error: unknown) => settleCompatibleSvgRequest(request, { error })
     )
     .finally(() => {
-      if (compatibleSvgPosterRefreshes.get(refreshKey) !== request) return;
-      compatibleSvgPosterRefreshes.delete(refreshKey);
+      if (compatibleSvgPosterRefreshes.get(artifact) !== request) return;
+      compatibleSvgPosterRefreshes.delete(artifact);
     });
   return subscription;
 }

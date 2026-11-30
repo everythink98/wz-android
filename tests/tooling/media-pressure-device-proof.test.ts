@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { expect, it, vi } from 'vitest';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -13,6 +14,55 @@ import {
 } from '../../scripts/run-media-pressure-device-proof.mjs';
 
 const expected = { token: 'fixture-token', buildId: 'a'.repeat(32), versionCode: 7 };
+
+it('leaves the screen and unknown session alone after the first session open fails', async () => {
+  const directory = mkdtempSync(path.join(tmpdir(), 'media-open-failure-'));
+  const apk = path.join(directory, 'fixture.apk');
+  writeFileSync(apk, 'fixture');
+  const digest = createHash('sha256').update('fixture').digest('hex');
+  const commands: string[] = [];
+  const open = vi.fn(() => {
+    throw new Error('synthetic open failure');
+  });
+  vi.resetModules();
+  vi.doMock('../../scripts/agent-device-runtime.mjs', () => ({ runAgentDevice: open }));
+  vi.doMock('node:child_process', () => ({
+    execFileSync: (command: string, args: string[]) => {
+      if (command !== 'adb') throw new Error('Unexpected program');
+      const shell = args.slice(2).join(' ');
+      commands.push(shell);
+      if (shell === 'emu avd name') return 'WZ_ImageRuntime_Test_API35';
+      if (shell.startsWith('shell pm path ')) return 'package:/data/app/fixture/base.apk';
+      if (shell.startsWith('shell sha256sum ')) return digest;
+      if (shell.startsWith('shell dumpsys package '))
+        return 'userId=10123\nfirstInstallTime=fixed\nversionCode=7\nUser 0: installed=true';
+      if (shell === 'shell date +%s') return '100000';
+      throw new Error('Unexpected device request: ' + shell);
+    }
+  }));
+  try {
+    const { runMediaPressureDeviceProof } = await import('../../scripts/run-media-pressure-device-proof.mjs');
+    await expect(
+      runMediaPressureDeviceProof([
+        '--serial',
+        'emulator-fixture',
+        '--apk',
+        apk,
+        '--output',
+        path.join(directory, 'results')
+      ])
+    ).rejects.toThrow('synthetic open failure');
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(
+      commands.filter((command) => command.startsWith('exec-out screencap') || command.startsWith('shell input'))
+    ).toEqual([]);
+  } finally {
+    vi.doUnmock('../../scripts/agent-device-runtime.mjs');
+    vi.doUnmock('node:child_process');
+    vi.resetModules();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
 const complete = () => ({
   ...expected,
   processSessionId: `process-${'b'.repeat(32)}`,

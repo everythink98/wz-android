@@ -2063,6 +2063,8 @@ describe('Composer editor runtime codec', () => {
 
   it('keeps replacement template loading independent of cancelled document requests', async () => {
     const { host, postMessage, send, toolbarAction } = await mountRuntime();
+    vi.spyOn(Date, 'now').mockReturnValue(1000);
+    vi.spyOn(Math, 'random').mockReturnValue(0.5);
     const openTemplates = async () => {
       await toolbarAction('templates');
       return postMessage.mock.calls
@@ -2083,6 +2085,11 @@ describe('Composer editor runtime codec', () => {
       }
     });
     const currentRequest = await openTemplates();
+    expect(currentRequest).not.toBe(oldRequest);
+    const templateRequests = postMessage.mock.calls
+      .map(([raw]) => JSON.parse(raw))
+      .filter(({ payload }) => payload.action === 'load-linuxdo-templates');
+    expect(templateRequests.map(({ payload }) => payload.documentEpoch)).toEqual([0, 1]);
     await send({
       type: 'COMMAND',
       payload: {

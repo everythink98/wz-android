@@ -1630,7 +1630,7 @@ export function useTopicComposerController({
       const promise = (async () => {
         const markups: string[] = [];
         let pendingVerification: { message: string; ticket: WritableSessionTicket } | undefined;
-        const updateFile = async (id: string, patch: Partial<TopicDraftAttachment>) => {
+        const updateFile = async (uri: string, patch: Partial<TopicDraftAttachment>) => {
           const current = draftRef.current;
           if (!current || current.id !== value.id || current.identityKey !== value.identityKey)
             throw new Error('上传所属草稿已变化，请先核对上传结果');
@@ -1638,7 +1638,7 @@ export function useTopicComposerController({
             ...current,
             revision: current.revision + 1,
             updatedAt: Date.now(),
-            attachments: current.attachments.map((file) => (file.id === id ? { ...file, ...patch } : file))
+            attachments: current.attachments.map((file) => (file.uri === uri ? { ...file, ...patch } : file))
           };
           // Account restoration waits for this promise. Persist the original owner's confirmed
           // result even if its session was replaced or this screen has already unmounted.
@@ -1648,7 +1648,7 @@ export function useTopicComposerController({
         try {
           if (
             files.some(
-              (file) => draftRef.current?.attachments.find((item) => item.id === file.id)?.status === 'unknown'
+              (file) => draftRef.current?.attachments.find((item) => item.uri === file.uri)?.status === 'unknown'
             ) &&
             !(await confirmOnCurrentRoute(
               '核对上次上传结果',
@@ -1666,9 +1666,9 @@ export function useTopicComposerController({
           for (const file of files) {
             if (abort.signal.aborted) break;
             assertOwner(value, access.ticket);
-            const currentFile = draftRef.current?.attachments.find((item) => item.id === file.id);
+            const currentFile = draftRef.current?.attachments.find((item) => item.uri === file.uri);
             if (!currentFile || currentFile.status === 'uploaded') continue;
-            await updateFile(file.id, { status: 'uploading', error: undefined });
+            await updateFile(file.uri, { status: 'uploading', error: undefined });
             const dispatchState: RequestDispatchState = { mayHaveSent: false };
             let uploadResponseStatus: number | undefined;
             let confirmedMarkup: string | undefined;
@@ -1703,7 +1703,7 @@ export function useTopicComposerController({
                 ensureNodeImageApiKey: async () => apiKey
               });
               confirmedMarkup = markup;
-              await updateFile(file.id, { status: 'uploaded', markup, error: undefined });
+              await updateFile(file.uri, { status: 'uploaded', markup, error: undefined });
               assertOwner(value, access.ticket);
               if (insert && value.source === 'yaohuo') {
                 const current = draftRef.current!;
@@ -1731,7 +1731,7 @@ export function useTopicComposerController({
                   ? `${errorMessage(cause)}；上传结果未知，请先核对，勿重复上传`
                   : errorMessage(cause);
               if (!confirmedMarkup)
-                await updateFile(file.id, {
+                await updateFile(file.uri, {
                   status: unknown ? 'unknown' : abort.signal.aborted && !uploadResponseStatus ? 'queued' : 'failed',
                   error: unknown ? '上传结果未知，请先核对，勿重复上传' : errorMessage(cause)
                 });
@@ -1905,7 +1905,7 @@ export function useTopicComposerController({
       const value = draftRef.current;
       if (!value || isPicking(attachmentWork.current) || getUploadJob(attachmentWork.current) || !operationIdle())
         return;
-      change((current) => ({ ...current, attachments: current.attachments.filter((item) => item.id !== file.id) }));
+      change((current) => ({ ...current, attachments: current.attachments.filter((item) => item.uri !== file.uri) }));
       try {
         if (draftRef.current) await persist(draftRef.current);
         await removeTopicDraftAttachmentFile(value, file);

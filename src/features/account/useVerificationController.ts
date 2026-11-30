@@ -330,7 +330,7 @@ export function useVerificationController({
   const linuxDoInitializationConfirmedRef = useRef(false);
   const linuxDoTerminalWebViewSessionRef = useRef<number | null>(null);
   const recoverySessionRef = useRef<RecoverySession | null>(null);
-  const canceledQueriesRef = useRef(new WeakMap<object, number | undefined>());
+  const canceledQueriesRef = useRef(new WeakMap<object, number>());
   const dismissedRecoveryGroups = useRef(new WeakSet<object>());
   const recoveryRouteFocused = useCallback(() => {
     const routeKey = recoverySessionRef.current?.routeKey;
@@ -826,7 +826,7 @@ export function useVerificationController({
         if (userDismissed && !('kind' in recovery)) {
           if (recovery.dismissalGroup) dismissedRecoveryGroups.current.add(recovery.dismissalGroup);
           const query = appQueryClient.getQueryCache().find({ queryKey: recovery.queryKey, exact: true });
-          if (query) canceledQueriesRef.current.set(query, query.state?.errorUpdatedAt);
+          if (query) canceledQueriesRef.current.set(query, query.state.errorUpdateCount);
         }
         cancelRecoveryTarget(target);
       };
@@ -1108,12 +1108,7 @@ export function useVerificationController({
         }
         if (!('kind' in recovery) && !recovery.explicit) {
           const query = appQueryClient.getQueryCache().find({ queryKey: recovery.queryKey, exact: true });
-          if (
-            query &&
-            canceledQueriesRef.current.has(query) &&
-            canceledQueriesRef.current.get(query) === query.state?.errorUpdatedAt
-          )
-            return false;
+          if (query && canceledQueriesRef.current.get(query) === query.state.errorUpdateCount) return false;
           if (query) canceledQueriesRef.current.delete(query);
         }
         const session = recoverySessionRef.current;

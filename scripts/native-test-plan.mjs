@@ -69,6 +69,7 @@ export const nativeTestTasks = {
       'ApkInstallerSignerTest',
       'ForumSearchCustomTabUrlTest',
       'NotificationDigestExecutorTest',
+      'NotificationDigestReceiptTest',
       'PreviewRegionImageMathTest',
       'ForumPlatformPackageTest',
       'RetainedTabSceneTest',

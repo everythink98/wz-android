@@ -1632,7 +1632,12 @@ describe('Image preview', () => {
       />
     );
 
-    await fireEvent.press(view.getByLabelText('保存图片'));
+    const button = view.getByLabelText('保存图片');
+    await act(async () => {
+      await fireEvent.press(button);
+      await fireEvent.press(button);
+    });
+    expect(onSave).toHaveBeenCalledTimes(1);
     expect(view.getByText('保存中…')).toBeTruthy();
     const saveButton = StyleSheet.flatten(view.getByLabelText('保存图片').props.style);
     expect(saveButton.height).toBeUndefined();
@@ -1711,6 +1716,8 @@ describe('Image preview', () => {
 
       await fireEvent(image, 'progress', { loaded: 3_072, total: 8_192 });
       await act(async () => jest.advanceTimersByTime(10_000));
+      await fireEvent(image, 'loadStart');
+      await fireEvent(image, 'progress', { loaded: 1_024, total: 8_192 });
       await fireEvent(image, 'progress', { loaded: 3_072, total: 8_192 });
       await act(async () => jest.advanceTimersByTime(19_999));
 
@@ -1745,6 +1752,7 @@ describe('Image preview', () => {
       await fireEvent(image, 'loadStart');
       jest.setSystemTime(1_010);
       await fireEvent(image, 'progress', { loaded: 4096, total: 8192 });
+      await fireEvent(image, 'progress', { loaded: 2048, total: 8192 });
       jest.setSystemTime(1_020);
       await fireEvent(image, 'load', {
         cacheType: 'disk',
@@ -1766,7 +1774,7 @@ describe('Image preview', () => {
           cacheType: 'disk',
           displayMs: 30,
           firstProgressMs: 10,
-          loadedBytes: 4096,
+          loadedBytes: 2048,
           loadMs: 20,
           sourceHeight: 600,
           sourceWidth: 400,

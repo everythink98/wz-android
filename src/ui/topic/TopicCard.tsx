@@ -161,7 +161,7 @@ export function TopicCard({
   const { getMappingKey } = useMappingHelper();
   const lastOpen = useRef<{ key: string; at: number } | null>(null);
   const openTopicPress = useCallback(() => {
-    const now = Date.now();
+    const now = performance.now();
     const key = topicKey(topic);
     if (lastOpen.current?.key === key && now - lastOpen.current.at < TOPIC_OPEN_GUARD_MS) return;
     lastOpen.current = { key, at: now };

@@ -84,6 +84,7 @@ describe('hidden browser fetch scripts', () => {
           : runLinuxDoBrowserFetchScript('/latest.json', '<main>Loading</main>');
       vi.advanceTimersByTime(4_000);
       browser.evaluateAgain();
+      vi.setSystemTime(Date.now() - 60_000);
       vi.advanceTimersByTime(deadline - 4_000);
       expect(browser.postMessage).toHaveBeenCalledTimes(1);
       expect(vi.getTimerCount()).toBe(0);

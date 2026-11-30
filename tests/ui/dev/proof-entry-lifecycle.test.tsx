@@ -2,6 +2,12 @@ import { afterAll, afterEach, beforeAll, beforeEach, expect, it, jest } from '@j
 import type { ComponentType } from 'react';
 import path from 'node:path';
 import { Linking } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { SQLiteDatabase } from 'expo-sqlite';
+import { Asset } from 'expo-asset';
+import * as networkProxy from '@/platform/network/networkProxy';
+import * as readerStore from '@/platform/storage/readerDataStore';
+import { AcceptanceProof } from '../../../dev/review-remediation-proof/acceptance';
 import { appQueryClient } from '@/platform/query/serverState';
 import { act, fireEvent, render } from '../render';
 
@@ -13,20 +19,40 @@ const mockVerify = jest.fn<(...args: unknown[]) => Promise<void>>(async () => {}
 const mockOpenInstaller = jest.fn<(...args: unknown[]) => Promise<void>>(async () => {});
 const mockResumeFactory = jest.fn<(...args: unknown[]) => unknown>();
 let mockSizeFailure: Error | undefined;
-const files = ['dev/app-update-proof/index.tsx', 'dev/composer-proof/index.tsx', 'dev/diagnostics-proof/index.tsx'];
+const files = [
+  'dev/app-update-proof/index.tsx',
+  'dev/composer-proof/index.tsx',
+  'dev/diagnostics-proof/index.tsx',
+  'dev/media-pressure-proof/index.tsx',
+  'dev/reader-storage-proof/index.tsx'
+];
 const originalFetch = globalThis.fetch;
 
 jest.mock('expo-dev-client', () => ({}));
+jest.mock('expo-video', () => ({ createVideoPlayer: jest.fn(), VideoView: () => null }));
+jest.mock('../../../.codex-tmp/media-pressure-assets/video.mp4', () => 1, { virtual: true });
+jest.mock('../../../.codex-tmp/media-pressure-assets/audio-0.wav', () => 2, { virtual: true });
+jest.mock('../../../.codex-tmp/media-pressure-assets/audio-1.wav', () => 3, { virtual: true });
+jest.mock('../../../.codex-tmp/media-pressure-assets/manifest.json', () => ({ files: [], generator: 'test' }), {
+  virtual: true
+});
 jest.mock('@/platform/diagnostics/diagnosticBootstrap', () => ({}));
 jest.mock('expo', () => ({
   ...jest.requireActual<typeof import('expo')>('expo'),
   registerRootComponent: (component: ComponentType) => mockEntries.set(component.name, component)
 }));
 jest.mock('expo-sqlite', () => ({
+  SQLiteDatabase: class {
+    async getFirstAsync() {
+      return null;
+    }
+    async execAsync() {}
+  },
   openDatabaseAsync: async () => {
     throw new Error('No database IO is admitted by these entry observers');
   }
 }));
+jest.mock('@/app/AppRoot', () => ({ AppRoot: () => null }));
 jest.mock('expo-file-system', () => {
   const uri = (parts: (string | { uri: string })[]) =>
     parts.map((part) => (typeof part === 'string' ? part : part.uri)).join('/');
@@ -155,6 +181,113 @@ it('keeps a late diagnostic snapshot from writing after full-entry unmount', asy
   });
   expect(mockWrites.length).toBe(0);
 });
+
+it.each(['resolve', 'reject'] as const)(
+  'retires a pending acceptance ownership check before it can %s',
+  async (outcome) => {
+    const ownership = Promise.withResolvers<string>();
+    jest.spyOn(AsyncStorage, 'getItem').mockReturnValueOnce(ownership.promise);
+    const transport = globalThis.fetch;
+    const view = await render(<AcceptanceProof mode="boundaries" token={'d'.repeat(32)} />);
+    await view.unmount();
+    await act(async () => {
+      if (outcome === 'resolve') ownership.resolve('isolated');
+      else ownership.reject(new Error('late ownership failure'));
+      await ownership.promise.catch(() => undefined);
+    });
+    expect(globalThis.fetch).toBe(transport);
+    expect(mockWrites).toEqual([]);
+  }
+);
+
+it('restores the transport when recovery unmounts during opt-in storage and ignores its late result', async () => {
+  const pending = Promise.withResolvers<void>();
+  const reads = jest.spyOn(AsyncStorage, 'getItem').mockResolvedValueOnce('isolated');
+  const optIn = jest.spyOn(AsyncStorage, 'setItem').mockReturnValueOnce(pending.promise);
+  const originalTransport = globalThis.fetch;
+  const view = await render(<AcceptanceProof mode="recovery" token={'e'.repeat(32)} />);
+  expect(optIn).toHaveBeenCalledTimes(1);
+  const notifications = optIn.mock.calls[0]![1];
+  reads.mockResolvedValue(notifications);
+  await view.unmount();
+  await act(async () => {
+    pending.resolve();
+    await pending.promise;
+  });
+  expect(globalThis.fetch).toBe(originalTransport);
+  expect(reads).toHaveBeenCalledTimes(1);
+  expect(mockWrites).toEqual([]);
+});
+
+it('keeps a retired media run from downloading assets or publishing receipts when proxy setup finishes', async () => {
+  const pending = Promise.withResolvers<void>();
+  const proxy = jest.spyOn(networkProxy, 'applyNetworkProxy').mockImplementation(async () => {
+    await pending.promise;
+    return { ok: true };
+  });
+  const asset = jest.spyOn(Asset, 'fromModule').mockImplementation(() => {
+    throw new Error('Stale asset work');
+  });
+  jest.spyOn(Linking, 'getInitialURL').mockResolvedValue('wzmediapressure://run?token=retiredmedia');
+  const App = entry('Root');
+  const view = await render(<App />);
+  expect(proxy).toHaveBeenCalledTimes(1);
+  await view.unmount();
+  await act(async () => {
+    pending.resolve();
+    await pending.promise;
+  });
+  expect(asset).not.toHaveBeenCalled();
+  expect(mockWrites).toEqual([]);
+});
+
+it('keeps a newer media link selected when the initial URL arrives late', async () => {
+  const initial = Promise.withResolvers<string>();
+  const pending = Promise.withResolvers<Awaited<ReturnType<typeof networkProxy.applyNetworkProxy>>>();
+  const proxy = jest.spyOn(networkProxy, 'applyNetworkProxy').mockReturnValue(pending.promise);
+  jest.spyOn(Linking, 'getInitialURL').mockReturnValue(initial.promise);
+  const events = jest.spyOn(Linking, 'addEventListener').mockClear();
+  const App = entry('Root');
+  const view = await render(<App />);
+  const urlEvent = events.mock.calls.find(([type]) => type === 'url')![1];
+  try {
+    await act(async () => urlEvent({ url: 'wzmediapressure://run?token=freshmedia' }));
+    expect(proxy).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      initial.resolve('wzmediapressure://run?token=retiredmedia');
+      await initial.promise;
+    });
+    expect(proxy).toHaveBeenCalledTimes(1);
+  } finally {
+    await view.unmount();
+    await act(async () => {
+      pending.resolve({ ok: true });
+      await pending.promise;
+    });
+  }
+});
+
+it.each(['before-commit', 'cleanup-failure'])(
+  'restores the %s interceptor when reader initialization fails before interruption',
+  async (mode) => {
+    const originalExec = SQLiteDatabase.prototype.execAsync;
+    const originalRemove = AsyncStorage.removeMany;
+    jest.spyOn(AsyncStorage, 'getItem').mockResolvedValue('isolated');
+    const load = jest.spyOn(readerStore, 'loadReaderState').mockRejectedValue(new Error('injected reader failure'));
+    jest.spyOn(Linking, 'getInitialURL').mockResolvedValue(`wzreaderproof://${mode}/ordinary/${'f'.repeat(32)}`);
+    const App = entry('ProofApp');
+    try {
+      const view = await render(<App />);
+      expect(load).toHaveBeenCalledTimes(1);
+      expect(SQLiteDatabase.prototype.execAsync).toBe(originalExec);
+      expect(AsyncStorage.removeMany).toBe(originalRemove);
+      await view.unmount();
+    } finally {
+      SQLiteDatabase.prototype.execAsync = originalExec;
+      AsyncStorage.removeMany = originalRemove;
+    }
+  }
+);
 
 it('unlocks the full update entry after final disk-size observation fails', async () => {
   const App = entry('UpdateDownloadProof');

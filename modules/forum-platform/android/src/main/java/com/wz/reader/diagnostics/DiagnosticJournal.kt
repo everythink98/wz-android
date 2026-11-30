@@ -38,8 +38,7 @@ internal class DiagnosticLogStore(
   var expiredSegmentCount = 0L; private set
   var writeFailureCount = 0L; private set
   var readFailureCount = 0L; private set
-  private var sequence = 0
-  private val pattern = Regex("${Regex.escape(channel)}-([0-9]+)-([0-9]+)\\.jsonl")
+  private val pattern = Regex("${Regex.escape(channel)}-(-?[0-9]+)-([0-9]+)(?:-(-?[0-9]+))?\\.jsonl")
   private val healthFile = File(directory, "$channel-health.properties")
 
   init {
@@ -63,14 +62,34 @@ internal class DiagnosticLogStore(
     val entries = directory.listFiles() ?: if (directory.exists()) error("diagnostic directory unavailable") else return emptyList()
     return entries.filter { pattern.matches(it.name) }
       .sortedWith(compareBy<File> { pattern.matchEntire(it.name)!!.groupValues[1].toLong() }
-        .thenBy { pattern.matchEntire(it.name)!!.groupValues[2].toInt() })
+        .thenBy { pattern.matchEntire(it.name)!!.groupValues[2].toLong() })
+  }
+
+  private fun createdAt(file: File): Long {
+    val match = pattern.matchEntire(file.name)!!
+    return (match.groups[3]?.value ?: match.groupValues[1]).toLong()
+  }
+
+  private fun retentionCutoff() = now().coerceAtLeast(Long.MIN_VALUE + retentionMs) - retentionMs
+
+  private fun createSegment(previous: File?): File {
+    val createdAt = now()
+    val previousName = previous?.let { pattern.matchEntire(it.name)!! }
+    val previousTime = previousName?.groupValues?.get(1)?.toLong()
+    val orderTime = maxOf(createdAt, previousTime ?: createdAt)
+    val sequence = if (previousName != null && orderTime == previousTime) {
+      previousName.groupValues[2].toLong() + 1
+    } else 0L
+    // If the clock moved back, keep the actual creation time for expiry and the append order for rotation.
+    val actualTimeSuffix = if (orderTime == createdAt) "" else "-$createdAt"
+    return File(directory, "$channel-$orderTime-$sequence$actualTimeSuffix.jsonl").also { check(it.createNewFile()) }
   }
 
   private fun prune(reserve: Int = 0): List<File> {
-    val cutoff = now() - retentionMs
+    val cutoff = retentionCutoff()
     val all = files()
     for (file in all) {
-      if (pattern.matchEntire(file.name)!!.groupValues[1].toLong() < cutoff) {
+      if (createdAt(file) < cutoff) {
         if (file.delete()) expiredSegmentCount++ else readFailureCount++
       }
     }
@@ -95,8 +114,7 @@ internal class DiagnosticLogStore(
           if (current == null || current.length() + bytes.size > segmentBytes) {
             output?.close(); output = null
             check(prune(1).size < segmentCount)
-            do { current = File(directory, "$channel-${now()}-${sequence++}.jsonl") } while (current!!.exists())
-            check(current!!.createNewFile())
+            current = createSegment(current)
           }
           if (output == null) output = FileOutputStream(current!!, true)
           output.write(bytes)
@@ -112,7 +130,7 @@ internal class DiagnosticLogStore(
   fun read(): String = buildString {
     try {
       for (file in prune()) {
-        if (pattern.matchEntire(file.name)!!.groupValues[1].toLong() < now() - retentionMs) continue
+        if (createdAt(file) < retentionCutoff()) continue
         try { append(file.readText()) } catch (_: Exception) { readFailureCount++ }
       }
     } catch (_: Exception) { readFailureCount++ }

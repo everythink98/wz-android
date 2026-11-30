@@ -7,8 +7,23 @@ type Opening = { kind: 'none' } | { kind: 'dispatching' | 'waiting'; request: Re
 export function createNotificationOpenIntent() {
   let state: Opening = { kind: 'none' };
   let lastResponse = '';
+  let coldResponse: { key: string; awaitingEvents: boolean } | undefined;
   const owns = (request: Request) => state.kind !== 'none' && state.request === request;
   return {
+    observedSnapshot(key: string) {
+      coldResponse = { key, awaitingEvents: true };
+    },
+    acceptsEvent(key: string, latestNativeKey: (fallback: string) => string | null) {
+      if (!coldResponse) return true;
+      if (coldResponse.key === key) {
+        coldResponse.awaitingEvents = false;
+        return false;
+      }
+      // The synchronous snapshot can overtake events already queued on the native-to-JS bridge.
+      if (coldResponse.awaitingEvents && latestNativeKey(key) !== key) return false;
+      coldResponse.awaitingEvents = false;
+      return true;
+    },
     receive(key: string, request: Request) {
       if (key === lastResponse) return { kind: 'duplicate' as const };
       lastResponse = key;

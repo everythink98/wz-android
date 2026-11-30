@@ -160,7 +160,7 @@ export function cancelRequestTimeoutForFallback(init: RequestInit | undefined) {
 }
 
 export async function withAbortableTimeout<T>(
-  run: (signal: AbortSignal) => Promise<T>,
+  task: Promise<T> | ((signal: AbortSignal) => Promise<T>),
   {
     signal,
     timeoutMs = 0,
@@ -195,7 +195,10 @@ export async function withAbortableTimeout<T>(
         })
       : undefined;
   try {
-    const operation = Promise.resolve().then(() => run(controller.signal));
+    const operation = Promise.resolve().then(() => {
+      if (typeof task !== 'function') return task;
+      return controller.signal.aborted ? abortPromise : task(controller.signal);
+    });
     return await Promise.race<T>(
       timeoutPromise ? [operation, abortPromise, timeoutPromise] : [operation, abortPromise]
     );
@@ -244,6 +247,7 @@ export async function fetchWithTimeout(
   try {
     const fetchPromise = Promise.resolve()
       .then(() => {
+        if (controller.signal.aborted) return abortPromise;
         const requestInit: RequestInitWithTimeoutCancel = {
           ...init,
           credentials: 'include',

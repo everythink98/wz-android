@@ -1438,13 +1438,13 @@ describe('local login identity restoration', () => {
     }
   );
 
-  it('ignores the cancelled restoration from a StrictMode effect restart', async () => {
-    const old = Promise.withResolvers<string | null>();
+  it('only dispatches the current pair of identity reads during StrictMode effect restart', async () => {
+    const current = Promise.withResolvers<string | null>();
     let localReads = 0;
     storageRead.mockImplementation((key: string) => {
       if (!key.endsWith('-user-agent')) return Promise.resolve(null);
       localReads += 1;
-      return localReads <= 2 ? old.promise : Promise.resolve('Current saved UA');
+      return current.promise;
     });
     const fetcher = async () => new Response('{}');
     const notify = jest.fn();
@@ -1473,9 +1473,11 @@ describe('local login identity restoration', () => {
           </QueryTestWrapper>
         )
       );
+      expect(localReads).toBe(2);
+      expect(runtime.read.sessionsReady).toBe(false);
+      await act(async () => current.resolve('Current saved UA'));
       await waitFor(() => expect(runtime.read.sessionsReady).toBe(true));
-      await act(async () => old.resolve('Cancelled saved UA'));
-      expect(localReads).toBe(4);
+      expect(localReads).toBe(2);
       expect(runtime.read.getLinuxDoUserAgent()).toBe('Current saved UA');
       expect(runtime.read.getNodeSeekUserAgent()).toBe('Current saved UA');
     } finally {
@@ -4515,13 +4517,14 @@ it.each([
 it('suppresses canceled query notifications until a new explicit request produces a new error', async () => {
   jest.useFakeTimers();
   const queryKey = ['cancel-recovery-query'];
+  const failure = new Error('blocked');
   let attempts = 0;
   const observer = new QueryObserver(appQueryClient, {
     queryKey,
     retry: false,
     queryFn: async () => {
       ++attempts;
-      throw new Error('blocked');
+      throw failure;
     }
   });
   const unsubscribe = observer.subscribe(() => undefined);
@@ -4544,10 +4547,17 @@ it('suppresses canceled query notifications until a new explicit request produce
       expect(await hook.result.current.hosts.showLinuxDoVerification('duplicate', { queryKey, resume })).toBe(false);
     });
     const previousAttempts = attempts;
+    const previous = appQueryClient.getQueryState(queryKey)!;
+    jest.setSystemTime(previous.errorUpdatedAt);
     await act(async () => {
       await observer.refetch();
     });
     expect(attempts).toBe(previousAttempts + 1);
+    expect(appQueryClient.getQueryState(queryKey)).toMatchObject({
+      error: failure,
+      errorUpdatedAt: previous.errorUpdatedAt,
+      errorUpdateCount: previous.errorUpdateCount + 1
+    });
     await act(async () => {
       expect(await hook.result.current.hosts.showLinuxDoVerification('new request', { queryKey, resume })).toBe(true);
     });

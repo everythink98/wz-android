@@ -242,7 +242,7 @@ export function useNetworkProxyRuntime({
       await applyPersistedProxyState(savedState, undefined, true).catch(() => undefined);
     };
     const loading = loadAndApply();
-    const task = withAbortableTimeout(() => loading, {
+    const task = withAbortableTimeout(loading, {
       signal: owner.signal,
       canceledError: () => new Error(NETWORK_PROXY_RUNTIME_ENDED_MESSAGE)
     }).catch((error) => {

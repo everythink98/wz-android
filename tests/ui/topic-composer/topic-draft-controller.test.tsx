@@ -1635,6 +1635,19 @@ describe('topic draft lifecycle', () => {
     });
   });
 
+  it('removes only the selected file when a legacy draft contains the same ID with two extensions', async () => {
+    const saved = storedDraft();
+    const first = attachment(saved, 'attachment-rs-i-i');
+    const second = { ...first, uri: first.uri.replace(/\.gif$/, '.png'), name: 'second.png', mimeType: 'image/png' };
+    saved.attachments = [first, second];
+    mockCopiedFiles.add(first.uri);
+    mockCopiedFiles.add(second.uri);
+    const hook = await setup(saved);
+    await act(() => hook.result.current.removeAttachment(first));
+    expect((await loadTopicDraft(saved.source, saved.identityKey))?.attachments).toEqual([second]);
+    expect(mockDeletedFiles).toEqual([first.uri]);
+  });
+
   it('persists missing-file recovery with a newer revision and preserves the rest of the draft', async () => {
     const saved = storedDraft();
     saved.attachments = [attachment(saved)];

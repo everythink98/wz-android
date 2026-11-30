@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { checkStateModelReview, stateModelReviewIssues } from '../../scripts/check-state-model-review.mjs';
 
@@ -23,6 +25,46 @@ const reviewed = {
 const expected = [{ id: reviewed.id, owner: reviewed.owner }];
 
 describe('retained model review', () => {
+  it('keeps all 375 historical findings identifiable alongside the current invariant evidence', () => {
+    type Finding = { id: string; status: string; owner: string; property: string; argument: string; boundary: string };
+    const audit: {
+      historical: Finding[];
+      early: Finding[];
+      additional: Finding[];
+      productionChanges: { groups: { id: string }[]; paths: { path: string; property: string }[] };
+    } = JSON.parse(readFileSync('docs/state-invariant-audit.json', 'utf8'));
+    const csv = readFileSync('docs/state-machine-batches.csv', 'utf8');
+    const expected = [...csv.matchAll(/^"P\d+","([^"]+)"/gm)].map((match) => match[1]);
+    expect(audit.historical.map((row) => row.id)).toEqual(expected);
+    const early = audit.early
+      .filter((row) => row.status !== 'excluded')
+      .map((row) => row.id)
+      .sort();
+    // The first 87 accepted IDs predate the CSV. Its companion audit restores their frozen set.
+    expect(createHash('sha256').update(early.join('\n')).digest('hex')).toBe(
+      '6cd143da54baa852c84313fce5aa9d2511ff36fe3209dd4471566363725fd899'
+    );
+    expect(
+      audit.early
+        .filter((row) => row.status === 'excluded')
+        .map((row) => row.id)
+        .sort()
+    ).toEqual(['SRCX-01', 'SRCX-02', 'SRCX-03', 'SRCX-05']);
+    const findings = [...audit.historical, ...audit.early, ...audit.additional];
+    expect(new Set(findings.map((row) => row.id)).size).toBe(375 + audit.additional.length);
+    for (const row of findings) {
+      expect(existsSync(row.owner), `${row.id}: ${row.owner}`).toBe(true);
+      expect(
+        [row.property, row.argument, row.boundary].every((value) => value.trim()),
+        row.id
+      ).toBe(true);
+    }
+    const { groups, paths } = audit.productionChanges;
+    expect(new Set(paths.map((row) => row.path)).size).toBe(84);
+    expect(new Set(paths.map((row) => row.property))).toEqual(new Set(groups.map((group) => group.id)));
+    for (const row of paths) expect(existsSync(row.path), row.path).toBe(true);
+  });
+
   it('accounts for every original retained scope', () => {
     expect(checkStateModelReview()).toBe(281);
   });

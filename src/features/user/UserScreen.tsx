@@ -40,19 +40,8 @@ const USER_TABS: { value: UserActivityTab; label: string }[] = [
   { value: 'replies', label: '回复' }
 ];
 
-function UserBio({
-  bio,
-  expanded,
-  styles,
-  themeColor,
-  onToggle
-}: {
-  bio: string;
-  expanded: boolean;
-  styles: UserStyles;
-  themeColor: string;
-  onToggle: () => void;
-}) {
+function UserBio({ bio, styles, themeColor }: { bio: string; styles: UserStyles; themeColor: string }) {
+  const [expanded, setExpanded] = useState(false);
   const [hasOverflow, setHasOverflow] = useState(false);
   return (
     <View style={styles.bioSection}>
@@ -79,7 +68,7 @@ function UserBio({
           accessibilityState={{ expanded }}
           hitSlop={TOUCH_HIT_SLOP}
           style={styles.bioToggle}
-          onPress={onToggle}
+          onPress={() => setExpanded((value) => !value)}
         >
           <Text style={styles.bioToggleText}>{expanded ? '收起' : '展开'}</Text>
           <DisclosureChevron expanded={expanded} color={themeColor} size={14} />
@@ -205,7 +194,6 @@ export const UserScreen = memo(function UserScreen({
   const activityHasMore = userTab === 'topics' ? profile?.hasMoreTopics : profile?.hasMoreReplies;
   const loadingMoreActivity = userTab === 'topics' ? loadingMoreTopics : loadingMoreReplies;
   const retryActivity = userTab === 'topics' ? onRetryTopics : onRetryReplies;
-  const [bioExpanded, setBioExpanded] = useState(false);
   const [topBarHeight, setTopBarHeight] = useState(56);
   const routeUser = requestedUser || profile;
   const userIdentity = routeUser ? `${routeUser.source}:${routeUser.id || routeUser.username}` : '';
@@ -240,9 +228,6 @@ export const UserScreen = memo(function UserScreen({
   const listRef = useRef<FlatList<UserListItem> | null>(null);
   const [listInteraction] = useState(createUserListInteraction);
   const userAuthNotice = useMemo(() => (error ? authNoticeForSourceError(error) : null), [error]);
-  useEffect(() => {
-    setBioExpanded(false);
-  }, [userIdentity]);
   useEffect(() => {
     listInteraction.disarm();
     setUserTab(initialTab);
@@ -363,10 +348,8 @@ export const UserScreen = memo(function UserScreen({
           <UserBio
             key={userIdentity}
             bio={profile.bio}
-            expanded={bioExpanded}
             styles={styles}
             themeColor={theme.dark ? theme.primary : theme.primaryStrong}
-            onToggle={() => setBioExpanded((value) => !value)}
           />
         ) : null}
         {profileDetails ? <Text style={styles.meta}>{profileDetails}</Text> : null}
@@ -406,7 +389,6 @@ export const UserScreen = memo(function UserScreen({
     );
   }, [
     active,
-    bioExpanded,
     busy,
     displayName,
     error,

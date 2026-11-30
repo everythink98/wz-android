@@ -1,4 +1,5 @@
 import { check } from '../proofCheck';
+import { observePendingPollText } from '../../tests/helpers/pendingPollTextWork';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
   MAX_COMPOSER_MARKDOWN_LENGTH,
@@ -67,67 +68,34 @@ export async function verifyPendingPollMaterialization(
           .map((_, index) => `nsapp://vote?id=${polls.length - index}`)
           .join('\n') +
         suffix;
-      const splitDescriptor = Object.getOwnPropertyDescriptor(String.prototype, 'split');
-      const sliceDescriptor = Object.getOwnPropertyDescriptor(String.prototype, 'slice');
-      check(splitDescriptor?.value && sliceDescriptor?.value, 'Missing native string methods');
-      const split = String.prototype.split;
-      const slice = String.prototype.slice;
-      const budget = content.length * 6 + 10_000;
-      const withinBudget = () =>
-        check(
-          metrics.splitInputChars + metrics.sliceOutputChars <= budget,
-          'Pending poll body was repeatedly scanned/copied'
-        );
-      // eslint-disable-next-line no-extend-native -- Observe the native method; restore its exact descriptor in finally.
-      Object.defineProperty(String.prototype, 'split', {
-        ...splitDescriptor,
-        value(this: string, ...args: Parameters<typeof split>) {
-          metrics.splitInputChars += this.length;
-          withinBudget();
-          return Reflect.apply(split, this, args);
-        }
-      });
-      // eslint-disable-next-line no-extend-native -- Count copied output so relocating repeated work into slice cannot pass.
-      Object.defineProperty(String.prototype, 'slice', {
-        ...sliceDescriptor,
-        value(this: string, ...args: Parameters<typeof slice>) {
-          const result = Reflect.apply(slice, this, args);
-          metrics.sliceOutputChars += result.length;
-          withinBudget();
-          return result;
-        }
-      });
+      const prepareText = observePendingPollText(metrics, content.length * 6 + 10_000);
       const started = performance.now();
       let output: string;
       try {
-        output = await materializePendingNodeSeekPolls({
-          content,
-          polls,
-          identityKey,
-          assertCurrent() {
-            metrics.guards++;
-            check(identityKey.startsWith('nodeseek:review-pending-'), 'Fixture identity changed');
+        output = await materializePendingNodeSeekPolls(
+          {
+            content,
+            polls,
+            identityKey,
+            assertCurrent() {
+              metrics.guards++;
+              check(identityKey.startsWith('nodeseek:review-pending-'), 'Fixture identity changed');
+            },
+            confirmReplacement: async () => {
+              throw new Error('Known poll requested replacement confirmation');
+            },
+            createPoll: async () => {
+              metrics.creates++;
+              throw new Error('Remote creation denied by isolated proof');
+            },
+            notify: (message) => {
+              throw new Error(message);
+            }
           },
-          confirmReplacement: async () => {
-            throw new Error('Known poll requested replacement confirmation');
-          },
-          createPoll: async () => {
-            metrics.creates++;
-            throw new Error('Remote creation denied by isolated proof');
-          },
-          notify: (message) => {
-            throw new Error(message);
-          }
-        });
+          prepareText
+        );
       } finally {
         metrics.operationMs = performance.now() - started;
-        // eslint-disable-next-line no-extend-native -- Restore even if a guard, database read or work budget fails.
-        Object.defineProperty(String.prototype, 'split', splitDescriptor);
-        // eslint-disable-next-line no-extend-native -- Restore the exact native slice descriptor.
-        Object.defineProperty(String.prototype, 'slice', sliceDescriptor);
-        metrics.descriptorsRestored =
-          Object.getOwnPropertyDescriptor(String.prototype, 'split')?.value === split &&
-          Object.getOwnPropertyDescriptor(String.prototype, 'slice')?.value === slice;
       }
       check(output === expected, 'Materialization changed ordinary body, code, media or marker order');
       check(output.endsWith('nsapp://vote?id=1\nafter\n'), 'Last marker or trailing body changed');

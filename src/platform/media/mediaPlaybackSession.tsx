@@ -194,7 +194,8 @@ export class MediaPlaybackHandle {
 
   progress(bufferedPosition: number) {
     if (this.lifetime.phase === 'disposed' || !Number.isFinite(bufferedPosition) || bufferedPosition < 0) return;
-    const advanced = this.lastBufferedPosition !== null && bufferedPosition > this.lastBufferedPosition;
+    if (this.lastBufferedPosition !== null && bufferedPosition <= this.lastBufferedPosition) return;
+    const advanced = this.lastBufferedPosition !== null;
     this.lastBufferedPosition = bufferedPosition;
     if (advanced) {
       this.clearTimer();

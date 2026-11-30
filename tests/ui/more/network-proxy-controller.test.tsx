@@ -334,6 +334,26 @@ describe('network proxy controller', () => {
     ).resolves.toMatchObject({ message });
   });
 
+  it.each([true, false])('measures elapsed time across a wall-clock correction (reachable=%s)', async (reachable) => {
+    let wallTime = 100_000;
+    const clock = jest.spyOn(Date, 'now').mockImplementation(() => wallTime);
+    try {
+      const result = await checkForumConnectivity(
+        'nodeseek',
+        async () => {
+          wallTime -= 60_000;
+          if (!reachable) throw new Error('offline');
+          return new Response('ok');
+        },
+        new AbortController().signal
+      );
+      expect(result.failed).toBe(!reachable);
+      expect(result.latencyMs).toBeGreaterThanOrEqual(0);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it.each(['system', 'http', 'socks5'] as const)('tests the website through the confirmed %s route', async (mode) => {
     const proxy = { ...profileA, protocol: mode === 'http' ? ('http' as const) : ('socks5' as const) };
     mockLoadNetworkProxyState.mockResolvedValueOnce({

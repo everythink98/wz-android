@@ -37,8 +37,28 @@ describe('loading placeholder handoff', () => {
     expect(expanded.children[0] === firstRow).toBe(true);
   });
 
-  it('composites the fading cover as one layer over the already drawn content', async () => {
-    const clock = jest.spyOn(Date, 'now').mockReturnValue(1000);
+  it('drops a briefly visible cover immediately when the wall clock jumps ahead', async () => {
+    const clock = jest.spyOn(performance, 'now').mockReturnValue(100);
+    const wall = jest.spyOn(Date, 'now').mockReturnValue(1000);
+    const fade = jest
+      .spyOn(Animated, 'timing')
+      .mockReturnValue({ start: jest.fn(), stop: jest.fn(), reset: jest.fn() });
+    const cover = (visible: boolean) => (
+      <LoadingCover active visible={visible} style={{ backgroundColor: 'white' }}>
+        <View testID="short-cover" />
+      </LoadingCover>
+    );
+    const view = await render(cover(true));
+    clock.mockReturnValue(110);
+    wall.mockReturnValue(61000);
+    await view.rerender(cover(false));
+    expect(view.queryByTestId('short-cover', { includeHiddenElements: true })).toBeNull();
+    expect(fade).not.toHaveBeenCalled();
+  });
+
+  it('composites the fading cover as one layer even when the wall clock steps back', async () => {
+    const clock = jest.spyOn(performance, 'now').mockReturnValue(1000);
+    const wall = jest.spyOn(Date, 'now').mockReturnValue(60_000);
     jest.spyOn(Animated, 'timing').mockReturnValue({ start: jest.fn(), stop: jest.fn(), reset: jest.fn() });
     const cover = (visible: boolean) => (
       <LoadingCover active visible={visible} style={{ backgroundColor: 'white' }}>
@@ -48,6 +68,7 @@ describe('loading placeholder handoff', () => {
     const view = await render(cover(true));
     expect(view.getByTestId('covered-title').parent).not.toHaveProp('renderToHardwareTextureAndroid', true);
     clock.mockReturnValue(1500);
+    wall.mockReturnValue(0);
     await view.rerender(cover(false));
     const fadedLayer = view.getByTestId('covered-title', { includeHiddenElements: true }).parent;
     expect(fadedLayer).toHaveProp('needsOffscreenAlphaCompositing', true);

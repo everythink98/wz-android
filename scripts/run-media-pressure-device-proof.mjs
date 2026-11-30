@@ -229,7 +229,6 @@ export async function runMediaPressureDeviceProof(argv = process.argv.slice(2)) 
     return mediaPressureIdentity(shell('dumpsys', 'package', pkg), apkPath, installedHash);
   };
   let safeToDrive = false;
-  let agentOpened = false;
   let startedEpoch;
   let pid;
   let step = 0;
@@ -291,9 +290,8 @@ export async function runMediaPressureDeviceProof(argv = process.argv.slice(2)) 
     expected = { token, versionCode: result.before.versionCode, buildId: values['build-id'] };
     startedEpoch = Number(shell('date', '+%s').trim());
     check(Number.isFinite(startedEpoch), 'Device epoch unavailable');
-    safeToDrive = true;
     agent(['open', pkg, '--no-test-ime']);
-    agentOpened = true;
+    safeToDrive = true;
     evidence('000-before');
     const url = `wzmediapressure://run?token=${token}&rounds=20&minSeconds=180&externalEvery=5`;
     shell('am', 'start', '-W', '-a', 'android.intent.action.VIEW', '-d', `'${url}'`, '-n', `${pkg}/.MainActivity`);
@@ -406,7 +404,7 @@ export async function runMediaPressureDeviceProof(argv = process.argv.slice(2)) 
           throw new Error('Fatal native or JavaScript error captured; inspect native-errors.log');
       },
       session: () => {
-        if (safeToDrive && agentOpened) agent(['close']);
+        if (safeToDrive) agent(['close']);
       },
       home: () => {
         if (safeToDrive) shell('input', 'keyevent', 'KEYCODE_HOME');

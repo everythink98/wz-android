@@ -604,7 +604,7 @@ function fetchCategoryData(options: LinuxDoOptions): Promise<Record<string, unkn
 
 function waitForCategoryData(options: LinuxDoOptions) {
   const request = fetchCategoryData(options);
-  return options.signal ? withAbortableTimeout(() => request, { signal: options.signal }) : request;
+  return options.signal ? withAbortableTimeout(request, { signal: options.signal }) : request;
 }
 
 export async function categoryMapForTopics(

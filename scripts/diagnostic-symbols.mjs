@@ -1,6 +1,16 @@
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 
@@ -12,25 +22,44 @@ export function archiveDiagnosticSymbols({ rootDir, androidDir, apkPaths, gitSha
   if (!/^[a-f0-9]{32}$/.test(buildId)) throw new Error('Invalid diagnostic build identity.');
   const sourceMap = path.join(androidDir, 'app/build/generated/sourcemaps/react/release/index.android.bundle.map');
   const mapping = path.join(androidDir, 'app/build/outputs/mapping/release/mapping.txt');
-  if (!existsSync(sourceMap) || (requireMapping && !existsSync(mapping))) {
+  const hasMapping = existsSync(mapping);
+  if (!existsSync(sourceMap) || (requireMapping && !hasMapping)) {
     throw new Error('Matching release symbols are missing.');
   }
-  const directory = path.join(rootDir, 'diagnostic-symbols', buildId);
-  const manifest = {
-    buildId,
-    gitSha,
-    sourceMapSha256: hash(sourceMap),
-    mappingSha256: existsSync(mapping) ? hash(mapping) : null,
-    apks: apkPaths.map((file) => ({ name: path.basename(file), sha256: hash(file) }))
-  };
-  const manifestFile = path.join(directory, 'manifest.json');
-  if (existsSync(manifestFile) && readFileSync(manifestFile, 'utf8') !== `${JSON.stringify(manifest, null, 2)}\n`) {
-    throw new Error('Diagnostic build identity already has different artifacts.');
+  const archives = path.join(rootDir, 'diagnostic-symbols');
+  const directory = path.join(archives, buildId);
+  mkdirSync(archives, { recursive: true });
+  const staging = mkdtempSync(path.join(archives, `.${buildId}-`));
+  try {
+    const mapName = 'index.android.bundle.map';
+    copyFileSync(sourceMap, path.join(staging, mapName));
+    if (hasMapping) copyFileSync(mapping, path.join(staging, 'mapping.txt'));
+    const manifest = {
+      buildId,
+      gitSha,
+      sourceMapSha256: hash(path.join(staging, mapName)),
+      mappingSha256: hasMapping ? hash(path.join(staging, 'mapping.txt')) : null,
+      apks: apkPaths.map((file) => ({ name: path.basename(file), sha256: hash(file) }))
+    };
+    const content = `${JSON.stringify(manifest, null, 2)}\n`;
+    writeFileSync(path.join(staging, 'manifest.json'), content);
+    try {
+      renameSync(staging, directory);
+    } catch (error) {
+      const manifestFile = path.join(directory, 'manifest.json');
+      if (!existsSync(manifestFile)) throw error;
+      if (readFileSync(manifestFile, 'utf8') !== content)
+        throw new Error('Diagnostic build identity already has different artifacts.');
+      // An identical retry may repair damaged symbol bytes; readers see only complete replacements.
+      for (const name of hasMapping ? [mapName, 'mapping.txt'] : [mapName]) {
+        const archived = path.join(directory, name);
+        const expected = name === mapName ? manifest.sourceMapSha256 : manifest.mappingSha256;
+        if (!existsSync(archived) || hash(archived) !== expected) renameSync(path.join(staging, name), archived);
+      }
+    }
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
   }
-  mkdirSync(directory, { recursive: true });
-  copyFileSync(sourceMap, path.join(directory, 'index.android.bundle.map'));
-  if (existsSync(mapping)) copyFileSync(mapping, path.join(directory, 'mapping.txt'));
-  writeFileSync(manifestFile, `${JSON.stringify(manifest, null, 2)}\n`);
   return { buildId, directory };
 }
 

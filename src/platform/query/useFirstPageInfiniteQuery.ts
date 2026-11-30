@@ -82,41 +82,54 @@ async function resumeRead<Data>(
   const query = findQuery();
   if (!query || signal?.aborted || !ownsRead() || query.state.fetchStatus !== 'idle') return { kind: 'stale' };
   const current = () => !signal?.aborted && ownsRead() && findQuery() === query;
-  let requestSignal: AbortSignal | undefined;
-  let pausedState: typeof query.state | undefined;
-  const abort = () => {
-    if (findQuery() !== query) return;
-    if (requestSignal ? requestSignal.aborted : pausedState !== query.state) return;
-    void query.cancel({ revert: true });
+  let recoveryFetch: typeof query.promise | null;
+  let recoveryQueryFn: object | undefined;
+  const cancelFetch = (fetch: typeof recoveryFetch) => {
+    if (fetch && query.promise === fetch) void query.cancel({ revert: true });
   };
-  const guard: GuardRead = (queryFn) => async (context) => {
-    requestSignal = context.signal;
-    const assertCurrent = () => {
-      if (!context.signal.aborted && current()) return;
-      abort();
-      throw new CancelledError({ revert: true });
-    };
-    assertCurrent();
-    try {
-      return await queryFn(context);
-    } finally {
+  const guard: GuardRead = (queryFn) => {
+    const guarded: typeof queryFn = async (context) => {
+      const fetch = query.promise;
+      // The cache can reuse this function for an independent refetch after recovery.
+      if (recoveryFetch === null || (recoveryFetch && recoveryFetch !== fetch)) return queryFn(context);
+      if (recoveryFetch === undefined) recoveryFetch = fetch;
+      const assertCurrent = () => {
+        if (!context.signal.aborted && current()) return;
+        cancelFetch(fetch);
+        throw new CancelledError({ revert: true });
+      };
       assertCurrent();
-    }
+      try {
+        return await queryFn(context);
+      } finally {
+        assertCurrent();
+      }
+    };
+    recoveryQueryFn = guarded;
+    return guarded;
   };
   const dataUpdateCount = query.state.dataUpdateCount;
+  const abort = () => cancelFetch(recoveryFetch);
   try {
     const pending = load(query, guard);
     if (!pending) return { kind: 'stale' };
-    const started = findQuery()?.state;
-    if (started?.fetchStatus === 'paused') pausedState = started;
+    // Offline reads already have a promise. A synchronous listener may have replaced one before load returned.
+    if (recoveryFetch === undefined && query.options.queryFn === recoveryQueryFn) recoveryFetch = query.promise;
+    if (!recoveryFetch) {
+      void pending.catch(() => undefined);
+      return { kind: 'stale' };
+    }
     signal?.addEventListener('abort', abort, { once: true });
     if (signal?.aborted) abort();
-    await pending;
+    // The public result may follow a replacement when TanStack silently cancels this fetch.
+    await Promise.all([pending, recoveryFetch]);
     return current() && query.state.dataUpdateCount > dataUpdateCount ? { kind: 'success' } : { kind: 'stale' };
   } catch (error) {
     return !current() || isCancelledError(error) ? { kind: 'stale' } : { kind: 'failed', error };
   } finally {
     signal?.removeEventListener('abort', abort);
+    // The cache can retain the wrapped query function for refetch. Release the original raw result.
+    recoveryFetch = null;
   }
 }
 

@@ -19,6 +19,7 @@ type ViewportSnapshot = {
   rowKeys: readonly string[];
   scrollingForward: boolean;
   sessionIdentity: string;
+  visibleIndexSpan: number;
   visibleRowKeys: readonly string[];
 };
 
@@ -87,6 +88,7 @@ function sameSnapshot(left: ViewportSnapshot, right: ViewportSnapshot) {
   return (
     left.sessionIdentity === right.sessionIdentity &&
     left.scrollingForward === right.scrollingForward &&
+    left.visibleIndexSpan === right.visibleIndexSpan &&
     sameMediaSequence(left.rowKeys, right.rowKeys) &&
     sameMediaSequence(left.visibleRowKeys, right.visibleRowKeys) &&
     left.regions.length === right.regions.length &&
@@ -104,6 +106,7 @@ function emptySnapshot(sessionIdentity: string): ViewportSnapshot {
     rowKeys: [],
     scrollingForward: true,
     sessionIdentity,
+    visibleIndexSpan: 0,
     visibleRowKeys: []
   };
 }
@@ -141,26 +144,24 @@ function reconcileSnapshot(
     return sameSnapshot(snapshot, next) ? snapshot : next;
   }
 
-  const projectedVisibleRowKeys = new Set<string>();
+  const projectedVisibleRowKeys = new Set(stableVisibleRowKeys);
   changedRegions.forEach((region) => {
     const currentRegionRowKeys = membership.get(region.identity) || [];
     snapshot.visibleRowKeys.forEach((visibleKey) => {
+      if (indexByKey.has(visibleKey)) return;
       const previousOrdinal = region.rowKeys.indexOf(visibleKey);
       if (previousOrdinal < 0) return;
-      if (indexByKey.has(visibleKey)) {
-        projectedVisibleRowKeys.add(visibleKey);
-        return;
-      }
       const replacementKey = currentRegionRowKeys[Math.min(previousOrdinal, currentRegionRowKeys.length - 1)];
       if (replacementKey) projectedVisibleRowKeys.add(replacementKey);
     });
   });
 
-  const projectedVisibleIndexes = [...projectedVisibleRowKeys]
+  const candidateIndexes = [...projectedVisibleRowKeys]
     .map((key) => indexByKey.get(key))
     .filter((index): index is number => index !== undefined)
     .sort((left, right) => left - right);
-  if (!projectedVisibleIndexes.length) {
+  const firstVisibleIndex = candidateIndexes[0];
+  if (firstVisibleIndex === undefined) {
     return {
       ...snapshot,
       regions: [],
@@ -171,10 +172,14 @@ function reconcileSnapshot(
 
   const changedRegionRowKeys = new Set(changedRegions.flatMap((region) => membership.get(region.identity) || []));
   const stableRowKeySet = new Set(stableRowKeys);
+  // Expansion leaves the rows above it in place but can push the following row far beyond the measured window.
+  const projectedVisibleIndexes = candidateIndexes.filter(
+    (index) => index - firstVisibleIndex <= snapshot.visibleIndexSpan
+  );
+  const visibleRowKeys = projectedVisibleIndexes.map((index) => items[index].key);
   const rowKeys = directionalWindowIndexes(projectedVisibleIndexes, snapshot.scrollingForward, items.length)
     .map((index) => items[index]?.key)
     .filter((key): key is string => Boolean(key && (stableRowKeySet.has(key) || changedRegionRowKeys.has(key))));
-  const visibleRowKeys = [...projectedVisibleRowKeys];
   const regions = snapshot.regions.flatMap((region): RegionSnapshot[] => {
     const currentRegionRowKeys = membership.get(region.identity) || [];
     return visibleRowKeys.some((key) => currentRegionRowKeys.includes(key))
@@ -248,6 +253,7 @@ export function useTopicBodyMediaViewport({
         rowKeys,
         scrollingForward,
         sessionIdentity,
+        visibleIndexSpan: (visibleIndexes.at(-1) ?? 0) - (firstVisibleIndex ?? 0),
         visibleRowKeys
       };
       if (sameSnapshot(snapshotRef.current, nextSnapshot)) return;

@@ -65,6 +65,7 @@ import { maskMarkdownCode } from '@/domain/forum/markdownCode';
 import { useCommittedRef, useCommitRefValue } from '@/ui/hooks/useCommittedRef';
 import {
   composerHostMessageSchema,
+  nextComposerRequestId,
   EDIT_RECOVERY_CHUNK_LENGTH,
   linuxDoPollCapabilitiesSchema,
   MAX_COMPOSER_MARKDOWN_LENGTH,
@@ -227,8 +228,7 @@ function expressionPreview(config: RuntimeConfig | null, raw: string): Expressio
 
 function setExpressionConfig(editor: TiptapEditor | null, config: RuntimeConfig | null) {
   if (!editor) return;
-  ((editor.storage as unknown as Record<string, unknown>).image as { site?: RuntimeConfig['site'] }).site =
-    config?.site;
+  ((editor.storage as unknown as Record<string, unknown>).image as { config: RuntimeConfig | null }).config = config;
   const storage = (editor.storage as unknown as Record<string, unknown>).forumExpression as ExpressionStorage;
   storage.config = config;
   storage.refreshers.forEach((refresh) => refresh());
@@ -257,11 +257,8 @@ function postMessage(type: string, payload: unknown) {
   window.ReactNativeWebView?.postMessage(JSON.stringify({ type, payload }));
 }
 
-function runtimeError(code: string, message: string, revision: number) {
-  postMessage('ERROR', { code, message: message.slice(0, 300), revision });
-}
-
 async function requestHostAction(
+  config: RuntimeConfig | null,
   action:
     | 'upload-image'
     | 'preview-topic'
@@ -272,8 +269,13 @@ async function requestHostAction(
     | 'resolve-linuxdo-upload',
   data?: unknown
 ) {
-  const requestId = `host-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`;
-  postMessage('REQUEST_HOST_ACTION', { requestId, action, ...(data === undefined ? {} : { data }) });
+  const requestId = nextComposerRequestId('host');
+  postMessage('REQUEST_HOST_ACTION', {
+    documentEpoch: config?.documentEpoch ?? 0,
+    requestId,
+    action,
+    ...(data === undefined ? {} : { data })
+  });
   return new Promise<unknown>((resolve, reject) => hostActionResolvers.set(requestId, { resolve, reject }));
 }
 
@@ -897,7 +899,7 @@ const ComposerTextCaret = Extension.create({
 const ComposerImage = Image.extend({
   draggable: false,
   addStorage() {
-    return { site: undefined as RuntimeConfig['site'] | undefined };
+    return { config: null as RuntimeConfig | null };
   },
   addProseMirrorPlugins() {
     return [
@@ -996,7 +998,7 @@ const ComposerImage = Image.extend({
         const src = String(HTMLAttributes.src || '');
         if (/^upload:/i.test(src)) {
           const short = /^upload:\/\/([a-zA-Z0-9]{1,64}\.[a-zA-Z0-9_-]{1,16})$/.exec(src);
-          if (this.storage.site !== 'linuxdo' || !short) {
+          if (this.storage.config?.site !== 'linuxdo' || !short) {
             settle(image, 'failed');
             return;
           }
@@ -1004,7 +1006,7 @@ const ComposerImage = Image.extend({
             image.src = resolvedSrc;
             return;
           }
-          void requestHostAction('resolve-linuxdo-upload', { shortUrl: src }).then(
+          void requestHostAction(this.storage.config, 'resolve-linuxdo-upload', { shortUrl: src }).then(
             (result) => {
               if (!owns(image)) return;
               const url = (result as { url?: unknown } | undefined)?.url;
@@ -2167,6 +2169,17 @@ export function ComposerEditorRuntime() {
     else setMode(next);
   }, []);
   const revisionRef = useRef(0);
+  const runtimeError = useCallback(
+    (code: string, message: string) => {
+      postMessage('ERROR', {
+        code,
+        message: message.slice(0, 300),
+        revision: revisionRef.current,
+        documentEpoch: runtimeDocument.config?.documentEpoch ?? 0
+      });
+    },
+    [runtimeDocument]
+  );
   const suppressChangesRef = useRef(false);
   const sourceProgrammaticRef = useRef(false);
   const sourceHostRef = useRef<HTMLDivElement | null>(null);
@@ -2612,7 +2625,7 @@ export function ComposerEditorRuntime() {
         return;
       }
       if (imageBusyRef.current) {
-        runtimeError('image-upload-pending', '图片上传完成后再切换编辑模式', revisionRef.current);
+        runtimeError('image-upload-pending', '图片上传完成后再切换编辑模式');
         postSnapshot(undefined, modeRef.current);
         return;
       }
@@ -2637,7 +2650,7 @@ export function ComposerEditorRuntime() {
           view.dispatch({ selection: { anchor, head }, scrollIntoView: true });
           view.focus();
         }
-        runtimeError('markdown-invalid', issue.message, revisionRef.current);
+        runtimeError('markdown-invalid', issue.message);
         postSnapshot(undefined, 'source');
         return;
       }
@@ -2652,7 +2665,7 @@ export function ComposerEditorRuntime() {
         postState();
       } catch {
         suppressChangesRef.current = false;
-        runtimeError('markdown-parse-failed', 'Markdown 无法解析，已保留源码', revisionRef.current);
+        runtimeError('markdown-parse-failed', 'Markdown 无法解析，已保留源码');
       }
     },
     [
@@ -2664,6 +2677,7 @@ export function ComposerEditorRuntime() {
       setSource,
       validate,
       runtimeDocument,
+      runtimeError,
       runtimePanels,
       publishPanel,
       commitMode
@@ -2787,7 +2801,7 @@ export function ComposerEditorRuntime() {
           try {
             replaceRichMarkdownDocument(editorRef.current, sourceViewRef.current?.state.doc.toString() || '');
           } catch {
-            runtimeError('markdown-parse-failed', '预览无法解析，已保留源码', revisionRef.current);
+            runtimeError('markdown-parse-failed', '预览无法解析，已保留源码');
           } finally {
             suppressChangesRef.current = false;
           }
@@ -2919,6 +2933,7 @@ export function ComposerEditorRuntime() {
       getRichMarkdown,
       postSnapshot,
       runtimeDocument,
+      runtimeError,
       publishDocument
     ]
   );
@@ -2930,12 +2945,12 @@ export function ComposerEditorRuntime() {
       try {
         const parsed = composerHostMessageSchema.safeParse(JSON.parse(raw));
         if (!parsed.success) {
-          runtimeError('bridge-invalid', '编辑器收到无效消息', revisionRef.current);
+          runtimeError('bridge-invalid', '编辑器收到无效消息');
           return;
         }
         handleHostMessage(parsed.data);
       } catch {
-        runtimeError('bridge-invalid-json', '编辑器收到无效消息', revisionRef.current);
+        runtimeError('bridge-invalid-json', '编辑器收到无效消息');
       }
     };
     window.addEventListener('message', receive);
@@ -2944,7 +2959,7 @@ export function ComposerEditorRuntime() {
       window.removeEventListener('message', receive);
       document.removeEventListener('message', receive);
     };
-  }, [handleHostMessage]);
+  }, [handleHostMessage, runtimeError]);
 
   useEffect(() => {
     if (sourceStateHandoffRef.current) ensureSourceView();
@@ -2968,9 +2983,9 @@ export function ComposerEditorRuntime() {
       if (message.type !== 'INIT') throw new Error('Expected initial document');
       applyInit(message.payload);
     } catch {
-      runtimeError('bridge-invalid-initial-document', '编辑器收到无效初始草稿', revisionRef.current);
+      runtimeError('bridge-invalid-initial-document', '编辑器收到无效初始草稿');
     }
-  }, [applyInit, editor]);
+  }, [applyInit, editor, runtimeError]);
 
   const showBuilder = (next: Exclude<ComposerBuilder, null>) => {
     const current = runtimeDocument.config;
@@ -2992,7 +3007,7 @@ export function ComposerEditorRuntime() {
       open: true,
       ...(expandedPanel ? { layout: 'form' } : expressionPanel ? { layout: 'expression' } : {})
     });
-    void requestHostAction('prepare-panel', { documentEpoch: current.documentEpoch ?? 0 }).then(
+    void requestHostAction(runtimeDocument.config, 'prepare-panel', { documentEpoch: current.documentEpoch ?? 0 }).then(
       () => {
         if (!runtimePanels.settle(request, runtimeDocument.generation)) return;
         publishPanel();
@@ -3002,11 +3017,7 @@ export function ComposerEditorRuntime() {
       (error: unknown) => {
         if (!runtimePanels.settle(request, runtimeDocument.generation)) return;
         publishPanel();
-        runtimeError(
-          'panel-open-failed',
-          error instanceof Error ? error.message : '无法打开编辑工具',
-          revisionRef.current
-        );
+        runtimeError('panel-open-failed', error instanceof Error ? error.message : '无法打开编辑工具');
       }
     );
   };
@@ -3019,13 +3030,11 @@ export function ComposerEditorRuntime() {
   };
   const previewTopic = () => {
     closeBuilder();
-    void requestHostAction('preview-topic').catch((error) =>
-      runtimeError(
-        'topic-action-failed',
-        error instanceof Error ? error.message : '无法打开编辑选项',
-        revisionRef.current
-      )
-    );
+    const generation = runtimeDocument.generation;
+    void requestHostAction(runtimeDocument.config, 'preview-topic').catch((error) => {
+      if (runtimeDocument.generation !== generation) return;
+      runtimeError('topic-action-failed', error instanceof Error ? error.message : '无法打开编辑选项');
+    });
   };
 
   const insertAtSelection = (markdown: string) => {
@@ -3146,7 +3155,7 @@ export function ComposerEditorRuntime() {
     const uploadId = `reply-upload-${documentGeneration}-${++uploadSequenceRef.current}`;
     if (!beginImageUpload(uploadId, false)) return;
     try {
-      const result = await requestHostAction('upload-image', {
+      const result = await requestHostAction(runtimeDocument.config, 'upload-image', {
         uploadId,
         documentEpoch: runtimeDocument.config?.documentEpoch ?? 0
       });
@@ -3278,7 +3287,7 @@ export function ComposerEditorRuntime() {
 
   const loadLinuxDoPollCapabilities = (newPoll = false) => {
     if (pollCapabilities.value || pollCapabilities.pending) return;
-    const request = requestHostAction('load-linuxdo-poll-capabilities');
+    const request = requestHostAction(runtimeDocument.config, 'load-linuxdo-poll-capabilities');
     pollCapabilities.begin(request);
     publishPollCapabilities();
     void request
@@ -3353,7 +3362,7 @@ export function ComposerEditorRuntime() {
   };
 
   const loadTemplates = async () => {
-    const request = requestHostAction('load-linuxdo-templates');
+    const request = requestHostAction(runtimeDocument.config, 'load-linuxdo-templates');
     templateCatalog.begin(request);
     publishTemplates();
     setBuilderError('');
@@ -3383,9 +3392,9 @@ export function ComposerEditorRuntime() {
     insertAtSelection(template.content);
     closeBuilder();
     const documentGeneration = runtimeDocument.generation;
-    void requestHostAction('use-linuxdo-template', { id: template.id }).catch(() => {
+    void requestHostAction(runtimeDocument.config, 'use-linuxdo-template', { id: template.id }).catch(() => {
       if (runtimeDocument.generation !== documentGeneration) return;
-      runtimeError('template-usage-failed', '模板已插入，但使用次数记录失败', revisionRef.current);
+      runtimeError('template-usage-failed', '模板已插入，但使用次数记录失败');
     });
   };
 

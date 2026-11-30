@@ -4165,19 +4165,24 @@ describe('Topic reply filters', () => {
     expect(mockBodyMediaViewportRowKeys).toContain(imageItem.key);
   });
 
-  it('projects a visible opening quote into its first expanded media row', async () => {
+  it('projects a visible opening quote into its first expanded media row and keeps visible images above it', async () => {
     const instanceKey = 'topic:opening-quote-viewport:linuxdo:quoted-topic:8';
     const quotedReply: Reply = {
       author: 'quoted-author',
-      contentHtml: '<p><img src="https://img.example.com/opening-quote.png"></p>',
+      contentHtml:
+        '<p><img src="https://img.example.com/opening-quote.png"></p>' +
+        Array.from({ length: 12 }, (_, i) => `<pre><code>quoted line ${i}</code></pre>`).join(''),
       createdAt: '2026-08-09T00:00:00.000Z',
       floor: 8
     };
     const quoteTopic: TopicDetail = {
       ...topic,
       contentHtml:
+        '<p><img src="https://img.example.com/above-1.jpg"></p><pre><code>between the visible images</code></pre>' +
+        '<p><img src="https://img.example.com/above-2.jpg"></p>' +
         '<aside class="quote" data-post="8" data-topic="quoted-topic" data-username="quoted-author">' +
-        '<div class="title">quoted-author:</div><blockquote>preview</blockquote></aside>',
+        '<div class="title">quoted-author:</div><blockquote>preview</blockquote></aside>' +
+        '<p><img src="https://img.example.com/below.jpg"></p>',
       id: 'opening-quote-viewport',
       replies: [],
       replyCount: 0,
@@ -4195,20 +4200,37 @@ describe('Topic reply filters', () => {
     const collapsedItems = lastFlashListProps.data as TopicListItem[];
     const summaryItem = collapsedItems.find((item) => item.type === 'topicQuoteSummary');
     if (!summaryItem) throw new Error('opening quote summary missing');
+    const summaryIndex = collapsedItems.indexOf(summaryItem);
+    const hasOpeningImage = (item: TopicListItem) =>
+      item.type === 'topicContent' && item.content.type === 'content' && item.content.row.networkMediaCount > 0;
+    const imagesAbove = collapsedItems.slice(0, summaryIndex).filter(hasOpeningImage);
+    expect(imagesAbove).toHaveLength(2);
+    const imageBelow = collapsedItems.slice(summaryIndex + 1).find(hasOpeningImage);
+    if (!imageBelow) throw new Error('opening image below the quote missing');
+    const firstIndex = collapsedItems.indexOf(imagesAbove[0]);
+    const lastIndex = collapsedItems.indexOf(imageBelow);
 
     await act(() =>
       lastFlashListProps.onViewableItemsChanged({
-        viewableItems: [{ index: collapsedItems.indexOf(summaryItem), isViewable: true, item: summaryItem }]
+        viewableItems: collapsedItems.slice(firstIndex, lastIndex + 1).map((item, offset) => ({
+          index: firstIndex + offset,
+          isViewable: true,
+          item
+        }))
       })
     );
     await view.rerender(<TopicFilterHarness expandedQuotes={{ [instanceKey]: true }} {...props} />);
 
-    const imageItem = (lastFlashListProps.data as TopicListItem[]).find(
+    const expandedItems = lastFlashListProps.data as TopicListItem[];
+    expect(expandedItems.findIndex((item) => item.key === imageBelow.key)).toBeGreaterThan(lastIndex + 2);
+    const imageItem = expandedItems.find(
       (item) =>
         item.type === 'topicQuoteContent' && item.content.type === 'content' && item.content.row.networkMediaCount === 1
     );
     if (!imageItem) throw new Error('opening quote image row missing');
     expect(mockBodyMediaViewportRowKeys).toContain(imageItem.key);
+    for (const item of imagesAbove) expect(mockBodyMediaViewportRowKeys).toContain(item.key);
+    expect(mockBodyMediaViewportRowKeys).not.toContain(imageBelow.key);
   });
 
   it('projects a visible reply quote into its first expanded media row', async () => {
@@ -6943,6 +6965,35 @@ describe('Topic reply filters', () => {
     await act(() => lastFlashListProps.onMomentumScrollEnd(oldEnd));
     expect(onLoadPreviousReplies).not.toHaveBeenCalled();
     await act(() => lastFlashListProps.onScroll(replyListScrollEvent(boundaryY + 490)));
+    expect(onLoadPreviousReplies).toHaveBeenCalledTimes(1);
+  });
+
+  it('ignores a drag ending after a reading scope change until a new drag begins', async () => {
+    const onLoadPreviousReplies = jest.fn<() => void>();
+    const tree = (mediaSessionIdentity: string) => (
+      <TopicFilterHarness
+        replyHasPrevious
+        mediaSessionIdentity={mediaSessionIdentity}
+        onLoadPreviousReplies={onLoadPreviousReplies}
+      />
+    );
+    const view = await render(tree('linuxdo:first'));
+    const boundaryY = lastFlashListItemTypes.indexOf('replyWindowStart') * 200;
+    mockGetLayout.mockImplementation((index: number) => ({ x: 0, y: index * 200, width: 320, height: 200 }));
+    await act(() => lastFlashListProps.onScrollBeginDrag(replyListScrollEvent(boundaryY + 600)));
+    await view.rerender(tree('linuxdo:second'));
+    await act(() => {
+      lastFlashListProps.onScrollEndDrag({
+        nativeEvent: { ...replyListScrollEvent(boundaryY + 600).nativeEvent, velocity: { x: 0, y: -1 } }
+      });
+      lastFlashListProps.onMomentumScrollBegin();
+      lastFlashListProps.onScroll(replyListScrollEvent(boundaryY + 590));
+    });
+    expect(onLoadPreviousReplies).not.toHaveBeenCalled();
+    await act(() => {
+      lastFlashListProps.onScrollBeginDrag(replyListScrollEvent(boundaryY + 600));
+      lastFlashListProps.onScroll(replyListScrollEvent(boundaryY + 590));
+    });
     expect(onLoadPreviousReplies).toHaveBeenCalledTimes(1);
   });
 

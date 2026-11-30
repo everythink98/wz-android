@@ -32,13 +32,13 @@ export function LoadingCover({
   const shownAt = useRef(0);
   useLayoutEffect(() => {
     if (visible) {
-      shownAt.current = Date.now();
+      shownAt.current = performance.now();
       opacity.setValue(1);
       setRetained(true);
       return;
     }
     if (!retained) return;
-    if (!active || reduceMotion || Date.now() - shownAt.current < REVEAL_MS) {
+    if (!active || reduceMotion || performance.now() - shownAt.current < REVEAL_MS) {
       setRetained(false);
       return;
     }

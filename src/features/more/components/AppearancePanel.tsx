@@ -222,7 +222,7 @@ function SettingsPanel({
       }
       if (!cycle.aborted) setFont(target, family);
     } catch (error) {
-      if (selectionOwner.current) setFontError({ target, message: errorMessage(error) });
+      if (!cycle.aborted) setFontError({ target, message: errorMessage(error) });
     } finally {
       pending.current = false;
       setSelectionTarget(null);

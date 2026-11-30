@@ -59,7 +59,7 @@ describe('Discourse reading lifecycle', () => {
       session.visible([1]);
       endOnScope = session.end;
       session.active(true);
-      expect(vi.getTimerCount()).toBe(1);
+      expect(vi.getTimerCount()).toBe(0);
       await advance(1000);
       expect(sends).toBe(0);
       expect(runtime.state()).toEqual({});

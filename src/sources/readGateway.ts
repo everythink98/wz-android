@@ -592,7 +592,7 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
               linuxDoSession.identityKey
             );
             if (pending) {
-              await withAbortableTimeout(() => pending, { signal: init?.signal ?? activeSignal });
+              await withAbortableTimeout(pending, { signal: init?.signal ?? activeSignal });
               if (!recoveryCommitIsEligible() || init?.signal?.aborted) throw new RequestCanceledError();
             }
           }
@@ -1074,7 +1074,7 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
         release();
         throw new RequestCanceledError();
       }
-      const batches = await withAbortableTimeout(() => Promise.all(Array.from(jobs, (job) => job.result)), {
+      const batches = await withAbortableTimeout(Promise.all(Array.from(jobs, (job) => job.result)), {
         signal,
         timeoutMs: 0
       });

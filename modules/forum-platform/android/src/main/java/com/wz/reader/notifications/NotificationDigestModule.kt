@@ -17,6 +17,7 @@ import expo.modules.notifications.notifications.triggers.ChannelAwareTrigger
 import expo.modules.notifications.service.delegates.SharedPreferencesNotificationCategoriesStore
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
+import java.util.UUID
 import java.util.concurrent.Executors
 
 internal class NotificationDigestExecutor {
@@ -64,7 +65,7 @@ class NotificationDigestModule(private val reactContext: ReactApplicationContext
       val content = NotificationContent.Builder()
         .setTitle(title)
         .setText(body)
-        .setBody(JSONObject().put("source", source))
+        .setBody(JSONObject().put("source", source).put("openReceiptId", UUID.randomUUID().toString()))
         .setColor(Color.parseColor(NOTIFICATION_COLOR))
         .setAutoDismiss(true)
         .build()

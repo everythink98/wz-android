@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { notificationSources, type NotificationSource } from '@/domain/forum/sourceCatalog';
 import type { ForumNotification } from '@/domain/notifications/models';
 import {
   commitNotificationSourceRetry,
@@ -10,6 +11,68 @@ import {
 } from './notificationPagination';
 
 describe('notification pagination', () => {
+  it.each([false, true])('continues a single source only with an unconsumed cursor (hasMore=%s)', (hasMore) => {
+    const cursors = [undefined, 'A', 'B'];
+    for (const previous of cursors) {
+      for (const offered of cursors) {
+        const result = resolveNotificationNextPage({
+          source: 'linuxdo',
+          hasMore,
+          nextPage: { sourceCursor: offered },
+          consumedPages: [{ sourceCursor: previous }]
+        });
+        const repeated = hasMore && offered !== undefined && previous === offered;
+        expect(result, `${previous} → ${offered}`).toEqual({
+          nextPage: hasMore && offered !== undefined && !repeated ? { sourceCursor: offered } : undefined,
+          repeatedSources: repeated ? ['linuxdo'] : []
+        });
+      }
+    }
+  });
+
+  it('continues each aggregate source independently across offered, consumed and retry states', () => {
+    type SourceCase = { source: NotificationSource; consumed: boolean; offered: boolean; retrying: boolean };
+    let combinations: SourceCase[][] = [[]];
+    for (const source of notificationSources) {
+      const cases = Array.from({ length: 8 }, (_, bits) => ({
+        source,
+        consumed: Boolean(bits & 1),
+        offered: Boolean(bits & 2),
+        retrying: Boolean(bits & 4)
+      }));
+      combinations = combinations.flatMap((previous) => cases.map((entry) => [...previous, entry]));
+    }
+
+    for (const entries of combinations) {
+      const consumed: NonNullable<NotificationPageParam['allCursors']> = {};
+      const offered: NonNullable<NotificationPageParam['allCursors']> = {};
+      const retryTargets: NonNullable<NotificationListPage['retryTargets']> = {};
+      for (const entry of entries) {
+        if (entry.consumed) consumed[entry.source] = 'A';
+        if (entry.offered) offered[entry.source] = 'A';
+        if (entry.retrying) retryTargets[entry.source] = { seq: 1 };
+      }
+      const result = resolveNotificationNextPage({
+        source: 'all',
+        hasMore: true,
+        nextPage: { allCursors: offered },
+        consumedPages: [{ allCursors: consumed }],
+        retainedFailures: [{ items: [], errors: {}, hasMore: false, nextPage: {}, retryTargets }]
+      });
+      const available = entries.filter((entry) => entry.offered && !entry.retrying);
+      const continuing = available.filter((entry) => !entry.consumed).map((entry) => entry.source);
+      const label = JSON.stringify(entries);
+      expect(
+        notificationSources.filter((source) => result.nextPage?.allCursors?.[source]),
+        label
+      ).toEqual(continuing);
+      expect(Boolean(result.nextPage), label).toBe(continuing.length > 0);
+      expect(result.repeatedSources, label).toEqual(
+        available.filter((entry) => entry.consumed).map((entry) => entry.source)
+      );
+    }
+  });
+
   it.each(['refresh', 'partial retry', 'complete retry'] as const)(
     'keeps a newer row when %s overlaps a retained page',
     (read) => {

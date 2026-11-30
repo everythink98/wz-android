@@ -1313,17 +1313,32 @@ describe('diagnostic file store', () => {
 });
 
 describe('diagnostic export leases', () => {
-  it('retains fresh files for 24 hours while pruning expired files only', () => {
-    const now = 1720000000000;
-    const prefix = 'file:///documents/diagnostic-exports/';
-    const expired = `${prefix}diagnostic-${now - 86400000}-1.txt`;
-    const fresh = `${prefix}diagnostic-${now - 86399999}-2.txt`;
-    boundary.files.set(expired, new Uint8Array([1]));
-    boundary.files.set(fresh, new Uint8Array([2]));
-    pruneDiagnosticExports(now);
-    expect(boundary.files.has(expired)).toBe(false);
-    expect(boundary.files.has(fresh)).toBe(true);
+  it('keeps the original receiver-readable file when exclusive creation finds an existing export', async () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000);
+    const randomSequence = boundary.randomSequence;
+    try {
+      const first = await createDiagnosticExport('original');
+      boundary.randomSequence = randomSequence;
+      await expect(createDiagnosticExport('replacement')).rejects.toThrow('already exists');
+      expect(new TextDecoder().decode(boundary.files.get(first.uri))).toBe('original');
+    } finally {
+      clock.mockRestore();
+    }
   });
+
+  it.each([1720000000000, 86400000, 0])(
+    'retains fresh files for 24 hours while pruning expired files only at %d',
+    (now) => {
+      const prefix = 'file:///documents/diagnostic-exports/';
+      const expired = `${prefix}diagnostic-${now - 86400000}-1.txt`;
+      const fresh = `${prefix}diagnostic-${now - 86399999}-2.txt`;
+      boundary.files.set(expired, new Uint8Array([1]));
+      boundary.files.set(fresh, new Uint8Array([2]));
+      pruneDiagnosticExports(now);
+      expect(boundary.files.has(expired)).toBe(false);
+      expect(boundary.files.has(fresh)).toBe(true);
+    }
+  );
 
   it('rejects a full 32-file lease budget without deleting receiver-readable files', async () => {
     const now = Date.now();

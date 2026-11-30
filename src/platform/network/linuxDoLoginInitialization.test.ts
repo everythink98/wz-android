@@ -118,6 +118,23 @@ describe('linux.do page initialization handoff', () => {
     expect(failed).toHaveBeenCalledOnce();
   });
 
+  it('rejects a late native receipt even if the timer callback has not run yet', async () => {
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(100);
+    const read = Promise.withResolvers<Awaited<ReturnType<typeof readManagedCookieHeader>>>();
+    vi.mocked(readManagedCookieHeader).mockReturnValue(read.promise);
+    page!.hasSessionInitialization = true;
+    try {
+      const result = run();
+      clock.mockReturnValue(15_100);
+      vi.setSystemTime(Date.now() + 15_000);
+      read.resolve({ status: 'ok', header: '_t=a; _rt=b' });
+      await expect(result).rejects.toThrow('初始化尚未完成');
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it('keeps a failed native cookie read distinct from a guest session', async () => {
     page!.hasSessionInitialization = true;
     vi.mocked(readManagedCookieHeader).mockResolvedValue({ status: 'unsupported' });

@@ -88,6 +88,32 @@ describe('route media playback', () => {
     session.dispose();
   });
 
+  it.each(['audio', 'video'] as const)('renews the %s deadline only on a new high-water mark', (kind) => {
+    vi.useFakeTimers();
+    const positions = [0, 5, 10];
+    for (const first of positions) {
+      for (const second of positions) {
+        for (const third of positions) {
+          const session = new MediaPlaybackSession();
+          const native = nativePlayer('loading');
+          const onTimeout = vi.fn();
+          session.attach(native.player, 'stalled', kind, { onTimeout });
+          const samples = [first, second, third];
+          for (const [index, bufferedPosition] of samples.entries()) {
+            if (index > 0) vi.advanceTimersByTime(10_000);
+            native.emit('timeUpdate', { bufferedPosition, currentTime: 0 });
+          }
+          const lastAdvance = samples.findIndex((value) => value === Math.max(...samples));
+          vi.advanceTimersByTime(10_000 * lastAdvance + 9_999);
+          expect(onTimeout, samples.join(' → ')).not.toHaveBeenCalled();
+          vi.advanceTimersByTime(1);
+          expect(onTimeout, samples.join(' → ')).toHaveBeenCalledTimes(1);
+          session.dispose();
+        }
+      }
+    }
+  });
+
   it('rejects playback from an inactive route and ignores old callbacks after disposal', () => {
     vi.useFakeTimers();
     const session = new MediaPlaybackSession();

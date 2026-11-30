@@ -14,8 +14,8 @@ export function pruneDiagnosticExports(now = Date.now()) {
   if (!directory.exists) return;
   for (const file of directory.list()) {
     if (!(file instanceof File)) continue;
-    const createdAt = Number(file.name.match(/^diagnostic-(\d+)-/)?.[1]);
-    if (createdAt > 0 && now - createdAt >= LEASE_MS) file.delete();
+    const createdAt = Number(file.name.match(/^diagnostic-(-?\d+)-/)?.[1]);
+    if (Number.isSafeInteger(createdAt) && now - createdAt >= LEASE_MS) file.delete();
   }
 }
 
@@ -31,8 +31,8 @@ export async function createDiagnosticExport(content: string) {
     throw new Error('诊断导出保留空间已满，请在一天后重试。');
   }
   const file = new File(directory, `diagnostic-${now}-${suffix}.txt`);
+  file.create();
   try {
-    file.create();
     file.write(bytes);
     return file;
   } catch (error) {

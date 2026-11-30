@@ -165,6 +165,41 @@ describe('LinuxDo reading transport', () => {
     });
     await expect(sender(batch, 'alice', new AbortController().signal)).resolves.toBeUndefined();
   });
+
+  it.each([100_000, 100_001])(
+    'checks the batch age at final dispatch after retry and proxy wait (%i ms)',
+    async (age) => {
+      const release = Promise.withResolvers<void>();
+      const queued = Promise.withResolvers<void>();
+      let physicalPosts = 0;
+      const { runtime, advance } = setupReadingRuntime(async (url, init) => {
+        if (url.endsWith('/session/csrf')) return json({ csrf: 'fixture' });
+        if (physicalPosts > 0) {
+          queued.resolve();
+          await release.promise;
+        }
+        prepareRequestToSend(init);
+        return ++physicalPosts === 1 ? json({}, 429, { 'Retry-After': '98' }) : new Response('');
+      });
+      try {
+        const session = runtime.begin('12');
+        session.visible([1]);
+        session.active(true);
+        await advance(1_000);
+        session.end();
+        await advance(98_000);
+        await queued.promise;
+        await advance(age - 99_000);
+        release.resolve();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(physicalPosts).toBe(age === 100_000 ? 2 : 1);
+        expect(runtime.state()['12'].server.lastReadPostNumber).toBe(age === 100_000 ? 1 : undefined);
+      } finally {
+        release.resolve();
+        runtime.dispose();
+      }
+    }
+  );
   it.each([
     [true, '60'],
     [false, 'Sat, 01 Jan 2000 00:01:00 GMT']
@@ -548,18 +583,31 @@ describe('LinuxDo reading transport', () => {
   });
 });
 
-it.each(['background', 'expired'] as const)('holds recovery POST when CSRF completes after %s', async (reason) => {
+it.each([
+  ['background', 'csrf'],
+  ['expired', 'csrf'],
+  ['background', 'proxy'],
+  ['expired', 'proxy']
+] as const)('holds recovery POST after %s while waiting for %s', async (reason, stage) => {
   vi.useFakeTimers();
   let clock = 0;
   const posts: string[] = [];
   let csrfCalls = 0;
-  const csrfReady = Promise.withResolvers<Response>();
+  const release = Promise.withResolvers<void>();
+  const waiting = Promise.withResolvers<void>();
   const scope = () => 'alice';
   const sender = createLinuxDoReadingSender({
     scope,
     userAgent: () => 'fixture-agent',
     fetcher: async (url, init) => {
-      if (url.endsWith('/session/csrf')) return ++csrfCalls === 2 ? csrfReady.promise : json({ csrf: 'fixture' });
+      const fetchingCsrf = url.endsWith('/session/csrf');
+      if (fetchingCsrf) csrfCalls++;
+      if (csrfCalls === 2 && (stage === 'csrf' ? fetchingCsrf : !fetchingCsrf)) {
+        waiting.resolve();
+        await release.promise;
+      }
+      prepareRequestToSend(init);
+      if (fetchingCsrf) return json({ csrf: 'fixture' });
       posts.push(String(init?.body));
       return posts.length === 1
         ? new Response('<title>Just a moment...</title>', { status: 403, headers: { 'content-type': 'text/html' } })
@@ -585,7 +633,7 @@ it.each(['background', 'expired'] as const)('holds recovery POST when CSRF compl
     await vi.advanceTimersByTimeAsync(1000);
     expect(posts).toHaveLength(1);
     const pending = recovery.resume();
-    await vi.advanceTimersByTimeAsync(0);
+    await waiting.promise;
     expect(csrfCalls).toBe(2);
     if (reason === 'background') {
       runtime.setAppActive(false);
@@ -593,7 +641,7 @@ it.each(['background', 'expired'] as const)('holds recovery POST when CSRF compl
     } else {
       clock = 100001;
     }
-    csrfReady.resolve(json({ csrf: 'refreshed' }));
+    release.resolve();
     expect(await pending).toBe('stale');
     expect(posts).toHaveLength(1);
     if (reason === 'background') {
@@ -607,6 +655,7 @@ it.each(['background', 'expired'] as const)('holds recovery POST when CSRF compl
       expect(posts).toHaveLength(1);
     }
   } finally {
+    release.resolve();
     runtime.dispose();
   }
 });

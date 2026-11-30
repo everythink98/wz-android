@@ -97,6 +97,7 @@ type PreviewImageLoadMetrics = {
   firstProgressAt?: number;
   loadedAt?: number;
   loadedBytes?: number;
+  maxLoadedBytes?: number;
   sourceHeight?: number;
   sourceIdentity: string;
   sourceWidth?: number;
@@ -549,6 +550,7 @@ function ImagePreviewModalContent({
   const [activeZoomed, setActiveZoomed] = useState(false);
   const [chromeVisible, setChromeVisible] = useState(true);
   const [saving, setSaving] = useState(false);
+  const savePending = useRef(false);
   const [animatedSvgZoomSuspended, setAnimatedSvgZoomSuspended] = useState(false);
   const [resolutions, setResolutions] = useState<Record<string, PreviewResolution>>({});
   const zoomRefs = useRef(new Map<number, ResumableZoomRefType>());
@@ -1083,18 +1085,20 @@ function ImagePreviewModalContent({
   );
 
   const handleSave = useCallback(async () => {
-    if (!onSave || saving) {
+    if (!onSave || !mountedRef.current || savePending.current) {
       return;
     }
+    savePending.current = true;
     setSaving(true);
     try {
       await onSave();
     } finally {
+      savePending.current = false;
       if (mountedRef.current) {
         setSaving(false);
       }
     }
-  }, [onSave, saving]);
+  }, [onSave]);
 
   const closePreview = useCallback(() => {
     if (mountedRef.current) onClose();
@@ -2242,11 +2246,11 @@ function PreviewPage({
                 }
                 const loadedBytes = Number(event.loaded);
                 const totalBytes = Number(event.total);
-                const previousLoadedBytes = loadMetricsRef.current.loadedBytes;
-                const advanced =
-                  Number.isFinite(loadedBytes) && loadedBytes > 0 && loadedBytes > (previousLoadedBytes ?? 0);
+                const previousMaximum = loadMetricsRef.current.maxLoadedBytes ?? 0;
+                const advanced = Number.isFinite(loadedBytes) && loadedBytes > previousMaximum;
                 loadMetricsRef.current = {
                   ...loadMetricsRef.current,
+                  maxLoadedBytes: advanced ? loadedBytes : previousMaximum,
                   ...(loadMetricsRef.current.firstProgressAt === undefined ? { firstProgressAt: Date.now() } : {}),
                   ...(Number.isFinite(loadedBytes) && loadedBytes >= 0 ? { loadedBytes } : {}),
                   ...(Number.isFinite(totalBytes) && totalBytes >= 0 ? { totalBytes } : {})

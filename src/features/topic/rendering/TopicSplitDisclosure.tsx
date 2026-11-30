@@ -1,13 +1,4 @@
-import {
-  createContext,
-  type ReactNode,
-  useCallback,
-  useContext,
-  useEffect,
-  useMemo,
-  useState,
-  useSyncExternalStore
-} from 'react';
+import { createContext, type ReactNode, useCallback, useContext, useMemo, useState, useSyncExternalStore } from 'react';
 import type { CompiledForumContentRow, ForumContentAncestorFrame } from '@/domain/forum/topicContentSplit';
 
 type TopicSplitDisclosureKind = 'callout' | 'details';
@@ -26,8 +17,10 @@ const TopicSplitDisclosureScopeContext = createContext<string | null>(null);
 type TopicSplitDisclosureState = {
   activeTabByKey: Record<string, string>;
   expandedByKey: Record<string, boolean>;
-  galleries: Map<string, ReturnType<typeof createGalleryPosition>>;
-  identity?: string;
+  scope: {
+    identity?: string;
+    galleries: Map<string, ReturnType<typeof createGalleryPosition>>;
+  };
 };
 
 function createGalleryPosition() {
@@ -49,33 +42,30 @@ function createGalleryPosition() {
   };
 }
 
+function initialDisclosureState(identity?: string): TopicSplitDisclosureState {
+  return { activeTabByKey: {}, expandedByKey: {}, scope: { identity, galleries: new Map() } };
+}
+
 export function useTopicSplitDisclosureStore(identity?: string) {
-  const initial = useMemo<TopicSplitDisclosureState>(
-    () => ({ activeTabByKey: {}, expandedByKey: {}, galleries: new Map(), identity }),
-    [identity]
-  );
-  const [state, setState] = useState(initial);
-  const { activeTabByKey, expandedByKey, galleries } = state.identity === identity ? state : initial;
-  useEffect(() => {
-    setState((current) => (current.identity === identity ? current : initial));
-  }, [identity, initial]);
+  const [state, setState] = useState(() => initialDisclosureState(identity));
+  const { activeTabByKey, expandedByKey, scope } = state;
+  if (scope.identity !== identity) setState(initialDisclosureState(identity));
   const selectTab = useCallback(
     (key: string, tabId: string) => {
       setState((current) => {
-        const topic = current.identity === identity ? current : initial;
-        if (topic.activeTabByKey[key] === tabId) return topic;
-        return { ...topic, activeTabByKey: { ...topic.activeTabByKey, [key]: tabId } };
+        if (current.scope !== scope || current.activeTabByKey[key] === tabId) return current;
+        return { ...current, activeTabByKey: { ...current.activeTabByKey, [key]: tabId } };
       });
     },
-    [identity, initial]
+    [scope]
   );
   const toggle = useCallback(
     (key: string, defaultExpanded: boolean) => {
       setState((current) => {
-        const topic = current.identity === identity ? current : initial;
-        const expanded = topic.expandedByKey;
+        if (current.scope !== scope) return current;
+        const expanded = current.expandedByKey;
         return {
-          ...topic,
+          ...current,
           expandedByKey: {
             ...expanded,
             [key]: Object.prototype.hasOwnProperty.call(expanded, key) ? !expanded[key] : !defaultExpanded
@@ -83,11 +73,11 @@ export function useTopicSplitDisclosureStore(identity?: string) {
         };
       });
     },
-    [identity, initial]
+    [scope]
   );
   return useMemo(
-    () => ({ activeTabByKey, expandedByKey, galleries, selectTab, toggle }),
-    [activeTabByKey, expandedByKey, galleries, selectTab, toggle]
+    () => ({ activeTabByKey, expandedByKey, galleries: scope.galleries, selectTab, toggle }),
+    [activeTabByKey, expandedByKey, scope, selectTab, toggle]
   );
 }
 

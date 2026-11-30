@@ -43,6 +43,7 @@ function fixture(profile: string): ReaderData {
 }
 async function execute(mode: string, profile: string, token: string, status: (text: string) => void) {
   const started = performance.now();
+  let restoreInterception: (() => void) | undefined;
   const write = (checkpoint: string, details: object = {}) => {
     const file = new File(Paths.cache, 'reader-storage-proof.json');
     file.create({ overwrite: true });
@@ -229,6 +230,9 @@ async function execute(mode: string, profile: string, token: string, status: (te
     };
     if (mode === 'before-commit' || mode === 'after-commit') {
       const original = SQLiteDatabase.prototype.execAsync;
+      restoreInterception = () => {
+        SQLiteDatabase.prototype.execAsync = original;
+      };
       let intercepted = false;
       SQLiteDatabase.prototype.execAsync = async function (sql: string) {
         if (sql === 'COMMIT' && !intercepted) {
@@ -242,11 +246,14 @@ async function execute(mode: string, profile: string, token: string, status: (te
       };
     }
     if (['after-first-delete', 'after-delete', 'cleanup-failure'].includes(mode)) {
-      const original = AsyncStorage.removeMany.bind(AsyncStorage);
+      const original = AsyncStorage.removeMany;
+      restoreInterception = () => {
+        AsyncStorage.removeMany = original;
+      };
       AsyncStorage.removeMany = async (keys) => {
         if (mode === 'cleanup-failure') throw new Error('injected cleanup failure');
         if (mode === 'after-first-delete') await AsyncStorage.removeItem(keys[0]);
-        else await original(keys);
+        else await original.call(AsyncStorage, keys);
         await pause();
       };
     }
@@ -461,6 +468,8 @@ async function execute(mode: string, profile: string, token: string, status: (te
     }
   } catch (error) {
     write('failed', { error: error instanceof Error ? error.message : String(error) });
+  } finally {
+    restoreInterception?.();
   }
 }
 function ProofApp() {

@@ -71,9 +71,9 @@ describe('forum response account failure', () => {
     const abort = new AbortController();
     const clone = vi.spyOn(response, 'clone');
     const classification = forumResponseAccountFailure('linuxdo', 'https://linux.do/posts', response, abort.signal);
+    await vi.waitFor(() => expect(clone).toHaveBeenCalledTimes(1));
     abort.abort();
     expect(await classification).toBeUndefined();
-    expect(clone).toHaveBeenCalledTimes(1);
     controller?.enqueue(new TextEncoder().encode('{"errors":["请先登录"]}'));
     controller?.close();
     expect(await response.text()).toContain('请先登录');

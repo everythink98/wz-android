@@ -4,7 +4,7 @@ import { NavigationContainer, createNavigationContainerRef } from '@react-naviga
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { File, Paths } from 'expo-file-system';
 import { deleteDatabaseAsync, openDatabaseAsync, SQLiteDatabase } from 'expo-sqlite';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import { Button, Text, ToastAndroid, View } from 'react-native';
 import { createEmptyReaderData, MAX_HISTORY_RECORDS, type ReaderData } from '@/domain/reader/readerData';
 import type { ForumNotification, NotificationMarkResult } from '@/domain/notifications/models';
@@ -54,30 +54,52 @@ async function snapshot() {
 export function AcceptanceProof({ mode, token }: { mode: string; token: string }) {
   const [ready, setReady] = useState(false);
   const [error, setError] = useState('');
+  const responder = useRef<typeof fetch | null>(null);
   useEffect(() => {
+    let active = true;
+    const previousFetch = globalThis.fetch;
+    const isolatedFetch: typeof fetch = async (...args) => {
+      if (responder.current) return responder.current(...args);
+      throw new Error('Remote network denied by device acceptance');
+    };
     void (async () => {
-      check((await AsyncStorage.getItem('reader-storage-proof-owner')) === 'isolated', 'Refusing unowned data');
-      globalThis.fetch = async () => {
-        throw new Error('Remote network denied by device acceptance');
-      };
+      const owner = await AsyncStorage.getItem('reader-storage-proof-owner');
+      if (!active) return;
+      check(owner === 'isolated', 'Refusing unowned data');
+      globalThis.fetch = isolatedFetch;
       if (mode === 'boundaries') {
         const results = await verifyDeletionBoundaries();
+        if (!active) return;
         receipt(mode, token, { checkpoint: 'passed', results, restored: true });
       }
       setReady(true);
     })().catch((failure: unknown) => {
+      if (!active) return;
       setError(String(failure));
       receipt(mode, token, { checkpoint: 'failed', error: String(failure) });
     });
+    return () => {
+      active = false;
+      if (globalThis.fetch === isolatedFetch) globalThis.fetch = previousFetch;
+    };
   }, [mode, token]);
   if (error) return <Text>{error}</Text>;
   if (!ready) return <Text>准备隔离验收</Text>;
-  if (mode === 'recovery' || mode === 'cold-recovery') return <RecoveryProof token={token} mode={mode} />;
+  if (mode === 'recovery' || mode === 'cold-recovery')
+    return <RecoveryProof token={token} mode={mode} responder={responder} />;
   if (mode === 'notification') return <NotificationProof token={token} />;
   return <Text>SQLite 27 个边界组合通过，原资料已恢复</Text>;
 }
 
-function RecoveryProof({ token, mode }: { token: string; mode: 'recovery' | 'cold-recovery' }) {
+function RecoveryProof({
+  token,
+  mode,
+  responder
+}: {
+  token: string;
+  mode: 'recovery' | 'cold-recovery';
+  responder: RefObject<typeof fetch | null>;
+}) {
   const cold = mode === 'cold-recovery';
   const [AppRoot] = useState(() => {
     // eslint-disable-next-line @typescript-eslint/no-require-imports -- Only this mode owns the production splash lifecycle.
@@ -112,6 +134,7 @@ function RecoveryProof({ token, mode }: { token: string; mode: 'recovery' | 'col
     [control, mode, token]
   );
   useEffect(() => {
+    let active = true;
     const originalRead = SQLiteDatabase.prototype.getFirstAsync;
     const originalLegacyRead = AsyncStorage.getItem;
     const originalToast = ToastAndroid.show;
@@ -130,11 +153,11 @@ function RecoveryProof({ token, mode }: { token: string; mode: 'recovery' | 'col
       notifications.sources.nodeseek.intentEnabled = true;
       control.notifications = JSON.stringify(notifications);
       await AsyncStorage.setItem(NOTIFICATION_STORAGE_KEY, control.notifications);
-      check(
-        (await AsyncStorage.getItem(NOTIFICATION_STORAGE_KEY)) === control.notifications,
-        'Could not seed the isolated notification opt-in'
-      );
-      globalThis.fetch = async (input) => {
+      if (!active) return;
+      const optIn = await AsyncStorage.getItem(NOTIFICATION_STORAGE_KEY);
+      if (!active) return;
+      check(optIn === control.notifications, 'Could not seed the isolated notification opt-in');
+      responder.current = async (input) => {
         const host = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url)
           .hostname;
         control.hosts.push(host);
@@ -189,10 +212,12 @@ function RecoveryProof({ token, mode }: { token: string; mode: 'recovery' | 'col
         control.original = legacy;
         // The runner has checkpointed the isolated fixture. Leave only pre-migration reader data at bootstrap.
         await deleteDatabaseAsync('reader-data.db');
+        if (!active) return;
         await AsyncStorage.setMany({
           'reader-data': JSON.stringify(legacy),
           'reader-settings': JSON.stringify(legacy.settings)
         });
+        if (!active) return;
         AsyncStorage.getItem = (key) => {
           if (key === 'reader-data' && ++control.legacyReads === 1) {
             control.failures++;
@@ -202,7 +227,9 @@ function RecoveryProof({ token, mode }: { token: string; mode: 'recovery' | 'col
         };
       } else {
         await loadReaderState();
+        if (!active) return;
         const baseline = await snapshot();
+        if (!active) return;
         check(baseline, 'Missing migrated reader baseline');
         control.original = baseline;
         SQLiteDatabase.prototype.getFirstAsync = function (
@@ -228,15 +255,18 @@ function RecoveryProof({ token, mode }: { token: string; mode: 'recovery' | 'col
       setStatus('恢复模式验收');
       save('ready');
     })().catch((error: unknown) => {
+      if (!active) return;
       setStatus(String(error));
       save('failed');
     });
     return () => {
+      active = false;
+      responder.current = null;
       SQLiteDatabase.prototype.getFirstAsync = originalRead;
       AsyncStorage.getItem = originalLegacyRead;
       ToastAndroid.show = originalToast;
     };
-  }, [cold, control, save]);
+  }, [cold, control, responder, save]);
   const inspect = async (restored: boolean) => {
     check(control.failures === 1, 'Bootstrap fault was not exercised');
     const actual = await snapshot();

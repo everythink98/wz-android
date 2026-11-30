@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { setTimeout } from 'node:timers/promises';
@@ -28,14 +29,14 @@ const button = (nodes, label) => {
   return matches[0].rect;
 };
 compileTouchTrace(sdk, evidence);
-const remote = `/data/local/tmp/wz-reader-boundaries-${Date.now()}.jar`;
-adb('push', path.join(evidence, 'touch.jar'), remote);
+const remote = `/data/local/tmp/wz-reader-boundaries-${randomUUID()}.jar`;
 const results = [];
 /** @type {'unchanged' | 'collapse-required'} */
 let appearanceRestorePolicy = 'unchanged';
 /** @type {{ kind: 'none' } | { kind: 'failed', error: unknown }} */
 let businessFailure = { kind: 'none' };
 try {
+  adb('push', path.join(evidence, 'touch.jar'), remote);
   for (const surface of ['more', 'rail']) {
     if (surface === 'more') {
       device('press', 'id="main-tab-more"');
@@ -107,7 +108,7 @@ try {
   /** @type {unknown[]} */
   const errors = [];
   for (const cleanup of [
-    () => adb('shell', 'rm', remote),
+    () => adb('shell', 'rm', '-f', remote),
     () => {
       if (appearanceRestorePolicy === 'collapse-required') device('press', 'label="收起外观"');
     }

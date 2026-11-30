@@ -13,8 +13,17 @@ const native = vi.hoisted(() => ({
   available: true
 }));
 const platform = vi.hoisted(() => ({ OS: 'android', Version: 35 }));
+const createCacheFile = vi.hoisted(() => vi.fn<(uri: string) => void>());
 vi.mock('react-native', () => ({ Platform: platform }));
 vi.mock('expo', () => ({ requireOptionalNativeModule: () => (native.available ? native : null) }));
+vi.mock('expo-file-system', () => ({
+  File: class {
+    constructor(private readonly uri: string) {}
+    create() {
+      createCacheFile(this.uri);
+    }
+  }
+}));
 
 const publicMediaOptions = {
   mediaContext: {
@@ -57,6 +66,7 @@ describe('image library saving', () => {
     platform.Version = 35;
     vi.spyOn(Date, 'now').mockReturnValue(1234);
     native.available = true;
+    createCacheFile.mockReset();
     native.createDownload.mockClear();
     native.cancelDownload.mockClear();
     native.releaseDownload.mockClear();
@@ -127,8 +137,7 @@ describe('image library saving', () => {
       expect(MediaLibrary.requestPermissionsAsync).toHaveBeenCalledWith(true, ['photo']);
       expect(MediaLibrary.Asset.create).not.toHaveBeenCalled();
       if (kind === 'remote') expect(native.releaseDownload).toHaveBeenCalledWith('download-1');
-      else
-        expect(FileSystem.deleteAsync).toHaveBeenCalledWith('file:///cache/forum-image-1234.png', { idempotent: true });
+      else expect(FileSystem.deleteAsync).toHaveBeenCalledWith(createCacheFile.mock.calls[0][0], { idempotent: true });
 
       const events = lines.map((line) => JSON.parse(line) as Record<string, unknown>);
       expect(events[0]).toMatchObject({ area: 'media', operation: 'save-image', phase: 'intent', channel: kind });
@@ -146,12 +155,14 @@ describe('image library saving', () => {
     await saveImageUriToLibrary('data:image/png;base64,abc123', publicMediaOptions);
 
     expect(MediaLibrary.requestPermissionsAsync).not.toHaveBeenCalled();
-    expect(FileSystem.writeAsStringAsync).toHaveBeenCalledWith('file:///cache/forum-image-1234.png', 'abc123', {
+    const file = createCacheFile.mock.calls[0][0];
+    expect(file).toMatch(/^file:\/\/\/cache\/forum-image-.+\.png$/u);
+    expect(FileSystem.writeAsStringAsync).toHaveBeenCalledWith(file, 'abc123', {
       encoding: FileSystem.EncodingType.Base64
     });
-    expect(native.validateInlineImage).toHaveBeenCalledWith('file:///cache/forum-image-1234.png', 'png');
-    expect(MediaLibrary.Asset.create).toHaveBeenCalledWith('file:///cache/forum-image-1234.png');
-    expect(FileSystem.deleteAsync).toHaveBeenCalledWith('file:///cache/forum-image-1234.png', { idempotent: true });
+    expect(native.validateInlineImage).toHaveBeenCalledWith(file, 'png');
+    expect(MediaLibrary.Asset.create).toHaveBeenCalledWith(file);
+    expect(FileSystem.deleteAsync).toHaveBeenCalledWith(file, { idempotent: true });
   });
 
   it('saves remote images on Android 30 without photo access and releases the file', async () => {
@@ -166,6 +177,60 @@ describe('image library saving', () => {
     expect(FileSystem.downloadAsync).not.toHaveBeenCalled();
     expect(MediaLibrary.Asset.create).toHaveBeenCalledWith('file:///cache/image-saves/native.png');
     expect(native.releaseDownload).toHaveBeenCalledWith('download-1');
+  });
+
+  it('keeps a replacement inline image intact when a canceled save finishes in the same clock tick', async () => {
+    const files = new Map<string, string>();
+    const saved: (string | undefined)[] = [];
+    const firstWrite = Promise.withResolvers<void>();
+    const secondWrite = Promise.withResolvers<void>();
+    const firstEntered = Promise.withResolvers<void>();
+    const secondEntered = Promise.withResolvers<void>();
+    vi.mocked(FileSystem.writeAsStringAsync).mockImplementation(async (uri, data) => {
+      files.set(uri, data);
+      if (data === 'AAAA') {
+        firstEntered.resolve();
+        await firstWrite.promise;
+      } else {
+        secondEntered.resolve();
+        await secondWrite.promise;
+      }
+    });
+    vi.mocked(FileSystem.deleteAsync).mockImplementation(async (uri) => {
+      files.delete(uri);
+    });
+    vi.mocked(MediaLibrary.Asset.create).mockImplementation(async (uri) => {
+      saved.push(files.get(uri));
+      return new MediaLibrary.Asset('content://media/external/images/2');
+    });
+
+    const controller = new AbortController();
+    const old = saveImageUriToLibrary('data:image/png;base64,AAAA', {
+      ...publicMediaOptions,
+      signal: controller.signal
+    });
+    await firstEntered.promise;
+    controller.abort();
+    const next = saveImageUriToLibrary('data:image/png;base64,BBBB', publicMediaOptions);
+    await secondEntered.promise;
+    firstWrite.resolve();
+    await expect(old).rejects.toThrow('图片保存已取消');
+    secondWrite.resolve();
+    await next;
+
+    expect(saved).toEqual(['BBBB']);
+    expect(files.size).toBe(0);
+  });
+
+  it('leaves an existing cache entry alone when exclusive creation fails', async () => {
+    createCacheFile.mockImplementation(() => {
+      throw new Error('already exists');
+    });
+    await expect(saveImageUriToLibrary('data:image/png;base64,AAAA', publicMediaOptions)).rejects.toThrow(
+      'already exists'
+    );
+    expect(FileSystem.writeAsStringAsync).not.toHaveBeenCalled();
+    expect(FileSystem.deleteAsync).not.toHaveBeenCalled();
   });
 
   it('keeps source credentials and referrer policy in the managed native request', async () => {
@@ -216,7 +281,7 @@ describe('image library saving', () => {
       '下载内容不是图片'
     );
     expect(MediaLibrary.Asset.create).not.toHaveBeenCalled();
-    expect(FileSystem.deleteAsync).toHaveBeenCalledWith('file:///cache/forum-image-1234.png', { idempotent: true });
+    expect(FileSystem.deleteAsync).toHaveBeenCalledWith(createCacheFile.mock.calls[0][0], { idempotent: true });
   });
 
   it('retains the native download until an already-started library copy settles', async () => {

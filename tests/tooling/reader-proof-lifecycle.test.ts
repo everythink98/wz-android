@@ -77,6 +77,12 @@ vi.mock('expo-sqlite', async () => {
 vi.mock('@react-native-async-storage/async-storage', () => ({
   default: {
     getItem: async (key: string) => harness.legacy.get(key) ?? null,
+    setItem: async (key: string, value: string) => {
+      harness.legacy.set(key, value);
+    },
+    removeItem: async (key: string) => {
+      harness.legacy.delete(key);
+    },
     getAllKeys: async () => [...harness.legacy.keys()],
     removeMany: async (keys: string[]) => keys.forEach((key) => harness.legacy.delete(key))
   }
@@ -139,6 +145,28 @@ async function failed(operation: Promise<unknown>) {
 
 const snapshotRows = 'SELECT kind, key, value FROM reader_records ORDER BY ordinal';
 const replaceRows = 'DELETE FROM reader_records; DELETE FROM reader_deleted;';
+
+it('requires a fresh JS module for the pending poll checkpoint and retains its disk claim across reopen', async () => {
+  const external = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('External transport denied'));
+  const token = 'd'.repeat(32);
+  const initial = await import('../../dev/reader-storage-proof/pollJournal');
+  expect(await initial.exercisePollActionTransport(token)).toMatchObject({
+    transportAttempts: 4,
+    pendingAtCheckpoint: true
+  });
+  await expect(initial.verifyReopenedPollActionTransport(token)).rejects.toThrow('new JS process');
+  for (const connection of harness.connections) if (connection.db.isOpen) connection.db.close();
+  vi.resetModules();
+  const reopened = await import('../../dev/reader-storage-proof/pollJournal');
+  expect(await reopened.verifyReopenedPollActionTransport(token)).toEqual({
+    pendingTransportRetained: true,
+    unconfirmedResponseRetained: true,
+    knownRemoteId: '901',
+    retryTransports: 0,
+    releasedIntentsReusable: true
+  });
+  expect(external).not.toHaveBeenCalled();
+});
 
 it('verifies all twenty-seven deletion boundaries on real SQLite and restores the original fixture', async () => {
   const test = await fixture();

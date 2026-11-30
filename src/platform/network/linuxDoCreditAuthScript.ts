@@ -44,11 +44,25 @@ export function linuxDoCreditAuthScript(nonce: string) {
   if (window.__WZ_CREDIT_AUTH_NONCE__ === nonce) return;
   window.__WZ_CREDIT_AUTH_NONCE__ = nonce;
   let finished = false;
-  const deadline = Date.now() + 25000;
+  const deadline = performance.now() + 25000;
+  let retryTimer;
+  const finish = () => {
+    finished = true;
+    clearTimeout(deadlineTimer);
+    clearTimeout(retryTimer);
+  };
   const send = (status) => {
     if (finished) return;
-    finished = true;
+    finish();
     window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'linuxdo-credit-auth', nonce, status }));
+  };
+  const deadlineTimer = setTimeout(() => send('interaction-required'), 25000);
+  const ended = () => {
+    if (!finished && performance.now() >= deadline) send('interaction-required');
+    return finished;
+  };
+  const retry = () => {
+    if (!ended()) retryTimer = setTimeout(inspect, 1000);
   };
   const secureUrl = (value, base) => {
     const url = new URL(value, base);
@@ -56,16 +70,12 @@ export function linuxDoCreditAuthScript(nonce: string) {
     return url;
   };
   const inspect = async () => {
-    if (finished) return;
-    if (Date.now() >= deadline) {
-      send('interaction-required');
-      return;
-    }
+    if (ended()) return;
     try {
       const page = secureUrl(location.href);
       if (document.querySelector('#challenge-form, #cf-challenge-running, .cf-turnstile, iframe[src^="https://challenges.cloudflare.com/"]') ||
           /^(?:just a moment|checking your browser|verify you are human)[.!…\\s]*$/i.test(document.title || '')) {
-        setTimeout(inspect, 1000);
+        retry();
         return;
       }
       if (page.origin === '${CREDIT_ORIGIN}') {
@@ -78,7 +88,7 @@ export function linuxDoCreditAuthScript(nonce: string) {
               target.searchParams.get('response_type') !== 'code' || !target.searchParams.get('state') ||
               !target.searchParams.get('client_id') || callback.origin !== '${CREDIT_ORIGIN}' ||
               callback.pathname !== '/login') throw new Error('Unexpected authorization target');
-          finished = true;
+          finish();
           location.assign(target.href);
           return;
         }
@@ -88,17 +98,19 @@ export function linuxDoCreditAuthScript(nonce: string) {
           let body;
           try {
             response = await fetch('/api/v1/oauth/user-info', { credentials: 'include', headers: { Accept: 'application/json' } });
+            if (ended()) return;
             body = response.ok ? await response.json() : null;
           } catch {
-            setTimeout(inspect, 1000);
+            retry();
             return;
           }
+          if (ended()) return;
           if (body && !body.error_msg && body.data && body.data.id && body.data.username) {
             send('complete');
             return;
           }
           if (response.status === 401 && !callback) {
-            finished = true;
+            finish();
             location.assign('${CREDIT_ORIGIN}/api/v1/oauth/login');
             return;
           }
@@ -122,8 +134,7 @@ export function linuxDoCreditAuthScript(nonce: string) {
         send('interaction-required');
         return;
       }
-      if (Date.now() >= deadline) send('interaction-required');
-      else setTimeout(inspect, 1000);
+      retry();
     } catch {
       send('interaction-required');
     }

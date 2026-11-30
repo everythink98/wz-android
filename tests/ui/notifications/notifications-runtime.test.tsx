@@ -158,7 +158,12 @@ jest.mock('@/platform/notifications/notificationStore', () => {
   };
 });
 
-function notificationResponse(source: string, identifier: string, date: number): Notifications.NotificationResponse {
+function notificationResponse(
+  source: string,
+  identifier: string,
+  date: number,
+  openReceiptId?: string
+): Notifications.NotificationResponse {
   return {
     actionIdentifier: 'expo.modules.notifications.actions.DEFAULT',
     notification: {
@@ -169,7 +174,7 @@ function notificationResponse(source: string, identifier: string, date: number):
           title: null,
           subtitle: null,
           body: null,
-          data: { source },
+          data: { source, ...(openReceiptId ? { openReceiptId } : {}) },
           categoryIdentifier: null,
           sound: null
         },
@@ -1386,6 +1391,51 @@ describe('notification runtime', () => {
     await settleStartedRuntimeTasks();
   });
 
+  it('persists the first fresh snapshot after remount without replaying the cached delivery', async () => {
+    const stored = defaultNotificationState();
+    stored.globalEnabled = true;
+    stored.hasOptedIn = true;
+    stored.sources.nodeseek = { ...stored.sources.nodeseek, identityKey: 'nodeseek:42', intentEnabled: true };
+    let persisted = JSON.stringify(stored);
+    jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
+    jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
+      persisted = value;
+    });
+    jest.mocked(notificationPermissionGranted).mockResolvedValue(true);
+    const fresh = Promise.withResolvers<Response>();
+    const unread = (total: number) => Response.json({ atMe: total, reply: 0, message: 0 });
+    const fetcher = jest.fn<Promise<Response>, []>().mockResolvedValueOnce(unread(2)).mockReturnValue(fresh.promise);
+    const options = {
+      ...runtimeOptions(undefined, nodeSeekSessions('confirmed'), ['nodeseek']),
+      appActive: true,
+      fetcher
+    };
+    const mount = () => renderHook(() => useNotificationsRuntime(options), { wrapper: QueryTestWrapper });
+    const original = await mount();
+    try {
+      await waitFor(() => expect(runNotificationBackgroundWorker).toHaveBeenCalledTimes(1));
+      await original.unmount();
+      const replacement = await mount();
+      await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
+      await settleStartedRuntimeTasks(false);
+      const writesWhileFetching = jest.mocked(recordNotificationSnapshot).mock.calls.length;
+      const scansWhileFetching = jest.mocked(runNotificationBackgroundWorker).mock.calls.length;
+      await act(async () => fresh.resolve(unread(7)));
+      await waitFor(() => expect(replacement.result.current.unreadTotal).toBe(7));
+      await settleStartedRuntimeTasks(false);
+      expect({
+        writesWhileFetching,
+        scansWhileFetching,
+        storedUnread: (await loadNotificationState()).sources.nodeseek.unreadCount,
+        persistedCounts: jest.mocked(recordNotificationSnapshot).mock.calls.map((call) => call[2]),
+        scans: jest.mocked(runNotificationBackgroundWorker).mock.calls.length
+      }).toEqual({ writesWhileFetching: 1, scansWhileFetching: 1, storedUnread: 7, persistedCounts: [2, 7], scans: 2 });
+    } finally {
+      fresh.resolve(unread(7));
+      await settleStartedRuntimeTasks();
+    }
+  });
+
   it('drops a late unread result after the same account starts a new session', async () => {
     const stored = defaultNotificationState();
     stored.sources.nodeseek.identityKey = 'nodeseek:42';
@@ -1448,7 +1498,7 @@ describe('notification runtime', () => {
     }
   });
 
-  it.each(['identity', 'session-epoch', 'background', 'source-disabled', 'source-reenabled', 'unmount'] as const)(
+  it.each(['identity', 'epoch', 'background', 'resume', 'source-disabled', 'source-reenabled', 'unmount'] as const)(
     'does not resume a snapshot refresh after %s changes during cancellation',
     async (change) => {
       const stored = defaultNotificationState();
@@ -1523,13 +1573,14 @@ describe('notification runtime', () => {
         if (change === 'unmount') await hook.unmount();
         else {
           if (change === 'identity') sessions = nodeSeekSessions('confirmed', '84');
-          if (change === 'session-epoch') sessionEpochs = { ...sessionEpochs, nodeseek: sessionEpochs.nodeseek + 1 };
-          if (change === 'background') appActive = false;
+          if (change === 'epoch') sessionEpochs = { ...sessionEpochs, nodeseek: sessionEpochs.nodeseek + 1 };
+          if (change === 'background' || change === 'resume') appActive = false;
           if (change === 'source-disabled' || change === 'source-reenabled') enabledNotificationSources = [];
           await act(async () => hook.rerender({}));
           await settleStartedRuntimeTasks(false);
-          if (change === 'source-reenabled') {
-            enabledNotificationSources = ['nodeseek'];
+          if (change === 'source-reenabled' || change === 'resume') {
+            if (change === 'source-reenabled') enabledNotificationSources = ['nodeseek'];
+            else appActive = true;
             await act(async () => hook.rerender({}));
             await settleStartedRuntimeTasks(false);
           }
@@ -2165,6 +2216,71 @@ describe('notification runtime', () => {
 
     expect(openSource).toHaveBeenCalledTimes(1);
     await waitFor(() => expect(Notifications.clearLastNotificationResponse).toHaveBeenCalledTimes(1));
+    await settleStartedRuntimeTasks();
+  });
+
+  it.each([true, false])(
+    'keeps the latest cold tap when queued events and a new tap interleave (early echo: %s)',
+    async (earlyEcho) => {
+      const cold = notificationResponse('linuxdo', 'cold-summary', 2);
+      const older = notificationResponse('nodeseek', 'other-summary', 1);
+      const fresh = notificationResponse('nodeseek', 'other-summary', 3);
+      let latest: Notifications.NotificationResponse | null = cold;
+      jest.mocked(Notifications.getLastNotificationResponse).mockImplementation(() => latest);
+      jest.mocked(Notifications.clearLastNotificationResponse).mockImplementation(() => {
+        latest = null;
+      });
+      const openSource = jest.fn(() => true);
+      await renderHook(() => useNotificationsRuntime(runtimeOptions(openSource, undefined, ['linuxdo', 'nodeseek'])), {
+        wrapper: QueryTestWrapper
+      });
+      await waitFor(() => expect(openSource).toHaveBeenCalledWith('linuxdo'));
+      const listener = jest.mocked(Notifications.addNotificationResponseReceivedListener).mock.calls[0]![0];
+      await act(async () => {
+        // Expo stored the cold tap before these older JS events ran, and JS has already cleared that slot.
+        listener(older);
+        if (earlyEcho) listener(cold);
+      });
+      expect(openSource.mock.calls).toEqual([['linuxdo']]);
+      await act(async () => {
+        latest = fresh;
+        listener(fresh);
+        listener(cold);
+        listener(fresh);
+      });
+      expect(openSource.mock.calls).toEqual([['linuxdo'], ['nodeseek']]);
+      await act(async () => {
+        latest = notificationResponse('linuxdo', 'cold-summary', 1);
+        listener(latest);
+      });
+      expect(openSource.mock.calls).toEqual([['linuxdo'], ['nodeseek'], ['linuxdo']]);
+      expect(Notifications.clearLastNotificationResponse).toHaveBeenCalledTimes(3);
+      await settleStartedRuntimeTasks();
+    }
+  );
+
+  it('opens distinct posts of the same digest slot at the same millisecond and deduplicates each echo', async () => {
+    const slot = 'wz-message-linuxdo-0';
+    const first = notificationResponse('linuxdo', slot, 1234, '1a6f339a-2513-4bd8-822a-04f577149174');
+    const second = notificationResponse('linuxdo', slot, 1234, 'e154a117-8177-486f-8108-087aaa747227');
+    let latest: Notifications.NotificationResponse | null = first;
+    jest.mocked(Notifications.getLastNotificationResponse).mockImplementation(() => latest);
+    jest.mocked(Notifications.clearLastNotificationResponse).mockImplementation(() => {
+      latest = null;
+    });
+    const openSource = jest.fn(() => true);
+    await renderHook(() => useNotificationsRuntime(runtimeOptions(openSource, undefined, ['linuxdo'])), {
+      wrapper: QueryTestWrapper
+    });
+    await waitFor(() => expect(openSource).toHaveBeenCalledTimes(1));
+    const listener = jest.mocked(Notifications.addNotificationResponseReceivedListener).mock.calls[0]![0];
+    await act(async () => {
+      latest = second;
+      listener(second);
+      listener(first);
+      listener(second);
+    });
+    expect(openSource.mock.calls).toEqual([['linuxdo'], ['linuxdo']]);
     await settleStartedRuntimeTasks();
   });
 

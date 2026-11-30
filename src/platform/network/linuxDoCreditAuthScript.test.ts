@@ -20,7 +20,7 @@ function page(
   const fetch = vi.fn(async () => responses.shift() ?? new Response('null', { status: 401 }));
   const browser = { top: undefined as unknown, ReactNativeWebView: { postMessage } };
   browser.top = browser;
-  const context = { window: browser, document, location, URL, Date, setTimeout, fetch };
+  const context = { window: browser, document, location, URL, performance, setTimeout, clearTimeout, fetch };
   const run = () => runInNewContext(linuxDoCreditAuthScript(nonce), context);
   run();
   return { postMessage, location, fetch, run };
@@ -201,6 +201,26 @@ describe('Credit silent browser login', () => {
     expect(result.postMessage).toHaveBeenCalledWith(
       JSON.stringify({ type: 'linuxdo-credit-auth', nonce, status: 'interaction-required' })
     );
+  });
+
+  it.each(['fetch', 'json'] as const)('expires an outstanding %s and ignores its late result', async (stage) => {
+    const pending = Promise.withResolvers<Response>();
+    const response = authorizedUser();
+    if (stage === 'json')
+      vi.spyOn(response, 'json').mockReturnValue(pending.promise.then(() => ({ data: { id: 1, username: 'a' } })));
+    const result = page(`${origin}/home`, '', [stage === 'fetch' ? pending.promise : response]);
+    await vi.advanceTimersByTimeAsync(24_999);
+    expect(result.postMessage).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(result.postMessage).toHaveBeenCalledExactlyOnceWith(
+      JSON.stringify({ type: 'linuxdo-credit-auth', nonce, status: 'interaction-required' })
+    );
+    pending.resolve(new Response('null', { status: 401 }));
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(result.location.assign).not.toHaveBeenCalled();
+    expect(result.postMessage).toHaveBeenCalledTimes(1);
+    expect(result.fetch).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it('waits through a challenged account probe instead of creating another OAuth session', async () => {

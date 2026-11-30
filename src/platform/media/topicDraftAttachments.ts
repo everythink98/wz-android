@@ -7,8 +7,10 @@ import { topicDraftTarget } from '@/domain/forum/topicComposer';
 type DraftOwner = Pick<TopicDraft, 'id' | 'source' | 'identityKey' | 'edit'>;
 const safeId = /^[A-Za-z0-9_-]{1,128}$/;
 const pickedFileUri = /^(file|content):\/\//;
-const attachmentFileName = /^attachment-[a-z0-9]+-[a-z0-9]+-[a-z0-9]+\.[a-z0-9]{1,12}$/i;
+// Date.now() can be negative and a zero random sample has an empty base-36 fraction.
+const attachmentFileName = /^attachment--?[a-z0-9]+-[a-z0-9]*-[a-z0-9]*\.[a-z0-9]{1,12}$/i;
 const restoredAccounts = new Map<string, Promise<void>>();
+let attachmentSequence = 0;
 
 function accountDirectory(draft: DraftOwner) {
   if (
@@ -84,31 +86,37 @@ export async function persistTopicDraftAttachment({
   asset,
   kind
 }: {
-  draft: DraftOwner;
+  draft: DraftOwner & Pick<TopicDraft, 'attachments'>;
   asset: { uri: string; name: string; mimeType?: string; size?: number };
   kind: TopicDraftAttachment['kind'];
 }): Promise<TopicDraftAttachment> {
-  const attachment: TopicDraftAttachment = {
-    id: `attachment-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`,
-    ...asset,
-    mimeType: asset.mimeType || 'application/octet-stream',
-    size: asset.size || 0,
-    kind,
-    status: 'queued',
-    description: ''
-  };
-  if (!safeId.test(attachment.id) || !pickedFileUri.test(attachment.uri)) throw new Error('请选择本机文件');
+  if (!pickedFileUri.test(asset.uri)) throw new Error('请选择本机文件');
   const folder = directory(draft);
   await restoreAccountAttachments(draft);
   folder.create({ intermediates: true, idempotent: true });
-  const extension = attachment.name.match(/\.([a-zA-Z0-9]{1,12})$/)?.[1] || 'bin';
-  const target = new File(folder, `${attachment.id}.${extension}`);
-  if (target.exists) throw new Error('附件标识已存在，请重新选择文件');
+  const extension = asset.name.match(/\.([a-zA-Z0-9]{1,12})$/)?.[1].toLowerCase() || 'bin';
+  const timestamp = Date.now().toString(36);
+  let id: string;
+  let target: File;
+  do {
+    if (attachmentSequence >= Number.MAX_SAFE_INTEGER) throw new Error('本次会话的附件编号已用尽');
+    id = `attachment-${timestamp}-${extension}-${(++attachmentSequence).toString(36)}`;
+    target = new File(folder, `${id}.${extension}`);
+  } while (target.exists || draft.attachments.some((attachment) => attachment.id === id));
   try {
-    const original = new File(attachment.uri);
+    const original = new File(asset.uri);
     await original.copy(target);
     if (!target.exists || target.size <= 0) throw new Error('附件为空或无法读取');
-    return { ...attachment, uri: target.uri, size: target.size };
+    return {
+      ...asset,
+      id,
+      uri: target.uri,
+      size: target.size,
+      mimeType: asset.mimeType || 'application/octet-stream',
+      kind,
+      status: 'queued',
+      description: ''
+    };
   } catch (error) {
     // This function created only this destination; never delete a picker original or another draft.
     if (target.exists) target.delete();

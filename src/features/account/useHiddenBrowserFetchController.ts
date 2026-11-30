@@ -297,7 +297,7 @@ export const NODESEEK_BROWSER_FETCH_SCRIPT = `
       window.stop();
     } catch {}
   };
-  const deadline = Date.now() + 15000;
+  const deadline = performance.now() + 15000;
   const waitForReadablePage = () => {
     if (!isCurrentDocument()) return;
     if (jsonText()) {
@@ -309,7 +309,7 @@ export const NODESEEK_BROWSER_FETCH_SCRIPT = `
         postResult();
         return;
       }
-      if (Date.now() >= deadline) {
+      if (performance.now() >= deadline) {
         postError('NodeSeek 账号资料没有加载完成，请重试');
         return;
       }
@@ -317,7 +317,7 @@ export const NODESEEK_BROWSER_FETCH_SCRIPT = `
       return;
     }
     if (requestOwner === "account") {
-      if (hasAccountEvidence() || isChallengePage() || Date.now() >= deadline) {
+      if (hasAccountEvidence() || isChallengePage() || performance.now() >= deadline) {
         postResult();
         return;
       }
@@ -336,7 +336,7 @@ export const NODESEEK_BROWSER_FETCH_SCRIPT = `
       postResult();
       return;
     }
-    if (Date.now() >= deadline) {
+    if (performance.now() >= deadline) {
       if (!isChallengePage() && isNodeSeekSearchPage() && !hasSearchPageContent()) {
         postError('NodeSeek 搜索页结果没有加载完成，请重试');
         return;
@@ -435,10 +435,10 @@ export const LINUXDO_BROWSER_FETCH_SCRIPT = `
       userAgent: navigator.userAgent || ""
     });
   };
-  const deadline = Date.now() + 8000;
+  const deadline = performance.now() + 8000;
   const waitForReadablePage = () => {
     if (!isCurrentDocument()) return;
-    if (hasReadablePage() || isChallengePage() || Date.now() >= deadline) {
+    if (hasReadablePage() || isChallengePage() || performance.now() >= deadline) {
       postResult();
       return;
     }

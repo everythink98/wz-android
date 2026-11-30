@@ -26,6 +26,207 @@ function message(type: string, payload: unknown) {
 afterEach(() => setDiagnosticWriter(null));
 
 describe('StructuredReplyComposer', () => {
+  it.each(['loaded', 'unavailable'] as const)(
+    'initializes a replacement site with its own %s mode preference',
+    async (outcome) => {
+      let resolvePreference!: (value: string | null) => void;
+      let rejectPreference!: (reason: Error) => void;
+      const preference = new Promise<string | null>((resolve, reject) => {
+        resolvePreference = resolve;
+        rejectPreference = reject;
+      });
+      const read = jest
+        .spyOn(AsyncStorage, 'getItem')
+        .mockResolvedValueOnce('source')
+        .mockImplementationOnce(() => preference);
+      const used = jest.fn(async (_id: string) => undefined);
+      const tree = (site: 'nodeseek' | 'linuxdo') => (
+        <StructuredReplyComposer
+          actionBusy={false}
+          content=""
+          intent={{ kind: 'reply', site, topicId: 'mode' }}
+          pendingNodeSeekPolls={[]}
+          presentation="sheet"
+          visible
+          onSnapshot={jest.fn()}
+          onUseLinuxDoTemplate={used}
+        />
+      );
+      try {
+        const view = await render(tree('nodeseek'));
+        const webView = view.getByTestId('structured-composer-webview');
+        await fireEvent(webView, 'loadEnd');
+        const init = () => composerHostMessages(view).filter((entry) => entry.type === 'INIT');
+        const first = init().at(-1)!;
+        expect(first.payload.mode).toBe('source');
+        await fireEvent(
+          webView,
+          'message',
+          message('READY', { documentEpoch: first.payload.documentEpoch, revision: 0 })
+        );
+        await view.rerender(tree('linuxdo'));
+        expect(init().filter((entry) => entry.payload.site === 'linuxdo')).toHaveLength(0);
+        await fireEvent(
+          webView,
+          'message',
+          message('REQUEST_HOST_ACTION', {
+            documentEpoch: first.payload.documentEpoch,
+            action: 'use-linuxdo-template',
+            requestId: 'waiting',
+            data: { id: 'old' }
+          })
+        );
+        expect(used).not.toHaveBeenCalled();
+        await act(() => {
+          if (outcome === 'loaded') resolvePreference('rich');
+          else rejectPreference(new Error('preference read unavailable'));
+        });
+        expect(
+          init()
+            .filter((entry) => entry.payload.site === 'linuxdo')
+            .map((entry) => entry.payload.mode)
+        ).toEqual(['rich']);
+      } finally {
+        read.mockRestore();
+      }
+    }
+  );
+
+  it('keeps the selected mode for this editor session when writing the preference fails', async () => {
+    const write = jest.spyOn(AsyncStorage, 'setItem').mockRejectedValueOnce(new Error('preference write unavailable'));
+    try {
+      const view = await render(
+        <StructuredReplyComposer
+          actionBusy={false}
+          content=""
+          initialMode="rich"
+          intent={{ kind: 'reply', site: 'linuxdo', topicId: 'mode' }}
+          pendingNodeSeekPolls={[]}
+          presentation="sheet"
+          visible
+          onSnapshot={jest.fn()}
+        />
+      );
+      const webView = view.getByTestId('structured-composer-webview');
+      await fireEvent(webView, 'loadEnd');
+      await fireEvent(webView, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
+      await fireEvent(
+        webView,
+        'message',
+        message('STATE_CHANGED', {
+          documentEpoch: 0,
+          revision: 1,
+          mode: 'source',
+          isEmpty: false,
+          canUndo: true,
+          canRedo: false
+        })
+      );
+      expect(write).toHaveBeenCalledWith('wz:composer:mode:linuxdo', 'source');
+      expect(view.getByRole('tab', { name: '源码', selected: true })).toBeTruthy();
+    } finally {
+      write.mockRestore();
+    }
+  });
+
+  it('settles both concurrent snapshot requests with their own responses even when the clock and entropy repeat', async () => {
+    const ref = createRef<StructuredReplyComposerHandle>();
+    const view = await render(
+      <StructuredReplyComposer
+        actionBusy={false}
+        content=""
+        initialMode="rich"
+        intent={{ kind: 'reply', site: 'linuxdo', topicId: 'snapshots' }}
+        pendingNodeSeekPolls={[]}
+        presentation="sheet"
+        visible
+        ref={ref}
+        onSnapshot={jest.fn()}
+      />
+    );
+    const webView = view.getByTestId('structured-composer-webview');
+    await fireEvent(webView, 'loadEnd');
+    await fireEvent(webView, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
+    jest.useFakeTimers();
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(1000);
+    const random = jest.spyOn(Math, 'random').mockReturnValue(0.5);
+    try {
+      const results = Promise.allSettled([ref.current!.requestSnapshot(), ref.current!.requestSnapshot()]);
+      const ids = composerHostMessages(view)
+        .filter((entry) => entry.type === 'REQUEST_SNAPSHOT')
+        .map((entry) => entry.payload.requestId);
+      expect(ids).toHaveLength(2);
+      for (const index of [1, 0]) {
+        await fireEvent(
+          webView,
+          'message',
+          message('SNAPSHOT', {
+            documentEpoch: 0,
+            requestId: ids[index],
+            snapshot: {
+              revision: 1,
+              markdown: '快照',
+              mode: 'rich',
+              isEmpty: false,
+              validationIssues: [],
+              pendingNodeSeekPolls: []
+            }
+          })
+        );
+      }
+      await act(() => jest.advanceTimersByTime(2000));
+      expect((await results).map((result) => result.status)).toEqual(['fulfilled', 'fulfilled']);
+      expect(new Set(ids).size).toBe(2);
+    } finally {
+      clock.mockRestore();
+      random.mockRestore();
+      jest.useRealTimers();
+    }
+  });
+
+  it('runs a queued template action and displays an editor error only in their originating document', async () => {
+    const used = jest.fn(async (_id: string) => undefined);
+    const tree = (topicId: string) => (
+      <StructuredReplyComposer
+        actionBusy={false}
+        content="正文"
+        initialMode="rich"
+        intent={{ kind: 'reply', site: 'linuxdo', topicId }}
+        pendingNodeSeekPolls={[]}
+        presentation="sheet"
+        visible
+        onSnapshot={jest.fn()}
+        onUseLinuxDoTemplate={used}
+      />
+    );
+    const view = await render(tree('1'));
+    const webView = view.getByTestId('structured-composer-webview');
+    await fireEvent(webView, 'loadEnd');
+    await fireEvent(webView, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
+    await view.rerender(tree('2'));
+    const epoch = composerHostMessages(view).findLast((entry) => entry.type === 'INIT')!.payload.documentEpoch;
+    expect(epoch).toBeGreaterThan(0);
+    await fireEvent(webView, 'message', message('READY', { documentEpoch: epoch, revision: 0 }));
+    const action = { action: 'use-linuxdo-template', data: { id: 'template' }, requestId: 'from-first' };
+    const error = { code: 'template-usage-failed', message: '旧文档模板失败', revision: 0 };
+    // The first document also accepts the original wire format with no explicit epoch.
+    await fireEvent(webView, 'message', message('REQUEST_HOST_ACTION', action));
+    await fireEvent(webView, 'message', message('ERROR', error));
+    await fireEvent(webView, 'message', message('REQUEST_HOST_ACTION', { ...action, documentEpoch: 0 }));
+    await fireEvent(webView, 'message', message('ERROR', { ...error, documentEpoch: 0 }));
+    expect(used).not.toHaveBeenCalled();
+    expect(view.queryByText(error.message)).toBeNull();
+    await fireEvent(
+      webView,
+      'message',
+      message('REQUEST_HOST_ACTION', { ...action, requestId: 'current', documentEpoch: epoch })
+    );
+    await fireEvent(webView, 'message', message('ERROR', { ...error, documentEpoch: epoch }));
+    expect(used).toHaveBeenCalledTimes(1);
+    expect(used).toHaveBeenCalledWith('template');
+    expect(view.getByText(error.message)).toBeTruthy();
+  });
+
   it('exports only ordered chunks from the active edit without treating recovery text as a draft snapshot', async () => {
     const editRecoveryRef = createRef<() => Promise<string>>();
     const onSnapshot = jest.fn();
@@ -1453,10 +1654,12 @@ describe('StructuredReplyComposer', () => {
       />
     );
     const webView = view.getByTestId('structured-composer-webview');
+    await fireEvent(webView, 'loadEnd');
+    const { documentEpoch } = composerHostMessages(view).findLast((entry) => entry.type === 'INIT')!.payload;
     await fireEvent(
       webView,
       'message',
-      message('ERROR', { code: 'markdown-parse-failed', message: 'private draft', revision: 0 })
+      message('ERROR', { documentEpoch, code: 'markdown-parse-failed', message: 'private draft', revision: 0 })
     );
     await fireEvent(webView, 'renderProcessGone', { nativeEvent: { didCrash: true } });
     expect(lines.map((line) => JSON.parse(line))).toEqual(
@@ -1922,10 +2125,13 @@ describe('StructuredReplyComposer', () => {
     );
 
     const webView = view.getByTestId('structured-composer-webview');
+    await fireEvent(webView, 'loadEnd');
+    const { documentEpoch } = composerHostMessages(view).findLast((entry) => entry.type === 'INIT')!.payload;
     await fireEvent(
       webView,
       'message',
       message('REQUEST_HOST_ACTION', {
+        documentEpoch,
         requestId: 'poll-capabilities',
         action: 'load-linuxdo-poll-capabilities'
       })
@@ -1936,6 +2142,7 @@ describe('StructuredReplyComposer', () => {
       webView,
       'message',
       message('REQUEST_HOST_ACTION', {
+        documentEpoch,
         requestId: 'image-url',
         action: 'resolve-linuxdo-upload',
         data: { shortUrl: 'upload://abc.png' }

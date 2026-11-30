@@ -274,7 +274,6 @@ function Proof({ scenario }: { scenario: Scenario }) {
   const [foreground, setForeground] = useState(AppState.currentState === 'active');
   const [label, setLabel] = useState('initializing');
   const phase = useRef('initializing');
-  const canceled = useRef(false);
   const started = useRef(0);
   const summary = useRef<object[]>([]);
   const backgroundTarget = useRef(0);
@@ -354,12 +353,16 @@ function Proof({ scenario }: { scenario: Scenario }) {
     return () => subscription.remove();
   }, [observation]);
   useEffect(() => {
-    canceled.current = false;
+    let active = true;
+    // Check in the resuming continuation, before it drives another native operation or writes a receipt.
+    const current = <T,>(value: T) => {
+      check(active, 'Proof unmounted');
+      return value;
+    };
     started.current = performance.now();
     const until = async (description: string, ready: () => boolean, timeout = 20_000) => {
       const deadline = performance.now() + timeout;
-      while (!ready()) {
-        check(!canceled.current, 'Proof unmounted');
+      while (active && !ready()) {
         check(!observation.errors.length, observation.errors.join('; '));
         check(performance.now() < deadline, `Timed out: ${description}`);
         // Fullscreen pauses MainActivity's RN timers. Native events and React commits still wake this wait.
@@ -374,17 +377,19 @@ function Proof({ scenario }: { scenario: Scenario }) {
       return value;
     };
     const run = async () => {
-      await applyNetworkProxy(null);
-      const local = await Promise.all(
-        assets.map(async (module) => {
-          const asset = await Asset.fromModule(module).downloadAsync();
-          const uri = asset.localUri;
-          check(uri && uri.startsWith('file://'), 'Media must resolve to an app-local file');
-          return uri;
-        })
+      current(await applyNetworkProxy(null));
+      const local = current(
+        await Promise.all(
+          assets.map(async (module) => {
+            const asset = await Asset.fromModule(module).downloadAsync();
+            const uri = asset.localUri;
+            check(uri && uri.startsWith('file://'), 'Media must resolve to an app-local file');
+            return uri;
+          })
+        )
       );
       setUris(local);
-      await hideAsync();
+      current(await hideAsync());
       for (
         let index = 0;
         index < scenario.rounds || performance.now() - started.current < scenario.minSeconds * 1000;
@@ -407,8 +412,10 @@ function Proof({ scenario }: { scenario: Scenario }) {
         setVideoVisible(true);
         setMounted(true);
         write.current('loading', { round: index });
-        await until('audio and video ready', () =>
-          Boolean(observation.controls.get('audio-a')?.status === 'ready' && video()?.player.status === 'readyToPlay')
+        current(
+          await until('audio and video ready', () =>
+            Boolean(observation.controls.get('audio-a')?.status === 'ready' && video()?.player.status === 'readyToPlay')
+          )
         );
         check(
           control('audio-a').duration > 25 && video()!.player.duration > 25,
@@ -419,32 +426,40 @@ function Proof({ scenario }: { scenario: Scenario }) {
         write.current('audio-progress', { round: index });
         observation.note('audio-a', 'control-onPlay');
         control('audio-a').onPlay();
-        await until(
-          'native audio advances',
-          () => control('audio-a').playing && control('audio-a').position >= 0.5 && audio()!.timeEvents > 0
+        current(
+          await until(
+            'native audio advances',
+            () => control('audio-a').playing && control('audio-a').position >= 0.5 && audio()!.timeEvents > 0
+          )
         );
         const initialVideo = video()!;
         initialVideo.player.play();
-        await until(
-          'video claims playback from audio',
-          () => initialVideo.player.playing && !control('audio-a').playing && !control('audio-a').playWhenReady
+        current(
+          await until(
+            'video claims playback from audio',
+            () => initialVideo.player.playing && !control('audio-a').playing && !control('audio-a').playWhenReady
+          )
         );
         const seeks = initialVideo.seeks;
         initialVideo.player.currentTime = 2;
-        await until(
-          'native video seek and progress',
-          () => initialVideo.seeks > seeks && initialVideo.player.currentTime >= 2.5 && initialVideo.timeEvents > 0
+        current(
+          await until(
+            'native video seek and progress',
+            () => initialVideo.seeks > seeks && initialVideo.player.currentTime >= 2.5 && initialVideo.timeEvents > 0
+          )
         );
         initialVideo.player.pause();
-        await until('native video pause', () => !initialVideo.player.playing);
+        current(await until('native video pause', () => !initialVideo.player.playing));
         const pausedPosition = initialVideo.player.currentTime;
-        await delay(600);
+        current(await delay(600));
         check(Math.abs(initialVideo.player.currentTime - pausedPosition) < 0.25, 'Paused video advanced');
 
         control('audio-b').onPlay();
-        await until(
-          'second native audio advances',
-          () => control('audio-b').playing && control('audio-b').position >= 0.5
+        current(
+          await until(
+            'second native audio advances',
+            () => control('audio-b').playing && control('audio-b').position >= 0.5
+          )
         );
         check(
           !control('audio-a').playing && !initialVideo.player.playing,
@@ -452,15 +467,17 @@ function Proof({ scenario }: { scenario: Scenario }) {
         );
         const audioSeeks = audio()!.seeks;
         control('audio-b').onSeek(3);
-        await until('native audio seek', () => audio()!.seeks > audioSeeks && audio()!.player.currentTime >= 3);
+        current(
+          await until('native audio seek', () => audio()!.seeks > audioSeeks && audio()!.player.currentTime >= 3)
+        );
         control('audio-b').onPause();
-        await until('native audio pause', () => !audio()!.player.playing && !control('audio-b').playWhenReady);
+        current(await until('native audio pause', () => !audio()!.player.playing && !control('audio-b').playWhenReady));
         const audioPosition = control('audio-b').position;
         const audioSerial = audio()!.serial;
         setAudioVisible(false);
-        await until('audio row recycled', () => !observation.controls.has('audio-b'));
+        current(await until('audio row recycled', () => !observation.controls.has('audio-b')));
         setAudioVisible(true);
-        await until('audio row restored', () => observation.controls.has('audio-b'));
+        current(await until('audio row restored', () => observation.controls.has('audio-b')));
         check(
           audio()!.serial === audioSerial &&
             Math.abs(control('audio-b').position - audioPosition) < 0.5 &&
@@ -470,13 +487,15 @@ function Proof({ scenario }: { scenario: Scenario }) {
 
         write.current('video-recycle', { round: index });
         setVideoVisible(false);
-        await until('recycled video releases native player', () => !observation.live.has(initialVideo.player));
+        current(await until('recycled video releases native player', () => !observation.live.has(initialVideo.player)));
         setVideoVisible(true);
-        await until('video remount restores pause and position', () =>
-          Boolean(
-            video()?.player.status === 'readyToPlay' &&
-            Math.abs(video()!.player.currentTime - pausedPosition) < 0.75 &&
-            !video()!.player.playing
+        current(
+          await until('video remount restores pause and position', () =>
+            Boolean(
+              video()?.player.status === 'readyToPlay' &&
+              Math.abs(video()!.player.currentTime - pausedPosition) < 0.75 &&
+              !video()!.player.playing
+            )
           )
         );
 
@@ -485,20 +504,24 @@ function Proof({ scenario }: { scenario: Scenario }) {
           const rate = index % 2 === 0 ? 1.5 : 2;
           full.player.playbackRate = rate;
           full.player.play();
-          await until('video plays before fullscreen', () => full.player.playing);
+          current(await until('video plays before fullscreen', () => full.player.playing));
           write.current('await-fullscreen-enter', { round: index });
-          await until('real native fullscreen entered', () => full.fullscreen && full.fullscreenActive, 120_000);
+          current(
+            await until('real native fullscreen entered', () => full.fullscreen && full.fullscreenActive, 120_000)
+          );
           check(full.player.playbackRate === rate, 'Fullscreen entry reset the playback rate');
           setVideoVisible(false);
-          await until(
-            'inline video removal committed during fullscreen',
-            () => !observation.inlineVideoMounted && full.detachedAt !== null
+          current(
+            await until(
+              'inline video removal committed during fullscreen',
+              () => !observation.inlineVideoMounted && full.detachedAt !== null
+            )
           );
           check(
             observation.live.has(full.player) && full.fullscreenActive,
             'Fullscreen player released when inline row recycled'
           );
-          await until('native fullscreen plays after inline removal', () => full.player.playing);
+          current(await until('native fullscreen plays after inline removal', () => full.player.playing));
           check(full.player.playbackRate === rate, 'Inline removal reset the fullscreen playback rate');
           fullscreenRetention = {
             serial: full.serial,
@@ -507,10 +530,12 @@ function Proof({ scenario }: { scenario: Scenario }) {
             startedPlaying: full.player.playing
           };
           write.current('await-fullscreen-exit', { round: index, fullscreenRetention });
-          await until(
-            'real native fullscreen exited and detached player released',
-            () => !observation.live.has(full.player),
-            120_000
+          current(
+            await until(
+              'real native fullscreen exited and detached player released',
+              () => !observation.live.has(full.player),
+              120_000
+            )
           );
           check(
             observation.counts.fullscreenEntries === observation.counts.fullscreenExits,
@@ -532,26 +557,30 @@ function Proof({ scenario }: { scenario: Scenario }) {
           );
           write.current('fullscreen-exited', { round: index, fullscreenRetention });
           setVideoVisible(true);
-          await until('inline video returned', () => Boolean(video()?.player.status === 'readyToPlay'));
+          current(await until('inline video returned', () => Boolean(video()?.player.status === 'readyToPlay')));
           const backgroundKind = Math.floor(index / scenario.externalEvery) % 2 === 0 ? 'video' : 'audio';
           const background = backgroundKind === 'video' ? video()! : audio()!;
           background.player.currentTime = 8;
           if (backgroundKind === 'video') background.player.play();
           else control('audio-b').onPlay();
-          await until(
-            'native player advances before real background',
-            () => background.player.playing && background.player.currentTime >= 8.3
+          current(
+            await until(
+              'native player advances before real background',
+              () => background.player.playing && background.player.currentTime >= 8.3
+            )
           );
           backgroundSample.current = null;
           backgroundTarget.current = background.serial;
           const returns = observation.counts.foregroundReturns;
           write.current('await-background', { round: index, backgroundKind });
-          await until(
-            'real background and foreground cycle',
-            () => observation.counts.foregroundReturns > returns,
-            120_000
+          current(
+            await until(
+              'real background and foreground cycle',
+              () => observation.counts.foregroundReturns > returns,
+              120_000
+            )
           );
-          await until('returned player remains paused', () => !background.player.playing);
+          current(await until('returned player remains paused', () => !background.player.playing));
           const returnedPosition = background.player.currentTime;
           const sample = backgroundSample.current as { serial: number; position: number; durationMs?: number } | null;
           check(
@@ -559,7 +588,7 @@ function Proof({ scenario }: { scenario: Scenario }) {
             'Runner must hold the real background for at least two seconds'
           );
           check(Math.abs(returnedPosition - sample.position) < 0.75, 'Background changed the saved playback position');
-          await delay(1_200);
+          current(await delay(1_200));
           check(
             !background.player.playing && Math.abs(background.player.currentTime - returnedPosition) < 0.25,
             'Foreground return autoplayed'
@@ -567,12 +596,14 @@ function Proof({ scenario }: { scenario: Scenario }) {
         }
 
         setMounted(false);
-        await until(
-          'route releases all native players and observers',
-          () =>
-            observation.live.size === 0 &&
-            observation.controls.size === 0 &&
-            observation.counts.observerSubscriptions === 0
+        current(
+          await until(
+            'route releases all native players and observers',
+            () =>
+              observation.live.size === 0 &&
+              observation.controls.size === 0 &&
+              observation.counts.observerSubscriptions === 0
+          )
         );
         check(observation.counts.created === observation.counts.released, 'Native player release imbalance');
         check(observation.counts.peakPlayers <= 2, 'The fixture owns one video and one shared audio player');
@@ -589,15 +620,16 @@ function Proof({ scenario }: { scenario: Scenario }) {
       write.current('passed');
     };
     void run().catch(async (cause: unknown) => {
+      if (!active) return;
       const failureState = snapshot();
       const error = cause instanceof Error ? cause.message : String(cause);
-      if (!canceled.current) write.current('failed', { error, failureState });
+      write.current('failed', { error, failureState });
       setMounted(false);
       await delay(500);
-      if (!canceled.current) write.current('failed', { error, failureState });
+      if (active) write.current('failed', { error, failureState });
     });
     return () => {
-      canceled.current = true;
+      active = false;
       observation.changed();
     };
   }, [observation, scenario, snapshot]);
@@ -627,6 +659,7 @@ function Proof({ scenario }: { scenario: Scenario }) {
 function Root() {
   const [scenario, setScenario] = useState<Scenario | null>(null);
   useEffect(() => {
+    let acceptInitial = true;
     const accept = (url: string | null) => {
       if (!url) return;
       let parsed: URL;
@@ -638,6 +671,7 @@ function Root() {
       if (parsed.protocol !== 'wzmediapressure:') return;
       const token = parsed.searchParams.get('token') || '';
       if (!/^[a-zA-Z0-9_-]{8,80}$/.test(token)) return;
+      acceptInitial = false;
       const integer = (name: string, fallback: number, min: number, max: number) => {
         const value = Number(parsed.searchParams.get(name) || fallback);
         return Number.isInteger(value) ? Math.min(max, Math.max(min, value)) : fallback;
@@ -653,9 +687,14 @@ function Root() {
             }
       );
     };
-    void Linking.getInitialURL().then(accept);
+    void Linking.getInitialURL().then((url) => {
+      if (acceptInitial) accept(url);
+    });
     const subscription = Linking.addEventListener('url', ({ url }) => accept(url));
-    return () => subscription.remove();
+    return () => {
+      acceptInitial = false;
+      subscription.remove();
+    };
   }, []);
   return scenario ? (
     <Proof key={scenario.token} scenario={scenario} />

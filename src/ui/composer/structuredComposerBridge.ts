@@ -7,6 +7,12 @@ import {
 
 export { MAX_COMPOSER_MARKDOWN_LENGTH };
 
+let requestSequence = 0;
+export function nextComposerRequestId(origin: 'native' | 'host') {
+  if (requestSequence === Number.MAX_SAFE_INTEGER) throw new Error('编辑器请求编号已用尽，请重载编辑器');
+  return `${origin}-${++requestSequence}`;
+}
+
 const strictObject = <Shape extends z.ZodRawShape>(shape: Shape) => z.object(shape).strict();
 export const MAX_COMPOSER_EMOJI_COUNT = 2000;
 export const EDIT_RECOVERY_CHUNK_LENGTH = 32 * 1024;
@@ -273,6 +279,7 @@ export const composerEditorMessageSchema = z.discriminatedUnion('type', [
   strictObject({
     type: z.literal('REQUEST_HOST_ACTION'),
     payload: strictObject({
+      documentEpoch: z.number().int().nonnegative().optional(),
       requestId: z.string().min(1).max(80),
       action: z.enum([
         'preview-topic',

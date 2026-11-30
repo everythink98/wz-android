@@ -141,6 +141,24 @@ function clearLastNotificationResponse() {
   }
 }
 
+function notificationResponseKey(response: Notifications.NotificationResponse) {
+  const { request, date } = response.notification;
+  const receipt = request.content.data?.openReceiptId;
+  return typeof receipt === 'string' && receipt.length === 36
+    ? `posted:${receipt}`
+    : `legacy:${request.identifier}:${date}`;
+}
+
+function latestNotificationResponseKey(fallback: string) {
+  try {
+    const latest = Notifications.getLastNotificationResponse();
+    return latest ? notificationResponseKey(latest) : null;
+  } catch (error) {
+    recordDiagnosticError('app', 'notification-response', error);
+    return fallback;
+  }
+}
+
 export function useNotificationsRuntime({
   appActive,
   contentSourcesReady,
@@ -782,6 +800,7 @@ export function useNotificationsRuntime({
           if (blocked) throw blocked;
           try {
             return {
+              owner: runtimeOwner,
               revision: ++snapshotResultRevisionRef.current,
               identityKey,
               epoch,
@@ -811,6 +830,7 @@ export function useNotificationsRuntime({
   const refetchSnapshots = useCallback(
     async (target?: NotificationSnapshotTarget, options?: { ifStale?: boolean }) => {
       if (!mountedRef.current || !remoteQueryEnabledRef.current) return [];
+      const generation = foregroundDeliveries.generation;
       const reads = snapshotSourcesRef.current.flatMap((source, index) => {
         const identityKey = identityKeysRef.current[source];
         const epoch = sessionEpochsRef.current[source];
@@ -854,6 +874,7 @@ export function useNotificationsRuntime({
           )
         );
       }
+      if (foregroundDeliveries.generation !== generation) return [];
       return Promise.all(
         reads.flatMap(({ source, identityKey, epoch, lifecycle, query }) =>
           mountedRef.current &&
@@ -867,7 +888,7 @@ export function useNotificationsRuntime({
         )
       );
     },
-    [sourceIsOperational]
+    [foregroundDeliveries, sourceIsOperational]
   );
 
   const runForegroundDelivery = useCallback(
@@ -932,14 +953,16 @@ export function useNotificationsRuntime({
   const snapshotCommitKey = snapshotQueries
     .map((query, index) => {
       const source = snapshotSources[index]!;
-      return `${source}:${query.data?.revision || 0}:${deliveryIdentities[source] || ''}`;
+      const revision = query.data?.owner === runtimeOwner ? query.data.revision : 0;
+      return `${source}:${revision}:${deliveryIdentities[source] || ''}`;
     })
     .join('|');
   useEffect(() => {
     const deliveries: ForegroundDelivery[] = [];
     const writes = snapshotSources.flatMap((source, index) => {
       const result = snapshotQueriesRef.current[index]?.data;
-      if (!result) return [];
+      // The shared Query cache can outlive this runtime and its request sequence.
+      if (result?.owner !== runtimeOwner) return [];
       const { epoch, identityKey, revision, snapshot } = result;
       const canCommit = () =>
         mountedRef.current &&
@@ -990,6 +1013,7 @@ export function useNotificationsRuntime({
   }, [
     commitState,
     runForegroundDelivery,
+    runtimeOwner,
     snapshotCommitKey,
     snapshotSources,
     foregroundDeliveries,
@@ -1027,10 +1051,16 @@ export function useNotificationsRuntime({
   }, [appActive, syncBackground, bootstrap, ownsRuntime, probePermission, retryDisabledDigests]);
 
   const handleNotificationResponse = useCallback(
-    (response: Notifications.NotificationResponse) => {
+    (response: Notifications.NotificationResponse, channel: 'listener' | 'snapshot' = 'listener') => {
       const rawSource = response.notification.request.content.data?.source;
       const source = notificationSources.find((candidate) => candidate === rawSource);
       const trace = beginDiagnosticTrace('app', 'notification-response', { ...(source ? { source } : {}) });
+      const key = notificationResponseKey(response);
+      if (channel === 'snapshot') openIntent.observedSnapshot(key);
+      else if (!openIntent.acceptsEvent(key, latestNotificationResponseKey)) {
+        finishDiagnosticTrace(trace, 'noop', { reason: 'superseded' });
+        return;
+      }
       if (
         !contentSourcesReadyRef.current ||
         !source ||
@@ -1042,7 +1072,6 @@ export function useNotificationsRuntime({
         clearLastNotificationResponse();
         return;
       }
-      const key = `${response.notification.request.identifier}:${response.notification.date}`;
       const request = { source, trace };
       const received = openIntent.receive(key, request);
       if (received.kind === 'duplicate') {
@@ -1074,7 +1103,7 @@ export function useNotificationsRuntime({
     const subscription = Notifications.addNotificationResponseReceivedListener(handleNotificationResponse);
     try {
       const response = Notifications.getLastNotificationResponse();
-      if (response) handleNotificationResponse(response);
+      if (response) handleNotificationResponse(response, 'snapshot');
     } catch (error) {
       recordDiagnosticError('app', 'notification-response', error);
     }

@@ -77,7 +77,7 @@ export function createDiscourseReadingRuntime({
   let disposed = false;
   let appActive = true;
   let recoveryGate: ReadingRecoveryGate = { phase: 'open' };
-  const deferredRecovery = Object.assign(new Error('阅读恢复等待前台或批次已过期'), { reason: 'canceled' });
+  const deferredBatch = Object.assign(new Error('阅读批次已过期或恢复等待前台'), { reason: 'canceled' });
   let currentScope = scope();
   let queue: PendingBatch[] = [];
   let sendNotBefore = 0;
@@ -173,7 +173,7 @@ export function createDiscourseReadingRuntime({
         batchAgeMs: Math.max(0, now() - batch.born),
         recovery: recovering,
         beforePost: () => {
-          if (recovering && (!appActive || now() - batch.born > 100000)) throw deferredRecovery;
+          if (now() - batch.born > 100000 || (recovering && !appActive)) throw deferredBatch;
         }
       }
     );
@@ -248,7 +248,7 @@ export function createDiscourseReadingRuntime({
             return 'completed';
           } catch (error) {
             if (!ownRecovery.isCurrent() || controller.signal.aborted) return 'stale';
-            if (error === deferredRecovery) {
+            if (error === deferredBatch) {
               const expired = now() - batch.born > 100000;
               record(batch, expired ? 'expired' : 'paused');
               if (expired) unpause();
@@ -307,6 +307,10 @@ export function createDiscourseReadingRuntime({
         () => undefined,
         (error: unknown) => {
           if (disposed || scope() !== batch.scope || controller.signal.aborted) return;
+          if (error === deferredBatch) {
+            record(batch, 'expired');
+            return;
+          }
           if ((error as { reason?: string }).reason === 'cloudflare') {
             requireVerification(batch, error);
             return;
@@ -421,6 +425,7 @@ export function createDiscourseReadingRuntime({
       lastTick = now();
     };
     const resume = () => {
+      if (phase !== 'active') return;
       lastTick = lastInteraction = now();
       onscreen = new Map([...onscreen.keys()].map((floor) => [floor, now()]));
       if (foreground && !timer) timer = setInterval(tick, 1000);

@@ -4,6 +4,8 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { Worker } from 'node:worker_threads';
 import {
   archiveDiagnosticSymbols,
   retraceNativeDiagnosticEvent,
@@ -63,6 +65,56 @@ function archivedFixture() {
 }
 
 describe('diagnostic build evidence', () => {
+  it('publishes a single consistent artifact set when conflicting archives race for a new build ID', async () => {
+    const first = archivedFixture();
+    const second = archivedFixture();
+    writeFileSync(path.join(second.root, 'test.apk'), 'different APK');
+    const rootDir = mkdtempSync(path.join(tmpdir(), 'wz-symbol-publish-'));
+    fixtures.push(rootDir);
+    const barrier = new SharedArrayBuffer(2 * Int32Array.BYTES_PER_ELEMENT);
+    const workerCode = `
+      const { workerData, parentPort } = require('node:worker_threads');
+      const fs = require('node:fs');
+      const slots = new Int32Array(workerData.barrier);
+      function meet(index) {
+        if (Atomics.add(slots, index, 1) === 0) Atomics.wait(slots, index, 1, 5000);
+        else Atomics.notify(slots, index);
+      }
+      const exists = fs.existsSync;
+      fs.existsSync = (file) => {
+        const found = exists(file);
+        if (!found && file === workerData.manifest) meet(1);
+        return found;
+      };
+      require('node:module').syncBuiltinESMExports();
+      import(workerData.module).then(({ archiveDiagnosticSymbols }) => {
+        meet(0);
+        archiveDiagnosticSymbols(workerData.options);
+        parentPort.postMessage('published');
+      }).catch((error) => parentPort.postMessage(error.message));
+    `;
+    const archive = (source: string) =>
+      new Promise<string>((resolve, reject) => {
+        const worker = new Worker(workerCode, {
+          eval: true,
+          workerData: {
+            barrier,
+            module: pathToFileURL(path.resolve('scripts/diagnostic-symbols.mjs')).href,
+            manifest: path.join(rootDir, 'diagnostic-symbols', first.buildId, 'manifest.json'),
+            options: {
+              rootDir,
+              androidDir: path.join(source, 'android'),
+              apkPaths: [path.join(source, 'test.apk')],
+              gitSha: 'b'.repeat(40)
+            }
+          }
+        });
+        worker.on('message', resolve);
+        worker.on('error', reject);
+      });
+    const results = await Promise.all([archive(first.root), archive(second.root)]);
+    expect(results.sort()).toEqual(['Diagnostic build identity already has different artifacts.', 'published']);
+  });
   it('registers before application initialization and keeps the build identity stable on repeated injection', () => {
     const template =
       'PackageList(this).packages.apply {\n}\noverride fun onCreate() {\n super.onCreate()\n loadReactNative(this)\n}';
@@ -75,7 +127,7 @@ describe('diagnostic build evidence', () => {
   });
 
   it('archives exact symbols and restores a bytecode offset without changing the column', () => {
-    const { directory, buildId } = archivedFixture();
+    const { directory, buildId, root } = archivedFixture();
     const stack = 'TypeError\n    at [frame] (address at [bundle]:1:91827)';
     expect(symbolicateDiagnosticEvent({ buildId, stack }, directory)).toContain('loadTopic (app.ts:12:4)');
     expect(
@@ -93,6 +145,15 @@ describe('diagnostic build evidence', () => {
     );
     writeFileSync(path.join(directory, 'index.android.bundle.map'), 'damaged');
     expect(() => symbolicateDiagnosticEvent({ buildId, stack }, directory)).toThrow('checksum');
+    expect(
+      archiveDiagnosticSymbols({
+        rootDir: root,
+        androidDir: path.join(root, 'android'),
+        apkPaths: [path.join(root, 'test.apk')],
+        gitSha: 'b'.repeat(40)
+      }).directory
+    ).toBe(directory);
+    expect(symbolicateDiagnosticEvent({ buildId, stack }, directory)).toContain('loadTopic (app.ts:12:4)');
   });
 
   // The real Java/R8 process has a 30s limit, plus test-runner overhead.

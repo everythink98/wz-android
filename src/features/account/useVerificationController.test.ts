@@ -23,7 +23,7 @@ vi.mock('react-native', () => ({
 
 const serverStateMocks = vi.hoisted(() => ({
   recoveryActive: vi.fn(() => true),
-  query: null as { isActive: () => boolean; state: { errorUpdatedAt: number } } | null
+  query: null as { isActive: () => boolean; state: { errorUpdateCount: number } } | null
 }));
 
 const egressMocks = vi.hoisted(() => ({
@@ -55,7 +55,8 @@ vi.mock('@/platform/query/serverState', async (importOriginal) => {
     appQueryClient: {
       cancelQueries: vi.fn(async () => undefined),
       getQueryCache: () => ({
-        find: () => serverStateMocks.query ?? { isActive: serverStateMocks.recoveryActive }
+        find: () =>
+          serverStateMocks.query ?? { isActive: serverStateMocks.recoveryActive, state: { errorUpdateCount: 0 } }
       })
     }
   };
@@ -1041,7 +1042,7 @@ describe('linux.do visible verification coordinator', () => {
 
   it('keeps a dismissed error from reopening automatically and allows a new explicit recovery', async () => {
     vi.useFakeTimers();
-    serverStateMocks.query = { isActive: () => true, state: { errorUpdatedAt: 1 } };
+    serverStateMocks.query = { isActive: () => true, state: { errorUpdateCount: 1 } };
     const { controller } = createController();
     const recovery = {
       queryKey: recoveryQueryKeyFor('explicit-retry'),

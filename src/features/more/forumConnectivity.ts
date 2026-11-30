@@ -11,7 +11,7 @@ import { isNodeSeekChallengeResponse } from '@/sources/nodeseek/protocol';
 
 export async function checkForumConnectivity(source: Source, fetcher: Fetcher, signal: AbortSignal) {
   const url = new URL(sourceCatalog[source].baseUrl);
-  const started = Date.now();
+  const started = performance.now();
   const trace = beginDiagnosticTrace('network', 'test', { source });
   try {
     const { response, challenge } = await withAbortableTimeout(
@@ -52,7 +52,7 @@ export async function checkForumConnectivity(source: Source, fetcher: Fetcher, s
         : !response.ok
           ? 'http_error'
           : undefined;
-    const latencyMs = Date.now() - started;
+    const latencyMs = Math.round(performance.now() - started);
     const outcome = reason === 'verification_required' ? 'blocked' : reason ? 'failure' : 'success';
     finishDiagnosticTrace(trace, outcome, { source, status: response.status, latencyMs, reason });
     const message =
@@ -60,7 +60,7 @@ export async function checkForumConnectivity(source: Source, fetcher: Fetcher, s
     return { message: `${message} · HTTP ${response.status}`, latencyMs, failed: outcome === 'failure' };
   } catch (error) {
     const reason = normalizeDiagnosticReason(error);
-    const latencyMs = Date.now() - started;
+    const latencyMs = Math.round(performance.now() - started);
     finishDiagnosticTrace(trace, signal.aborted ? 'canceled' : 'failure', { source, reason, latencyMs });
     return { message: reason === 'timeout' ? '连接超时' : '连接失败', latencyMs, failed: true };
   }

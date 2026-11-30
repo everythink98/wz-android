@@ -254,6 +254,16 @@ describe('Android request helpers', () => {
     await expect(request).rejects.toBeInstanceOf(RequestCanceledError);
   });
 
+  it.each(['before-call', 'before-dispatch'] as const)('does not start a canceled fetch: %s', async (timing) => {
+    const parent = new AbortController();
+    const fetcher = vi.fn(async () => new Response('unused'));
+    if (timing === 'before-call') parent.abort();
+    const request = fetchWithTimeout('https://example.invalid', {}, { fetcher, signal: parent.signal });
+    if (timing === 'before-dispatch') parent.abort();
+    await expect(request).rejects.toBeInstanceOf(RequestCanceledError);
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
   it('cleans timers and abort listeners when the fetcher throws synchronously', async () => {
     vi.useFakeTimers();
     const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout');
@@ -281,6 +291,27 @@ describe('Android request helpers', () => {
 });
 
 describe('abortable observation ownership', () => {
+  it('observes a shared operation through late rejection after its caller cancels', async () => {
+    const shared = Promise.withResolvers<string>();
+    const parent = new AbortController();
+    const canceled = withAbortableTimeout(shared.promise, { signal: parent.signal });
+    parent.abort();
+    await expect(canceled).rejects.toBeInstanceOf(RequestCanceledError);
+    shared.reject(new Error('late underlying failure'));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await expect(withAbortableTimeout(Promise.resolve('ready'))).resolves.toBe('ready');
+  });
+
+  it.each(['before-call', 'before-dispatch'] as const)('does not start canceled preparation: %s', async (timing) => {
+    const parent = new AbortController();
+    const prepare = vi.fn(async () => 'ready');
+    if (timing === 'before-call') parent.abort();
+    const request = withAbortableTimeout(prepare, { signal: parent.signal });
+    if (timing === 'before-dispatch') parent.abort();
+    await expect(request).rejects.toBeInstanceOf(RequestCanceledError);
+    expect(prepare).not.toHaveBeenCalled();
+  });
+
   it.each(['caller-first', 'deadline-first'] as const)('preserves the first cancellation cause: %s', async (order) => {
     vi.useFakeTimers();
     const parent = new AbortController();

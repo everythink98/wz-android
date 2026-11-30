@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { prepareDeviceEvidence, runAgentDevice } from './agent-device-runtime.mjs';
@@ -35,10 +36,10 @@ const replyRect = (nodes) => {
 };
 snapshot();
 compileTouchTrace(sdk, evidence);
-const remote = `/data/local/tmp/wz-topic-boundaries-${Date.now()}.jar`;
-adb('push', path.join(evidence, 'touch.jar'), remote);
+const remote = `/data/local/tmp/wz-topic-boundaries-${randomUUID()}.jar`;
 const results = [];
 try {
+  adb('push', path.join(evidence, 'touch.jar'), remote);
   for (const edge of ['bottom', 'top']) {
     for (const surface of ['reply', 'padding']) {
       for (const terminal of [1, 3]) {
@@ -86,6 +87,6 @@ try {
     }
   }
 } finally {
-  adb('shell', 'rm', remote);
+  adb('shell', 'rm', '-f', remote);
 }
 console.log(`PASS: ${results.length} topic boundary reversals; emulator and app remain open.`);

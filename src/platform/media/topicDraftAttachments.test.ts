@@ -166,6 +166,32 @@ describe('durable draft attachments', () => {
     expect(existsSync(fileURLToPath(attachment.uri))).toBe(true);
   });
 
+  it('recognizes interrupted copies for every suffix the legacy random ID generator can emit', async () => {
+    const picked = asset();
+    const saved = await files.persistTopicDraftAttachment({ draft, asset: picked, kind: 'image' });
+    expect(await store.saveTopicDraft({ ...draft, attachments: [saved] })).toBe(true);
+    const folder = dirname(fileURLToPath(saved.uri));
+    const orphans: string[] = [];
+    // The legacy generator used two base-36 random fractions. Zero has an empty fractional part.
+    for (const [now, left, right] of [
+      [1000, 0, 0.5],
+      [1000, 0.5, 0],
+      [-1000, 0, 0]
+    ] as const) {
+      const oldId = `attachment-${now.toString(36)}-${left.toString(36).slice(2)}-${right.toString(36).slice(2)}`;
+      const path = join(folder, `${oldId}.png`);
+      writeFileSync(path, 'legacy bytes');
+      orphans.push(path);
+    }
+    writeFileSync(join(folder, 'attachment-not-generated.txt'), 'bytes');
+    vi.resetModules();
+    const reopened = await import('./topicDraftAttachments');
+    await reopened.verifyTopicDraftAttachments(draft);
+    for (const orphan of orphans) expect(existsSync(orphan)).toBe(false);
+    expect(existsSync(join(folder, 'attachment-not-generated.txt'))).toBe(true);
+    expect(existsSync(fileURLToPath(saved.uri))).toBe(true);
+  });
+
   it('copies the picker file into an owned persistent directory and restores it after the original disappears', async () => {
     const picked = asset();
     const attachment = await files.persistTopicDraftAttachment({ draft, asset: picked, kind: 'image' });
@@ -176,6 +202,40 @@ describe('durable draft attachments', () => {
       ...draft,
       attachments: [attachment]
     });
+  });
+
+  it('gives repeated picks distinct durable identities across extensions, copy overlap and process restarts', async () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1000);
+    const random = vi.spyOn(Math, 'random').mockReturnValue(0.5);
+    try {
+      const picked = asset();
+      const first = await files.persistTopicDraftAttachment({ draft, asset: picked, kind: 'image' });
+      const second = await files.persistTopicDraftAttachment({
+        draft,
+        asset: { ...picked, name: 'second.jpg' },
+        kind: 'image'
+      });
+      expect(second.id).not.toBe(first.id);
+      const [third, fourth] = await Promise.all([
+        files.persistTopicDraftAttachment({ draft, asset: picked, kind: 'image' }),
+        files.persistTopicDraftAttachment({ draft, asset: picked, kind: 'image' })
+      ]);
+      const attachments = [first, second, third, fourth];
+      expect(new Set(attachments.map((file) => file.id)).size).toBe(4);
+      const saved = { ...draft, attachments };
+      expect(await store.saveTopicDraft(saved)).toBe(true);
+      rmSync(fileURLToPath(first.uri));
+      vi.resetModules();
+      const reopened = await import('./topicDraftAttachments');
+      const fifth = await reopened.persistTopicDraftAttachment({ draft: saved, asset: picked, kind: 'image' });
+      expect(attachments.map((file) => file.id)).not.toContain(fifth.id);
+      expect(existsSync(fileURLToPath(first.uri))).toBe(false);
+      for (const file of [second, third, fourth, fifth])
+        expect(readFileSync(fileURLToPath(file.uri), 'utf8')).toBe('image bytes');
+    } finally {
+      clock.mockRestore();
+      random.mockRestore();
+    }
   });
 
   it('retains text and attachment metadata when a local file is missing or an upload was interrupted', async () => {

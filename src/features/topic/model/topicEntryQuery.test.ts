@@ -1,4 +1,4 @@
-import { hashKey, QueryObserver } from '@tanstack/react-query';
+import { hashKey, onlineManager, QueryObserver } from '@tanstack/react-query';
 import { describe, expect, it, vi } from 'vitest';
 import type { ForumReadPlan } from '@/domain/forum/readPlan';
 import type { Topic } from '@/domain/forum/models';
@@ -31,6 +31,75 @@ const queryKey = forumQueryKeys.topic({
 });
 
 describe('topic entry prefetch', () => {
+  it('does not adopt a replacement started during the initial prefetch dispatch', async () => {
+    const client = createAppQueryClient();
+    const prefetch = createTopicEntryPrefetch(client);
+    const next = Promise.withResolvers<string>();
+    let replacement: Promise<string> | undefined;
+    const readGateway = {
+      getReadPlan: () => plan,
+      getTopic: async () => {
+        void client.cancelQueries({ queryKey, exact: true });
+        replacement = client.fetchQuery({ queryKey, queryFn: () => next.promise });
+        throw new Error('first read closed');
+      }
+    };
+    try {
+      prefetch.start({ routeKey: 'entry', topic, sessionEpochs, readGateway });
+      prefetch.discardRemoved(() => false);
+      expect(client.getQueryState(queryKey)?.fetchStatus).toBe('fetching');
+      next.resolve('replacement');
+      await expect(replacement).resolves.toBe('replacement');
+    } finally {
+      next.resolve('replacement');
+      await replacement?.catch(() => undefined);
+      client.clear();
+    }
+  });
+
+  it.each(['already paused', 'started after prefetch'] as const)(
+    'keeps an independent fetch for the same topic when it was %s',
+    async (when) => {
+      const client = createAppQueryClient();
+      const prefetch = createTopicEntryPrefetch(client);
+      const wasOnline = onlineManager.isOnline();
+      const independent = Promise.withResolvers<string>();
+      const queryFn = vi.fn(() => independent.promise);
+      const readGateway = {
+        getReadPlan: () => plan,
+        getTopic: vi.fn(async () => {
+          throw new Error('offline');
+        })
+      };
+      const start = () => prefetch.start({ routeKey: 'entry', topic, sessionEpochs, readGateway });
+      let read: Promise<string> | undefined;
+      try {
+        if (when === 'already paused') {
+          onlineManager.setOnline(false);
+          read = client.fetchQuery({ queryKey, queryFn });
+          start();
+          expect(readGateway.getTopic).not.toHaveBeenCalled();
+        } else {
+          start();
+          await vi.waitFor(() => expect(client.getQueryState(queryKey)?.status).toBe('error'));
+          read = client.fetchQuery({ queryKey, queryFn });
+        }
+        prefetch.discardRemoved(() => false);
+        expect(client.getQueryState(queryKey)?.fetchStatus).toBe(when === 'already paused' ? 'paused' : 'fetching');
+        independent.resolve('independent');
+        onlineManager.setOnline(true);
+        client.getQueryCache().onOnline();
+        await expect(read).resolves.toBe('independent');
+      } finally {
+        independent.resolve('independent');
+        await client.cancelQueries({ queryKey });
+        await read?.catch(() => undefined);
+        onlineManager.setOnline(wasOnline);
+        client.clear();
+      }
+    }
+  );
+
   it('records one visit and leaves a fast failure for the admitted observer to display', async () => {
     const client = createAppQueryClient();
     const prefetch = createTopicEntryPrefetch(client);

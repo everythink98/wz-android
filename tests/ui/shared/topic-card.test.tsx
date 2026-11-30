@@ -173,7 +173,7 @@ describe('Topic card visible behavior', () => {
       }
     }
   ])('accepts a new $identity when a recently pressed card instance is recycled', async ({ replacement }) => {
-    const now = jest.spyOn(Date, 'now').mockReturnValue(1_000);
+    const now = jest.spyOn(performance, 'now').mockReturnValue(1_000);
     try {
       const onOpenTopic = jest.fn();
       const commonProps = {
@@ -195,8 +195,9 @@ describe('Topic card visible behavior', () => {
     }
   });
 
-  it('suppresses batched double taps and same-identity updates until the opening window ends', async () => {
-    const now = jest.spyOn(Date, 'now').mockReturnValue(1_000);
+  it('suppresses double taps for 500 elapsed milliseconds across wall-clock adjustments and same-identity updates', async () => {
+    const now = jest.spyOn(performance, 'now').mockReturnValue(1_000);
+    const wall = jest.spyOn(Date, 'now').mockReturnValue(60_000);
     try {
       const onOpenTopic = jest.fn();
       const commonProps = {
@@ -212,15 +213,18 @@ describe('Topic card visible behavior', () => {
       expect(onOpenTopic.mock.calls).toEqual([[topic]]);
 
       const updated = { ...topic, replyCount: 24 };
+      wall.mockReturnValue(120_000);
       now.mockReturnValue(1_499);
       await view.rerender(<MemoizedTopicCard {...commonProps} topic={updated} />);
       await fireEvent.press(view.getByTestId('guarded-topic-card'));
       expect(onOpenTopic.mock.calls).toEqual([[topic]]);
 
+      wall.mockReturnValue(10_000);
       now.mockReturnValue(1_500);
       await fireEvent.press(view.getByTestId('guarded-topic-card'));
       expect(onOpenTopic.mock.calls).toEqual([[topic], [updated]]);
     } finally {
+      wall.mockRestore();
       now.mockRestore();
     }
   });

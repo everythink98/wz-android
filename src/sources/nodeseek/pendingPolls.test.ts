@@ -3,6 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { observePendingPollText } from '../../../tests/helpers/pendingPollTextWork';
 import { sqliteParameters } from '../../../tests/helpers/sqliteParameters';
 import {
   MAX_COMPOSER_MARKDOWN_LENGTH,
@@ -213,45 +214,14 @@ describe('shared pending NodeSeek poll preparation', () => {
     const prefix = controls + 'x'.repeat(MAX_COMPOSER_MARKDOWN_LENGTH - controls.length - tokens.length - 1) + '\n';
     const content = prefix + tokens;
     const budget = content.length * 6;
-    let units = 0;
-    const splitDescriptor = Object.getOwnPropertyDescriptor(String.prototype, 'split');
-    const sliceDescriptor = Object.getOwnPropertyDescriptor(String.prototype, 'slice');
-    if (!splitDescriptor?.value || !sliceDescriptor?.value) throw new Error('Expected the real draft string methods');
-    const split = String.prototype.split;
-    const slice = String.prototype.slice;
-    const tick = (length: number) => {
-      units += length;
-      if (units > budget) throw new Error(`Pending poll text exceeded ${budget} UTF-16 units`);
-    };
-    // eslint-disable-next-line no-extend-native -- Measure real string processing; the exact descriptor is restored below.
-    Object.defineProperty(String.prototype, 'split', {
-      ...splitDescriptor,
-      value(this: string, ...args: Parameters<typeof split>) {
-        tick(this.length);
-        return Reflect.apply(split, this, args);
-      }
-    });
-    // eslint-disable-next-line no-extend-native -- Count copied output ranges so moving the scan to slice cannot pass.
-    Object.defineProperty(String.prototype, 'slice', {
-      ...sliceDescriptor,
-      value(this: string, ...args: Parameters<typeof slice>) {
-        const result = Reflect.apply(slice, this, args);
-        tick(result.length);
-        return result;
-      }
-    });
+    const work = { splitInputChars: 0, sliceOutputChars: 0, descriptorsRestored: false };
     const createPoll = vi.fn(async () => {
       throw new Error('Known poll must not be created again');
     });
-    let result: string;
-    try {
-      result = await materializePendingNodeSeekPolls({ ...context(), content, polls, createPoll });
-    } finally {
-      // eslint-disable-next-line no-extend-native -- Restore both methods even when the work budget rejects the draft.
-      Object.defineProperty(String.prototype, 'split', splitDescriptor);
-      // eslint-disable-next-line no-extend-native -- Restore the exact original slice descriptor.
-      Object.defineProperty(String.prototype, 'slice', sliceDescriptor);
-    }
+    const result = await materializePendingNodeSeekPolls(
+      { ...context(), content, polls, createPoll },
+      observePendingPollText(work, budget)
+    );
     expect(result).toBe(
       prefix +
         [...polls]
@@ -259,7 +229,8 @@ describe('shared pending NodeSeek poll preparation', () => {
           .map((_, index) => `nsapp://vote?id=${polls.length - index}`)
           .join('\n')
     );
-    expect(units).toBeLessThan(budget);
+    expect(work.splitInputChars + work.sliceOutputChars).toBeLessThan(budget);
+    expect(work.descriptorsRestored).toBe(true);
     expect(createPoll).not.toHaveBeenCalled();
   });
 

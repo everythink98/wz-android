@@ -55,6 +55,7 @@ export function useTopicReplyEdgeLoad({
     if (scroll.current.gesture === 'momentum') scroll.current.gesture = 'idle';
   }, []);
   const dragEnd = useCallback((event: NativeScrollEvent) => {
+    if (scroll.current.gesture !== 'drag') return;
     scroll.current.gesture = event.velocity?.y ? 'awaiting-momentum' : 'idle';
   }, []);
   const advance = useCallback(

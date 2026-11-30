@@ -422,6 +422,38 @@ describe('Topic and More controls', () => {
     }
   });
 
+  it('keeps a prior font picker failure out of the reopened settings panel', async () => {
+    const measurement = jest
+      .spyOn(View.prototype, 'measureInWindow')
+      .mockImplementation((callback) => callback(20, 160, 225, 225));
+    const operation = Promise.withResolvers<never>();
+    const chooseFont = jest.mocked(pickLocalReaderFont).mockReturnValueOnce(operation.promise);
+    const update = jest.fn();
+    const appearance = (active: boolean) => (
+      <AppearancePanel
+        settings={readerData.settings}
+        showSettingsPanel={active}
+        styles={styles}
+        theme={theme}
+        onUpdateSettings={update}
+      />
+    );
+    const view = await render(appearance(true), { wrapper: QueryTestWrapper });
+    try {
+      await fireEvent.press(view.getByTestId('appearance-reading-font-dropdown'));
+      await fireEvent.press(await view.findByRole('menuitem', { name: '新增字体' }));
+      expect(chooseFont).toHaveBeenCalledTimes(1);
+      await view.rerender(appearance(false));
+      await view.rerender(appearance(true));
+      await act(async () => operation.reject(new Error('上次选择的字体导入失败')));
+      expect(view.queryByText('上次选择的字体导入失败')).toBeNull();
+    } finally {
+      await view.unmount();
+      measurement.mockRestore();
+      chooseFont.mockReset();
+    }
+  });
+
   it('keeps the font menu open across download, installation and selection', async () => {
     const dimensions = jest.spyOn(Dimensions, 'get').mockReturnValue({
       width: 360,

@@ -3,12 +3,16 @@ import { expect, it, vi } from 'vitest';
 
 async function runFixture({
   expandedByRunner = true,
+  runner = 'reader',
+  push,
   body = new Error('snapshot failed'),
   remote,
   expand,
   appearance
 }: {
   expandedByRunner?: boolean;
+  runner?: 'reader' | 'topic';
+  push?: { error: unknown };
   body?: unknown;
   remote?: { error: unknown };
   expand?: { error: unknown };
@@ -16,13 +20,24 @@ async function runFixture({
 } = {}) {
   const originalArgv = process.argv;
   let snapshots = 0;
+  const remoteFiles = new Set<string>();
   const exec = vi.fn((_command: string, args: readonly string[]) => {
-    if (args.includes('emu')) return 'WZ_Pixel_API_35\nOK\n';
-    if (args.includes('rm') && remote) throw remote.error;
+    if (args.includes('emu'))
+      return runner === 'reader' ? 'WZ_Pixel_API_35\nOK\n' : 'WZ_ForumSelection_Test_API35\nOK\n';
+    if (args.includes('push')) {
+      remoteFiles.add(args.at(-1)!);
+      if (push) throw push.error;
+    }
+    if (args.includes('rm')) {
+      if (remote) throw remote.error;
+      remoteFiles.delete(args.at(-1)!);
+    }
     return '';
   });
   const device = vi.fn((args: readonly string[]) => {
     if (args[0] === 'snapshot') {
+      if (runner === 'topic')
+        return JSON.stringify({ data: { nodes: [{ identifier: 'visual-frame-topic.replies.populated-dark-full' }] } });
       if (snapshots++ === 0)
         return JSON.stringify({ data: { nodes: [{ label: expandedByRunner ? '展开外观' : '收起外观' }] } });
       throw body;
@@ -42,8 +57,9 @@ async function runFixture({
   vi.doMock('../../scripts/touch-trace.mjs', () => ({ compileTouchTrace: vi.fn(), touchTraceTimes: vi.fn() }));
   let outcome: { kind: 'passed' } | { kind: 'failed'; error: unknown } = { kind: 'passed' };
   try {
-    process.argv = [process.execPath, 'scripts/check-reader-scroll-boundaries.mjs', 'fixture', 'fixture-output'];
-    await import('../../scripts/check-reader-scroll-boundaries.mjs');
+    process.argv = [process.execPath, `scripts/check-${runner}-scroll-boundaries.mjs`, 'fixture', 'fixture-output'];
+    if (runner === 'reader') await import('../../scripts/check-reader-scroll-boundaries.mjs');
+    else await import('../../scripts/check-topic-scroll-boundaries.mjs');
   } catch (error) {
     outcome = { kind: 'failed', error };
   } finally {
@@ -54,8 +70,35 @@ async function runFixture({
     vi.doUnmock('../../scripts/touch-trace.mjs');
     vi.resetModules();
   }
-  return { outcome, exec, device, body };
+  return { outcome, exec, device, body, remoteFiles };
 }
+
+it.each(['reader', 'topic'] as const)(
+  '%s cleans the partially pushed file after an ADB transfer failure',
+  async (runner) => {
+    const push = { error: new Error('ADB stopped after writing the first block') };
+    const result = await runFixture({ runner, push });
+    expect(result.outcome).toEqual({ kind: 'failed', error: push.error });
+    expect(result.remoteFiles.size).toBe(0);
+  }
+);
+
+it.each(['reader', 'topic'] as const)('%s uses distinct remote files when the clock repeats', async (runner) => {
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(0);
+  try {
+    const target = async () => {
+      const result = await runFixture({ runner, push: { error: new Error('transfer interrupted') } });
+      return result.exec.mock.calls.find(([, args]) => args.includes('push'))?.[1].at(-1);
+    };
+    const first = await target();
+    const second = await target();
+    expect(first).toBeTruthy();
+    expect(second).toBeTruthy();
+    expect(second).not.toBe(first);
+  } finally {
+    clock.mockRestore();
+  }
+});
 
 it('retains collapse responsibility when the runner expansion command fails', async () => {
   const failure = new Error('appearance expansion');
