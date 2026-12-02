@@ -1,12 +1,14 @@
 import { postedMessages } from '../composerHostMessages';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { NavigationContainer } from '@react-navigation/native';
+import { parseForumTopicLink } from '@/domain/forum/links';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
+import { cleanup } from '@testing-library/react-native';
 import { createContext, createRef, useRef, useState, type ComponentProps, type Ref } from 'react';
 import { Dimensions, StatusBar as NativeStatusBar, StyleSheet, Text, TextInput } from 'react-native';
 import * as ReactNative from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
-import { KeyboardState } from 'react-native-reanimated';
+import { KeyboardState } from 'react-native-keyboard-controller';
 import { navigationRef } from '@/app/appNavigation';
 import { useAppDeepLinkNavigation } from '@/app/useAppDeepLinkNavigation';
 import { TopicComposerRoute } from '@/features/topic-composer/TopicComposerRoute';
@@ -31,6 +33,9 @@ import { QueryTestWrapper } from '../QueryTestWrapper';
 type Controller = ComponentProps<typeof TopicComposerScreen>['controller'];
 const mockComposerAppActive = createContext(true);
 let mockRouteController: Controller;
+let mockRouteInput: Parameters<
+  typeof import('@/features/topic-composer/useTopicComposerController').useTopicComposerController
+>[0];
 const mockRouteSessions = () => sessions;
 const ComposerStack = createNativeStackNavigator<RootStackParamList>();
 jest.mock('@/features/topic-composer/TopicComposerRouteRuntime', () => ({
@@ -42,7 +47,10 @@ jest.mock('@/features/topic-composer/TopicComposerRouteRuntime', () => ({
   })
 }));
 jest.mock('@/features/topic-composer/useTopicComposerController', () => ({
-  useTopicComposerController: () => mockRouteController
+  useTopicComposerController: (input: typeof mockRouteInput) => {
+    mockRouteInput = input;
+    return mockRouteController;
+  }
 }));
 const originalSetSelection = TextInput.prototype.setSelection;
 beforeAll(() => {
@@ -71,7 +79,6 @@ let mockQueuedJS: (() => void)[] | null = null;
 type KeyboardHiddenAck = { nativeEvent: { requestId: number; success: boolean } };
 const mockNativeKeyboardHosts = new Map<number, (event: KeyboardHiddenAck) => void>();
 let restoreNativeKeyboardFixture = () => {};
-afterEach(() => restoreNativeKeyboardFixture());
 jest.mock('@/ui/composer/StructuredReplyComposer', () => ({
   StructuredReplyComposer: require('react').forwardRef(
     (props: ComponentProps<typeof StructuredReplyComposer>, ref: Ref<StructuredReplyComposerHandle>) => {
@@ -91,14 +98,8 @@ jest.mock('@/ui/composer/StructuredReplyComposer', () => ({
     }
   )
 }));
-jest.mock('react-native-reanimated', () => ({
-  __esModule: true,
-  ...jest.requireActual<typeof import('react-native-reanimated')>('react-native-reanimated'),
-  default: {
-    ...jest.requireActual<typeof import('react-native-reanimated')>('react-native-reanimated').default,
-    View: require('react-native').View,
-    createAnimatedComponent: (component: unknown) => component
-  },
+jest.mock('react-native-keyboard-controller', () => ({
+  ...require('../keyboardControllerMock').default,
   useAnimatedKeyboard: () => {
     const ReactModule = require('react') as typeof import('react');
     const keyboard = ReactModule.useRef({ height: { value: 0 }, state: { value: 0 } }).current;
@@ -109,7 +110,17 @@ jest.mock('react-native-reanimated', () => ({
       };
     }, [keyboard]);
     return keyboard;
+  }
+}));
+jest.mock('react-native-reanimated', () => ({
+  __esModule: true,
+  ...jest.requireActual<typeof import('react-native-reanimated')>('react-native-reanimated'),
+  default: {
+    ...jest.requireActual<typeof import('react-native-reanimated')>('react-native-reanimated').default,
+    View: require('react-native').View,
+    createAnimatedComponent: (component: unknown) => component
   },
+
   useSharedValue: (value: number) =>
     (require('react') as typeof import('react')).useRef({
       value,
@@ -122,6 +133,7 @@ jest.mock('react-native-reanimated', () => ({
     mockKeyboardStyles.set(style, factory);
     return style;
   },
+  useEvent: (handler: (event: object) => void) => (event: { nativeEvent: object }) => handler(event.nativeEvent),
   runOnUI: (callback: (...args: unknown[]) => unknown) => callback,
   runOnJS:
     <T extends unknown[]>(callback: (...args: T) => unknown) =>
@@ -237,6 +249,7 @@ function controllerFor(draft: TopicDraft, overrides: Partial<Controller> = {}): 
     recoverInitialEditRead: undefined,
     contextLoading: false,
     busy: false,
+    traveling: false,
     uploading: false,
     error: '',
     contextError: '',
@@ -247,10 +260,11 @@ function controllerFor(draft: TopicDraft, overrides: Partial<Controller> = {}): 
     draftSites: {},
     emojiUrls: {},
     editorRef: { current: null },
+    yaohuoImagePending: { current: null },
     replacementDocument: undefined,
     enabled: true,
     session: sessions[draft.source],
-    change: jest.fn(),
+    change: jest.fn<Controller['change']>(),
     acceptSnapshot: jest.fn(),
     flush: async () => draft,
     switchSource: jest.fn(async () => undefined),
@@ -316,6 +330,13 @@ function Harness({
 }
 
 describe('Create topic screen', () => {
+  afterEach(async () => {
+    try {
+      await cleanup();
+    } finally {
+      restoreNativeKeyboardFixture();
+    }
+  });
   it('leaves sheet header spacing to the frame instead of adding a second inset', async () => {
     const view = await render(<Harness initialDraft={draftFor('nodeseek')} />);
     await openTopicMore(view);
@@ -352,6 +373,17 @@ describe('Create topic screen', () => {
     expect(view.queryByLabelText('帖子设置')).toBeNull();
   });
 
+  it('locks structured body input and tools while leaving and restores them when staying', async () => {
+    const draft = draftFor('linuxdo');
+    const view = await render(<Harness initialDraft={draft} overrides={{ traveling: true }} />);
+    expect(view.getByLabelText('帖子标题').props.editable).toBe(false);
+    expect(mockStructuredProps.readOnly).toBe(true);
+    expect(mockStructuredProps.actionBusy).toBe(true);
+    await view.rerender(<Harness initialDraft={draft} overrides={{ traveling: false }} />);
+    expect(mockStructuredProps.readOnly).toBe(false);
+    expect(mockStructuredProps.actionBusy).toBe(false);
+  });
+
   it('shows read-only title metadata without locking the body tools', async () => {
     const draft = draftFor('linuxdo');
     draft.edit = { topicId: '123', original: { title: draft.title, body: draft.body, categoryId: draft.categoryId } };
@@ -367,6 +399,46 @@ describe('Create topic screen', () => {
     await fireEvent.press(view.getByLabelText('查看标题与标签'));
     expect(view.getByLabelText('帖子标题').props.editable).toBe(false);
     expect(mockStructuredProps.dismissPanels).toBe(false);
+  });
+
+  it('enables saving a permitted body change before the autosave snapshot arrives', async () => {
+    mockUseRealEditor = true;
+    const draft = draftFor('linuxdo');
+    draft.edit = { topicId: '123', original: { title: draft.title, body: draft.body, categoryId: draft.categoryId } };
+    const editContext = {
+      ...draft.edit,
+      source: draft.source,
+      identityKey: draft.identityKey,
+      rules: contextFor('linuxdo'),
+      permissions: { title: false, body: true, categoryId: false, tags: false, rank: false, additionalReward: false }
+    };
+    const submit = jest.fn<Controller['submit']>();
+    const view = await render(
+      <Harness initialDraft={draft} overrides={{ editing: true, editContext, hasChanges: false, submit }} />
+    );
+    const web = view.getByTestId('structured-composer-webview');
+    await fireEvent(web, 'loadEnd');
+    const emit = (type: string, payload: object) =>
+      fireEvent(web, 'message', {
+        nativeEvent: { data: JSON.stringify({ type, payload: { documentEpoch: 0, ...payload } }) }
+      });
+    await emit('READY', { revision: 0 });
+    expect(view.getByRole('button', { name: '保存修改' })).toBeDisabled();
+    await emit('STATE_CHANGED', { revision: 1, mode: 'rich', isEmpty: false, canUndo: true, canRedo: false });
+    expect(view.getByRole('button', { name: '保存修改' })).toBeEnabled();
+    await press(view.getByRole('button', { name: '保存修改' }));
+    expect(submit).toHaveBeenCalledTimes(1);
+    await emit('SNAPSHOT', {
+      snapshot: {
+        revision: 2,
+        mode: 'rich',
+        isEmpty: false,
+        markdown: draft.body,
+        validationIssues: [],
+        pendingNodeSeekPolls: []
+      }
+    });
+    expect(view.getByRole('button', { name: '保存修改' })).toBeDisabled();
   });
 
   it('leaves the remote conflict panel open when the rebase is not saved', async () => {
@@ -427,6 +499,20 @@ describe('Create topic screen', () => {
     expect(view.getByLabelText('追加悬赏妖晶（选填）')).toBeTruthy();
     expect(view.queryByRole('radio', { name: '派币' })).toBeNull();
     expect(view.queryByLabelText('悬赏妖晶（选填，至少 1000）')).toBeNull();
+    await press(view.getByLabelText('关闭发帖选项'));
+    await view.rerender(
+      <Harness
+        initialDraft={draft}
+        overrides={{
+          editing: true,
+          editContext,
+          hasChanges: true,
+          errors: { additionalReward: '追加悬赏金额无效' }
+        }}
+      />
+    );
+    expect(view.getByText('追加悬赏金额无效')).toBeTruthy();
+    expect(view.getByLabelText('追加悬赏妖晶（选填）')).toBeTruthy();
   });
   it('shows an in-flight publication as progress and offers reconciliation only after the request ends', async () => {
     const draft = draftFor('linuxdo');
@@ -565,24 +651,7 @@ describe('Create topic screen', () => {
     mockKeyboardStyles.clear();
     mockQueuedJS = null;
   });
-  it('keeps an in-progress file picker on the same route and retires the attachment panel on a warm topic link', async () => {
-    const draft = draftFor('linuxdo');
-    const attachment = {
-      id: 'proof',
-      uri: 'file:///draft/proof.pdf',
-      name: 'proof.pdf',
-      size: 82,
-      mimeType: 'application/pdf',
-      kind: 'attachment',
-      status: 'uploaded',
-      description: '',
-      markup: '[proof](https://example.test/proof.pdf)'
-    } as const;
-    draft.attachments = [attachment];
-    const picker = Promise.withResolvers<string | undefined>();
-    const pickAttachments = jest.fn<Controller['pickAttachments']>(() => picker.promise);
-    const removeAttachment = jest.fn<Controller['removeAttachment']>(async () => undefined);
-    mockRouteController = controllerFor(draft, { pickAttachments, removeAttachment });
+  function composerNavigationHarness() {
     const subscription = ReactNative.Linking.addEventListener('url', () => {});
     const addEventListener = jest.fn<typeof ReactNative.Linking.addEventListener>(() => subscription);
     const linking = { addEventListener, getInitialURL: async () => null };
@@ -616,6 +685,57 @@ describe('Create topic screen', () => {
         </SafeAreaProvider>
       );
     }
+    return { NativeStackHarness, addEventListener };
+  }
+
+  it.each(
+    (['posted', 'accepted'] as const).flatMap((status) => [false, true].map((deepLink) => ({ status, deepLink })))
+  )('navigates from a $status receipt with a concurrent deep link: $deepLink', async ({ status, deepLink }) => {
+    const leave = jest.fn(async () => false);
+    mockRouteController = controllerFor(draftFor('linuxdo'), { leave });
+    const { NativeStackHarness, addEventListener } = composerNavigationHarness();
+    const view = await render(<NativeStackHarness appActive />, { wrapper: QueryTestWrapper });
+    await fireEvent.press(view.getByText('从首页发布'));
+    const [[, onUrl]] = addEventListener.mock.calls;
+    await act(async () => {
+      if (status === 'posted')
+        mockRouteInput.onPosted({ ...parseForumTopicLink('https://linux.do/t/194260')!, title: '已发布' });
+      else mockRouteInput.onAccepted();
+      if (deepLink) onUrl({ url: 'https://linux.do/t/176543' });
+    });
+    if (!deepLink) {
+      expect(navigationRef.getCurrentRoute()?.name).toBe(status === 'posted' ? 'Topic' : 'MainTabs');
+      expect(navigationRef.getRootState()?.routes.some((route) => route.name === 'TopicComposer')).toBe(false);
+      return;
+    }
+    expect(view.getByText('深链主题 176543')).toBeTruthy();
+    expect(navigationRef.getCurrentRoute()?.name).toBe('Topic');
+    await act(() => navigationRef.goBack());
+    expect(navigationRef.getCurrentRoute()?.name).toBe('TopicComposer');
+    await act(() => navigationRef.goBack());
+    expect(leave).toHaveBeenCalledTimes(1);
+    expect(navigationRef.getCurrentRoute()?.name).toBe('TopicComposer');
+  });
+
+  it('keeps an in-progress file picker on the same route and retires the attachment panel on a warm topic link', async () => {
+    const draft = draftFor('linuxdo');
+    const attachment = {
+      id: 'proof',
+      uri: 'file:///draft/proof.pdf',
+      name: 'proof.pdf',
+      size: 82,
+      mimeType: 'application/pdf',
+      kind: 'attachment',
+      status: 'uploaded',
+      description: '',
+      markup: '[proof](https://example.test/proof.pdf)'
+    } as const;
+    draft.attachments = [attachment];
+    const picker = Promise.withResolvers<string | undefined>();
+    const pickAttachments = jest.fn<Controller['pickAttachments']>(() => picker.promise);
+    const removeAttachment = jest.fn<Controller['removeAttachment']>(async () => undefined);
+    mockRouteController = controllerFor(draft, { pickAttachments, removeAttachment });
+    const { NativeStackHarness, addEventListener } = composerNavigationHarness();
     const view = await render(<NativeStackHarness appActive />, { wrapper: QueryTestWrapper });
     await fireEvent.press(view.getByText('从首页发布'));
     await openTopicMore(view);
@@ -650,8 +770,7 @@ describe('Create topic screen', () => {
     const view = await render(<Harness initialDraft={draftFor('yaohuo')} />);
     const fields = view.getAllByLabelText(/^(日常交流|帖子标题|帖子正文)$/);
     const labels = fields.map((node) => node.props.accessibilityLabel);
-    expect(labels.indexOf('日常交流')).toBeLessThan(labels.indexOf('帖子标题'));
-    expect(labels.indexOf('帖子标题')).toBeLessThan(labels.indexOf('帖子正文'));
+    expect(labels).toEqual(['日常交流', '帖子标题', '帖子正文']);
   });
   it.each([
     ['nodeseek', '公开', '阅读权限'],
@@ -780,13 +899,14 @@ describe('Create topic screen', () => {
     expect(padding()).toBeGreaterThan(300);
     // Keep this window and its observer until the native hide has completed.
     const firstCommand = jest.mocked(ReactNative.UIManager.dispatchViewManagerCommand).mock.calls.length;
+    const pendingPresses: Promise<void>[] = [];
     await act(() => {
-      void fireEvent.press(view.getByLabelText('附件与草稿'));
+      pendingPresses.push(fireEvent.press(view.getByLabelText('附件与草稿')));
     });
     expect(mockKeyboardStreams.size).toBe(1);
     expect(view.queryByLabelText('关闭发帖选项')).toBeNull();
     await act(() => {
-      void fireEvent.press(view.getByLabelText('切换发帖网站'));
+      pendingPresses.push(fireEvent.press(view.getByLabelText('切换发帖网站')));
     });
     expect(view.queryByText('正在准备选择，请稍候')).toBeNull();
     expect(
@@ -797,7 +917,10 @@ describe('Create topic screen', () => {
     ).toHaveLength(1);
     expect(messages()).not.toContainEqual({ type: 'COMMAND', payload: { name: 'blur' } });
     await keyboardFrame(0);
-    await act(() => acknowledgeKeyboardHidesSince(firstCommand));
+    await act(async () => {
+      acknowledgeKeyboardHidesSince(firstCommand);
+      await Promise.all(pendingPresses);
+    });
     await waitFor(() => expect(view.getByLabelText('关闭发帖选项')).toBeTruthy());
     expect(messages()).toContainEqual({ type: 'COMMAND', payload: { name: 'blur' } });
     expect(mockKeyboardStreams.size).toBe(0);
@@ -838,8 +961,14 @@ describe('Create topic screen', () => {
     await press(view.getByLabelText(label));
     expect(view.getByLabelText(item)).toBeTruthy();
     expect(view.queryByLabelText('帖子标题')).toBeNull();
-    expect(view.getByLabelText('查看标题与标签')).toBeTruthy();
-    await fireEvent(view.getByLabelText('帖子标题', { includeHiddenElements: true }), 'focus');
+    const focus = jest.mocked(TextInput.prototype.focus);
+    const previousCalls = focus.mock.contexts.length;
+    await fireEvent.press(view.getByRole('button', { name: '查看标题与标签' }));
+    await waitFor(() =>
+      expect(focus.mock.contexts.slice(previousCalls)).toContainEqual(
+        expect.objectContaining({ props: expect.objectContaining({ accessibilityLabel: '帖子标题' }) })
+      )
+    );
     expect(view.queryByLabelText(item)).toBeNull();
     expect(view.getByLabelText('帖子标题').props.value).toBe('草稿标题');
     expect(view.getByLabelText('帖子正文').props.value).toBe('正文');
@@ -858,7 +987,7 @@ describe('Create topic screen', () => {
     try {
       const firstCommand = jest.mocked(ReactNative.UIManager.dispatchViewManagerCommand).mock.calls.length;
       await fireEvent.press(view.getByLabelText('表情'));
-      await fireEvent(view.getByLabelText('帖子标题', { includeHiddenElements: true }), 'focus');
+      await fireEvent.press(view.getByRole('button', { name: '查看标题与标签' }));
       await act(() => acknowledgeKeyboardHidesSince(firstCommand));
       blurredInputs.length = 0;
       for (let index = 0; index < 2; index++) await act(() => frames.splice(0).forEach((callback) => callback(index)));
@@ -1198,9 +1327,14 @@ describe('Create topic screen', () => {
         expect(view.getByText('当前账号和站点规则不支持普通附件。')).toBeTruthy();
         await press(view.getByLabelText('关闭发帖选项'));
       }
-      if (source === 'yaohuo') await press(view.getByLabelText('图片'));
-      else await completeKeyboardAction(() => mockStructuredProps.onUploadImage?.());
-      expect(pickAttachments).toHaveBeenCalledWith('image', true);
+      if (source === 'yaohuo') {
+        await press(view.getByLabelText('图片'));
+        expect(pickAttachments).toHaveBeenCalledWith('image', true);
+      } else {
+        const onPickerOpening = jest.fn();
+        await completeKeyboardAction(() => mockStructuredProps.onUploadImage?.(onPickerOpening));
+        expect(pickAttachments).toHaveBeenCalledWith('image', true, onPickerOpening);
+      }
       await openTopicMore(view);
       await press(view.getByLabelText('图片上传记录'));
       expect(view.getByText('还没有图片上传记录')).toBeTruthy();
@@ -1649,7 +1783,7 @@ describe('Create topic screen', () => {
     ]);
   });
 
-  it('selects and removes tags locally without requesting or replacing candidates, including after reopen', async () => {
+  it('selects tags locally and refreshes stale rules once when reopening', async () => {
     const candidates = {
       tags: [
         { id: 1, name: '技术' },
@@ -1659,7 +1793,7 @@ describe('Create topic screen', () => {
     const searchTags = jest
       .fn<Controller['searchTags']>()
       .mockResolvedValueOnce(candidates)
-      .mockResolvedValue({ tags: [] });
+      .mockResolvedValue(candidates);
     const view = await render(<Harness initialDraft={draftFor('linuxdo')} overrides={{ searchTags }} />);
     await press(view.getByLabelText('选择标签'));
     expect(view.getByText('正在读取可用标签…')).toBeTruthy();
@@ -1679,11 +1813,13 @@ describe('Create topic screen', () => {
     await press(view.getByRole('button', { name: '完成' }));
     await press(view.getByLabelText('标签 1'));
     expect(view.getByRole('checkbox', { name: '标签 交流' })).toBeChecked();
-    expect(view.queryByText('正在读取可用标签…')).toBeNull();
+    await waitFor(() => expect(searchTags).toHaveBeenCalledTimes(2));
+    await press(view.getByRole('button', { name: '完成' }));
+    await press(view.getByLabelText('标签 1'));
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 350));
     });
-    expect(searchTags).toHaveBeenCalledTimes(1);
+    expect(searchTags).toHaveBeenCalledTimes(2);
   });
 
   it('shows loading at disabled category and tag controls, then enables them before optional emoji loading finishes', async () => {
@@ -1962,44 +2098,49 @@ describe('Create topic screen', () => {
       .spyOn(ReactNative.UIManager, 'dispatchViewManagerCommand')
       .mockImplementation(() => undefined)
       .mockClear();
+    const frames: FrameRequestCallback[] = [];
+    const requestFrame = jest
+      .spyOn(globalThis, 'requestAnimationFrame')
+      .mockImplementation((callback) => frames.push(callback));
+    const drawFrame = () => frames.splice(0).forEach((callback) => callback(performance.now()));
     const pickAttachments = jest.fn<Controller['pickAttachments']>(async () => undefined);
     try {
       const view = await render(<Harness initialDraft={draftFor('linuxdo')} overrides={{ pickAttachments }} />);
       const begin = async (label: string) => {
-        const done = fireEvent.press(view.getByLabelText(label));
-        // Let fireEvent's act finish, then supply the native completion before
-        // awaiting the handler's pending handoff.
-        await new Promise<void>((resolve) => setImmediate(resolve));
+        let done!: Promise<void>;
+        await act(async () => {
+          done = fireEvent.press(view.getByLabelText(label));
+        });
         return { done };
       };
       const more = await begin('附件与草稿');
       expect(command).toHaveBeenLastCalledWith(73, 'hideKeyboard', [1]);
-      const complete = async (testID: string, requestId: number) => {
+      const complete = async (testID: string, requestId: number, pressDone: Promise<void>) => {
         await fireEvent(view.getByTestId(testID), 'keyboardHidden', { nativeEvent: { requestId, success: true } });
         await act(async () => {
-          await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+          drawFrame();
+          await pressDone;
         });
       };
-      await complete('topic-keyboard-host', 1);
-      await more.done;
+      await complete('topic-keyboard-host', 1, more.done);
       const attachments = await begin('附件');
       expect(command).toHaveBeenLastCalledWith(73, 'hideKeyboard', [1]);
-      await complete('composer-modal-keyboard-host', 1);
-      await attachments.done;
+      await complete('composer-modal-keyboard-host', 1, attachments.done);
       const selection = await begin('选择附件');
       expect(command).toHaveBeenLastCalledWith(73, 'hideKeyboard', [2]);
       expect(pickAttachments).not.toHaveBeenCalled();
       const modalHost = view.getByTestId('composer-modal-keyboard-host');
       await act(() => ReactNative.DeviceEventEmitter.emit('keyboardDidHide', {}));
+      await act(drawFrame);
       expect(view.getByTestId('composer-modal-keyboard-host')).toBe(modalHost);
       expect(pickAttachments).not.toHaveBeenCalled();
       expect(command).not.toHaveBeenCalledWith(73, 'cancelHide', [2]);
-      await complete('composer-modal-keyboard-host', 2);
-      await selection.done;
+      await complete('composer-modal-keyboard-host', 2, selection.done);
       expect(pickAttachments).toHaveBeenCalledTimes(1);
       expect(pickAttachments).toHaveBeenCalledWith('attachment');
       await view.unmount();
     } finally {
+      requestFrame.mockRestore();
       platform.restore();
       handle.mockRestore();
       command.mockRestore();

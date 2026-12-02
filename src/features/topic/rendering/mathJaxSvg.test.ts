@@ -4,6 +4,13 @@ import { describe, expect, it, vi } from 'vitest';
 import { renderMathJaxSvg } from './mathJaxSvg';
 
 describe('MathJax SVG rendering', () => {
+  it('sizes a numbered formula from its intrinsic bounds in a narrow article', async () => {
+    const plain = await renderMathJaxSvg('x=1', true);
+    const numbered = await renderMathJaxSvg('x=1\\tag{1}', true);
+    const box = numbered.viewBox.split(' ').map(Number);
+    expect(numbered.widthEx).toBeCloseTo((numbered.heightEx * box[2]!) / box[3]!, 1);
+    expect(numbered.widthEx).toBeGreaterThan(plain.widthEx);
+  });
   it('renders the live formulas and common TeX ranges through one offline renderer', async () => {
     const formulas = [
       '(3362 - 2) \\times 24 = 80{,}640',

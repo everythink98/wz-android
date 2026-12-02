@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { useFocusEffect, useIsFocused } from '@react-navigation/native';
-import { AppState, Pressable, ScrollView, SectionList, StyleSheet, Text, View } from 'react-native';
+import { Alert, AppState, Pressable, ScrollView, SectionList, StyleSheet, Text, View } from 'react-native';
 import { Check, ChevronRight, Copy, RefreshCw } from 'lucide-react-native';
 import * as Clipboard from 'expo-clipboard';
 import { IconButton } from '@/ui/controls/ButtonControls';
@@ -9,6 +9,7 @@ import { PillRail } from '@/ui/controls/SelectionControls';
 import { readNetworkLog, type NetworkLogEntry } from '@/platform/diagnostics/networkLog';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
+import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { createUiFontSizer, readerRadii, type ReaderStyleSettings, type ReaderTheme } from '@/ui/theme/tokens';
 import { errorMessage } from '@/platform/network/errors';
 import { sourceCatalog, sourceValues, type Source } from '@/domain/forum/sourceCatalog';
@@ -307,12 +308,14 @@ function ConnectivityTest({ fetcher, routeLabel }: { fetcher: Runtime['networkPr
 function NetworkSettingsOverview({
   runtime,
   focused,
+  currentVisit,
   openProfiles,
   openLog,
   openVerification
 }: {
   runtime: Runtime;
   focused: boolean;
+  currentVisit: () => AbortSignal | null;
   openProfiles: () => void;
   openLog: () => void;
   openVerification?: () => void;
@@ -335,32 +338,48 @@ function NetworkSettingsOverview({
       };
     }, [])
   );
-  const [changingMode, setChangingMode] = useState(false);
-  const [feedback, setFeedback] = useState('');
-  const applying = runtime.applyStatus === 'applying' || changingMode;
+  const committedRuntime = useCommittedRef(runtime);
+  const [changingVisit, setChangingVisit] = useState<AbortSignal | null>(null);
+  const [feedback, setFeedback] = useState<{ visit: AbortSignal; message: string }>();
+  const applying = runtime.applyStatus === 'applying' || Boolean(changingVisit && !changingVisit.aborted);
   const loading = runtime.applyStatus === 'loading';
   const shownState = loading ? undefined : applying ? runtime.confirmedState : runtime.proxyState;
   const selected = shownState ? networkMode(shownState) : undefined;
   const profile = shownState && activeNetworkProxyProfile(shownState);
   const busy = applying || loading;
-  const choose = async (mode: NetworkMode) => {
-    if (busy) return;
-    if (selected === mode && runtime.applyStatus !== 'failed') return;
-    if (mode === 'proxy' && !runtime.activeProfile) return openProfiles();
-    setChangingMode(true);
+  const choose = async (mode: NetworkMode, visit: AbortSignal, confirmedReset = false) => {
+    if (currentVisit() !== visit || changingVisit === visit) return;
+    const current = committedRuntime.current;
+    if (current.applyStatus === 'applying' || current.applyStatus === 'loading') return;
+    if (mode === 'system' && current.canResetDamagedConfiguration !== confirmedReset) return;
+    if (networkMode(current.proxyState) === mode && current.applyStatus !== 'failed') return;
+    if (mode === 'proxy' && !current.activeProfile) return openProfiles();
+    setChangingVisit(visit);
     try {
-      await runtime.setNetworkMode(mode);
-      setFeedback('');
+      await current.setNetworkMode(mode);
+      if (currentVisit() === visit) setFeedback(undefined);
     } catch (error) {
-      setFeedback(errorMessage(error));
+      if (currentVisit() === visit) setFeedback({ visit, message: errorMessage(error) });
     } finally {
-      setChangingMode(false);
+      if (currentVisit() === visit) setChangingVisit(null);
     }
   };
   const effective = modeTitle(runtime.effectiveMode);
+  const requestMode = (mode: NetworkMode) => {
+    const visit = currentVisit();
+    if (!visit || busy) return;
+    if (mode === 'system' && committedRuntime.current.canResetDamagedConfiguration) {
+      Alert.alert('重置代理配置？', '将清除损坏的代理配置并恢复跟随系统。之后可以重新添加代理。', [
+        { text: '取消', style: 'cancel' },
+        { text: '重置', style: 'destructive', onPress: () => void choose('system', visit, true) }
+      ]);
+    } else void choose(mode, visit);
+  };
   const statusTitle =
     !applying && runtime.applyStatus === 'failed' ? '连接状态待确认' : (effective ?? '正在读取网络设置');
-  const applyError = applying ? '' : runtime.applyError || feedback;
+  const applyError = applying
+    ? ''
+    : runtime.applyError || (feedback && !feedback.visit.aborted ? feedback.message : '');
   const ready = !applying && (runtime.applyStatus === 'applied' || runtime.applyStatus === 'disabled');
   const routeLabel =
     runtime.effectiveMode === 'proxy' && profile ? `${profile.protocol.toUpperCase()} · ${profile.name}` : '跟随系统';
@@ -385,7 +404,7 @@ function NetworkSettingsOverview({
             description={row.description}
             selected={selected === row.id}
             disabled={busy}
-            onPress={() => void choose(row.id)}
+            onPress={() => requestMode(row.id)}
           />
         ))}
       </Section>
@@ -425,9 +444,23 @@ export function NetworkSettingsRoute({
 }: NativeStackScreenProps<RootStackParamList, 'NetworkSettings'>) {
   const { account, proxy } = useMoreRouteRuntime();
   const focused = useIsFocused();
+  const committedProxy = useCommittedRef(proxy);
+  const visitRef = useRef<{ key: string; signal: AbortSignal } | null>(null);
+  const visitKey = `${route.key}:${route.params?.page ?? 'overview'}`;
+  useFocusEffect(
+    useCallback(() => {
+      const visit = new AbortController();
+      visitRef.current = { key: visitKey, signal: visit.signal };
+      return () => visit.abort();
+    }, [visitKey])
+  );
+  const currentVisit = () => {
+    const visit = visitRef.current;
+    return navigation.isFocused() && visit?.key === visitKey && !visit.signal.aborted ? visit.signal : null;
+  };
   const { styles, theme } = useReaderThemeStyles(createMoreScreenStyles);
   const close = () => {
-    if (!navigation.isFocused()) return false;
+    if (!currentVisit()) return false;
     navigation.goBack();
     return true;
   };
@@ -445,12 +478,14 @@ export function NetworkSettingsRoute({
         onDeleteProfile={proxy.deleteProxyProfile}
         onSelectProfile={proxy.selectProxyProfile}
         onUpsertProfile={async (profile) => {
+          const visit = currentVisit();
+          if (!visit) return;
           await proxy.upsertProxyProfile(profile);
-          if (networkMode(proxy.proxyState) !== 'proxy') {
-            await proxy.selectProxyProfile(profile.id);
-            await proxy.setNetworkMode('proxy');
-            close();
-          }
+          if (currentVisit() !== visit || networkMode(committedProxy.current.proxyState) === 'proxy') return;
+          await committedProxy.current.selectProxyProfile(profile.id);
+          if (currentVisit() !== visit) return;
+          await committedProxy.current.setNetworkMode('proxy');
+          if (currentVisit() === visit) close();
         }}
       />
     );
@@ -460,11 +495,18 @@ export function NetworkSettingsRoute({
     <NetworkSettingsOverview
       runtime={proxy}
       focused={focused}
-      openProfiles={() => navigation.push('NetworkSettings', { page: 'proxies' })}
-      openLog={() => navigation.push('NetworkSettings', { page: 'log' })}
+      currentVisit={currentVisit}
+      openProfiles={() => {
+        if (currentVisit()) navigation.push('NetworkSettings', { page: 'proxies' });
+      }}
+      openLog={() => {
+        if (currentVisit()) navigation.push('NetworkSettings', { page: 'log' });
+      }}
       openVerification={
         account.enabledSessionSources.includes('linuxdo')
-          ? () => void account.center.command({ type: 'open-linuxdo-verification' })
+          ? () => {
+              if (currentVisit()) void account.center.command({ type: 'open-linuxdo-verification' });
+            }
           : undefined
       }
     />

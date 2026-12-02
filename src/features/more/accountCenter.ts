@@ -1,15 +1,9 @@
 import { sourceLabel } from '@/domain/forum/presentation';
+import type { AccountCenterCommand } from '@/domain/session/accountCenter';
 import type { CredentialSummaries, CredentialProtection } from '@/platform/storage/credentialVault';
-import {
-  sessionSources,
-  type IdentityTrust,
-  type SessionSite,
-  type SiteSessionViewModels
-} from '@/domain/session/siteSessionState';
+import { sessionSources } from '@/domain/forum/sourceCatalog';
+import type { IdentityTrust, SessionSite, SiteSessionViewModels } from '@/domain/session/siteSessionState';
 import type { UserIdentity } from '@/domain/forum/models';
-
-export type { CredentialSummaries } from '@/platform/storage/credentialVault';
-type AccountPrimaryAction = 'open-user' | 'open-login' | 'open-login-with-fill' | 'none';
 
 type SiteAccountCredentialView = {
   state: 'missing' | 'invalidated' | 'saved';
@@ -21,43 +15,37 @@ export type SiteAccountView = {
   site: SessionSite;
   label: string;
   identityLabel: string;
-  rowSummary: string;
   statusLabel: string;
   credential: SiteAccountCredentialView;
   isLoggedIn: boolean;
   identityTrust: IdentityTrust;
-  primaryAction: AccountPrimaryAction;
+  primaryCommand: Extract<AccountCenterCommand, { type: 'open-user' | 'open-login' | 'open-login-with-fill' }> | null;
   primaryLabel: string;
-  primaryDisabled: boolean;
   needsAttention: boolean;
   user?: UserIdentity;
 };
 
-function primaryActionFor(view: SiteSessionViewModels[SessionSite], hasCredential: boolean) {
+function primaryActionFor(
+  site: SessionSite,
+  view: SiteSessionViewModels[SessionSite],
+  hasCredential: boolean
+): Pick<SiteAccountView, 'primaryCommand' | 'primaryLabel'> {
   if (view.status === 'verifying') {
-    return { action: 'none' as const, label: '验证中', disabled: true };
+    return { primaryCommand: null, primaryLabel: '验证中' };
   }
   if (view.status === 'verification-required') {
-    return { action: 'open-login' as const, label: '去验证', disabled: false };
+    return { primaryCommand: { type: 'open-login', site }, primaryLabel: '去验证' };
   }
   if (view.isLoggedIn) {
     return view.currentUser
-      ? { action: 'open-user' as const, label: '查看我的主页', disabled: false }
-      : { action: 'none' as const, label: '已登录', disabled: true };
+      ? { primaryCommand: { type: 'open-user', user: view.currentUser }, primaryLabel: '查看我的主页' }
+      : { primaryCommand: null, primaryLabel: '已登录' };
   }
-  if (view.status === 'expired') {
-    return hasCredential
-      ? { action: 'open-login-with-fill' as const, label: '重新登录并填入', disabled: false }
-      : { action: 'open-login' as const, label: '重新登录', disabled: false };
-  }
-  if (view.status === 'verified') {
-    return hasCredential
-      ? { action: 'open-login-with-fill' as const, label: '继续登录并填入', disabled: false }
-      : { action: 'open-login' as const, label: '继续登录', disabled: false };
-  }
-  return hasCredential
-    ? { action: 'open-login-with-fill' as const, label: '登录并填入', disabled: false }
-    : { action: 'open-login' as const, label: '登录', disabled: false };
+  const loginLabel = view.status === 'expired' ? '重新登录' : view.status === 'verified' ? '继续登录' : '登录';
+  return {
+    primaryCommand: { type: hasCredential ? 'open-login-with-fill' : 'open-login', site },
+    primaryLabel: hasCredential ? `${loginLabel}并填入` : loginLabel
+  };
 }
 
 export function createSiteAccountViews(
@@ -74,27 +62,16 @@ export function createSiteAccountViews(
       user?.username ||
       (site === 'nodeseek' && session.isLoggedIn && nodeSeekUserId ? `用户 ${nodeSeekUserId}` : '') ||
       (session.isLoggedIn ? '身份未识别' : session.summaryLabel);
-    const primary = primaryActionFor(session, credential.hasCredential);
-    const credentialLabel =
-      credential.state === 'invalidated'
-        ? '自动填入需重新设置'
-        : credential.hasCredential
-          ? '可自动填入'
-          : '未设置自动填入';
-    const statusAndCredential = `${session.summaryLabel} · ${credentialLabel}`;
     const needsReconcile = session.identityTrust === 'unknown';
     return {
       site,
       label: sourceLabel(site),
       identityLabel,
-      rowSummary: user || session.isLoggedIn ? `${identityLabel} · ${statusAndCredential}` : statusAndCredential,
       statusLabel: session.summaryLabel,
       credential,
       isLoggedIn: session.isLoggedIn,
       identityTrust: session.identityTrust,
-      primaryAction: primary.action,
-      primaryLabel: primary.label,
-      primaryDisabled: primary.disabled,
+      ...primaryActionFor(site, session, credential.hasCredential),
       needsAttention:
         needsReconcile ||
         credential.state === 'invalidated' ||

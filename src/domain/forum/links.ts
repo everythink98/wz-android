@@ -1,7 +1,14 @@
 import type { ReplyLocationTarget, Source, Topic, TopicLocationTarget, UserReference } from './models';
 import { topicLocationForReply } from './topicLocation';
 import { sourceCatalog } from './sourceCatalog';
-import { forumTopicIdentity, isForumHost, isNodeSeekHost, isYaohuoContentHost } from './topicLinkIdentity.cjs';
+import {
+  discourseTopicIdIndex,
+  forumTopicIdentity,
+  isForumHost,
+  isNodeSeekHost,
+  isYaohuoContentHost,
+  yaohuoLinkParameter
+} from './topicLinkIdentity.cjs';
 
 const YAOHUO_CATEGORY_NAMES: Record<string, string> = {
   '177': '妖火茶馆',
@@ -33,6 +40,7 @@ function internalTopic(source: Source, id: string, title: string, url: string, e
   return {
     source,
     id,
+    isSummaryPlaceholder: true,
     title,
     author: '',
     url,
@@ -57,7 +65,7 @@ export function parseForumTopicLink(href: string, baseUrl?: string): Topic | nul
     return internalTopic(source, id, 'NodeSeek 主题', `${sourceCatalog.nodeseek.baseUrl}/post-${id}-1`);
   }
   if (source === 'yaohuo') {
-    const categoryId = url.searchParams.get('classid') || undefined;
+    const categoryId = yaohuoLinkParameter(url, 'classid') || undefined;
     return internalTopic(source, id, '妖火主题', `${YAOHUO_BASE_URL}/bbs-${id}.html`, {
       categoryId,
       category: categoryId ? YAOHUO_CATEGORY_NAMES[categoryId] : undefined
@@ -86,11 +94,11 @@ export function parseForumTopicDestination(
     if (floor) targetReply = { floor, ...(pageHint ? { pageHint } : {}) };
   } else if (topic.source === 'linuxdo') {
     const parts = url.pathname.split('/').filter(Boolean);
-    const topicIdIndex = /^\d+$/.test(parts[1] || '') ? 1 : 2;
+    const topicIdIndex = discourseTopicIdIndex(parts);
     const floor = positiveLocationPart(parts[topicIdIndex + 1]);
     if (floor) targetReply = { floor };
-  } else if (topic.source === 'yaohuo' && /\/bbs\/book_re\.aspx$/i.test(url.pathname)) {
-    const floor = positiveLocationPart(url.searchParams.get('tofloor'));
+  } else if (topic.source === 'yaohuo' && /^\/(?:bbs\/)?book_re\.aspx$/i.test(url.pathname)) {
+    const floor = positiveLocationPart(yaohuoLinkParameter(url, 'tofloor'));
     if (floor) targetReply = { floor };
   } else if (topic.source === 'v2ex') {
     const commentId = positiveLocationPart(url.hash.match(/^#r_(\d+)$/i)?.[1]);

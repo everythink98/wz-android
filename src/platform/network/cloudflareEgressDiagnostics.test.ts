@@ -1,3 +1,4 @@
+import { captureDiagnosticEvents } from '../../../tests/helpers/diagnosticEvents';
 import { createContext, runInContext } from 'node:vm';
 import { createRequire } from 'node:module';
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
@@ -31,12 +32,9 @@ function setup({
   documentKey?: string;
   iframe?: boolean;
 } = {}) {
-  const lines: string[] = [];
   const messages: Record<string, unknown>[] = [];
   const scripts: string[] = [];
-  setDiagnosticWriter((line) => {
-    lines.push(line);
-  });
+  const events = captureDiagnosticEvents();
   const page = {
     ReactNativeWebView: {
       postMessage(value: string) {
@@ -73,12 +71,12 @@ function setup({
     probe,
     native,
     browser,
-    lines,
+    events,
     scripts,
     messages,
     context,
     injectJavaScript,
-    finishes: () => lines.map((line) => JSON.parse(line)).filter((event) => event.phase === 'finish')
+    finishes: () => events.filter((event) => event.phase === 'finish')
   };
 }
 
@@ -185,7 +183,7 @@ describe('Cloudflare verification egress diagnostics', () => {
       ip: '203.0.113.42',
       protocol: 'http/2'
     });
-    expect(test.lines.join('')).not.toMatch(/203\.0\.113|PRIVATE|ip=|ua=/);
+    expect(JSON.stringify(test.events)).not.toMatch(/203\.0\.113|PRIVATE|ip=|ua=/);
     expect(vi.getTimerCount()).toBe(0);
   });
 
@@ -202,7 +200,7 @@ describe('Cloudflare verification egress diagnostics', () => {
       probeWebViewProtocol: 'h2',
       probeNativeAddressFamily: 'ipv6'
     });
-    expect(same.lines.join('')).not.toContain('2001:');
+    expect(JSON.stringify(same.events)).not.toContain('2001:');
     const different = setup({ browser: vi.fn(async () => response('ip=198.51.100.9\nhttp=http/1.1')) });
     await vi.advanceTimersByTimeAsync(0);
     expect(different.finishes()[0]).toMatchObject({ isSameEgress: false, probeWebViewProtocol: 'http/1.1' });
@@ -228,7 +226,7 @@ describe('Cloudflare verification egress diagnostics', () => {
     expect(test.finishes()[0]).not.toHaveProperty('isSameEgress');
     expect(test.native).toHaveBeenCalledTimes(1);
     expect(test.browser).toHaveBeenCalledTimes(1);
-    expect(test.lines.join('')).not.toMatch(/PRIVATE|198\.51\.100/);
+    expect(JSON.stringify(test.events)).not.toMatch(/PRIVATE|198\.51\.100/);
   });
 
   it('rejects foreign documents, stale receipts and malformed success results', async () => {
@@ -268,7 +266,7 @@ describe('Cloudflare verification egress diagnostics', () => {
       probeWebViewFailure: 'trace-format'
     });
     expect(test.finishes()[0]).not.toHaveProperty('isSameEgress');
-    expect(test.lines.join('')).not.toMatch(/PRIVATE_PROTOCOL|PRIVATE_FAILURE/);
+    expect(JSON.stringify(test.events)).not.toMatch(/PRIVATE_PROTOCOL|PRIVATE_FAILURE/);
   });
 
   it.each([
@@ -292,7 +290,7 @@ describe('Cloudflare verification egress diagnostics', () => {
       probeWebViewStatus: 200
     });
     expect(test.finishes()[0]).not.toHaveProperty('isSameEgress');
-    expect(test.lines.join('')).not.toMatch(/PRIVATE|203\.0\.113|other\.example/);
+    expect(JSON.stringify(test.events)).not.toMatch(/PRIVATE|203\.0\.113|other\.example/);
   });
 
   it('bounds both channels with one deadline, aborts pending IO and ignores late success', async () => {
@@ -364,10 +362,7 @@ describe('Cloudflare verification egress diagnostics', () => {
   });
 
   it('contains an unavailable WebView and a native failure without logging their raw errors', async () => {
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const recordedEvents = captureDiagnosticEvents();
     const fetcher = vi.fn<Fetcher>(async () => {
       throw new Error('PRIVATE_NATIVE 198.51.100.1');
     });
@@ -383,7 +378,7 @@ describe('Cloudflare verification egress diagnostics', () => {
     });
     await vi.advanceTimersByTimeAsync(0);
     probe.cancel();
-    expect(lines.map((line) => JSON.parse(line)).filter((event) => event.phase === 'finish')).toEqual([
+    expect(recordedEvents.filter((event) => event.phase === 'finish')).toEqual([
       expect.objectContaining({
         probeNativeResult: 'network-error',
         probeWebViewResult: 'network-error',
@@ -391,7 +386,7 @@ describe('Cloudflare verification egress diagnostics', () => {
         probeWebViewFailure: 'bridge-unavailable'
       })
     ]);
-    expect(lines.join('')).not.toMatch(/PRIVATE|198\.51\.100/);
+    expect(JSON.stringify(recordedEvents)).not.toMatch(/PRIVATE|198\.51\.100/);
     expect(fetcher).toHaveBeenCalledTimes(1);
     expect(vi.getTimerCount()).toBe(0);
   });
@@ -414,7 +409,7 @@ describe('Cloudflare verification egress diagnostics', () => {
       probeNativeStatus: 200,
       probeWebViewStatus: 200
     });
-    expect(test.lines.join('')).not.toMatch(/PRIVATE|198\.51\.100/);
+    expect(JSON.stringify(test.events)).not.toMatch(/PRIVATE|198\.51\.100/);
   });
 
   it('returns stable safe snapshots with each channel timing for later verification checks', async () => {

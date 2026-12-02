@@ -28,9 +28,16 @@ describe('account center view', () => {
     const views = createSiteAccountViews(sessions, credentials);
 
     expect(views.map((view) => view.site)).toEqual(['nodeseek', 'linuxdo', 'yaohuo']);
-    expect(views[0]).toMatchObject({ primaryAction: 'open-login-with-fill', primaryLabel: '重新登录并填入' });
-    expect(views[1]).toMatchObject({ isLoggedIn: true, primaryAction: 'open-user', primaryLabel: '查看我的主页' });
-    expect(views[2]).toMatchObject({ primaryAction: 'open-login', primaryLabel: '去验证' });
+    expect(views[0]).toMatchObject({
+      primaryCommand: { type: 'open-login-with-fill', site: 'nodeseek' },
+      primaryLabel: '重新登录并填入'
+    });
+    expect(views[1]).toMatchObject({
+      isLoggedIn: true,
+      primaryCommand: { type: 'open-user', user: sessions.linuxdo.currentUser },
+      primaryLabel: '查看我的主页'
+    });
+    expect(views[2]).toMatchObject({ primaryCommand: { type: 'open-login', site: 'yaohuo' }, primaryLabel: '去验证' });
     expect(accountCenterSummary(views)).toBe('待处理 2 · 已登录 1/3');
   });
 
@@ -86,7 +93,7 @@ describe('account center view', () => {
     expect(
       createSiteAccountViews(sessions, emptyCredentialSummaries()).find((view) => view.site === 'linuxdo')
     ).toMatchObject({
-      primaryAction: 'open-user',
+      primaryCommand: { type: 'open-user', user: sessions.linuxdo.currentUser },
       primaryLabel: '查看我的主页'
     });
   });
@@ -126,7 +133,7 @@ describe('account center view', () => {
     );
     const views = createSiteAccountViews(sessions, credentials);
 
-    expect(views[0].rowSummary).toContain('自动填入需重新设置');
+    expect(views[0].credential.state).toBe('invalidated');
     expect(accountCenterSummary(views)).toBe('待处理 1 · 已登录 3/3');
   });
 
@@ -150,7 +157,7 @@ describe('account center view', () => {
 
     expect(createSiteAccountViews(sessions, emptyCredentialSummaries())[0]).toMatchObject({
       identityLabel: 'alice',
-      primaryAction: 'open-user',
+      primaryCommand: { type: 'open-user', user: sessions.nodeseek.currentUser },
       primaryLabel: '查看我的主页'
     });
   });
@@ -185,7 +192,7 @@ describe('account center view', () => {
       identityTrust: 'unknown',
       identityLabel: 'alice',
       needsAttention: true,
-      primaryAction: 'open-user',
+      primaryCommand: { type: 'open-user', user: sessions.nodeseek.currentUser },
       user: { id: '7' }
     });
     expect(accountCenterSummary(views)).toBe('待处理 1 · 已登录 0/3');

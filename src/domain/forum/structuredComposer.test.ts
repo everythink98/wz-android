@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
-  fingerprintNodeSeekPoll,
   generateNodeSeekStardustRefId,
+  firstNodeSeekStardustIssue,
   nodeSeekPendingPollToken,
   nodeSeekPendingPollTokenRanges,
   nodeSeekRemotePollMarkerRanges,
@@ -13,6 +13,14 @@ import {
 } from './structuredComposer';
 
 describe('structured composer protocol values', () => {
+  it('finds a complete poll after an unfinished marker prefix', () => {
+    const prefix = '<!-- wz:nodeseek-poll:broken ';
+    const token = nodeSeekPendingPollToken('poll_local_1');
+    expect(nodeSeekPendingPollTokenRanges(prefix + token)).toEqual([
+      { from: prefix.length, to: prefix.length + token.length, localId: 'poll_local_1' }
+    ]);
+  });
+
   it('keeps a pending NodeSeek poll local until its remote id is assigned', () => {
     const poll = normalizePendingNodeSeekPoll({
       localId: 'poll_local_1',
@@ -27,11 +35,28 @@ describe('structured composer protocol values', () => {
       { from: 4, to: 4 + token.length, localId: 'poll_local_1' }
     ]);
     expect(poll).toMatchObject({ title: '选一个', options: ['A', 'B'] });
-    expect(poll.fingerprint).toBe(fingerprintNodeSeekPoll(poll));
     expect(replacePendingNodeSeekPollToken(markdown, poll.localId, '3023')).toContain('nsapp://vote?id=3023');
     expect(nodeSeekRemotePollMarkerRanges('前 nsapp://vote?id=3023 后 nsapp://vote?id=x')).toEqual([
       { from: 2, to: 22, pollId: '3023' }
     ]);
+  });
+
+  it.each([
+    { change: 'title', fields: { title: 'Other question' } },
+    { change: 'option text', fields: { options: ['A', 'C'] } },
+    { change: 'option order', fields: { options: ['B', 'A'] } },
+    { change: 'multiple choice', fields: { multiple: true } },
+    { change: 'public results', fields: { isPublic: true } }
+  ])('gives a poll a different fingerprint after changing its $change', ({ fields }) => {
+    const original = normalizePendingNodeSeekPoll({
+      localId: 'poll_local_1',
+      title: 'Question',
+      multiple: false,
+      isPublic: false,
+      options: ['A', 'B']
+    });
+    const edited = normalizePendingNodeSeekPoll({ ...original, ...fields });
+    expect(edited.fingerprint).not.toBe(original.fingerprint);
   });
 
   it('parses strict Stardust markers and serializes modified cards in official order', () => {
@@ -86,5 +111,20 @@ describe('structured composer protocol values', () => {
     const ranges = nodeSeekStardustMarkerRanges(`前 ${valid} 后\n${invalid}`);
     expect(ranges.map((range) => range.rawMarker)).toEqual([valid, invalid]);
     expect(ranges.map((range) => Boolean(range.receive))).toEqual([true, false]);
+  });
+
+  it('checks active Stardust cards while allowing the same card inside Markdown code examples', () => {
+    const card = serializeNodeSeekStardustReceive({
+      receiverMemberId: '42',
+      refId: 123,
+      amount: 1,
+      description: '示例',
+      oneTime: false
+    });
+    expect(firstNodeSeekStardustIssue(card, '7')).toContain('其他账号');
+    expect(firstNodeSeekStardustIssue(card, '42')).toBeUndefined();
+    expect(
+      firstNodeSeekStardustIssue(['~~~', card, '~~~', '', '    ' + card, '', '`' + card + '`'].join('\n'), '7')
+    ).toBeUndefined();
   });
 });

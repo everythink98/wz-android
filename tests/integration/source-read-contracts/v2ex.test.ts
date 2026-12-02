@@ -17,6 +17,34 @@ vi.mock('react-native', () => ({ NativeModules: {} }));
 import { html, routeFetcher } from './fixtures';
 
 describe('Android local sources', () => {
+  it('keeps literal markup and entities in unrendered V2EX topic and reply text', async () => {
+    const raw = 'Example <widget> &lt;one&gt;\nline two';
+    const fetcher = routeFetcher([
+      [
+        '/api/topics/show.json',
+        jsonResponse([
+          { id: 121, title: 'Topic', member: { username: 'neo' }, created: 1780000000, replies: 1, content: raw }
+        ])
+      ],
+      [
+        '/api/replies/show.json',
+        jsonResponse([{ id: 20, member: { username: 'bob' }, created: 1780000200, content: raw }])
+      ],
+      [/.*/, html('')]
+    ]);
+    const topic = await getTopic({ source: 'v2ex', id: '121', fetcher });
+    const replies = await getReplies({
+      source: 'v2ex',
+      id: '121',
+      order: 'oldest',
+      position: { kind: 'start' },
+      fetcher
+    });
+    for (const content of [topic.contentHtml, replies.items[0]?.contentHtml]) {
+      expect(content).toContain('&lt;widget&gt; &amp;lt;one&amp;gt;');
+      expect(content).toContain('<br');
+    }
+  });
   afterEach(() => {
     setDiagnosticWriter(null);
   });

@@ -1,10 +1,43 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createTopicEditTransport } from '../../../tests/helpers/topicEditingTransport';
 import { draftFromTopicEdit } from '@/domain/forum/topicComposer';
-import { withRequestBeforeSend } from '@/platform/network/request';
+import { rejectUnauthorizedResponse, withRequestBeforeSend } from '@/platform/network/request';
 import { editLinuxDoTopic, loadLinuxDoTopicEditContext } from './topicEditing';
 
 describe('linux.do own opening edits', () => {
+  it('retains a definite HTTP 401 rejection when the authenticated transport classifies the write before parsing', async () => {
+    const transport = createTopicEditTransport('linuxdo');
+    const options = { ...transport, topicId: '123', identityKey: 'linuxdo:42', userAgent: 'test' };
+    const context = await loadLinuxDoTopicEditContext(options);
+    transport.respond(() => Response.json({}, { status: 401 }));
+    const result = await editLinuxDoTopic({
+      ...options,
+      context,
+      fetcher: rejectUnauthorizedResponse('linuxdo', transport.fetcher),
+      draft: { ...draftFromTopicEdit(context), body: '新正文' },
+      checkpoint: async () => {}
+    });
+    expect(result.status).toBe('rejected');
+    expect(transport.writes()).toHaveLength(1);
+  });
+  it.each([null, undefined, 0])(
+    'keeps an absent or invalid category %j empty in the edit baseline',
+    async (category) => {
+      const transport = createTopicEditTransport('linuxdo');
+      const fetcher: typeof transport.fetcher = async (url, init) => {
+        const response = await transport.fetcher(url, init);
+        if (!url.endsWith('/t/123.json')) return response;
+        return Response.json({ ...(await response.json()), category_id: category });
+      };
+      const context = await loadLinuxDoTopicEditContext({
+        fetcher,
+        userAgent: 'test',
+        topicId: '123',
+        identityKey: 'linuxdo:42'
+      });
+      expect(context.original.categoryId).toBe('');
+    }
+  );
   it.each([false, true])('classifies transport rejection before the PUT with saved metadata = %s', async (metadata) => {
     const transport = createTopicEditTransport('linuxdo');
     const options = { ...transport, userAgent: 'test', topicId: '123', identityKey: 'linuxdo:42' };
@@ -306,7 +339,7 @@ describe('linux.do own opening edits', () => {
       topicId: '123',
       identityKey: 'linuxdo:42'
     });
-    transport.respond(() => Response.json({ errors: ['changed'] }, { status }));
+    transport.respond(() => Response.json({ error_type: 'edit_conflict', errors: ['changed'] }, { status }));
     const result = await editLinuxDoTopic({
       ...transport,
       userAgent: 'test',
@@ -317,6 +350,28 @@ describe('linux.do own opening edits', () => {
     expect(result.status).toBe(status === 409 ? 'conflict' : 'unknown');
     expect(transport.writes()).toHaveLength(1);
   });
+
+  it.each(['csrf', 'body'] as const)(
+    'does not label an empty HTTP 409 for %s as a confirmed edit conflict',
+    async (stage) => {
+      const transport = createTopicEditTransport('linuxdo');
+      const options = { ...transport, topicId: '123', identityKey: 'linuxdo:42', userAgent: 'test' };
+      const context = await loadLinuxDoTopicEditContext(options);
+      if (stage === 'body') transport.respond(() => new Response('', { status: 409 }));
+      const result = await editLinuxDoTopic({
+        ...options,
+        context,
+        draft: { ...draftFromTopicEdit(context), body: '新正文' },
+        fetcher: (url, init) =>
+          stage === 'csrf' && new URL(url).pathname === '/session/csrf'
+            ? Promise.resolve(new Response('', { status: 409 }))
+            : transport.fetcher(url, init),
+        checkpoint: async () => {}
+      });
+      expect(result.status).toBe(stage === 'csrf' ? 'rejected' : 'unknown');
+      expect(transport.writes()).toHaveLength(stage === 'csrf' ? 0 : 1);
+    }
+  );
 
   it('stops before body if the metadata receipt cannot be persisted', async () => {
     const transport = createTopicEditTransport('linuxdo');

@@ -1,5 +1,11 @@
 import type { BrowserFetchIntent } from '@/platform/network/browserFetchIntent';
 
+export const NODESEEK_BROWSER_FETCH_TIMEOUT_MS = 15_000;
+export const NODESEEK_BROWSER_POLL_INTERVAL_MS = 500;
+// The document checks its deadline on a poll and delivers the result over the native bridge.
+export const NODESEEK_ACCOUNT_DOCUMENT_TIMEOUT_MS =
+  NODESEEK_BROWSER_FETCH_TIMEOUT_MS + 2 * NODESEEK_BROWSER_POLL_INTERVAL_MS;
+
 export type BrowserFetchQueueRequest = {
   id: number;
   url: string;
@@ -130,7 +136,8 @@ type QueueEntry<T> = {
 
 type QueueSlot<T> =
   | { phase: 'idle' }
-  | { phase: 'starting' | 'active'; entry: QueueEntry<T> }
+  | { phase: 'starting'; entry: QueueEntry<T> }
+  | { phase: 'active'; deadline: 'navigation' | 'document'; entry: QueueEntry<T> }
   | { phase: 'settling' }
   | { phase: 'disposed' };
 
@@ -140,6 +147,7 @@ export function createBrowserFetchQueue<T extends BrowserFetchQueueRequest>({
   onQueued,
   onStarted,
   stopLoading,
+  documentTimeoutMs,
   timeoutMs,
   timeoutMessage
 }: {
@@ -148,6 +156,7 @@ export function createBrowserFetchQueue<T extends BrowserFetchQueueRequest>({
   onQueued?: (request: Readonly<T>, queuedCount: number) => void;
   onStarted?: (request: Readonly<T>, queuedCount: number) => void;
   stopLoading: () => void;
+  documentTimeoutMs?: number;
   timeoutMs: number;
   timeoutMessage: string;
 }) {
@@ -182,7 +191,7 @@ export function createBrowserFetchQueue<T extends BrowserFetchQueueRequest>({
         request.reject(new Error('请求已取消'));
         continue;
       }
-      slot = { phase: 'active', entry };
+      slot = { phase: 'active', deadline: 'navigation', entry };
       entry.timeout = setTimeout(() => cancel(request.id, timeoutMessage), timeoutMs);
       onStarted?.(request, queued.length);
       if (slot.phase === 'active' && slot.entry === entry) onActiveRequest(browserFetchRequestView(request));
@@ -254,6 +263,20 @@ export function createBrowserFetchQueue<T extends BrowserFetchQueueRequest>({
       startNext();
     },
     cancel,
+    documentLoaded(id: number) {
+      if (
+        slot.phase !== 'active' ||
+        slot.entry.request.id !== id ||
+        slot.deadline !== 'navigation' ||
+        !documentTimeoutMs ||
+        slot.entry.request.httpErrorStatus !== undefined
+      )
+        return;
+      const { entry } = slot;
+      slot = { phase: 'active', deadline: 'document', entry };
+      clearTimeout(entry.timeout);
+      entry.timeout = setTimeout(() => cancel(id, timeoutMessage), documentTimeoutMs);
+    },
     complete(id: number | undefined, settle: (request: Readonly<T>) => void) {
       if (slot.phase !== 'active' || slot.entry.request.id !== id) return false;
       const entry = slot.entry;

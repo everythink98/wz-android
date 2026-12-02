@@ -32,10 +32,10 @@ index 0000000..b08f05c
 +</manifest>
 diff --git a/node_modules/expo-video/android/src/androidTest/java/expo/modules/video/ReaderPlaybackInstrumentedTest.kt b/node_modules/expo-video/android/src/androidTest/java/expo/modules/video/ReaderPlaybackInstrumentedTest.kt
 new file mode 100644
-index 00000000..5a664a13
+index 0000000..15c8590
 --- /dev/null
 +++ b/node_modules/expo-video/android/src/androidTest/java/expo/modules/video/ReaderPlaybackInstrumentedTest.kt
-@@ -0,0 +1,849 @@
+@@ -0,0 +1,1041 @@
 +package expo.modules.video
 +
 +import android.net.Uri
@@ -55,6 +55,7 @@ index 00000000..5a664a13
 +import android.os.SystemClock
 +import android.util.Log
 +import androidx.media3.common.C
++import androidx.media3.common.ForwardingPlayer
 +import androidx.media3.common.Player
 +import androidx.media3.common.util.UnstableApi
 +import androidx.media3.datasource.DataSpec
@@ -63,6 +64,14 @@ index 00000000..5a664a13
 +import androidx.test.ext.junit.runners.AndroidJUnit4
 +import androidx.test.core.app.ActivityScenario
 +import androidx.test.platform.app.InstrumentationRegistry
++import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
++import androidx.test.runner.lifecycle.Stage
++import android.app.UiModeManager
++import android.content.res.Configuration
++import expo.modules.kotlin.AppContext
++import expo.modules.kotlin.ModulesProvider
++import expo.modules.kotlin.modules.Module
++import java.lang.ref.WeakReference
 +import expo.modules.video.managers.VideoManager
 +import expo.modules.video.player.VideoPlayerLoadControl
 +import expo.modules.video.records.ButtonOptions
@@ -177,6 +186,61 @@ index 00000000..5a664a13
 +      }
 +      assertArrayEquals(bytes.copyOfRange(start.toInt(), (start + length).toInt()), output.readByteArray())
 +    } finally { data.close() }
++  }
++
++  @androidx.test.filters.SdkSuppress(minSdkVersion = 31)
++  @Test fun applicationThemeChangeKeepsTheSameFullscreenActivityAndItCanExit() {
++    val scenario = ActivityScenario.launch<ReaderPlaybackTestActivity>(Intent(context, ReaderPlaybackTestActivity::class.java))
++    val manager = context.getSystemService(UiModeManager::class.java)
++    val nightMask = Configuration.UI_MODE_NIGHT_MASK
++    val oldNight = context.resources.configuration.uiMode and nightMask == Configuration.UI_MODE_NIGHT_YES
++    val requestedMode = if (oldNight) UiModeManager.MODE_NIGHT_NO else UiModeManager.MODE_NIGHT_YES
++    val expectedMask = if (oldNight) Configuration.UI_MODE_NIGHT_NO else Configuration.UI_MODE_NIGHT_YES
++    var app: AppContext? = null
++    lateinit var view: VideoView
++    fun resumedFullscreen(withNightMask: Int? = null): FullscreenPlayerActivity? {
++      var result: FullscreenPlayerActivity? = null
++      instrumentation.runOnMainSync {
++        result = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED)
++          .filterIsInstance<FullscreenPlayerActivity>()
++          .firstOrNull { withNightMask == null || it.resources.configuration.uiMode and nightMask == withNightMask }
++      }
++      return result
++    }
++    fun awaitFullscreen(mask: Int? = null): FullscreenPlayerActivity {
++      val deadline = SystemClock.elapsedRealtime() + 5_000
++      while (SystemClock.elapsedRealtime() < deadline) {
++        resumedFullscreen(mask)?.let { return it }
++        SystemClock.sleep(30)
++      }
++      throw AssertionError("The real fullscreen Activity did not resume with night mask $mask")
++    }
++    try {
++      scenario.onActivity { host ->
++        val react = FullscreenFixtureReactContext(host)
++        val moduleContext = AppContext(
++          object : ModulesProvider { override fun getModulesMap(): Map<Class<out Module>, String?> = emptyMap() },
++          expo.modules.core.ModuleRegistry(emptyList(), emptyList()), WeakReference(react)
++        )
++        app = moduleContext
++        VideoManager.onModuleCreated(moduleContext)
++        view = VideoView(react, moduleContext)
++        host.setContentView(view)
++        view.enterFullscreen()
++      }
++      val before = awaitFullscreen()
++      instrumentation.runOnMainSync { manager.setApplicationNightMode(requestedMode) }
++      val after = awaitFullscreen(expectedMask)
++      assertSame(before, after)
++      instrumentation.runOnMainSync { assertTrue(view.isInFullscreen); after.finish() }
++      scenario.onActivity { assertFalse(view.isInFullscreen) }
++    } finally {
++      instrumentation.runOnMainSync {
++        manager.setApplicationNightMode(if (oldNight) UiModeManager.MODE_NIGHT_YES else UiModeManager.MODE_NIGHT_NO)
++        app?.let { VideoManager.onModuleDestroyed(it) }
++      }
++      scenario.close()
++    }
 +  }
 +
 +  @Test fun cachedRangesAvoidUpstreamAndTransportRotationPreservesIdentity() {
@@ -567,19 +631,30 @@ index 00000000..5a664a13
 +    } finally { scenario.close() }
 +  }
 +
-+  @Test fun endedFullscreenReturnDisplaysTheLastFrame() = verifyStoppedFullscreenReturn(ended = true)
++  private enum class ReturnPlayback { ENDED, PAUSED, PLAYING }
 +
-+  @Test fun pausedFullscreenReturnDisplaysTheCurrentFrame() = verifyStoppedFullscreenReturn(ended = false)
++  @Test fun endedFullscreenReturnDisplaysTheLastFrame() = verifyFullscreenReturn(ReturnPlayback.ENDED)
 +
-+  private fun verifyStoppedFullscreenReturn(ended: Boolean) {
++  @Test fun pausedFullscreenReturnDisplaysTheCurrentFrame() = verifyFullscreenReturn(ReturnPlayback.PAUSED)
++
++  @Test fun detachedPausedInlineDoesNotRetainFullscreenBitmap() =
++    verifyFullscreenReturn(ReturnPlayback.PAUSED, detachBeforeReturn = true)
++
++  @Test fun playingFullscreenReturnDisplaysCurrentContentBeforeTheNextDecoderBuffer() =
++    verifyFullscreenReturn(ReturnPlayback.PLAYING)
++
++  private fun verifyFullscreenReturn(mode: ReturnPlayback, detachBeforeReturn: Boolean = false) {
++    val ended = mode == ReturnPlayback.ENDED
 +    bytes = mp4(keyframeSeconds = 12, bitrate = 8_000_000, longGop = true)
 +    mime = "video/mp4"
-+    val source = source(identity = "return-$ended").apply { uri = Uri.parse(server.url("/surface-return.mp4").toString()) }
++    val source = source(identity = "return-$mode").apply { uri = Uri.parse(server.url("/surface-return.mp4").toString()) }
 +    read(source, 0, bytes.size.toLong())
 +    val scenario = ActivityScenario.launch<ReaderPlaybackTestActivity>(Intent(context, ReaderPlaybackTestActivity::class.java))
 +    lateinit var inline: PlayerView
 +    lateinit var fullscreen: PlayerView
 +    lateinit var active: ExoPlayer
++    lateinit var attached: Player
++    var deferInlineOutput = false
 +    try {
 +      scenario.onActivity { activity ->
 +        inline = activity.playerView
@@ -605,7 +680,12 @@ index 00000000..5a664a13
 +          assertTrue("Missing laid-out TextureView", texture.isAvailable && texture.width > 0 && texture.height > 0)
 +        }
 +        active = ExoPlayer.Builder(activity).setLoadControl(VideoPlayerLoadControl()).build()
-+        inline.player = active
++        attached = if (mode == ReturnPlayback.PLAYING) object : ForwardingPlayer(active) {
++          override fun setVideoTextureView(texture: TextureView?) {
++            if (!deferInlineOutput || texture !== inline.videoSurfaceView) super.setVideoTextureView(texture)
++          }
++        } else active
++        inline.player = attached
 +        active.setMediaSource(buildExpoVideoMediaSource(activity, source))
 +        active.prepare()
 +      }
@@ -613,12 +693,52 @@ index 00000000..5a664a13
 +      scenario.onActivity { active.seekTo(1_125) }
 +      awaitVisibleFrame(scenario, inline, 27)
 +      scenario.onActivity {
-+        PlayerView.switchTargetView(active, inline, fullscreen)
++        PlayerView.switchTargetView(attached, inline, fullscreen)
 +        active.seekTo(if (ended) 23_500 else 5_375)
 +      }
 +      val finalFrame = if (ended) 575 else 129
 +      if (ended) scenario.onActivity { active.play() }
 +      awaitVisibleFrame(scenario, fullscreen, finalFrame)
++      if (detachBeforeReturn) {
++        scenario.onActivity {
++          (inline.parent as FrameLayout).removeView(inline)
++          val texture = inline.videoSurfaceView as TextureView
++          assertFalse(inline.isAttachedToWindow)
++          assertTrue("Detached texture must retain a positive layout size", texture.width > 0 && texture.height > 0)
++          assertFalse(active.playWhenReady)
++          inline.restoreInlinePlayerFrom(fullscreen, active)
++        }
++        InstrumentationRegistry.getInstrumentation().waitForIdleSync()
++        SystemClock.sleep(500)
++        var retained = false
++        scenario.onActivity {
++          assertFalse(inline.isAttachedToWindow)
++          assertFalse(active.playWhenReady)
++          val overlay = inline.overlayFrameLayout
++          val containsBitmap = (0 until (overlay?.childCount ?: 0)).any { index ->
++            val image = overlay?.getChildAt(index) as? android.widget.ImageView
++            (image?.drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap?.isRecycled == false
++          }
++          retained = inline.getTag(R.id.wz_video_handoff_frame) != null && containsBitmap
++          // A fresh attach/detach must release any frame that survived the earlier detach.
++          val root = fullscreen.parent as FrameLayout
++          root.addView(inline)
++          assertTrue(inline.isAttachedToWindow)
++          root.removeView(inline)
++          assertNull(inline.getTag(R.id.wz_video_handoff_frame))
++        }
++        assertFalse("A detached paused inline PlayerView held the fullscreen bitmap after settling", retained)
++        return
++      }
++      if (mode == ReturnPlayback.PLAYING) {
++        assertEquals("The inline surface must still display its entry frame", 27, windowFrame(scenario, inline))
++        scenario.onActivity {
++          active.setPlaybackSpeed(0.25f)
++          active.play()
++        }
++        awaitMovingFullscreenHandoff(scenario, inline, fullscreen, active, attached) { deferInlineOutput = true }
++        return
++      }
 +      var position = -1L
 +      var playIntent = false
 +      if (ended) {
@@ -671,6 +791,78 @@ index 00000000..5a664a13
 +      scenario.onActivity { inline.player = null; fullscreen.player = null; active.release() }
 +      scenario.close()
 +    }
++  }
++
++  private fun awaitMovingFullscreenHandoff(
++    scenario: ActivityScenario<ReaderPlaybackTestActivity>,
++    inline: PlayerView,
++    fullscreen: PlayerView,
++    active: ExoPlayer,
++    attached: Player,
++    deferInlineOutput: () -> Unit
++  ) {
++    val requests = ranges.size
++    val received = networkBytes.get()
++    val bitmap = Bitmap.createBitmap(40, 16, Bitmap.Config.ARGB_8888)
++    val committed = CountDownLatch(1)
++    val copied = AtomicInteger(-1)
++    var sourceFrame = -1
++    var startedNs = 0L
++    var handoffMainUs = 0L
++    var committedUs = 0L
++    var copiedUs = 0L
++    try {
++      scenario.onActivity { activity ->
++        assertTrue("Real playback must be running at handoff", active.isPlaying)
++        val sourceTexture = fullscreen.videoSurfaceView as TextureView
++        val pixels = checkNotNull(sourceTexture.getBitmap(40, 16))
++        try { sourceFrame = decodeFrameNumber(pixels) } finally { pixels.recycle() }
++        assertTrue("Fullscreen must present different content from inline entry", sourceFrame in 128..180)
++        val target = inline.videoSurfaceView as TextureView
++        val origin = IntArray(2)
++        target.getLocationInWindow(origin)
++        val bounds = Rect(origin[0], origin[1], origin[0] + target.width, origin[1] + target.height)
++        inline.viewTreeObserver.registerFrameCommitCallback {
++          committedUs = (SystemClock.elapsedRealtimeNanos() - startedNs) / 1_000
++          PixelCopy.request(activity.window, bounds, bitmap, { status ->
++            copiedUs = (SystemClock.elapsedRealtimeNanos() - startedNs) / 1_000
++            copied.set(status)
++            committed.countDown()
++          }, Handler(Looper.getMainLooper()))
++        }
++        // Rebinding the decoder can precede the next buffer for the inline TextureView.
++        // Hold only the new output assignment until the first window commit has been sampled.
++        deferInlineOutput()
++        startedNs = SystemClock.elapsedRealtimeNanos()
++        inline.restoreInlinePlayerFrom(fullscreen, attached)
++        handoffMainUs = (SystemClock.elapsedRealtimeNanos() - startedNs) / 1_000
++        inline.invalidate()
++      }
++      assertTrue("The first committed inline window frame must be copied", committed.await(3, TimeUnit.SECONDS))
++      assertEquals(PixelCopy.SUCCESS, copied.get())
++      val firstInline = decodeFrameNumber(bitmap)
++      Log.i("ReaderPlaybackProof", "movingFullscreenReturn sourceFrame=$sourceFrame firstInline=$firstInline mainUs=$handoffMainUs committedUs=$committedUs copiedUs=$copiedUs")
++      scenario.onActivity {
++        assertTrue(active.isPlaying)
++        active.setVideoTextureView(inline.videoSurfaceView as TextureView)
++      }
++      var next = firstInline
++      var firstCorrectUs = if (firstInline in sourceFrame..sourceFrame + 1) copiedUs else -1L
++      val until = SystemClock.elapsedRealtime() + 4_000
++      while (SystemClock.elapsedRealtime() < until && next !in sourceFrame + 2..sourceFrame + 36) {
++        next = windowFrame(scenario, inline)
++        if (firstCorrectUs < 0 && next in sourceFrame..sourceFrame + 36) {
++          firstCorrectUs = (SystemClock.elapsedRealtimeNanos() - startedNs) / 1_000
++        }
++        if (next !in sourceFrame + 2..sourceFrame + 36) SystemClock.sleep(15)
++      }
++      Log.i("ReaderPlaybackProof", "movingFullscreenReturn firstCorrectCopyUs=$firstCorrectUs nextFrame=$next")
++      assertTrue("First inline frame=$firstInline, fullscreen=$sourceFrame, old entry=27", firstInline in sourceFrame..sourceFrame + 1)
++      assertTrue("Inline playback did not advance beyond its handoff image: $next", next in sourceFrame + 2..sourceFrame + 36)
++      scenario.onActivity { assertTrue(active.isPlaying) }
++      assertEquals("A surface handoff must reuse the buffered media", received, networkBytes.get())
++      assertEquals(requests, ranges.size)
++    } finally { bitmap.recycle() }
 +  }
 +
 +  private fun awaitVisibleFrame(scenario: ActivityScenario<ReaderPlaybackTestActivity>, view: PlayerView, frame: Int) {
@@ -908,7 +1100,7 @@ index 0000000..b77e1bf
 +  }
 +}
 diff --git a/node_modules/expo-video/android/src/main/java/expo/modules/video/FullscreenPlayerActivity.kt b/node_modules/expo-video/android/src/main/java/expo/modules/video/FullscreenPlayerActivity.kt
-index 45d3d7b9..dde739ab 100644
+index 45d3d7b..30f1fdb 100644
 --- a/node_modules/expo-video/android/src/main/java/expo/modules/video/FullscreenPlayerActivity.kt
 +++ b/node_modules/expo-video/android/src/main/java/expo/modules/video/FullscreenPlayerActivity.kt
 @@ -6,14 +6,20 @@ import android.content.res.Configuration
@@ -985,7 +1177,7 @@ index 45d3d7b9..dde739ab 100644
        orientationHelper = FullscreenActivityOrientationHelper(
          this,
          options,
-@@ -69,33 +88,36 @@ class FullscreenPlayerActivity : Activity(), VideoManagerListener {
+@@ -69,33 +88,35 @@ class FullscreenPlayerActivity : Activity(), VideoManagerListener {
          }
        )
        orientationHelper?.startOrientationEventListener()
@@ -999,7 +1191,6 @@ index 45d3d7b9..dde739ab 100644
 +      if (!videoView.shouldHideSurfaceView) videoView.playerView.displayedVideoFrame()?.let { bitmap ->
 +        transitionFrame = playerView.showHandoffFrame(videoPlayer?.player, bitmap)
 +      }
-+      videoPlayer?.sendEvent(expo.modules.video.player.PlayerEvent.FullscreenChanged(true))
 +      videoPlayer?.player?.let {
 +        PlayerView.switchTargetView(it, videoView.playerView, playerView)
 +        videoPlayer?.hasBeenDisconnectedFromVideoView() // The video player is disconnected. We are only using the ExoPlayer it contained
@@ -1042,7 +1233,7 @@ index 45d3d7b9..dde739ab 100644
      hideStatusBar()
      setupFullscreenButton()
      val requiresLinearPlayback = videoPlayer?.requiresLinearPlayback ?: false
-@@ -121,16 +143,22 @@ class FullscreenPlayerActivity : Activity(), VideoManagerListener {
+@@ -121,16 +142,22 @@ class FullscreenPlayerActivity : Activity(), VideoManagerListener {
    }
  
    override fun finish() {
@@ -1067,7 +1258,7 @@ index 45d3d7b9..dde739ab 100644
      // Disable the exit transition
      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
        overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0)
-@@ -141,6 +169,11 @@ class FullscreenPlayerActivity : Activity(), VideoManagerListener {
+@@ -141,6 +168,11 @@ class FullscreenPlayerActivity : Activity(), VideoManagerListener {
    }
  
    override fun onResume() {
@@ -1079,7 +1270,7 @@ index 45d3d7b9..dde739ab 100644
      orientationHelper?.startOrientationEventListener()
      playerView.useController = true
      // Reconfigure subtitles when resuming (handles returning from settings)
-@@ -149,8 +182,13 @@ class FullscreenPlayerActivity : Activity(), VideoManagerListener {
+@@ -149,8 +181,13 @@ class FullscreenPlayerActivity : Activity(), VideoManagerListener {
    }
  
    override fun onPause() {
@@ -1094,7 +1285,7 @@ index 45d3d7b9..dde739ab 100644
        if (wasAutoPaused) {
          playerView.useController = false
          videoPlayer?.player?.pause()
-@@ -171,6 +209,8 @@ class FullscreenPlayerActivity : Activity(), VideoManagerListener {
+@@ -171,6 +208,8 @@ class FullscreenPlayerActivity : Activity(), VideoManagerListener {
    }
  
    override fun onDestroy() {
@@ -1103,7 +1294,7 @@ index 45d3d7b9..dde739ab 100644
      super.onDestroy()
  
      // Clean up captioning change listener
-@@ -181,8 +221,9 @@ class FullscreenPlayerActivity : Activity(), VideoManagerListener {
+@@ -181,8 +220,9 @@ class FullscreenPlayerActivity : Activity(), VideoManagerListener {
      }
  
      if (::videoView.isInitialized) {
@@ -1114,7 +1305,7 @@ index 45d3d7b9..dde739ab 100644
      VideoManager.unregisterListener(this)
      videoViewId?.let { VideoManager.unregisterFullscreenPlayerActivity(it) }
      orientationHelper?.stopOrientationEventListener()
-@@ -200,12 +241,14 @@ class FullscreenPlayerActivity : Activity(), VideoManagerListener {
+@@ -200,12 +240,14 @@ class FullscreenPlayerActivity : Activity(), VideoManagerListener {
  
    private fun setupFullscreenButton() {
      playerView.setFullscreenButtonClickListener { finish() }
@@ -1132,7 +1323,7 @@ index 45d3d7b9..dde739ab 100644
      if (!isInPictureInPictureMode) {
        playerView.useController = videoView.useNativeControls
      } else {
-@@ -256,3 +299,137 @@ class FullscreenPlayerActivity : Activity(), VideoManagerListener {
+@@ -256,3 +298,140 @@ class FullscreenPlayerActivity : Activity(), VideoManagerListener {
      const val INTENT_FULLSCREEN_OPTIONS_KEY = "fullscreen_options"
    }
  }
@@ -1141,7 +1332,10 @@ index 45d3d7b9..dde739ab 100644
 +internal fun PlayerView.restoreInlinePlayerFrom(fullscreen: PlayerView, player: Player) {
 +  // Rebinding an idle decoder can leave the entry frame at EOS or advance a paused surface by one frame.
 +  val still = player.playbackState == Player.STATE_ENDED || (player.playbackState == Player.STATE_READY && !player.playWhenReady)
-+  if (still && fullscreen.player === player && player.videoSize.width > 0) {
++  // A previous paused handoff may still cover the inline texture while fullscreen is playing.
++  if (!still && player.playWhenReady) clearVideoHandoffFrame()
++  // A running inline TextureView can still hold the frame from before entering fullscreen.
++  if (isAttachedToWindow && (still || player.isPlaying) && fullscreen.player === player && player.videoSize.width > 0) {
 +    val target = videoSurfaceView as? TextureView
 +    if (target != null && target.width > 0 && target.height > 0) {
 +      fullscreen.displayedVideoFrame(target)?.let { showHandoffFrame(player, it) }
@@ -1271,10 +1465,10 @@ index 45d3d7b9..dde739ab 100644
 +  }
 +}
 diff --git a/node_modules/expo-video/android/src/main/java/expo/modules/video/PlayerViewExtension.kt b/node_modules/expo-video/android/src/main/java/expo/modules/video/PlayerViewExtension.kt
-index 235844ef..5c81894a 100644
+index 235844ef..1b1ad32e 100644
 --- a/node_modules/expo-video/android/src/main/java/expo/modules/video/PlayerViewExtension.kt
 +++ b/node_modules/expo-video/android/src/main/java/expo/modules/video/PlayerViewExtension.kt
-@@ -1,8 +1,66 @@
+@@ -1,8 +1,71 @@
  package expo.modules.video
  
  import android.graphics.Color
@@ -1294,7 +1488,12 @@ index 235844ef..5c81894a 100644
 +  val target = (56 * density).toInt()
 +  val padding = (((56 - if (fullscreen) 48 else 40) / 2) * density).toInt()
 +  button?.let {
-+    it.layoutParams = it.layoutParams.apply { width = target; height = target }
++    val params = it.layoutParams
++    if (params.width != target || params.height != target) {
++      params.width = target
++      params.height = target
++      it.layoutParams = params
++    }
 +    it.setPadding(padding, padding, padding, padding)
 +    it.scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
 +  }
@@ -1341,7 +1540,7 @@ index 235844ef..5c81894a 100644
  
  @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
  internal fun PlayerView.applyRequiresLinearPlayback(requireLinearPlayback: Boolean) {
-@@ -35,6 +93,20 @@ internal fun PlayerView.setFullscreenButtonVisibility(visible: Boolean) {
+@@ -35,6 +98,20 @@ internal fun PlayerView.setFullscreenButtonVisibility(visible: Boolean) {
    }
  }
  
@@ -1385,7 +1584,7 @@ index b880e87..0caf646 100644
  
    fun release() {
 diff --git a/node_modules/expo-video/android/src/main/java/expo/modules/video/VideoView.kt b/node_modules/expo-video/android/src/main/java/expo/modules/video/VideoView.kt
-index 58c8b10d..b26b7009 100644
+index 58c8b10d..1e17cb22 100644
 --- a/node_modules/expo-video/android/src/main/java/expo/modules/video/VideoView.kt
 +++ b/node_modules/expo-video/android/src/main/java/expo/modules/video/VideoView.kt
 @@ -10,7 +10,6 @@ import android.view.LayoutInflater
@@ -1396,15 +1595,33 @@ index 58c8b10d..b26b7009 100644
  import androidx.media3.common.Tracks
  import androidx.media3.ui.PlayerView
  import com.facebook.react.bridge.ReactContext
-@@ -128,6 +127,7 @@ open class VideoView(context: Context, appContext: AppContext, useTextureView: B
-         VideoManager.onVideoPlayerDetachedFromView(it, this)
-       }
-       val oldPlayer = videoPlayer
-+      if (oldPlayer !== newPlayer) playerView.clearVideoHandoffFrame()
+@@ -124,10 +123,10 @@ open class VideoView(context: Context, appContext: AppContext, useTextureView: B
+ 
+   var videoPlayer: VideoPlayer? = null
+     set(newPlayer) {
+-      field?.let {
+-        VideoManager.onVideoPlayerDetachedFromView(it, this)
+-      }
+-      val oldPlayer = videoPlayer
++      val oldPlayer = field
++      if (oldPlayer === newPlayer) return
++      oldPlayer?.let { VideoManager.onVideoPlayerDetachedFromView(it, this) }
++      playerView.clearVideoHandoffFrame()
        val hasEmittedFirstFrame = newPlayer?.firstFrameEventGenerator?.hasSentFirstFrameForCurrentMediaItem
          ?: false
        oldPlayer?.removeListener(this)
-@@ -185,6 +185,8 @@ open class VideoView(context: Context, appContext: AppContext, useTextureView: B
+@@ -139,9 +138,7 @@ open class VideoView(context: Context, appContext: AppContext, useTextureView: B
+       newPlayer?.let {
+         VideoManager.onVideoPlayerAttachedToView(it, this)
+       }
+-      if (oldPlayer != newPlayer) {
+-        oldPlayer?.hasBeenDisconnectedFromVideoView()
+-      }
++      oldPlayer?.hasBeenDisconnectedFromVideoView()
+     }
+ 
+   var useNativeControls: Boolean = true
+@@ -185,6 +182,8 @@ open class VideoView(context: Context, appContext: AppContext, useTextureView: B
    }
  
    init {
@@ -1413,7 +1630,7 @@ index 58c8b10d..b26b7009 100644
      VideoManager.registerVideoView(this)
      playerView.setFullscreenButtonClickListener { enterFullscreen() }
      // The prop `useNativeControls` prop is sometimes applied after the view is created, and sometimes there is a visible
-@@ -217,17 +219,23 @@ open class VideoView(context: Context, appContext: AppContext, useTextureView: B
+@@ -217,17 +216,23 @@ open class VideoView(context: Context, appContext: AppContext, useTextureView: B
    }
  
    fun enterFullscreen() {
@@ -1442,7 +1659,7 @@ index 58c8b10d..b26b7009 100644
        @Suppress("DEPRECATION")
        currentActivity.overridePendingTransition(0, 0)
      }
-@@ -239,11 +247,10 @@ open class VideoView(context: Context, appContext: AppContext, useTextureView: B
+@@ -239,11 +244,10 @@ open class VideoView(context: Context, appContext: AppContext, useTextureView: B
      videoPlayer?.changeVideoView(this)
    }
  
@@ -1457,7 +1674,7 @@ index 58c8b10d..b26b7009 100644
      onFullscreenExit(Unit)
      isInFullscreen = false
      pipParams = pipParams.copy(blocksAppFromEntering = false)
-@@ -294,6 +301,7 @@ open class VideoView(context: Context, appContext: AppContext, useTextureView: B
+@@ -294,6 +298,7 @@ open class VideoView(context: Context, appContext: AppContext, useTextureView: B
      // while the new stream buffers — e.g. switching from a higher-resolution URL to a lower one.
      // See https://github.com/expo/expo/issues/44385
      if (player == videoPlayer && oldSource != null) {
@@ -1465,8 +1682,24 @@ index 58c8b10d..b26b7009 100644
        shouldHideSurfaceView = true
        applySurfaceViewVisibility()
      }
+@@ -338,6 +343,7 @@ open class VideoView(context: Context, appContext: AppContext, useTextureView: B
+     // Code borrowed from:
+     // https://github.com/facebook/react-native/blob/d19afc73f5048f81656d0b4424232ce6d69a6368/ReactAndroid/src/main/java/com/facebook/react/views/toolbar/ReactToolbar.java#L166
+     // This fixes some layout issues with the exoplayer which caused the resizeMode to not work properly
++    removeCallbacks(mLayoutRunnable)
+     post(mLayoutRunnable)
+   }
+ 
+@@ -373,6 +379,7 @@ open class VideoView(context: Context, appContext: AppContext, useTextureView: B
+   }
+ 
+   override fun onDetachedFromWindow() {
++    removeCallbacks(mLayoutRunnable)
+     super.onDetachedFromWindow()
+ 
+     // Clean up captioning change listener
 diff --git a/node_modules/expo-video/android/src/main/java/expo/modules/video/managers/VideoManager.kt b/node_modules/expo-video/android/src/main/java/expo/modules/video/managers/VideoManager.kt
-index 5f9ad2a..75b2a11 100644
+index 5f9ad2a..5432435 100644
 --- a/node_modules/expo-video/android/src/main/java/expo/modules/video/managers/VideoManager.kt
 +++ b/node_modules/expo-video/android/src/main/java/expo/modules/video/managers/VideoManager.kt
 @@ -1,5 +1,7 @@
@@ -1477,7 +1710,7 @@ index 5f9ad2a..75b2a11 100644
  import androidx.annotation.OptIn
  import androidx.media3.common.util.UnstableApi
  import expo.modules.kotlin.AppContext
-@@ -12,16 +14,25 @@
+@@ -12,16 +14,26 @@ import expo.modules.video.listeners.VideoManagerListener
  import expo.modules.video.player.VideoPlayer
  import expo.modules.video.utils.weakMutableHashSetOf
  import java.lang.ref.WeakReference
@@ -1489,6 +1722,7 @@ index 5f9ad2a..75b2a11 100644
  object VideoManager {
 -  const val INTENT_PLAYER_KEY = "player_uuid"
 +  const val INTENT_FULLSCREEN_HANDOFF_KEY = "fullscreen_handoff_uuid"
++  private const val UNCLAIMED_HANDOFF_TIMEOUT_MS = 15_000L
    private var appContext: WeakReference<AppContext?> = WeakReference(null)
    lateinit var pictureInPicture: PictureInPictureManager
  
@@ -1504,7 +1738,7 @@ index 5f9ad2a..75b2a11 100644
    private var fullscreenPlayerActivities = mutableMapOf<String, WeakReference<FullscreenPlayerActivity>>()
  
    // Keeps track of all existing VideoPlayers, and whether they are attached to a VideoView
-@@ -32,7 +43,7 @@
+@@ -32,7 +44,7 @@ object VideoManager {
    private lateinit var audioFocusManager: AudioFocusManager
    lateinit var cache: VideoCache
  
@@ -1513,15 +1747,13 @@ index 5f9ad2a..75b2a11 100644
  
    fun onModuleCreated(appContext: AppContext) = synchronized(this) {
      val context = appContext.reactContext ?: throw Exceptions.ReactContextLost()
-@@ -48,9 +59,14 @@
+@@ -48,9 +60,14 @@ object VideoManager {
        cache = VideoCache(context)
      }
      this.appContext = WeakReference(appContext)
--  }
--
 +    acceptsFullscreenHandoffs = true
-+  }
-+
+   }
+ 
 +  @Synchronized
    fun onModuleDestroyed(appContext: AppContext) {
 +    acceptsFullscreenHandoffs = false
@@ -1530,7 +1762,7 @@ index 5f9ad2a..75b2a11 100644
      pictureInPicture.release()
      listeners.clear()
    }
-@@ -60,88 +76,147 @@
+@@ -60,88 +77,151 @@ object VideoManager {
    }
  
    fun unregisterListener(listener: VideoManagerListener) {
@@ -1541,25 +1773,23 @@ index 5f9ad2a..75b2a11 100644
    fun registerVideoView(videoView: VideoView) {
 -    videoViews[videoView.videoViewId] = videoView
 -
--    listeners.forEach {
--      it.get()?.onVideoViewRegistered(videoView, videoViews.values)
--    }
--  }
--
 +    val allViews = synchronized(this) {
 +      videoViews[videoView.videoViewId] = videoView
 +      videoViews.values.toList()
 +    }
-+    listeners.forEach {
+     listeners.forEach {
+-      it.get()?.onVideoViewRegistered(videoView, videoViews.values)
 +      it.get()?.onVideoViewRegistered(videoView, allViews)
-+    }
-+  }
-+
+     }
+   }
+ 
 +  @Synchronized
    fun getVideoView(id: String): VideoView {
      return videoViews[id] ?: throw VideoViewNotFoundException(id)
    }
  
+-  fun unregisterVideoView(videoView: VideoView) {
+-    videoViews.remove(videoView.videoViewId)
 +  @Synchronized
 +  fun isVideoViewRegistered(videoView: VideoView): Boolean = videoViews[videoView.videoViewId] === videoView
 +
@@ -1568,13 +1798,16 @@ index 5f9ad2a..75b2a11 100644
 +    val player = videoView.videoPlayer
 +    if (!acceptsFullscreenHandoffs || (player != null && !fullscreenEligiblePlayers.contains(player))) return null
 +    val token = UUID.randomUUID().toString()
-+    pendingFullscreenHandoffs[token] = FullscreenHandoff(videoView, player)
++    val handoff = FullscreenHandoff(videoView, player)
++    pendingFullscreenHandoffs[token] = handoff
++    fullscreenHandoffHandler.postDelayed({ cancelFullscreenHandoff(token) }, handoff, UNCLAIMED_HANDOFF_TIMEOUT_MS)
 +    return token
 +  }
 +
 +  @Synchronized
 +  fun claimFullscreenHandoff(id: String): FullscreenHandoff? {
 +    val handoff = pendingFullscreenHandoffs.remove(id) ?: return null
++    fullscreenHandoffHandler.removeCallbacksAndMessages(handoff)
 +    if (!acceptsFullscreenHandoffs || handoff.videoView.videoPlayer !== handoff.videoPlayer ||
 +      (handoff.videoPlayer != null && !fullscreenEligiblePlayers.contains(handoff.videoPlayer))) {
 +      completeFullscreenCancellation(handoff)
@@ -1586,6 +1819,7 @@ index 5f9ad2a..75b2a11 100644
 +  @Synchronized
 +  fun cancelFullscreenHandoff(id: String) {
 +    val handoff = pendingFullscreenHandoffs.remove(id) ?: return
++    fullscreenHandoffHandler.removeCallbacksAndMessages(handoff)
 +    completeFullscreenCancellation(handoff)
 +  }
 +
@@ -1599,24 +1833,18 @@ index 5f9ad2a..75b2a11 100644
 +    if (Looper.myLooper() == Looper.getMainLooper()) completeCancellation.run()
 +    else fullscreenHandoffHandler.post(completeCancellation)
 +  }
-+
-   fun unregisterVideoView(videoView: VideoView) {
--    videoViews.remove(videoView.videoViewId)
--
--    listeners.forEach {
--      it.get()?.onVideoViewUnregistered(videoView, videoViews.values)
--    }
--  }
--
+ 
++  fun unregisterVideoView(videoView: VideoView) {
 +    val allViews = synchronized(this) {
 +      videoViews.remove(videoView.videoViewId)
 +      videoViews.values.toList()
 +    }
-+    listeners.forEach {
+     listeners.forEach {
+-      it.get()?.onVideoViewUnregistered(videoView, videoViews.values)
 +      it.get()?.onVideoViewUnregistered(videoView, allViews)
-+    }
-+  }
-+
+     }
+   }
+ 
 +  @Synchronized
    fun registerVideoPlayer(videoPlayer: VideoPlayer) {
 +    fullscreenEligiblePlayers.add(videoPlayer)
@@ -1654,18 +1882,17 @@ index 5f9ad2a..75b2a11 100644
    fun onVideoPlayerAttachedToView(videoPlayer: VideoPlayer, videoView: VideoView) {
 -    if (videoPlayersToVideoViews[videoPlayer]?.contains(videoView) == true) {
 -      return
--    }
--    videoPlayersToVideoViews[videoPlayer]?.add(videoView) ?: run {
--      videoPlayersToVideoViews[videoPlayer] = arrayListOf(videoView)
--    }
--
--    if (videoPlayersToVideoViews[videoPlayer]?.size == 1) {
 +    val first = synchronized(this) {
 +      val views = videoPlayersToVideoViews[videoPlayer] ?: return
 +      if (videoView in views) return
 +      views.add(videoView)
 +      views.size == 1
-+    }
+     }
+-    videoPlayersToVideoViews[videoPlayer]?.add(videoView) ?: run {
+-      videoPlayersToVideoViews[videoPlayer] = arrayListOf(videoView)
+-    }
+-
+-    if (videoPlayersToVideoViews[videoPlayer]?.size == 1) {
 +    if (first) {
        videoPlayer.serviceConnection.playbackServiceBinder?.service?.registerPlayer(videoPlayer)
      }
@@ -1707,7 +1934,7 @@ index 5f9ad2a..75b2a11 100644
    fun hasRegisteredPlayers(): Boolean {
      return videoPlayersToVideoViews.isNotEmpty()
    }
-@@ -153,7 +228,7 @@
+@@ -153,7 +233,7 @@ object VideoManager {
    }
  
    fun onAppBackgrounded() {
@@ -1716,17 +1943,16 @@ index 5f9ad2a..75b2a11 100644
        if (shouldPauseVideo(videoView)) {
          handleVideoPause(videoView)
        } else {
-@@ -171,9 +246,12 @@
+@@ -171,9 +251,12 @@ object VideoManager {
      // We can't be sure that it won't disable expo-keep-awake enabled when playersRequestingKeepAwake.size >= 1
      // once playersRequestingKeepAwake.size goes down to 0
      // It is safest to only set the flag to the video view.
 -    for (videoView in videoViews.values) {
 -      videoView.keepScreenOn = playersRequestingKeepAwake.isNotEmpty()
--    }
 +    if (Looper.myLooper() != Looper.getMainLooper()) {
 +      fullscreenHandoffHandler.post { applyKeepAwake() }
 +      return
-+    }
+     }
 +    val (views, enabled) = synchronized(this) { videoViews.values.toList() to playersRequestingKeepAwake.isNotEmpty() }
 +    for (videoView in views) videoView.keepScreenOn = enabled
    }
@@ -1765,7 +1991,7 @@ index 5fcf3e5..b84ef26 100644
      override val name = "volumeChange"
      override val jsEventPayload = VolumeChangedEventPayload(volume, oldVolume)
 diff --git a/node_modules/expo-video/android/src/main/java/expo/modules/video/player/VideoPlayer.kt b/node_modules/expo-video/android/src/main/java/expo/modules/video/player/VideoPlayer.kt
-index 8bae522..133ff77 100644
+index 8bae5227..bce2793f 100644
 --- a/node_modules/expo-video/android/src/main/java/expo/modules/video/player/VideoPlayer.kt
 +++ b/node_modules/expo-video/android/src/main/java/expo/modules/video/player/VideoPlayer.kt
 @@ -188,9 +188,6 @@ class VideoPlayer(val context: Context, appContext: AppContext, source: VideoSou
@@ -1793,7 +2019,25 @@ index 8bae522..133ff77 100644
      override fun onIsPlayingChanged(isPlaying: Boolean) {
        this@VideoPlayer.playing = isPlaying
      }
-@@ -518,7 +523,7 @@ class VideoPlayer(val context: Context, appContext: AppContext, source: VideoSou
+@@ -406,7 +411,16 @@ class VideoPlayer(val context: Context, appContext: AppContext, source: VideoSou
+   }
+ 
+   fun changeVideoView(videoView: VideoView?) {
+-    PlayerView.switchTargetView(player, currentVideoView?.playerView, videoView?.playerView)
++    val previousView = currentVideoView
++    val target = videoView?.playerView
++    if (previousView === videoView) {
++      if (target != null && target.player !== player) target.player = player
++      return
++    }
++    // Fullscreen can transfer the surface before the inline Expo view resumes ownership.
++    if (previousView != null || target?.player !== player) {
++      PlayerView.switchTargetView(player, previousView?.playerView, target)
++    }
+     currentVideoView = videoView
+   }
+ 
+@@ -518,7 +532,7 @@ class VideoPlayer(val context: Context, appContext: AppContext, source: VideoSou
      }
    }
  
@@ -2045,3 +2289,43 @@ index 4ffe72b..96b76a1 100644
    private var targetBufferMs: Long
      get() = maxBufferUs / 1000
      set(value) {
+diff --git a/node_modules/expo-video/android/src/androidTest/java/expo/modules/video/FullscreenFixtureReactContext.java b/node_modules/expo-video/android/src/androidTest/java/expo/modules/video/FullscreenFixtureReactContext.java
+new file mode 100644
+index 0000000..5fb27ae
+--- /dev/null
++++ b/node_modules/expo-video/android/src/androidTest/java/expo/modules/video/FullscreenFixtureReactContext.java
+@@ -0,0 +1,21 @@
++package expo.modules.video;
++
++import android.app.Activity;
++import com.facebook.react.bridge.BridgeReactContext;
++import com.facebook.react.bridge.CatalystInstance;
++import com.facebook.react.uimanager.events.BlackHoleEventDispatcher;
++import com.facebook.react.uimanager.events.EventDispatcher;
++import com.facebook.react.uimanager.events.EventDispatcherProvider;
++
++final class FullscreenFixtureReactContext extends BridgeReactContext implements EventDispatcherProvider {
++  private final Activity activity;
++
++  FullscreenFixtureReactContext(Activity activity) {
++    super(activity);
++    this.activity = activity;
++  }
++
++  @Override public Activity getCurrentActivity() { return activity; }
++  @Override public EventDispatcher getEventDispatcher() { return BlackHoleEventDispatcher.INSTANCE; }
++  @Override public CatalystInstance getCatalystInstance() { return null; }
++}
+diff --git a/node_modules/expo-video/android/src/main/AndroidManifest.xml b/node_modules/expo-video/android/src/main/AndroidManifest.xml
+index bc475ac..91fcd41 100644
+--- a/node_modules/expo-video/android/src/main/AndroidManifest.xml
++++ b/node_modules/expo-video/android/src/main/AndroidManifest.xml
+@@ -4,7 +4,7 @@
+   <application>
+     <activity android:name=".FullscreenPlayerActivity"
+       android:supportsPictureInPicture="true"
+-      android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation|navigation"
++      android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation|navigation|uiMode|fontScale|locale|layoutDirection"
+       android:theme="@style/Fullscreen" />
+   </application>
+ </manifest>

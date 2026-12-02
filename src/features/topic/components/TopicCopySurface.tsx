@@ -1,45 +1,58 @@
-import { useRef, type ReactNode } from 'react';
+import { useLayoutEffect, useMemo, useRef, type ReactNode } from 'react';
 import { Pressable, type StyleProp, type ViewStyle } from 'react-native';
+import { GestureDetector, useLongPressGesture } from 'react-native-gesture-handler';
+import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 
 export function TopicCopySurface({
   children,
+  ownerKey,
   onCopy,
   style
 }: {
   children: ReactNode;
+  ownerKey: string;
   onCopy: () => void;
   style?: StyleProp<ViewStyle>;
 }) {
-  const start = useRef<{ x: number; y: number; onCopy: () => void } | null>(null);
+  const currentCopy = useCommittedRef(onCopy);
+  const pressed = useRef(false);
+  // A recycled row must release its pending press before it can display another reply.
+  useLayoutEffect(
+    () => () => {
+      pressed.current = false;
+    },
+    [ownerKey]
+  );
+  const config = useMemo(
+    () => ({
+      minDuration: 450,
+      maxDistance: 4,
+      cancelsJSResponder: false,
+      disableReanimated: true,
+      runOnJS: true,
+      onActivate: () => {
+        if (!pressed.current) return;
+        pressed.current = false;
+        currentCopy.current();
+      }
+    }),
+    [currentCopy]
+  );
+  const longPress = useLongPressGesture(config);
   return (
-    <Pressable
-      delayLongPress={450}
-      style={style}
-      onTouchStart={({ nativeEvent }) => {
-        start.current =
-          nativeEvent.touches.length === 1 ? { x: nativeEvent.pageX, y: nativeEvent.pageY, onCopy } : null;
-      }}
-      onTouchMove={({ nativeEvent }) => {
-        const origin = start.current;
-        // Match opening selection's 4 dp tolerance, even when a short list cannot take over the drag.
-        if (
-          origin &&
-          (nativeEvent.touches.length !== 1 ||
-            Math.hypot(nativeEvent.pageX - origin.x, nativeEvent.pageY - origin.y) > 4)
-        )
-          start.current = null;
-      }}
-      onTouchCancel={() => {
-        start.current = null;
-      }}
-      onTouchEnd={() => {
-        start.current = null;
-      }}
-      onLongPress={() => {
-        if (start.current?.onCopy === onCopy) onCopy();
-      }}
-    >
-      {children}
-    </Pressable>
+    <GestureDetector gesture={longPress}>
+      <Pressable
+        testID="topic-copy-surface"
+        style={style}
+        onPressIn={() => {
+          pressed.current = true;
+        }}
+        onPressOut={() => {
+          pressed.current = false;
+        }}
+      >
+        {children}
+      </Pressable>
+    </GestureDetector>
   );
 }

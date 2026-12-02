@@ -30,7 +30,7 @@ describe('linux.do policy acceptance', () => {
     }
   );
   it.each([{}, { success: false }, { success: 'unknown' }])(
-    'retains uncertainty for a non-confirming HTTP 200 body',
+    'retains uncertainty for HTTP 200 with body %j',
     async (body) => {
       const fetcher = async (url: string) =>
         Response.json(new URL(url).pathname === '/session/csrf' ? { csrf: 'fixture' } : body);

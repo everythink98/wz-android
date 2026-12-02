@@ -1,11 +1,16 @@
 import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmdirSync, unlinkSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { assertAgentDeviceVersion, runAgentDevice, selectedDeviceName } from './agent-device-runtime.mjs';
+import {
+  assertAgentDeviceVersion,
+  assertCompleteDeviceReplay,
+  runAgentDevice,
+  selectedDeviceName
+} from './agent-device-runtime.mjs';
 import { isSensitiveReplay, runSensitiveReplay } from './sensitive-replay.mjs';
 
 const scriptPath = fileURLToPath(import.meta.url);
@@ -315,7 +320,7 @@ export async function runDeviceReplay({
   );
   await runReplayBatch(replayFiles, async (replayFile) => {
     const replayName = path.basename(replayFile, '.ad');
-    const replaySession = `wz-replay-${process.pid}-${replayName}`;
+    const replaySession = `wz-replay-${randomUUID()}-${replayName}`;
     const replayArtifactsDir = path.join(artifactsDir, replayName);
     const junitPath = path.join(artifactsDir, `${replayName}.junit.xml`);
     mkdirSync(replayArtifactsDir, { recursive: true });
@@ -359,6 +364,7 @@ export async function runDeviceReplay({
           ],
           { cwd: rootDir }
         );
+        assertCompleteDeviceReplay(readFileSync(junitPath, 'utf8'), replayFile, replaySession);
       }
     } catch (error) {
       replayOutcome = { kind: 'failed', error };
@@ -388,7 +394,7 @@ export async function runDeviceReplay({
   console.log('DEVICE_REPLAY_PASS');
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === scriptPath) {
+if (import.meta.main) {
   runDeviceReplay().catch((error) => {
     console.error(error);
     process.exitCode = 1;

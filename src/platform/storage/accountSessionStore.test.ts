@@ -1,3 +1,4 @@
+import { captureDiagnosticEvents } from '../../../tests/helpers/diagnosticEvents';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import type { AccountSessionSnapshot } from '@/domain/session/siteSessionState';
@@ -109,10 +110,7 @@ describe('account session store', () => {
     }
   );
   it('records snapshot restore and persistence failures without identity contents', async () => {
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const recordedEvents = captureDiagnosticEvents();
     try {
       vi.mocked(AsyncStorage.getItem)
         .mockRejectedValueOnce(new Error('private identity content'))
@@ -128,7 +126,7 @@ describe('account session store', () => {
           identityTrust: 'none'
         })
       ).rejects.toThrow();
-      expect(lines.map((line) => JSON.parse(line))).toEqual(
+      expect(recordedEvents).toEqual(
         expect.arrayContaining([
           expect.objectContaining({
             area: 'session',
@@ -148,7 +146,7 @@ describe('account session store', () => {
           })
         ])
       );
-      expect(lines.join('')).not.toContain('private identity content');
+      expect(JSON.stringify(recordedEvents)).not.toContain('private identity content');
     } finally {
       setDiagnosticWriter(null);
     }

@@ -31,6 +31,54 @@ function nativePlayer(status = 'readyToPlay') {
 afterEach(() => vi.useRealTimers());
 
 describe('route media playback', () => {
+  it('starts the loading budget when fullscreen opens over an inactive route', () => {
+    vi.useFakeTimers();
+    const session = new MediaPlaybackSession();
+    session.updateGate(false);
+    const native = nativePlayer('loading');
+    const onTimeout = vi.fn();
+    session.attach(native.player, 'opening-fullscreen', 'video', { onTimeout });
+    vi.advanceTimersByTime(40_000);
+    expect(onTimeout).not.toHaveBeenCalled();
+    native.emit('fullscreenChange', { fullscreen: true, active: true });
+    vi.advanceTimersByTime(30_000);
+    expect(onTimeout).toHaveBeenCalledOnce();
+    session.dispose();
+  });
+
+  it('pauses playback when fullscreen closes onto an inactive route', () => {
+    const session = new MediaPlaybackSession();
+    const native = nativePlayer();
+    session.attach(native.player, 'closing-fullscreen', 'video', { onTimeout: vi.fn() });
+    native.emit('fullscreenChange', { fullscreen: true, active: true });
+    native.emit('playWhenReadyChange', { playWhenReady: true });
+    session.updateGate(false);
+    expect(native.player.pause).not.toHaveBeenCalled();
+    native.emit('fullscreenChange', { fullscreen: false });
+    expect(native.player.pause).toHaveBeenCalledOnce();
+    session.dispose();
+  });
+
+  it('counts only active loading time for a handle attached while the route is closed', () => {
+    vi.useFakeTimers();
+    const session = new MediaPlaybackSession();
+    session.updateGate(false);
+    const onTimeout = vi.fn();
+    const native = nativePlayer('loading');
+    session.attach(native.player, 'gate-audio', 'audio', { onTimeout });
+    vi.advanceTimersByTime(40_000);
+    expect(onTimeout).not.toHaveBeenCalled();
+    session.updateGate(true);
+    vi.advanceTimersByTime(11_000);
+    session.updateGate(false);
+    vi.advanceTimersByTime(60_000);
+    session.updateGate(true);
+    vi.advanceTimersByTime(18_999);
+    expect(onTimeout).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(onTimeout).toHaveBeenCalledOnce();
+    session.dispose();
+  });
   it('restores a recycled video position after source preparation and leaves later seeks alone', () => {
     const session = new MediaPlaybackSession();
     session.remember('video', 23);

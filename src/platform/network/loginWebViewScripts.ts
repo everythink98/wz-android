@@ -210,34 +210,41 @@ function nodeImageDocumentGuardScript(expectedUrl: string) {
 `;
 }
 
+const nodeImageKeyReaderScript = `
+  const readProviderKey = (data) => {
+    if (!data || typeof data !== "object" || data.success === false || data.error ||
+        data.data?.success === false || data.data?.error) return null;
+    for (const entry of [data, data.data]) {
+      const key = [entry?.api_key, entry?.apiKey].find(value => typeof value === "string" && value.trim());
+      if (!key) continue;
+      const owner = entry.nodeseek_id;
+      const id = typeof owner === "string" || Number.isSafeInteger(owner) ? String(owner).trim() : "";
+      return { apiKey: key.trim(), nodeSeekUserId: /^[1-9][0-9]*$/.test(id) ? id : "" };
+    }
+    return null;
+  };`;
+
 export function nodeImageSessionScript(nonce: string) {
   const safeNonce = requiredNodeImageAuthNonce(nonce);
   return `
 (() => {
   const nonce = ${safeInjectedJson(safeNonce)};
 ${nodeImageDocumentGuardScript(NODEIMAGE_URL)}
-  const readInputKey = () => String(document.querySelector("#apiKeyInput")?.value || "").trim();
-  const readResponseKey = (data) => {
-    if (!data || typeof data !== "object") {
-      return "";
-    }
-    const nested = data.data && typeof data.data === "object" ? data.data : {};
-    return String(data.api_key || data.apiKey || nested.api_key || nested.apiKey || "").trim();
-  };
-  const renderedApiKey = readInputKey();
-  if (renderedApiKey) {
-    post({ type: "nodeimage-session-key", apiKey: renderedApiKey });
-    return;
-  }
+${nodeImageKeyReaderScript}
   (async () => {
     try {
       const response = await fetch("${NODEIMAGE_API_BASE_URL}/api/user/api-key", {
-        credentials: "include",
+        credentials: "include", redirect: "error",
         headers: { Accept: "application/json" }
       });
       const data = await response.json().catch(() => null);
-      if (response.ok && readResponseKey(data)) {
-        post({ type: "nodeimage-session-key", data });
+      const key = readProviderKey(data);
+      if (response.ok && key) {
+        if (key.nodeSeekUserId) {
+          post({ type: "nodeimage-session-key", ...key });
+        } else {
+          post({ type: "nodeimage-session-owner-unconfirmed" });
+        }
         return;
       }
       const contentType = String(response.headers.get("content-type") || "").toLowerCase();
@@ -338,11 +345,11 @@ export function nodeImageAuthPayloadScript(nonce: string, authPayload: NodeImage
   const authPayload = ${safeInjectedJson(authPayload)};
   const nodeImageApiBaseUrl = "${NODEIMAGE_API_BASE_URL}";
 ${nodeImageDocumentGuardScript(NODEIMAGE_URL)}
-  const readInputKey = () => String(document.querySelector("#apiKeyInput")?.value || "").trim();
+${nodeImageKeyReaderScript}
   const verifyNodeImageAuth = async () => {
     const response = await fetch(nodeImageApiBaseUrl + "/api/auth/verify", {
       method: "POST",
-      credentials: "include",
+      credentials: "include", redirect: "error",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         data: authPayload.data,
@@ -350,10 +357,10 @@ ${nodeImageDocumentGuardScript(NODEIMAGE_URL)}
         sign: authPayload.sign
       })
     });
-    if (response.ok) {
+    const data = await response.json().catch(() => null);
+    if (response.ok && data?.success === true && !data.error) {
       return true;
     }
-    const data = await response.json().catch(() => null);
     post({
       type: "nodeimage-api-key",
       error: data && (data.message || data.error) || "NodeImage 授权验证失败",
@@ -368,26 +375,18 @@ ${nodeImageDocumentGuardScript(NODEIMAGE_URL)}
         return;
       }
       const response = await fetch(nodeImageApiBaseUrl + "/api/user/api-key", {
-        credentials: "include",
+        credentials: "include", redirect: "error",
         headers: { Accept: "application/json" }
       });
       if (response.ok) {
         const data = await response.json().catch(() => null);
-        post({ type: "nodeimage-api-key", data });
-        return;
-      }
-      const apiKey = readInputKey();
-      if (apiKey) {
-        post({ type: "nodeimage-api-key", apiKey });
+        const key = readProviderKey(data);
+        if (key?.nodeSeekUserId) post({ type: "nodeimage-api-key", ...key });
+        else post({ type: "nodeimage-api-key", error: "无法核对 NodeImage API Key 的账号归属。", status: response.status });
         return;
       }
       post({ type: "nodeimage-api-key", error: "not-authorized", status: response.status });
     } catch (error) {
-      const apiKey = readInputKey();
-      if (apiKey) {
-        post({ type: "nodeimage-api-key", apiKey });
-        return;
-      }
       post({ type: "nodeimage-api-key", error: String(error && error.message || error || "unknown") });
     }
   })();

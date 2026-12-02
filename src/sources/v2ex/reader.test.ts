@@ -1,6 +1,39 @@
 import { describe, expect, it, vi } from 'vitest';
 
 describe('V2EX topic reader', () => {
+  it.each([
+    ['file://www.v2ex.com/t/505', 'https://www.v2ex.com/t/505'],
+    ['https://test-user@www.v2ex.com/t/505', 'https://www.v2ex.com/t/505'],
+    ['https://example.invalid/t/505', 'https://www.v2ex.com/t/505'],
+    ['/t/505?p=2', 'https://www.v2ex.com/t/505?p=2']
+  ])('publishes only a valid forum address for the topic: %s', async (url, expected) => {
+    const { getV2exTopic } = await import('./reader');
+    const fetcher = vi.fn(async (input: string) =>
+      input.includes('/api/topics/show.json')
+        ? Response.json([{ id: 505, title: 'Example', url, member: { username: 'reader' }, replies: 0 }])
+        : new Response('<html><body></body></html>')
+    );
+    await expect(getV2exTopic('505', { fetcher })).resolves.toMatchObject({ url: expected });
+  });
+
+  it.each(['oldest', 'newest'] as const)(
+    'ignores paginated self-links in post and reply content for %s',
+    async (order) => {
+      const { getV2exReplies } = await import('./reader');
+      const fetcher = vi.fn(
+        async () =>
+          new Response(
+            '<div class="topic_content"><a href="/t/555?p=99">99</a></div>' +
+              '<div id="r_10"><span class="no">1</span><strong><a href="/member/alice">alice</a></strong>' +
+              '<div class="reply_content"><a href="?p=98">下一页</a></div></div>'
+          )
+      );
+      const result = await getV2exReplies('555', { fetcher, order });
+      expect(result).toMatchObject({ currentPage: 1, hasMore: false, items: [{ floor: 1 }] });
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    }
+  );
+
   it.each(['target', 'newest'] as const)(
     'retains the existing linked-page request boundary for %s reads',
     async (mode) => {
@@ -257,6 +290,98 @@ describe('V2EX feed continuation', () => {
     recentPages.push(page);
     return new Response(rows + (page < 20 ? `<a href="/recent?p=${page + 1}">next</a>` : ''));
   };
+  it('keeps new arrivals out of a resumed latest page and treats an all-seen page as empty', async () => {
+    const { getV2exFeed } = await import('./reader');
+    const { sourceDiagnosticSummary } = await import('@/platform/diagnostics/sourceDiagnosticSummary');
+    for (const returned of [
+      [6, 5, 4, 2],
+      [5, 4]
+    ]) {
+      const fetcher = vi
+        .fn()
+        .mockResolvedValueOnce(new Response([5, 4, 3].map(row).join('')))
+        .mockResolvedValueOnce(new Response(returned.map(row).join('')));
+      const options = { fetcher, feedFilter: 'latest' as const, limit: 2 };
+      const first = await getV2exFeed(options);
+      const next = await getV2exFeed({ ...options, page: 2, cursor: first.nextCursor });
+      expect(next.items.map((item) => item.id)).toEqual(returned.includes(2) ? ['2'] : []);
+      expect(sourceDiagnosticSummary(next)?.isParseEmpty).toBe(false);
+    }
+  });
+
+  it.each([20, 30, 40])(
+    'continues the latest snapshot after an entire upstream page of %i new topics arrives',
+    async (size) => {
+      const { getV2exFeed } = await import('./reader');
+      let head = 140;
+      const fetcher = async (input: string) => {
+        const page = Number(new URL(input).searchParams.get('p') || 1);
+        const ids = Array.from({ length: size }, (_, index) => head - (page - 1) * size - index);
+        return new Response(ids.map(row).join('') + `<a href="/recent?p=${page + 1}">next</a>`);
+      };
+      const options = { fetcher, feedFilter: 'latest' as const, limit: 30 };
+      const first = await getV2exFeed(options);
+      head += size + 1;
+      const next = await getV2exFeed({ ...options, page: 2, cursor: first.nextCursor });
+      const after = await getV2exFeed({ ...options, page: 3, cursor: next.nextCursor });
+      const ids = [...next.items, ...after.items].map((item) => Number(item.id));
+      const firstUnseen = Number(first.items.at(-1)?.id) - 1;
+      expect(ids.length).toBeGreaterThan(0);
+      expect(ids).toEqual(Array.from({ length: ids.length }, (_, index) => firstUnseen - index));
+    }
+  );
+  it('keeps the same boundary when the all tab continues through recent pages', async () => {
+    const { getV2exFeed } = await import('./reader');
+    let head = 140;
+    const fetcher = async (input: string) => {
+      const url = new URL(input);
+      if (url.searchParams.get('tab') === 'all') return new Response(row(55) + '<a href="/recent">more</a>');
+      const page = Number(url.searchParams.get('p') || 1);
+      return new Response(
+        Array.from({ length: 30 }, (_, i) => row(head - (page - 1) * 30 - i)).join('') +
+          `<a href="/recent?p=${page + 1}">next</a>`
+      );
+    };
+    const first = await getV2exFeed({ fetcher, limit: 30 });
+    const second = await getV2exFeed({ fetcher, limit: 30, page: 2, cursor: first.nextCursor });
+    expect(second.items.at(-1)?.id).toBe('111');
+    head += 31;
+    const third = await getV2exFeed({ fetcher, limit: 30, page: 3, cursor: second.nextCursor });
+    expect(third.items.map((item) => Number(item.id))).toEqual(Array.from({ length: 30 }, (_, i) => 110 - i));
+  });
+
+  it('reads Atom title text and CDATA with attributes', async () => {
+    const { getV2exUserTopics } = await import('./account');
+    const profile = {
+      source: 'v2ex' as const,
+      id: '7',
+      username: 'alice',
+      displayName: 'Alice',
+      url: 'https://www.v2ex.com/member/alice'
+    };
+    const fetcher = async (input: string) =>
+      new Response(
+        input.includes('/feed/')
+          ? '<feed><entry><title type="text">[node] Text</title><link href="https://www.v2ex.com/t/19"/></entry><entry><title><![CDATA[Another title]]></title><link href="https://www.v2ex.com/t/18"/></entry></feed>'
+          : ''
+      );
+    const result = await getV2exUserTopics(profile, { fetcher });
+    expect(result.topics?.map((item) => item.title)).toEqual(['Text', 'Another title']);
+  });
+  it('reports malformed member replies and a null member payload as parsing failures', async () => {
+    const { getV2exUserDetails, getV2exUserReplies } = await import('./account');
+    const { sourceDiagnosticSummary } = await import('@/platform/diagnostics/sourceDiagnosticSummary');
+    await expect(
+      getV2exUserDetails('alice', 'alice', { fetcher: async () => Response.json(null) })
+    ).rejects.toMatchObject({ reason: 'parse_empty' });
+    const result = await getV2exUserReplies(
+      { source: 'v2ex', id: '7', username: 'alice', displayName: 'Alice', url: 'https://www.v2ex.com/member/alice' },
+      {
+        fetcher: async () => new Response('<div class="dock_area">broken row</div>')
+      }
+    );
+    expect(sourceDiagnosticSummary(result)).toMatchObject({ candidateCount: 1, validCount: 0, isParseEmpty: true });
+  });
   it('keeps overflow on a latest feed page when the site supplies more rows than the app requests', async () => {
     const { getV2exFeed } = await import('./reader');
     const fetcher = vi.fn(async (input: string) => {

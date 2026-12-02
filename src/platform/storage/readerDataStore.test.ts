@@ -8,10 +8,11 @@ import { join } from 'node:path';
 import { createEmptyReaderData, MAX_HISTORY_RECORDS, topicKey, type ReaderData } from '@/domain/reader/readerData';
 import type { Topic, UserDetails } from '@/domain/forum/models';
 import type { ReaderCommand } from '@/domain/reader/readerRecordState';
+import { parseForumTopicLink } from '@/domain/forum/links';
 
 const harness = vi.hoisted(() => ({
   directory: '',
-  connections: [] as { close(): void }[],
+  connections: [] as DatabaseSync[],
   legacy: new Map<string, string>(),
   queries: [] as string[],
   pagePlans: [] as string[][],
@@ -601,6 +602,34 @@ describe('reader data storage authority', () => {
     const saved = JSON.parse(await store.exportReaderDataBackup()).history['linuxdo:1'];
     expect(saved).toMatchObject({ savedAt: at, visitCount: 1, topic: { title: 'loaded', replyCount: 9 } });
     expect(saved.topic).not.toHaveProperty('reading');
+  });
+
+  it('counts an offline link visit without replacing known history or favorite details', async () => {
+    const store = await reopen();
+    await store.loadReaderState();
+    const known = { ...topic, source: 'linuxdo' as const, url: 'https://linux.do/t/1' };
+    const placeholder = parseForumTopicLink(known.url)!;
+    await store.commitReaderCommand({ type: 'favorite', topic: known, at, enabled: true });
+    const later = '2026-10-01T00:00:00.000Z';
+    const visit = { type: 'visit', topic: placeholder, at: later } as const;
+    await store.commitReaderCommand(visit);
+    await store.commitReaderCommand(visit);
+    await store.commitReaderCommand({ type: 'topic-summary', topic: placeholder });
+    const snapshot: ReaderData = JSON.parse(await store.exportReaderDataBackup());
+    expect(snapshot.favorites['linuxdo:1']).toEqual({ topic: known, savedAt: at });
+    expect(snapshot.history['linuxdo:1']).toEqual({ topic: known, savedAt: later, visitCount: 2 });
+
+    const fresh = parseForumTopicLink('https://linux.do/t/2')!;
+    await store.commitReaderCommand({ ...visit, topic: fresh });
+    const favorite = { ...known, id: fresh.id, url: fresh.url, title: 'Saved from feed' };
+    await store.commitReaderCommand({ type: 'favorite', topic: favorite, at, enabled: true });
+    await store.commitReaderCommand({ ...visit, topic: fresh });
+    const revisited: ReaderData = JSON.parse(await store.exportReaderDataBackup());
+    expect(revisited.history['linuxdo:2']).toMatchObject({ topic: favorite, visitCount: 2 });
+    expect(revisited.favorites['linuxdo:2']).toEqual({ topic: favorite, savedAt: at });
+    await store.commitReaderCommand({ type: 'topic-summary', topic: { ...known, id: '2', title: 'Loaded' } });
+    const updated: ReaderData = JSON.parse(await store.exportReaderDataBackup());
+    expect(updated.history['linuxdo:2']).toMatchObject({ topic: { title: 'Loaded' }, visitCount: 2, savedAt: later });
   });
 
   it('does not trim grandfathered deletion markers when deletion changes no record', async () => {
@@ -1306,15 +1335,65 @@ describe('reader data storage authority', () => {
     await store.loadReaderState();
     await store.commitReaderCommand({ type: 'favorite', topic, enabled: true, at });
     const incoming = createEmptyReaderData();
+    incoming.deletedRecords.favorites[topicKey(topic)] = at;
     incoming.history['nodeseek:2'] = { topic: { ...topic, id: '2' }, savedAt: at };
     harness.fail = ['INSERT INTO reader_records'];
     const imported = store.importReaderDataBackup(JSON.stringify(incoming));
     const later = store.commitReaderCommand({ type: 'visit', topic: { ...topic, id: '3' }, at });
     await expect(imported).rejects.toThrow('injected storage failure');
     await later;
-    const final = JSON.parse(await store.exportReaderDataBackup());
+    const final = JSON.parse(await (await reopen()).exportReaderDataBackup());
     expect(Object.keys(final.favorites)).toEqual(['nodeseek:1']);
+    expect(final.deletedRecords.favorites).toEqual({});
     expect(Object.keys(final.history)).toEqual(['nodeseek:3']);
+  });
+
+  it('leaves SQLite rows untouched on an identical full backup and writes only a newer history entry', async () => {
+    const store = await reopen();
+    const data = createEmptyReaderData();
+    for (let i = 0; i < 128; i++) {
+      const item = { ...topic, id: String(i) };
+      data.history[topicKey(item)] = { topic: item, savedAt: at };
+    }
+    data.deletedRecords.favorites['v2ex:7'] = at;
+    await store.importReaderDataBackup(JSON.stringify(data));
+    const backup = await store.exportReaderDataBackup();
+    const db = harness.connections[0]!;
+    const changes = () => Number(db.prepare('SELECT total_changes() AS n').get()!.n);
+    const before = changes();
+    await store.importReaderDataBackup(backup);
+    expect(changes() - before).toBe(0);
+
+    const incoming: ReaderData = JSON.parse(backup);
+    incoming.history['nodeseek:70']!.savedAt = '2026-09-11T00:00:00.000Z';
+    incoming.history['nodeseek:70']!.topic.title = '更新';
+    await store.importReaderDataBackup(JSON.stringify(incoming));
+    // Only the changed row and the logical byte count need a write.
+    expect(changes() - before).toBe(2);
+    const saved = await (await reopen()).exportReaderDataBackup();
+    const actual: ReaderData = JSON.parse(saved);
+    expect(actual).toEqual(incoming);
+    expect(Object.keys(actual.history)).toEqual([
+      'nodeseek:70',
+      ...Object.keys(incoming.history).filter((key) => key !== 'nodeseek:70')
+    ]);
+    expect(inspect<{ bytes: number }>('SELECT bytes FROM reader_meta').bytes).toBe(Buffer.byteLength(saved));
+  });
+
+  it('rewrites a retained legacy summary when merging removes fields from its stored representation', async () => {
+    const data = createEmptyReaderData();
+    const legacy = { ...topic, url: 'https://www.nodeseek.com/post-1-8', contentHtml: '<p>legacy body</p>' };
+    data.history[topicKey(legacy)] = { topic: legacy, savedAt: at };
+    seed(data);
+    const store = await reopen();
+    await store.loadReaderState();
+    const stored = () => inspect<{ value: string }>("SELECT value FROM reader_records WHERE kind='history'").value;
+    expect(JSON.parse(stored()).topic).toEqual(legacy);
+    await store.importReaderDataBackup(JSON.stringify({ version: 2, history: {} }));
+    expect(JSON.parse(stored()).topic).toEqual(topic);
+    expect(inspect<{ bytes: number }>('SELECT bytes FROM reader_meta').bytes).toBe(
+      Buffer.byteLength(await store.exportReaderDataBackup())
+    );
   });
 
   it.each(['complete', 'pending'] as const)(

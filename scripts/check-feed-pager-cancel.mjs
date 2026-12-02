@@ -2,14 +2,12 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { setTimeout } from 'node:timers/promises';
 
-import { runAgentDevice } from './agent-device-runtime.mjs';
+import { androidGestureCommands } from './agent-device-runtime.mjs';
 
 // Run against an already open Feed on the explicitly selected device; no installation or data reset.
 const serial = process.env.ANDROID_SERIAL;
 assert(serial, 'Set ANDROID_SERIAL to the device running the candidate APK.');
-const device = (...args) =>
-  runAgentDevice([...args, '--platform', 'android', '--serial', serial], { capture: true, echoCapture: false });
-const snapshot = () => JSON.parse(device('snapshot', '--json')).data.nodes;
+const { run: device, snapshot } = androidGestureCommands(serial);
 const bounds = () => snapshot().find((node) => node.identifier === 'feed-secondary-v2ex')?.rect;
 
 device('wait', 'id="main-tab-feed"', '60000');

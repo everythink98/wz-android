@@ -1,6 +1,7 @@
+import { resolveNewScratchOutput } from './scratch-output.mjs';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -14,10 +15,12 @@ import {
   assertComposerExpressionInsets
 } from './composer-expression-geometry.mjs';
 import { installDeviceApk, readInstalledDeviceApk } from './device-apk-install.mjs';
+import { readProofAvd, sharedApi35Avd } from './isolated-proof-avd.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
 const pkg = 'com.wz.reader';
 const allowedProofAvds = [
+  sharedApi35Avd,
   'WZ_ComposerInsets_0916',
   'WZ_TopicCreation_Test_API35',
   'WZ_ComposerExpressions_Test_API35_20261005',
@@ -1030,7 +1033,7 @@ export function assertComposerFullscreen(nodes, screenshot, safeTop) {
     throw new Error('Fullscreen status-bar background has a seam');
 }
 
-async function main() {
+export async function runComposerDeviceProof() {
   const { values } = parseArgs({
     options: {
       serial: { type: 'string' },
@@ -1048,14 +1051,15 @@ async function main() {
   if (!values.serial || !values.output || Boolean(values.build) === Boolean(values.apk))
     throw new Error('Use --serial --output and exactly one of --build / --apk');
   const imeLimits = composerImeStressLimits(values);
-  const output = path.resolve(values.output);
-  const relative = path.relative(path.join(root, '.codex-tmp'), output);
-  if (relative.startsWith('..') || path.isAbsolute(relative) || existsSync(output))
-    throw new Error('Use a new .codex-tmp output directory');
+  const output = resolveNewScratchOutput(
+    path.join(root, '.codex-tmp'),
+    values.output,
+    'Use a new .codex-tmp output directory'
+  );
   mkdirSync(output, { recursive: true });
   const adb = (...args) =>
     execFileSync('adb', ['-s', values.serial, ...args], { encoding: 'utf8', windowsHide: true }).trim();
-  const avd = adb('emu', 'avd', 'name').split(/\r?\n/)[0].trim();
+  const avd = readProofAvd(adb);
   assertComposerProofAvd(avd);
   const before = readInstalledDeviceApk(adb, pkg);
   const ime = adb('shell', 'settings', 'get', 'secure', 'default_input_method');
@@ -2284,4 +2288,4 @@ async function main() {
   }
   if (report.results.some((result) => !result.passed)) process.exitCode = 1;
 }
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) await main();
+if (import.meta.main) await runComposerDeviceProof();

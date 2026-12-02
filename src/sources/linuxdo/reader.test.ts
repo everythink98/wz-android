@@ -89,10 +89,53 @@ function deletedReplyFetcher() {
 }
 
 describe('linux.do reader', () => {
+  it('keeps a nonempty reply stream loadable when only the opening is embedded', async () => {
+    const opening = { id: 101, post_number: 1, username: 'alice', cooked: '<p>Opening</p>' };
+    const reply = { id: 102, post_number: 2, username: 'bob', cooked: '<p>Reply</p>' };
+    for (const withReply of [false, true]) {
+      const fetcher = vi.fn(async (input: string) =>
+        jsonResponse(
+          new URL(input).pathname.endsWith('/posts.json')
+            ? { post_stream: { posts: [reply] } }
+            : {
+                ...topic(12),
+                posts_count: withReply ? 2 : 1,
+                categories: [],
+                post_stream: { stream: withReply ? [101, 102] : [101], posts: [opening] }
+              }
+        )
+      );
+      const detail = await getLinuxDoTopic('12', { fetcher });
+      expect(detail.replyCompleteness).toBe(withReply ? 'partial' : 'complete');
+      if (withReply)
+        expect(
+          (await getLinuxDoReplies('12', { fetcher, order: 'oldest', position: { kind: 'start' } })).items[0]?.commentId
+        ).toBe(102);
+    }
+  });
+  it('rejects a valid fourth post used as the opening post in a topic response', async () => {
+    const fetcher = async () =>
+      jsonResponse({
+        id: 1,
+        title: 'Topic',
+        post_stream: { stream: [7], posts: [{ id: 7, post_number: 4, username: 'reply', cooked: '<p>Reply only</p>' }] }
+      });
+    await expect(getLinuxDoTopic('1', { fetcher })).rejects.toThrow('主题正文解析失败');
+  });
+  it('retries a misshapen site catalog in the same scope and accepts a real empty catalog', async () => {
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({}))
+      .mockResolvedValueOnce(Response.json({ categories: [] }));
+    const options = { fetcher, linuxDoAccess: { categoryCacheScope: 'missing-shape-then-empty' } };
+    await expect(getLinuxDoCategories(options)).rejects.toThrow();
+    expect((await getLinuxDoCategories(options)).items).toEqual([]);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
   it.each([
     [{ id: 7, name: 'Sub', slug: 'child', parent_category_id: 4 }, 'in:pinned =category:parent:child'],
     [{ id: 7, name: 'Missing' }, undefined]
-  ] as const)('scopes pinned lookups to the known category path', async (category, expected) => {
+  ] as const)('selects pinned lookup $1 for category $name', async (category, expected) => {
     const queries: (string | null)[] = [];
     await getLinuxDoFeed({
       category: '7',
@@ -2057,6 +2100,23 @@ describe('linux.do catalog ownership', () => {
       (await categoryMapForTopics(catalog('inline'), [{ category_id: 5 }], supplied, options)).get('5')?.name
     ).toBe('inline');
     expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it('propagates category cancellation even when existing labels can still be returned', async () => {
+    const controller = new AbortController();
+    const pending = Promise.withResolvers<Response>();
+    const fetcher = vi.fn<Fetcher>(() => pending.promise);
+    const options = { fetcher, signal: controller.signal, linuxDoAccess: { categoryCacheScope: 'cancel-fallback' } };
+    const labels = new Map([['5', { name: 'known' }]]);
+    const attempt = categoryMapForTopics({}, [{ category_id: 8 }], labels, options);
+    await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
+    controller.abort();
+    try {
+      await expect(attempt).rejects.toThrow('请求已取消');
+      await expect(categoryMapForTopics({}, [{ category_id: 5 }], labels, options)).rejects.toThrow('请求已取消');
+    } finally {
+      pending.resolve(jsonResponse(catalog('cleanup')));
+    }
   });
 });
 

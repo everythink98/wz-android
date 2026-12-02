@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { prepareDeviceEvidence, runAgentDevice } from './agent-device-runtime.mjs';
+import { readProofAvd, sharedApi35Avd } from './isolated-proof-avd.mjs';
 import { compileTouchTrace, touchTraceTimes } from './touch-trace.mjs';
 
 const [session, output] = process.argv.slice(2);
@@ -14,7 +15,10 @@ const evidence = path.resolve(output);
 prepareDeviceEvidence(evidence);
 const adb = (...args) =>
   execFileSync(path.join(sdk, 'platform-tools/adb'), ['-s', serial, ...args], { encoding: 'utf8' });
-assert.equal(adb('emu', 'avd', 'name').split(/\r?\n/)[0].trim(), 'WZ_ForumSelection_Test_API35');
+assert(
+  ['WZ_ForumSelection_Test_API35', sharedApi35Avd].includes(readProofAvd(adb)),
+  'Expected an isolated selection AVD'
+);
 const device = (...args) =>
   runAgentDevice([...args, '--session', session, '--platform', 'android', '--serial', serial], {
     capture: true,

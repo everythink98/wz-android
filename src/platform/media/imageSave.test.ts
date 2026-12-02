@@ -1,8 +1,23 @@
+import { captureDiagnosticEvents } from '../../../tests/helpers/diagnosticEvents';
+import { createRequire } from 'node:module';
 import * as FileSystem from 'expo-file-system/legacy';
 import * as MediaLibrary from 'expo-media-library';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { saveImageUriToLibrary, saveLocalImageFileToLibrary } from './imageSave';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
+import { renderSvgPoster } from './svgPosterRenderer';
+
+vi.mock('./svgPosterRenderer', () => ({ renderSvgPoster: vi.fn() }));
+const rasterBudget = vi.hoisted(() => ({ bytes: undefined as number | undefined }));
+vi.mock('./imageSaveBudget', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./imageSaveBudget')>();
+  return {
+    ...actual,
+    get MAX_SAVED_RASTER_BYTES() {
+      return rasterBudget.bytes ?? actual.MAX_SAVED_RASTER_BYTES;
+    }
+  };
+});
 
 const native = vi.hoisted(() => ({
   createDownload: vi.fn(() => 'download-1'),
@@ -39,6 +54,7 @@ vi.mock('expo-file-system/legacy', () => ({
   deleteAsync: vi.fn(),
   downloadAsync: vi.fn(),
   getInfoAsync: vi.fn(),
+  readAsStringAsync: vi.fn(),
   writeAsStringAsync: vi.fn()
 }));
 
@@ -62,6 +78,7 @@ describe('image library saving', () => {
   });
 
   beforeEach(() => {
+    rasterBudget.bytes = undefined;
     platform.OS = 'android';
     platform.Version = 35;
     vi.spyOn(Date, 'now').mockReturnValue(1234);
@@ -77,6 +94,8 @@ describe('image library saving', () => {
     vi.mocked(FileSystem.deleteAsync).mockReset();
     vi.mocked(FileSystem.downloadAsync).mockReset();
     vi.mocked(FileSystem.getInfoAsync).mockReset();
+    vi.mocked(FileSystem.readAsStringAsync).mockReset();
+    vi.mocked(renderSvgPoster).mockReset();
     vi.mocked(FileSystem.writeAsStringAsync).mockReset();
     vi.mocked(MediaLibrary.requestPermissionsAsync).mockReset();
     vi.mocked(MediaLibrary.Asset.create).mockReset();
@@ -93,6 +112,177 @@ describe('image library saving', () => {
       size: 12,
       uri: 'file:///cache/forum-image-1234.jpg'
     });
+  });
+
+  const svgFile = 'file:///cache/image-saves/source.svg';
+  const svgSource = Buffer.from(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect width="1" height="1"/></svg>'
+  );
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4AWMAgv8AAQQBAP8H9UQAAAAASUVORK5CYII=';
+  it('counts decoded inline bytes before creating its temporary file', async () => {
+    const image = Buffer.from(png, 'base64');
+    rasterBudget.bytes = image.length;
+    const wrapped = png.replace(/(.{20})/gu, '$1\r\n');
+    for (const encoded of [wrapped, wrapped.replace(/=+$/u, '')]) {
+      await saveImageUriToLibrary('data:image/png;base64,' + encoded, publicMediaOptions);
+      expect(FileSystem.writeAsStringAsync).toHaveBeenLastCalledWith(expect.any(String), encoded, {
+        encoding: 'base64'
+      });
+    }
+    createCacheFile.mockClear();
+    vi.mocked(FileSystem.writeAsStringAsync).mockClear();
+    vi.mocked(MediaLibrary.Asset.create).mockClear();
+    const tooLarge = Buffer.concat([image, Buffer.from([0])]).toString('base64');
+    await expect(saveImageUriToLibrary('data:image/png;base64,' + tooLarge, publicMediaOptions)).rejects.toThrow(
+      '图片文件过大'
+    );
+    expect(createCacheFile).not.toHaveBeenCalled();
+    expect(FileSystem.writeAsStringAsync).not.toHaveBeenCalled();
+    expect(MediaLibrary.Asset.create).not.toHaveBeenCalled();
+  });
+
+  it('rechecks the raster file size before asking for album access', async () => {
+    platform.Version = 29;
+    vi.mocked(FileSystem.getInfoAsync).mockResolvedValueOnce({
+      exists: true,
+      isDirectory: false,
+      modificationTime: 1,
+      size: 128 * 1024 * 1024 + 1,
+      uri: 'file:///cache/oversize.png'
+    });
+    await expect(saveImageUriToLibrary('data:image/png;base64,' + png, publicMediaOptions)).rejects.toThrow(
+      '图片文件过大'
+    );
+    expect(FileSystem.deleteAsync).toHaveBeenCalledTimes(1);
+    expect(MediaLibrary.requestPermissionsAsync).not.toHaveBeenCalled();
+    expect(MediaLibrary.Asset.create).not.toHaveBeenCalled();
+  });
+  function downloadedSvg() {
+    native.download.mockResolvedValue({ uri: svgFile, contentType: 'image/svg+xml', byteCount: svgSource.length });
+    vi.mocked(FileSystem.getInfoAsync).mockResolvedValue({
+      exists: true,
+      isDirectory: false,
+      uri: svgFile,
+      size: svgSource.length,
+      modificationTime: 1
+    });
+    vi.mocked(FileSystem.readAsStringAsync).mockResolvedValue(svgSource.toString('base64'));
+    vi.mocked(renderSvgPoster).mockResolvedValue({
+      uri: 'data:image/png;base64,' + png,
+      documentWidth: 1,
+      documentHeight: 1,
+      width: 1,
+      height: 1
+    });
+  }
+
+  it.each([29, 35])('saves downloaded SVG as a validated temporary PNG on Android %i', async (version) => {
+    platform.Version = version;
+    downloadedSvg();
+    vi.mocked(MediaLibrary.Asset.create).mockImplementation(async (uri) => {
+      if (uri.endsWith('.svg')) throw new Error('Invalid MIME type: image/svg+xml');
+      expect(uri).toMatch(/\.png$/);
+      const written = vi.mocked(FileSystem.writeAsStringAsync).mock.calls.find(([file]) => file === uri);
+      const { PNG } = createRequire(import.meta.url)('pngjs');
+      const image = PNG.sync.read(Buffer.from(written?.[1] || '', 'base64'));
+      expect([image.width, image.height, ...image.data]).toEqual([1, 1, 0, 0, 0, 255]);
+      return new MediaLibrary.Asset('fixture');
+    });
+    const result = await saveImageUriToLibrary('https://images.example/dynamic.png', publicMediaOptions);
+    expect(result).toBe('svg-as-png');
+    expect(MediaLibrary.requestPermissionsAsync).toHaveBeenCalledTimes(version === 29 ? 1 : 0);
+    expect(FileSystem.readAsStringAsync).toHaveBeenCalledWith(svgFile, {
+      encoding: 'base64',
+      position: 0,
+      length: svgSource.length
+    });
+    expect(renderSvgPoster).toHaveBeenCalledWith(svgSource.toString('base64'), null, expect.any(Number));
+    const output = vi.mocked(MediaLibrary.Asset.create).mock.calls[0]![0];
+    expect(FileSystem.writeAsStringAsync).toHaveBeenCalledWith(output, png, { encoding: 'base64' });
+    expect(native.validateInlineImage).toHaveBeenCalledWith(output, 'png');
+    expect(FileSystem.deleteAsync).toHaveBeenCalledWith(output, { idempotent: true });
+    expect(native.releaseDownload).toHaveBeenCalledWith('download-1');
+  });
+
+  it.each(['conversion', 'invalid-png', 'permission', 'oversize'] as const)(
+    'leaves the album untouched after SVG %s failure',
+    async (stage) => {
+      downloadedSvg();
+      if (stage === 'conversion') vi.mocked(renderSvgPoster).mockRejectedValue(new Error('转换失败'));
+      if (stage === 'invalid-png') native.validateInlineImage.mockRejectedValue(new Error('PNG 无效'));
+      if (stage === 'permission') {
+        platform.Version = 29;
+        vi.mocked(MediaLibrary.requestPermissionsAsync).mockResolvedValue({
+          granted: false
+        } as MediaLibrary.PermissionResponse);
+      }
+      if (stage === 'oversize')
+        vi.mocked(FileSystem.getInfoAsync).mockResolvedValue({
+          exists: true,
+          isDirectory: false,
+          size: 1_048_577,
+          uri: svgFile,
+          modificationTime: 1
+        });
+      await expect(saveImageUriToLibrary('https://images.example/picture', publicMediaOptions)).rejects.toThrow();
+      expect(MediaLibrary.Asset.create).not.toHaveBeenCalled();
+      expect(native.releaseDownload).toHaveBeenCalledWith('download-1');
+      if (stage === 'permission' || stage === 'oversize') expect(FileSystem.readAsStringAsync).not.toHaveBeenCalled();
+      if (stage === 'invalid-png') {
+        const temporary = vi.mocked(FileSystem.writeAsStringAsync).mock.calls[0]![0];
+        expect(FileSystem.deleteAsync).toHaveBeenCalledWith(temporary, { idempotent: true });
+      }
+    }
+  );
+
+  it('releases the downloaded SVG and never writes a late PNG when its conversion is canceled', async () => {
+    downloadedSvg();
+    const controller = new AbortController();
+    const poster = Promise.withResolvers<Awaited<ReturnType<typeof renderSvgPoster>>>();
+    vi.mocked(renderSvgPoster).mockImplementation(() => poster.promise);
+    const saving = saveImageUriToLibrary('https://images.example/file.svg', {
+      ...publicMediaOptions,
+      signal: controller.signal
+    });
+    try {
+      await vi.waitFor(() => expect(renderSvgPoster).toHaveBeenCalled(), { timeout: 300 });
+      controller.abort();
+      await expect(saving).rejects.toThrow('取消');
+      expect(native.releaseDownload).toHaveBeenCalledWith('download-1');
+    } finally {
+      poster.resolve({ uri: 'data:image/png;base64,' + png, documentHeight: 1, documentWidth: 1, height: 1, width: 1 });
+      await saving.catch(() => undefined);
+    }
+    expect(FileSystem.writeAsStringAsync).not.toHaveBeenCalled();
+    expect(MediaLibrary.Asset.create).not.toHaveBeenCalled();
+  });
+
+  it('keeps a caller-owned SVG and its temporary PNG until the album copy settles', async () => {
+    downloadedSvg();
+    const album = Promise.withResolvers<MediaLibrary.Asset>();
+    vi.mocked(MediaLibrary.Asset.create).mockReturnValue(album.promise);
+    const saving = saveLocalImageFileToLibrary(svgFile, () => undefined);
+    const rejected = expect(saving).rejects.toThrow('相册已满');
+    try {
+      await vi.waitFor(() => expect(MediaLibrary.Asset.create).toHaveBeenCalled());
+      expect(FileSystem.deleteAsync).not.toHaveBeenCalled();
+    } finally {
+      album.reject(new Error('相册已满'));
+      await rejected;
+    }
+    const output = vi.mocked(MediaLibrary.Asset.create).mock.calls[0]![0];
+    expect(output).not.toBe(svgFile);
+    expect(FileSystem.deleteAsync).toHaveBeenCalledExactlyOnceWith(output, { idempotent: true });
+    expect(native.releaseDownload).not.toHaveBeenCalled();
+  });
+
+  it.each(['png', 'jpeg'])('preserves the original bytes of ordinary %s downloads', async (format) => {
+    const uri = 'file:///cache/image-saves/original.' + format;
+    native.download.mockResolvedValue({ uri, contentType: 'image/' + format, byteCount: 12 });
+    await saveImageUriToLibrary('https://images.example/file.svg', publicMediaOptions);
+    expect(MediaLibrary.Asset.create).toHaveBeenCalledWith(uri);
+    expect(renderSvgPoster).not.toHaveBeenCalled();
+    expect(FileSystem.writeAsStringAsync).not.toHaveBeenCalled();
   });
 
   it.each(['图片下载失败', '下载内容不是图片'])(
@@ -123,10 +313,7 @@ describe('image library saving', () => {
     'records denied write permission for a %s image and releases its file',
     async (kind) => {
       platform.Version = 29;
-      const lines: string[] = [];
-      setDiagnosticWriter((line) => {
-        lines.push(line);
-      });
+      const events = captureDiagnosticEvents();
       vi.mocked(MediaLibrary.requestPermissionsAsync).mockResolvedValue({
         granted: false
       } as MediaLibrary.PermissionResponse);
@@ -139,7 +326,6 @@ describe('image library saving', () => {
       if (kind === 'remote') expect(native.releaseDownload).toHaveBeenCalledWith('download-1');
       else expect(FileSystem.deleteAsync).toHaveBeenCalledWith(createCacheFile.mock.calls[0][0], { idempotent: true });
 
-      const events = lines.map((line) => JSON.parse(line) as Record<string, unknown>);
       expect(events[0]).toMatchObject({ area: 'media', operation: 'save-image', phase: 'intent', channel: kind });
       expect(events.at(-1)).toMatchObject({ phase: 'finish', outcome: 'blocked', reason: 'permission_denied' });
       expect(JSON.stringify(events)).not.toContain('private-title-91827');

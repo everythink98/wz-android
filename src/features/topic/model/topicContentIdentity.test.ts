@@ -19,5 +19,6 @@ describe('topic content identity', () => {
 
     expect(hasSameYaohuoTopicLayout(detail, { ...detail, bookmarked: true, bookmarkId: 987 })).toBe(true);
     expect(hasSameYaohuoTopicLayout(detail, { ...detail, title: 'changed' })).toBe(false);
+    expect(hasSameYaohuoTopicLayout(detail, { ...detail, contentHtml: '<p>edited body</p>' })).toBe(false);
   });
 });

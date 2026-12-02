@@ -191,6 +191,7 @@ function snapshot(markdown: string): ComposerSnapshot {
 }
 function editorHandle(overrides: Partial<StructuredReplyComposerHandle> = {}): StructuredReplyComposerHandle {
   return {
+    requestCloseSnapshot: async () => snapshot('保留的正文'),
     requestSnapshot: async () => snapshot('保留的正文'),
     insertMarkup: async () => {},
     beginImageUpload: async () => 'upload-placeholder',
@@ -269,7 +270,10 @@ describe('topic draft lifecycle', () => {
       jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => {
         buttons?.find((button) => button.text === '丢弃')?.onPress?.();
       });
+      await act(async () => hook.result.current.submit());
+      expect(hook.result.current.errors).toHaveProperty('title');
       await act(async () => hook.result.current.discard());
+      expect(hook.result.current.errors).toEqual({});
       await act(async () => new Promise((resolve) => setTimeout(resolve, 450)));
       expect(await loadTopicDraft('nodeseek', 'nodeseek:123')).toBeNull();
       expect(mockDatabase?.prepare('SELECT COUNT(*) AS count FROM topic_drafts').get()).toEqual({ count: 0 });
@@ -1055,9 +1059,10 @@ describe('topic draft lifecycle', () => {
   it.each([
     ['csrf-403', 'failed', 0],
     ['post-403', 'failed', 1],
-    ['post-200', 'unknown', 1]
+    ['post-200', 'unknown', 1],
+    ['post-200-article', 'unknown', 1]
   ] satisfies [string, TopicDraftAttachment['status'], number][])(
-    'opens linux.do verification on explicit %s attachment challenge, records %s and sends %i upload POST',
+    'classifies the %s attachment response, records %s and sends %i upload POST',
     async (scenario, expectedStatus, expectedPosts) => {
       const saved = { ...emptyTopicDraft('linuxdo', 'linuxdo:123'), revision: 2, categoryId: '4' };
       const preUploaded: TopicDraftAttachment = {
@@ -1107,7 +1112,11 @@ describe('topic draft lifecycle', () => {
               headers: { 'content-type': 'text/html', 'cf-mitigated': 'challenge' }
             });
           }
-          return new Response('<title>Just a moment...</title>', {
+          const body =
+            scenario === 'post-200'
+              ? '<title>Just a moment...</title><h1>Checking your browser</h1>'
+              : '<title>Just a moment...</title><article>普通文章</article>';
+          return new Response(body, {
             status: 200,
             headers: { 'content-type': 'text/html' }
           });
@@ -1123,13 +1132,17 @@ describe('topic draft lifecycle', () => {
         });
         expect(csrfGets).toBe(1);
         expect(uploadPosts).toBe(expectedPosts);
-        expect(openAccount).toHaveBeenCalledTimes(1);
-        expect(openAccount).toHaveBeenCalledWith(
-          'linuxdo',
-          expect.stringContaining('验证'),
-          expect.objectContaining({ kind: 'website', isCurrent: expect.any(Function) })
-        );
-        if (scenario === 'post-200') expect(hook.result.current.error).toContain('上传结果未知');
+        if (scenario === 'post-200-article') expect(openAccount).not.toHaveBeenCalled();
+        else {
+          expect(openAccount).toHaveBeenCalledTimes(1);
+          expect(openAccount).toHaveBeenCalledWith(
+            'linuxdo',
+            expect.stringContaining('验证'),
+            expect.objectContaining({ kind: 'website', isCurrent: expect.any(Function) })
+          );
+        }
+        if (scenario === 'post-200-article') expect(hook.result.current.error).toContain('返回内容格式不正确');
+        else if (expectedStatus === 'unknown') expect(hook.result.current.error).toContain('上传结果未知');
         else expect(hook.result.current.error).toContain('验证');
 
         const persisted = await loadTopicDraft('linuxdo', saved.identityKey);
@@ -1926,6 +1939,34 @@ describe('topic draft lifecycle', () => {
     expect(hook.result.current.error).toContain('图片已上传，可在“更多 → 图片上传记录”中再次插入');
   });
 
+  it('keeps the draft open while an uploaded toolbar image is waiting for its insertion receipt', async () => {
+    const saved = storedDraft();
+    const hook = await setup(saved, runtimeFor());
+    let pending = true;
+    const image = '![图](https://upload.invalid/one.png)';
+    const requestSnapshot = jest.fn(async () => ({
+      markdown: pending ? saved.body : saved.body + image,
+      mode: 'source' as const,
+      revision: 1,
+      isEmpty: false,
+      validationIssues: [],
+      pendingNodeSeekPolls: []
+    }));
+    hook.result.current.editorRef.current = Object.assign(editorHandle({ requestSnapshot }), {
+      hasPendingImageInsert: () => pending
+    });
+    await act(async () => {
+      expect(await hook.result.current.leave()).toBe(false);
+    });
+    expect(hook.result.current.error).toContain('图片');
+    expect(requestSnapshot).not.toHaveBeenCalled();
+    pending = false;
+    await act(async () => {
+      expect(await hook.result.current.leave()).toBe(true);
+    });
+    expect((await loadTopicDraft(saved.source, saved.identityKey))?.body).toBe(saved.body + image);
+  });
+
   it.each(['known', 'zero', 'unavailable'] as const)(
     'rejects a 24 MiB topic image with %s source size',
     async (sourceSize) => {
@@ -2100,6 +2141,50 @@ describe('topic draft lifecycle', () => {
     });
     expect(hook.result.current.draft?.attachments).toEqual([]);
   });
+
+  it.each(['leave', 'switch'] as const)(
+    'ignores a stale %s confirmation after leaving and returning to the route',
+    async (action) => {
+      const saved = storedDraft();
+      saved.attachments = [attachment(saved)];
+      const upload = deferred<Response>();
+      let dispatched = false;
+      const owner = runtimeFor('123', async (url, init) => {
+        prepareRequestToSend(init);
+        if (url.includes('api.nodeimage')) {
+          dispatched = true;
+          return upload.promise;
+        }
+        return response(`<script>decode('${config}')</script>`);
+      });
+      const hook = await setup(saved, owner);
+      let pending!: Promise<string | undefined>;
+      await act(() => {
+        pending = hook.result.current.uploadFiles(saved.attachments, false);
+      });
+      await waitFor(() => expect(dispatched).toBe(true));
+      let cancel: (() => void) | undefined;
+      jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => {
+        cancel = buttons?.find((button) => button.text === '取消剩余上传')?.onPress;
+      });
+      let travel!: Promise<boolean | void>;
+      await act(() => {
+        travel = action === 'switch' ? hook.result.current.switchSource('linuxdo') : hook.result.current.leave();
+      });
+      expect(cancel).toBeDefined();
+      await hook.rerender({ owner, active: false });
+      await hook.rerender({ owner, active: true });
+      await act(async () => {
+        cancel!();
+        upload.resolve(response('{"url":"https://img.invalid/confirmed.gif"}'));
+        await pending;
+        await travel;
+      });
+      expect((await loadTopicDraft('nodeseek', saved.identityKey))?.attachments[0]?.status).toBe('uploaded');
+      expect(hook.result.current.source).toBe('nodeseek');
+      if (action === 'leave') expect(await travel).toBe(false);
+    }
+  );
 
   it('retains earlier uploaded files and marks a dispatched canceled upload unknown before allowing leave', async () => {
     const waiting = deferred<Response>();

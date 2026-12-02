@@ -1,11 +1,11 @@
 import type { Source, SessionSource } from '@/domain/forum/sourceCatalog';
-import { createContext, useContext, type ReactNode } from 'react';
+import { createRouteRuntime } from '@/ui/navigation/createRouteRuntime';
 import type { Fetcher } from '@/platform/network/request';
 import type { ForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import type { ReadGateway } from '@/sources/readGateway';
 import type { ReaderView, ReaderCommand } from '@/domain/reader/readerRecordState';
 import type { SiteSessionViewModels } from '@/domain/session/siteSessionState';
-import type { RequestAccountRecheck } from '@/domain/session/sessionContracts';
+import type { LinuxDoPacketAuthorization, RequestAccountRecheck } from '@/domain/session/sessionContracts';
 import type { LinuxDoVerificationRequest, ReadRecovery } from '@/platform/query/readRecovery';
 import type { WritableSessionTicket } from '@/domain/session/writableSessionGate';
 import type { ReaderStyleContextValue } from '@/ui/theme/ReaderStyleProvider';
@@ -16,13 +16,13 @@ export type TopicRouteRuntimeValue = {
   entryPrefetch?: TopicEntryPrefetch;
   enabledSources: Source[];
   account: {
+    beginLinuxDoPacketAuthorization?: () => LinuxDoPacketAuthorization | null;
     sessionEpochs: ForumSessionEpochs;
     sessionViewModels: SiteSessionViewModels;
     ensureNodeImageApiKey: () => Promise<string | null>;
     ensureWritableSession: (source: SessionSource) => Promise<WritableSessionTicket>;
     isWritableSessionTicketCurrent: (ticket: WritableSessionTicket) => boolean;
     getLinuxDoUserAgent: () => string;
-    linuxDoVerificationVisible: boolean;
     getNodeSeekUserAgent: () => string;
     nodeSeekUserId: number | null;
     onSessionExpired: (source: SessionSource, requestSessionEpoch: number) => void;
@@ -51,14 +51,5 @@ export type TopicRouteRuntimeValue = {
   readerStyle: ReaderStyleContextValue;
 };
 
-const TopicRouteRuntimeContext = createContext<TopicRouteRuntimeValue | null>(null);
-
-export function TopicRouteRuntimeProvider({ children, value }: { children: ReactNode; value: TopicRouteRuntimeValue }) {
-  return <TopicRouteRuntimeContext.Provider value={value}>{children}</TopicRouteRuntimeContext.Provider>;
-}
-
-export function useTopicRouteRuntime() {
-  const runtime = useContext(TopicRouteRuntimeContext);
-  if (!runtime) throw new Error('TopicRouteRuntimeProvider is required');
-  return runtime;
-}
+export const { Provider: TopicRouteRuntimeProvider, useRuntime: useTopicRouteRuntime } =
+  createRouteRuntime<TopicRouteRuntimeValue>('TopicRouteRuntimeProvider');

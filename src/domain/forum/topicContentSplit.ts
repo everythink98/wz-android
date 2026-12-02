@@ -12,6 +12,7 @@ import {
   FORUM_VIDEO_STICKER_TAG,
   FORUM_VIDEO_TAG,
   escapeHtmlAttribute,
+  escapeHtmlText,
   forumNodeText,
   htmlElementAttribute,
   parseForumContentHtml
@@ -252,6 +253,20 @@ export type CompiledForumContentRow =
     })
   | (ForumSemanticRowBase & { readonly poll: TopicPoll; readonly type: 'poll' })
   | (ForumSemanticRowBase & { readonly quote: QuotedPostMetadata; readonly type: 'quote' });
+
+export function forumContentRowPlainText(row: CompiledForumContentRow) {
+  const token: ForumSelectionTokenPayload = JSON.parse(row.selectionToken);
+  let text = token.prefix.map((run) => run.text).join('');
+  for (const owner of token.owners) {
+    let offset = 0;
+    for (const run of owner.tape) {
+      text += owner.text.slice(offset, run.at) + run.text;
+      offset = run.at;
+    }
+    text += owner.text.slice(offset) + owner.trailing.map((run) => run.text).join('');
+  }
+  return text.trim();
+}
 
 export type CompiledForumContent = {
   materializationBudget: ForumContentMaterializationBudget;
@@ -1460,10 +1475,11 @@ function packAdjacentCompileHtml(
 }
 
 function standaloneForumVideo(html: string) {
-  const direct = html.match(new RegExp(`^<${FORUM_VIDEO_TAG}\\b([^>]*)>[\\s\\S]*<\\/${FORUM_VIDEO_TAG}\\s*>$`, 'i'));
+  const element = `<${FORUM_VIDEO_TAG}\\b([^>]*)>(?:(?!<\\/${FORUM_VIDEO_TAG}\\b)[\\s\\S])*<\\/${FORUM_VIDEO_TAG}\\s*>`;
+  const direct = html.match(new RegExp(`^${element}$`, 'i'));
   const compact = html.match(
     new RegExp(
-      `^<div\\b(?=[^>]*\\bclass=(?:"${FORUM_COMPACT_CONTENT_CLASS}"|'${FORUM_COMPACT_CONTENT_CLASS}'))[^>]*><${FORUM_VIDEO_TAG}\\b([^>]*)>[\\s\\S]*<\\/${FORUM_VIDEO_TAG}\\s*><\\/div\\s*>$`,
+      `^<div\\b(?=[^>]*\\bclass=(?:"${FORUM_COMPACT_CONTENT_CLASS}"|'${FORUM_COMPACT_CONTENT_CLASS}'))[^>]*>${element}<\\/div\\s*>$`,
       'i'
     )
   );
@@ -1814,7 +1830,7 @@ function codeRowsForNode(
   const ownerRuns = variant
     ? normalizedRuns.map((run) => ({ ...run, text: run.text.replace(/\u00a0/g, ' ') }))
     : normalizedRuns;
-  if (!ownerRuns.length) return null;
+  if (!ownerRuns.length) return [];
   const semanticId = `node-${nodePath}`;
   const copyText = ownerRuns.map((run) => run.text).join('');
   const selectionToken = forumSelectionTokenForBlockText(copyText);
@@ -1883,13 +1899,23 @@ function semanticTableRows(table: PlanningNode, selectionUnitsByNode: WeakMap<ob
       });
     });
   };
+  let directRows: PlanningNode[] = [];
   for (const child of table.childNodes || []) {
     const tagName = nodeTagName(child);
-    if (tagName === 'tr') appendSectionRows([child], '', '');
-    else if (tagName === 'thead' || tagName === 'tbody' || tagName === 'tfoot') {
+    if (!tagName) continue;
+    if (tagName === 'tr') {
+      directRows.push(child);
+      continue;
+    }
+    if (directRows.length) {
+      appendSectionRows(directRows, '', '');
+      directRows = [];
+    }
+    if (tagName === 'thead' || tagName === 'tbody' || tagName === 'tfoot') {
       appendSectionRows(child.childNodes || [], tagName, String(child.rawAttrs || '').trim());
     }
   }
+  if (directRows.length) appendSectionRows(directRows, '', '');
   return records;
 }
 
@@ -1934,7 +1960,7 @@ function tableRowsForNode(
   selectionUnits: WeakMap<object, readonly ForumSelectionUnit[]>
 ): CompiledForumContentRow[] | null {
   const rows = semanticTableRows(node, selectionUnits);
-  if (!rows.length) return null;
+  if (!rows.length) return [];
   const regions = tableConnectedRegions(rows);
   const segments: SemanticTableRow[][] = [];
   let current: SemanticTableRow[] = [];
@@ -2381,7 +2407,7 @@ function compileSemanticEntries(
         }
         const explicitMarker = Number.parseInt(nodeAttribute(child, 'value'), 10);
         const marker = ordered ? (Number.isNaN(explicitMarker) ? nextMarker : explicitMarker) : undefined;
-        if (ordered) nextMarker = (marker || nextMarker) + 1;
+        if (marker !== undefined) nextMarker = marker + 1;
         const itemRows = compileSemanticEntries(
           (child.childNodes || []).map((itemChild, itemIndex) => ({
             node: itemChild,
@@ -2533,7 +2559,7 @@ type ForumContentCompileOptions = {
 function preparedForumContentKey(options: ForumContentCompileOptions) {
   const polls = compileRoleIncludesPolls(options.role, options.source) ? options.polls || [] : [];
   const topicId =
-    options.source === 'v2ex' || (options.role === 'opening' && isDiscourseSource(options.source))
+    options.source === 'v2ex' || (options.role !== 'signature' && isDiscourseSource(options.source))
       ? options.topicId || ''
       : '';
   return JSON.stringify([options.source, options.role === 'opening' ? 'opening' : 'compact', topicId, polls]);
@@ -2550,7 +2576,7 @@ function preparedForumContentMatches(
     prepared.contentPlanKey ===
       preparedForumContentKey({
         ...options,
-        topicId: options.topicId ?? (options.source === 'v2ex' ? prepared.topicId : undefined)
+        topicId: options.topicId ?? prepared.topicId
       })
   );
 }
@@ -2589,14 +2615,14 @@ function compileParsedForumContent({
   const pollsByName = new Map(pollList.flatMap((poll) => (poll.name ? [[poll.name, poll] as const] : [])));
   const pollsById = new Map(pollList.flatMap((poll) => (poll.id ? [[poll.id, poll] as const] : [])));
   const matchedPolls = new Set<TopicPoll>();
-  const extractsOpeningQuotes = role === 'opening' && Boolean(topicId) && isDiscourseSource(source);
+  const extractsQuotes = role !== 'signature' && isDiscourseSource(source);
   let previewImages: readonly ForumImagePreviewDescriptor[] = [];
   try {
-    const openingQuotes = new WeakMap<object, QuotedPostMetadata>();
-    if (extractsOpeningQuotes && body && topicId && isDiscourseSource(source)) {
+    const quotesByNode = new WeakMap<object, QuotedPostMetadata>();
+    if (extractsQuotes && body) {
       for (const node of body.querySelectorAll('aside')) {
         const quote = discourseQuotedPostMetadataFromNode(node, source, topicId);
-        if (quote) openingQuotes.set(node, quote);
+        if (quote) quotesByNode.set(node, quote);
       }
     }
     if (body) {
@@ -2620,8 +2646,8 @@ function compileParsedForumContent({
         if (poll) matchedPolls.add(poll);
         return { poll, type: 'poll' };
       }
-      if (extractsOpeningQuotes && tagName === 'aside' && topicId) {
-        const quote = openingQuotes.get(node);
+      if (extractsQuotes && tagName === 'aside') {
+        const quote = quotesByNode.get(node);
         return quote ? { quote, type: 'quote' } : null;
       }
       return null;
@@ -2666,7 +2692,7 @@ export function prepareForumContentHtml(
   return {
     contentHtml: normalizedContentHtml,
     contentPlan: compileForumContent({ html: normalizedContentHtml, ...options }),
-    ...(source === 'v2ex' && topicId ? { topicId } : {}),
+    ...((source === 'v2ex' || isDiscourseSource(source)) && topicId ? { topicId } : {}),
     contentPlanKey: preparedForumContentKey(options)
   };
 }
@@ -2687,29 +2713,25 @@ export function prepareSanitizedForumContent(
     transformRoot?: (root: HTMLElement) => void;
   }
 ): PreparedForumContent<CompiledForumContent> {
-  const sourceHtml =
-    role === 'opening' ? String(html || '') : `<div class="${FORUM_COMPACT_CONTENT_CLASS}">${String(html || '')}</div>`;
-  const sanitized = sanitizeContentHtmlWithRoot(sourceHtml, baseUrl, transformRoot);
+  const sanitized = sanitizeContentHtmlWithRoot(String(html || ''), baseUrl, transformRoot);
   afterSanitizeRoot?.(sanitized.root);
-  const compactShell = role === 'opening' ? null : sanitized.root.querySelector(`.${FORUM_COMPACT_CONTENT_CLASS}`);
-  const contentRoot = role === 'opening' ? sanitized.root : compactShell;
-  const contentHtml =
-    role === 'opening'
-      ? afterSanitizeRoot
-        ? sanitized.root.toString()
-        : sanitized.contentHtml
-      : compactShell?.innerHTML || '';
+  const contentRoot = sanitized.root;
+  const contentHtml = afterSanitizeRoot ? contentRoot.toString() : sanitized.contentHtml;
   const trimmedContentHtml = contentHtml.trim();
   const raw = stripCompilerOwnedAttributes(trimmedContentHtml);
-  if (!contentRoot) {
-    return prepareForumContentHtml(contentHtml, { polls, role, source, topicId });
-  }
   stripCompilerOwnedNodeAttributes(contentRoot);
   normalizeForumUserMentionNodes(contentRoot);
-  if (raw && !/<\/?[A-Za-z][A-Za-z0-9:-]*(?:\s[^<>]*)?>/.test(raw)) {
+  if (raw && !contentRoot.childNodes.some((node) => node instanceof HTMLElement)) {
     const paragraph = new HTMLElement('p', {});
-    paragraph.set_content([...contentRoot.childNodes]);
+    const children = [...contentRoot.childNodes];
     contentRoot.set_content([paragraph]);
+    paragraph.set_content(children);
+  }
+  if (role !== 'opening') {
+    const wrapper = new HTMLElement('div', {}, `class="${FORUM_COMPACT_CONTENT_CLASS}"`);
+    const children = [...contentRoot.childNodes];
+    contentRoot.set_content([wrapper]);
+    wrapper.set_content(children);
   }
   const options = { polls, role, source, topicId };
   const pollList = compileRoleIncludesPolls(role, source) ? polls || [] : [];
@@ -2721,7 +2743,7 @@ export function prepareSanitizedForumContent(
       raw,
       ...options
     }),
-    ...(source === 'v2ex' && topicId ? { topicId } : {}),
+    ...((source === 'v2ex' || isDiscourseSource(source)) && topicId ? { topicId } : {}),
     contentPlanKey: preparedForumContentKey(options)
   };
 }
@@ -2782,6 +2804,8 @@ export function prepareRepliesContent(
     : { ...response, items };
 }
 
+const passiveQuotePlans = new WeakMap<CompiledForumContent, CompiledForumContent>();
+
 export function requirePreparedForumContent(
   prepared: PreparedForumContent | undefined,
   contentHtml: string | undefined,
@@ -2799,5 +2823,24 @@ export function requirePreparedForumContent(
   ) {
     throw new Error('论坛内容缺少匹配的预编译计划');
   }
-  return prepared.contentPlan as CompiledForumContent;
+  const plan = prepared.contentPlan as CompiledForumContent;
+  if (options?.role !== 'quoted-reply' && options?.role !== 'accepted-answer') return plan;
+  const cached = passiveQuotePlans.get(plan);
+  if (cached) return cached;
+  const passive = plan.rows.some((row) => row.type === 'quote')
+    ? {
+        ...plan,
+        rows: plan.rows.map((row): CompiledForumContentRow =>
+          row.type !== 'quote'
+            ? row
+            : {
+                ...row,
+                type: 'richText',
+                html: `<blockquote>${escapeHtmlText(row.quote.preview || '')}</blockquote>`
+              }
+        )
+      }
+    : plan;
+  passiveQuotePlans.set(plan, passive);
+  return passive;
 }

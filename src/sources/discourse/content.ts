@@ -1,9 +1,6 @@
 import { HTMLElement, TextNode, type Node } from 'node-html-parser';
 
-import { absoluteUrl, decodeHtml } from '@/domain/forum/html';
-import { discourseQuotedPostMetadataFromNode, quotedPostReferenceKey } from '@/domain/forum/quotedPosts';
-import type { DiscourseSource } from '@/domain/forum/sourceCatalog';
-import type { QuotedPostMetadata } from '@/domain/forum/models';
+import { absoluteUrl, decodeHtmlAttribute } from '@/domain/forum/html';
 import {
   DISCOURSE_CALLOUT_ATTRIBUTE,
   DISCOURSE_CALLOUT_CONTENT_CLASS,
@@ -287,7 +284,7 @@ export function discourseContentNeedsCalloutNormalization(html: unknown) {
   if (typeof html !== 'string') {
     return false;
   }
-  const decoded = decodeHtml(html);
+  const decoded = decodeHtmlAttribute(html);
   return decoded.includes('[!') || /data-forum-callout|forum-callout-/i.test(decoded);
 }
 
@@ -324,19 +321,4 @@ export function discourseAvatarUrl(value: unknown, baseUrl: string) {
   }
   const url = absoluteUrl(value.replace('{size}', '96'), baseUrl);
   return url && /^https?:\/\//i.test(url) ? url : undefined;
-}
-
-export function discourseQuoteMetadataFromRoot(root: HTMLElement, source: DiscourseSource, topicId?: string) {
-  const quotedPosts = new Map<string, QuotedPostMetadata>();
-  root.querySelectorAll('aside').forEach((node) => {
-    const metadata = discourseQuotedPostMetadataFromNode(node, source, topicId);
-    if (!metadata) return;
-    const key = quotedPostReferenceKey(metadata.reference);
-    quotedPosts.set(key, {
-      ...quotedPosts.get(key),
-      ...metadata
-    });
-    node.remove();
-  });
-  return [...quotedPosts.values()];
 }

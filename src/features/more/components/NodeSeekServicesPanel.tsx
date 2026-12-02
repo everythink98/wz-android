@@ -47,12 +47,12 @@ export function NodeSeekServicesPanel({
   onAuthorizeApiKey: () => void;
   onClearApiKey: () => void;
   onRecoveryThresholdChange: (value: number) => void;
-  onSaveApiKey: (value: string) => void;
+  onSaveApiKey: (value: string) => Promise<boolean>;
 }) {
   const [expansion, setExpansion] = useState<DisclosureState>('unopened');
   const [manualExpansion, setManualExpansion] = useState<DisclosureState>('unopened');
   const [thresholdMenuOpen, setThresholdMenuOpen] = useState(false);
-  const [draft, setDraft] = useState('');
+  const [draft, setDraft] = useState({ value: '' });
   const keyInput = useRef<RNTextInput>(null);
   const { styles: settingStyles } = useReaderThemeStyles(createMoreSiteSettingStyles);
   const expanded = expansion === 'expanded';
@@ -84,7 +84,7 @@ export function NodeSeekServicesPanel({
       setExpansion('unopened');
       setManualExpansion('unopened');
       setThresholdMenuOpen(false);
-      setDraft('');
+      setDraft({ value: '' });
     }
   }, [active]);
 
@@ -151,7 +151,7 @@ export function NodeSeekServicesPanel({
           if (expanded) {
             keyInput.current?.blur();
             setManualExpansion((value) => (value === 'unopened' ? value : 'collapsed'));
-            setDraft('');
+            setDraft({ value: '' });
           }
         }}
       />
@@ -192,7 +192,7 @@ export function NodeSeekServicesPanel({
               setManualExpansion((value) => (value === 'expanded' ? 'collapsed' : 'expanded'));
               if (manualEntry) {
                 keyInput.current?.blur();
-                setDraft('');
+                setDraft({ value: '' });
               }
             }}
           />
@@ -211,9 +211,9 @@ export function NodeSeekServicesPanel({
                 placeholderTextColor={theme.muted}
                 secureTextEntry
                 style={settingStyles.input}
-                value={draft}
+                value={draft.value}
                 onChange={recordUserInteraction}
-                onChangeText={setDraft}
+                onChangeText={(value) => setDraft({ value })}
               />
               <View style={settingStyles.actions}>
                 <AppButton
@@ -222,8 +222,12 @@ export function NodeSeekServicesPanel({
                   label={apiKeyBusy ? '保存中' : '保存 Key'}
                   accessibilityLabel={apiKeyBusy ? '保存中' : '保存 Key'}
                   loading={apiKeyBusy}
-                  disabled={apiKeyBusy || !draft.trim()}
-                  onPress={() => onSaveApiKey(draft)}
+                  disabled={apiKeyBusy || !draft.value.trim()}
+                  onPress={() => {
+                    void onSaveApiKey(draft.value).then((saved) => {
+                      if (saved) setDraft((current) => (current === draft ? { value: '' } : current));
+                    });
+                  }}
                 />
               </View>
             </ExpandableContent>

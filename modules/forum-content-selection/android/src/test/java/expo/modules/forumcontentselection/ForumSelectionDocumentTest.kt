@@ -85,6 +85,7 @@ class ForumSelectionDocumentTest {
     val anchor = requireNotNull(document.anchor("reply:42", "row", 0, 0, ForumSelectionAffinity.Downstream))
     assertTrue(document.select(anchor, anchor))
     assertEquals("", document.copySelection())
+    assertNull(document.actionableText())
 
     document.cancel()
     assertTrue(document.isEnabled)

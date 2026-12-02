@@ -92,6 +92,7 @@ class ForumContentSelectionView(
   private val localHighlights = IdentityHashMap<TextView, LocalHighlight>()
   private val markedRowAlignments = IdentityHashMap<View, CachedMarkedRowAlignment>()
   private val hostScreenLocation = IntArray(2)
+  private val rootScreenLocation = IntArray(2)
   private val childScreenLocation = IntArray(2)
   private val localVisibleRect = Rect()
   private val cursorPath = Path()
@@ -232,22 +233,6 @@ class ForumContentSelectionView(
     }
   }
 
-  internal fun addReactChild(child: View, index: Int) {
-    addView(child, index)
-  }
-
-  internal fun reactChildCount(): Int = childCount
-
-  internal fun reactChildAt(index: Int): View? = getChildAt(index)
-
-  internal fun removeReactChild(child: View) {
-    removeView(child)
-  }
-
-  internal fun removeReactChildAt(index: Int) {
-    removeViewAt(index)
-  }
-
   override fun onAttachedToWindow() {
     super.onAttachedToWindow()
     if (selectionActive) attachPreDraw()
@@ -319,7 +304,11 @@ class ForumContentSelectionView(
           postAutoScroll()
           return true
         }
-        if (hypot(x - downX, y - downY) > longPressMotionTolerance) {
+        // Android can batch an excursion and the return to the origin in the same MOVE.
+        val moved = outsideLongPressRadius(x, y) || (0 until event.historySize).any { sample ->
+          outsideLongPressRadius(event.getHistoricalX(pointerIndex, sample), event.getHistoricalY(pointerIndex, sample))
+        }
+        if (moved) {
           clearGestureTapCancellation()
           removeCallbacks(longPressRunnable)
         }
@@ -356,6 +345,8 @@ class ForumContentSelectionView(
       if (cancelAfterDispatch) cancelSelection()
     }
   }
+
+  private fun outsideLongPressRadius(x: Float, y: Float) = hypot(x - downX, y - downY) > longPressMotionTolerance
 
   private fun beginLongPressSelection() {
     if (!isAttachedToWindow || !enabled || coordinatorOwnsGesture || selectionGestureRoot == null) {
@@ -845,7 +836,7 @@ class ForumContentSelectionView(
       ?: return MarkedRowAlignment.Deferred
     if (expectedTexts.isEmpty()) {
       val alignment = CachedMarkedRowAlignment(row, candidates, emptyList())
-      markedRowAlignments[root] = alignment
+      markedRowAlignments.retainForumSelectionRow(root, selectionActive, alignment)
       alignmentBuildCount += 1
       return MarkedRowAlignment.Ready(emptyList())
     }
@@ -854,7 +845,7 @@ class ForumContentSelectionView(
     val latest = alignOwners(root, row, candidates, expectedTexts, reverse = true)
       ?: return MarkedRowAlignment.Deferred
     if (earliest.indices.any { earliest[it].view !== latest[it].view }) return MarkedRowAlignment.Deferred
-    markedRowAlignments[root] = CachedMarkedRowAlignment(row, candidates, earliest)
+    markedRowAlignments.retainForumSelectionRow(root, selectionActive, CachedMarkedRowAlignment(row, candidates, earliest))
     alignmentBuildCount += 1
     return MarkedRowAlignment.Ready(earliest)
   }
@@ -1001,7 +992,8 @@ class ForumContentSelectionView(
     // A row whose layout is being committed is a gap, never permission to jump over it.
     if (mounted.deferredRoots.any { root ->
       if (!root.getGlobalVisibleRect(localVisibleRect)) return@any false
-      val y = probeY(candidate) + hostScreenLocation[1]
+      root.rootView.getLocationOnScreen(rootScreenLocation)
+      val y = forumCoordinateInRoot(probeY(candidate), hostScreenLocation[1], rootScreenLocation[1])
       val distance = max(max(localVisibleRect.top - y, y - localVisibleRect.bottom), 0f)
       distance <= yDistance(candidate)
     }) return null
@@ -1161,11 +1153,11 @@ class ForumContentSelectionView(
         true
       }
       MENU_SHARE -> {
-        val shared = selectionDocument.copySelection()?.let(platformSystemActions.get()::share) == true
+        val shared = selectionDocument.actionableText()?.let(platformSystemActions.get()::share) == true
         if (shared) mode.finish()
         shared
       }
-      else -> invokeSystemAction(item)
+      else -> invokeSystemAction(mode, item)
     }
 
     override fun onDestroyActionMode(mode: ActionMode) {
@@ -1193,12 +1185,18 @@ class ForumContentSelectionView(
     val text = range?.let {
       forumSelectionSystemActionText(
         isDragging = draggingHandle != null,
-        copySelection = selectionDocument::copySelection
+        copySelection = selectionDocument::actionableText
       )
     }
+    val visible = text != null
+    val copy = menu.findItem(MENU_COPY)
+    val share = menu.findItem(MENU_SHARE)
+    val visibilityChanged = copy.isVisible != visible || share.isVisible != visible
+    copy.isVisible = visible
+    share.isVisible = visible
     if (range == null || text == null) {
       if (systemActionRequest != null || systemActions.isNotEmpty()) clearSystemActionRequest()
-      return renderSystemActions(menu)
+      return renderSystemActions(menu) || visibilityChanged
     }
     val request = ForumSelectionSystemActionRequest(range, text)
     if (systemActionRequest != request) {
@@ -1227,7 +1225,7 @@ class ForumContentSelectionView(
       systemActions = immediateActions
       systemActionMenuDirty = true
     }
-    return renderSystemActions(menu)
+    return renderSystemActions(menu) || visibilityChanged
   }
 
   private fun renderSystemActions(menu: Menu): Boolean {
@@ -1252,7 +1250,10 @@ class ForumContentSelectionView(
     return true
   }
 
-  private fun invokeSystemAction(item: MenuItem): Boolean {
+  private fun invokeSystemAction(mode: ActionMode, item: MenuItem): Boolean {
+    if (actionMode !== mode || !item.isVisible || !item.isEnabled || mode.menu.findItem(item.itemId) !== item) {
+      return false
+    }
     val bound = systemActionsByMenuId[item.itemId] ?: return false
     if (!bound.action.enabled || selectionDocument.selection() != bound.request.range ||
       selectionDocument.copySelection() != bound.request.text) {
@@ -1280,6 +1281,7 @@ class ForumContentSelectionView(
       failClosed("copy-mapping-mismatch")
       return null
     }
+    if (copied.isEmpty()) return null
     val written = writeForumClipboard {
       val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
       val clip = ClipData.newPlainText("forum-content", copied)
@@ -1324,7 +1326,8 @@ class ForumContentSelectionView(
     val scroll = horizontal ?: return false
     if (!scroll.isAttachedToWindow || !scroll.getGlobalVisibleRect(localVisibleRect)) return false
     getLocationOnScreen(hostScreenLocation)
-    val x = lastTouchX + hostScreenLocation[0] - localVisibleRect.left
+    scroll.rootView.getLocationOnScreen(rootScreenLocation)
+    val x = forumCoordinateInRoot(lastTouchX, hostScreenLocation[0], rootScreenLocation[0]) - localVisibleRect.left
     val delta = forumEdgeScrollDeltaPx(x, localVisibleRect.width(), density) * frameScale
     if (delta == 0f) return false
     // TopicHorizontalScroll disables native touch scrolling; RN's canScrollHorizontally

@@ -2,7 +2,9 @@ import { decodeHTMLAttribute } from 'entities';
 import {
   escapeHtmlFully,
   escapeQuotedHtmlTagDelimiters,
+  FORUM_AUDIO_TAG,
   FORUM_MATH_BLOCK_TAG,
+  FORUM_VIDEO_TAG,
   FORUM_VIDEO_STICKER_TAG,
   forumElementReplacementNodes,
   htmlElementAttributes,
@@ -178,16 +180,12 @@ function createForumImageUrlResolver(): ForumImageUrlResolver {
   };
 }
 
-function forumImageNodeAttributes(node: ParsedForumImageNode) {
-  return htmlElementAttributes(node);
-}
-
 function createForumImageNodeAttributeResolver(): ForumImageNodeAttributeResolver {
   const attributesByNode = new Map<ParsedForumImageNode, Record<string, string | undefined>>();
   return (node) => {
     const cached = attributesByNode.get(node);
     if (cached) return cached;
-    const attributes = forumImageNodeAttributes(node);
+    const attributes = htmlElementAttributes(node);
     attributesByNode.set(node, attributes);
     return attributes;
   };
@@ -430,18 +428,27 @@ export function normalizeForumContentMediaNodes(root: ForumContentMediaRoot) {
     resolveImageUrl,
     resolveNodeAttributes
   );
-  upgradeForumStickerParagraphs(
-    root,
-    [...mediaIndex.stickerParagraphs].filter((node) => node instanceof HTMLElement),
-    resolveImageUrl
-  );
   flowQuoteTitleAvatars(
     mediaIndex.quoteAsides,
     mediaIndex.divsByAside,
     mediaIndex.explicitImages,
     resolveNodeAttributes
   );
-  flowForumImages(mediaIndex.images, mediaIndex.explicitImages, resolveNodeAttributes);
+  const stickers: ParsedForumImageNode[] = [];
+  for (const image of mediaIndex.images) {
+    if (mediaIndex.explicitImages.has(image)) continue;
+    const attributes = resolveNodeAttributes(image);
+    if (forumImageAttributeValue(attributes, FORUM_FLOW_IMAGE_CONTEXT_ATTRIBUTE) === 'standalone') continue;
+    if (isForumStickerImage(attributes)) stickers.push(image);
+    else flowForumImageNode(image, attributes);
+  }
+  upgradeForumStickerParagraphs(
+    root,
+    [...mediaIndex.stickerParagraphs].filter((node) => node instanceof HTMLElement),
+    resolveImageUrl,
+    (image) => flowForumImageNode(image, resolveNodeAttributes(image))
+  );
+  for (const sticker of stickers) flowForumImageNode(sticker, resolveNodeAttributes(sticker));
   if (mediaIndex.images.length > 1) removeRedundantBlockImageBreaks(root);
   return { previewImages };
 }
@@ -572,7 +579,7 @@ function upgradeBlockImageSources(
   inlineImages: ReadonlySet<ParsedForumImageNode>,
   lightboxHrefByImage: ReadonlyMap<ParsedForumImageNode, string>,
   resolveImageUrl: ForumImageUrlResolver,
-  resolveNodeAttributes: ForumImageNodeAttributeResolver = forumImageNodeAttributes
+  resolveNodeAttributes: ForumImageNodeAttributeResolver = htmlElementAttributes
 ) {
   const descriptors: ForumImagePreviewDescriptor[] = [];
   images.forEach((image) => {
@@ -715,23 +722,32 @@ export function bestSrcsetImageUrlFromCandidates(candidates: readonly string[], 
 
 export function parseSrcsetCandidates(srcset: string) {
   const candidates: string[] = [];
-  let current = '';
-  let dataUrlCommaSeen = false;
-  for (const char of String(srcset || '')) {
-    if (char === ',') {
-      if (current.trim().toLowerCase().startsWith('data:') && !dataUrlCommaSeen) {
-        current += char;
-        dataUrlCommaSeen = true;
-        continue;
-      }
-      candidates.push(current);
-      current = '';
-      dataUrlCommaSeen = false;
+  const input = String(srcset || '');
+  const space = /[\t\n\f\r ]/u;
+  let index = 0;
+  while (index < input.length) {
+    while (index < input.length && (input[index] === ',' || space.test(input[index]!))) index++;
+    const start = index;
+    while (index < input.length && !space.test(input[index]!)) index++;
+    const url = input.slice(start, index);
+    if (!url) break;
+    if (url.endsWith(',')) {
+      candidates.push(url.replace(/,+$/u, ''));
       continue;
     }
-    current += char;
+    // The srcset URL token ends at ASCII whitespace; commas can be part of its path, query or data payload.
+    const descriptorStart = index;
+    let inParentheses = false;
+    while (index < input.length) {
+      const char = input[index]!;
+      if (char === ',' && !inParentheses) break;
+      if (char === '(') inParentheses = true;
+      if (char === ')') inParentheses = false;
+      index++;
+    }
+    const descriptor = input.slice(descriptorStart, index).trim();
+    candidates.push(descriptor ? url + ' ' + descriptor : url);
   }
-  if (current.trim()) candidates.push(current);
   return candidates;
 }
 
@@ -742,7 +758,7 @@ function normalizeForumImageUrl(value: string) {
 
 function quoteTitleTextNode(
   title: ParsedForumImageNode,
-  resolveNodeAttributes: ForumImageNodeAttributeResolver = forumImageNodeAttributes
+  resolveNodeAttributes: ForumImageNodeAttributeResolver = htmlElementAttributes
 ) {
   return (
     title.querySelectorAll?.('div').find((node) => {
@@ -770,7 +786,7 @@ function usernameFromForumAvatarUrl(value: string) {
 
 function quoteTitleAvatarUsername(
   title: ParsedForumImageNode,
-  resolveNodeAttributes: ForumImageNodeAttributeResolver = forumImageNodeAttributes
+  resolveNodeAttributes: ForumImageNodeAttributeResolver = htmlElementAttributes
 ) {
   const avatar = title.querySelectorAll?.('img').find((node) => isForumAvatarImage(resolveNodeAttributes(node)));
   return avatar ? usernameFromForumAvatarUrl(forumImageAttributeValue(resolveNodeAttributes(avatar), 'src')) : '';
@@ -779,7 +795,7 @@ function quoteTitleAvatarUsername(
 function addQuoteTitleUsername(
   aside: ParsedForumImageNode,
   title: ParsedForumImageNode,
-  resolveNodeAttributes: ForumImageNodeAttributeResolver = forumImageNodeAttributes
+  resolveNodeAttributes: ForumImageNodeAttributeResolver = htmlElementAttributes
 ) {
   const attributes = resolveNodeAttributes(aside);
   const username =
@@ -795,14 +811,19 @@ function addQuoteTitleUsername(
   ) {
     return;
   }
-  target.innerHTML = `<strong class="quote-title__username">${escapeHtmlFully(username)}</strong><span class="quote-title__separator"> · </span>${target.innerHTML || ''}`;
+  if (target instanceof HTMLElement) {
+    target.insertAdjacentHTML(
+      'afterbegin',
+      `<strong class="quote-title__username">${escapeHtmlFully(username)}</strong><span class="quote-title__separator"> · </span>`
+    );
+  }
 }
 
 function flowQuoteTitleAvatars(
   asides: readonly ParsedForumImageNode[],
   divsByAside: ReadonlyMap<ParsedForumImageNode, readonly ParsedForumImageNode[]>,
   explicitImages: ReadonlySet<ParsedForumImageNode>,
-  resolveNodeAttributes: ForumImageNodeAttributeResolver = forumImageNodeAttributes
+  resolveNodeAttributes: ForumImageNodeAttributeResolver = htmlElementAttributes
 ) {
   asides.forEach((aside) => {
     const className = String(resolveNodeAttributes(aside).class || '');
@@ -820,19 +841,6 @@ function flowQuoteTitleAvatars(
         });
       }
     });
-  });
-}
-
-function flowForumImages(
-  images: readonly ParsedForumImageNode[],
-  explicitImages: ReadonlySet<ParsedForumImageNode>,
-  resolveNodeAttributes: ForumImageNodeAttributeResolver
-) {
-  images.forEach((image) => {
-    if (explicitImages.has(image)) return;
-    const attributes = resolveNodeAttributes(image);
-    if (forumImageAttributeValue(attributes, FORUM_FLOW_IMAGE_CONTEXT_ATTRIBUTE) === 'standalone') return;
-    flowForumImageNode(image, attributes);
   });
 }
 
@@ -858,63 +866,77 @@ function upgradeForumStickerMedia(
 function upgradeForumStickerParagraphs(
   root: ForumContentMediaRoot,
   paragraphs: readonly HTMLElement[],
-  resolveImageUrl: ForumImageUrlResolver = analyzeForumImageUrl
+  resolveImageUrl: ForumImageUrlResolver = analyzeForumImageUrl,
+  flowRemainingSticker?: (image: HTMLElement) => void
 ) {
   let changed = false;
   transformForumElements(root, paragraphs, (paragraph) => {
     const html = paragraph.innerHTML || '';
     if (!/<img\b/i.test(html) && !FORUM_STICKER_MEDIA_PATTERN.test(html)) return;
-    const replacementHtml = stickerRowHtmlFromParagraph(html, resolveImageUrl);
+    const replacementHtml = stickerRowHtmlFromParagraph(paragraph, resolveImageUrl);
     if (replacementHtml) {
       changed = true;
-      return forumElementReplacementNodes(paragraph, replacementHtml);
+      const replacements = forumElementReplacementNodes(paragraph, replacementHtml);
+      if (flowRemainingSticker) {
+        for (const replacement of replacements) {
+          if (!(replacement instanceof HTMLElement)) continue;
+          for (const image of replacement.querySelectorAll('img')) {
+            if (isForumStickerImage(htmlElementAttributes(image))) flowRemainingSticker(image);
+          }
+        }
+      }
+      return replacements;
     }
   });
   return changed;
 }
 
-function stickerRowHtmlFromParagraph(html: string, resolveImageUrl: ForumImageUrlResolver) {
-  const normalizedHtml = escapeQuotedHtmlTagDelimiters(html);
-  const pieces = normalizedHtml
-    .split(/<br\s*\/?>/i)
-    .map((piece) => piece.trim())
-    .filter(Boolean);
-  const sourcePieces = pieces.length ? pieces : [normalizedHtml.trim()].filter(Boolean);
+const blockMediaTags = new Set([
+  'video',
+  'audio',
+  'iframe',
+  'figure',
+  'table',
+  FORUM_VIDEO_TAG,
+  FORUM_AUDIO_TAG,
+  FORUM_MATH_BLOCK_TAG
+]);
+
+function stickerRowHtmlFromParagraph(paragraph: HTMLElement, resolveImageUrl: ForumImageUrlResolver) {
+  const output: string[] = [];
+  let line: Node[] = [];
   let changed = false;
-  const result = sourcePieces
-    .map((piece) => {
-      if (isStickerMediaOnlyHtml(piece)) {
-        changed = true;
-        return `<${FORUM_STICKER_ROW_TAG}>${stickerRowMediaHtml(piece)}</${FORUM_STICKER_ROW_TAG}>`;
-      }
-      const splitHtml = splitLargeStickerMediaFromTextHtml(piece, resolveImageUrl);
-      if (splitHtml) {
-        changed = true;
-        return splitHtml;
-      }
-      const inlineMediaLineHtml = inlineStickerMediaLineHtml(piece, resolveImageUrl);
-      if (inlineMediaLineHtml) {
-        changed = true;
-        return inlineMediaLineHtml;
-      }
-      const inlineHtml = inlineMixedStickerMediaHtml(piece);
-      if (inlineHtml !== piece) changed = true;
-      return `<p>${inlineHtml}</p>`;
-    })
-    .join('');
-  return changed ? result : '';
+  const flush = () => {
+    const nodes = line;
+    line = [];
+    const piece = escapeQuotedHtmlTagDelimiters(nodes.map((node) => node.toString()).join('')).trim();
+    if (!piece) return;
+    if (isStickerMediaOnlyHtml(piece)) {
+      output.push(`<${FORUM_STICKER_ROW_TAG}>${stickerRowMediaHtml(piece)}</${FORUM_STICKER_ROW_TAG}>`);
+      changed = true;
+      return;
+    }
+    const formatted =
+      splitLargeStickerMediaFromTextHtml(nodes, resolveImageUrl) || inlineStickerMediaLineHtml(piece, resolveImageUrl);
+    const inlineHtml = formatted ? piece : inlineMixedStickerMediaHtml(piece);
+    if (formatted || inlineHtml !== piece) changed = true;
+    output.push(formatted || `<p>${inlineHtml}</p>`);
+  };
+  for (const child of paragraph.childNodes) {
+    const tag = forumImageTagName(child);
+    if (tag === 'br' || blockMediaTags.has(tag)) {
+      flush();
+      if (tag !== 'br') output.push(child.toString());
+    } else line.push(child);
+  }
+  flush();
+  return changed ? output.join('') : '';
 }
 
-function splitLargeStickerMediaFromTextHtml(html: string, resolveImageUrl: ForumImageUrlResolver) {
+function splitLargeStickerMediaFromTextHtml(nodes: readonly Node[], resolveImageUrl: ForumImageUrlResolver) {
   const result: string[] = [];
   const rowItems: string[] = [];
-  const mediaPattern = new RegExp(
-    `(<${FORUM_VIDEO_STICKER_TAG}\\b[^>]*>[\\s\\S]*?<\\/${FORUM_VIDEO_STICKER_TAG}>|<img\\b[^>]*>)`,
-    'gi'
-  );
   let inlineBuffer = '';
-  let cursor = 0;
-  let changed = false;
   const flushRowItems = () => {
     if (!rowItems.length) return;
     result.push(`<${FORUM_STICKER_ROW_TAG}>${rowItems.join(' ')}</${FORUM_STICKER_ROW_TAG}>`);
@@ -927,26 +949,69 @@ function splitLargeStickerMediaFromTextHtml(html: string, resolveImageUrl: Forum
     flushRowItems();
     result.push(inlineStickerMediaLineHtml(inlineHtml, resolveImageUrl) || `<p>${inlineHtml}</p>`);
   };
-  let match = mediaPattern.exec(html);
-  while (match) {
-    inlineBuffer += html.slice(cursor, match.index);
-    const mediaHtml = match[0];
-    const attributes = stickerMediaAttributesFromHtml(mediaHtml);
-    if (shouldSplitStickerMediaElementFromText(mediaHtml, attributes)) {
-      flushInlineBuffer();
-      rowItems.push(stickerRowMediaHtml(mediaHtml).trim());
-      changed = true;
-    } else {
-      inlineBuffer += mediaHtml;
+  const large = new Set<HTMLElement>();
+  const containers = new Set<HTMLElement>();
+  for (const node of nodes) {
+    if (!(node instanceof HTMLElement)) continue;
+    const tag = forumImageTagName(node);
+    const media =
+      tag === 'img' || tag === FORUM_VIDEO_STICKER_TAG
+        ? [node]
+        : node.querySelectorAll(`img, ${FORUM_VIDEO_STICKER_TAG}`);
+    for (const image of media) {
+      const attributes = htmlElementAttributes(image);
+      if (
+        !(forumImageTagName(image) === FORUM_VIDEO_STICKER_TAG || isForumStickerImage(attributes)) ||
+        !shouldSplitStickerMediaFromText(attributes)
+      )
+        continue;
+      large.add(image);
+      for (
+        let parent = image.parentNode;
+        parent && parent !== node.parentNode && !containers.has(parent);
+        parent = parent.parentNode
+      )
+        containers.add(parent);
     }
-    cursor = mediaPattern.lastIndex;
-    match = mediaPattern.exec(html);
   }
-  inlineBuffer += html.slice(cursor);
-  if (!changed) return '';
+  if (!large.size) return '';
+  type StickerPart = { large: boolean; html: string };
+  const splitNodes = (children: readonly Node[]): StickerPart[] => {
+    const parts: StickerPart[] = [];
+    for (const child of children) {
+      let pieces: StickerPart[];
+      if (child instanceof HTMLElement && containers.has(child)) {
+        const tag = child.rawTagName;
+        const start = escapeQuotedHtmlTagDelimiters(`<${tag}${child.rawAttrs ? ' ' + child.rawAttrs : ''}>`);
+        pieces = splitNodes(child.childNodes);
+        for (const piece of pieces) piece.html = start + piece.html + `</${tag}>`;
+      } else {
+        pieces = [
+          {
+            large: child instanceof HTMLElement && large.has(child),
+            html: escapeQuotedHtmlTagDelimiters(child.toString())
+          }
+        ];
+      }
+      for (const piece of pieces) {
+        const previous = parts.at(-1);
+        if (previous && previous.large === piece.large) previous.html += (piece.large ? ' ' : '') + piece.html;
+        else parts.push(piece);
+      }
+    }
+    return parts;
+  };
+  for (const { large: standalone, html } of splitNodes(nodes)) {
+    if (standalone) {
+      flushInlineBuffer();
+      rowItems.push(stickerRowMediaHtml(html).trim());
+    } else {
+      inlineBuffer += html;
+    }
+  }
   flushInlineBuffer();
   flushRowItems();
-  return changed ? result.join('') : '';
+  return result.join('');
 }
 
 function inlineStickerMediaLineHtml(html: string, resolveImageUrl: ForumImageUrlResolver) {
@@ -972,19 +1037,6 @@ function shouldWrapStickerMediaInOwnLine(
     return explicitDimension > INLINE_EMOJI_MAX_SIZE && explicitDimension <= INLINE_STICKER_MAX_SIZE;
   const knownDimensions = knownForumStickerSourceDimensions(attributes, resolveImageUrl);
   return Math.max(knownDimensions?.width || 0, knownDimensions?.height || 0, 48) > INLINE_EMOJI_MAX_SIZE;
-}
-
-function stickerMediaAttributesFromHtml(html: string) {
-  const videoMatch = html.match(new RegExp(`^<${FORUM_VIDEO_STICKER_TAG}\\b([^>]*)>`, 'i'));
-  const imageMatch = html.match(/^<img\b([^>]*)>/i);
-  return forumImageAttributesFromText(videoMatch?.[1] || imageMatch?.[1] || '');
-}
-
-function shouldSplitStickerMediaElementFromText(html: string, attributes: Record<string, string | undefined>) {
-  return (
-    (new RegExp(`^<${FORUM_VIDEO_STICKER_TAG}\\b`, 'i').test(html) || isForumStickerImage(attributes)) &&
-    shouldSplitStickerMediaFromText(attributes)
-  );
 }
 
 function shouldSplitStickerMediaFromText(attributes: Record<string, string | undefined>) {

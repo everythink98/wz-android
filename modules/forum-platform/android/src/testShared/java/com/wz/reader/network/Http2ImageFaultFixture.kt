@@ -191,26 +191,39 @@ internal class Http2ImageFaultFixture(
     println("HTTP2_OFFLINE connections=" + attempts + " terminals=" + terminals.get())
   }
 
-  fun assertRetiredRuntimeDoesNotReplay() {
+  fun assertImageFinishesAfterRecovery(explicitSave: Boolean) {
     warmAndDrop()
     val done = CountDownLatch(1)
     val successes = AtomicInteger()
-    val retired = call("/retired.png")
+    val request = Request.Builder().url(url("/retired.png"))
+    if (explicitSave) request.header(FORUM_MEDIA_SOURCE_HEADER, "linuxdo")
+      .header("User-Agent", "fixture").tag(ImageRequestPurpose::class.java, ImageRequestPurpose.IMAGE_SAVE)
+    val retired = NetworkProxyRuntime.imageCallFactory.newCall(request.build()).also { activeCalls.add(it) }
     retired.enqueue(object : Callback {
       override fun onFailure(call: Call, error: IOException) { done.countDown() }
-      override fun onResponse(call: Call, response: Response) { response.close(); successes.incrementAndGet(); done.countDown() }
+      override fun onResponse(call: Call, response: Response) {
+        try {
+          if (response.use { it.isSuccessful && it.body?.bytes()?.contentEquals(png) == true }) successes.incrementAndGet()
+        } finally {
+          done.countDown()
+        }
+      }
     })
     await("request must first acquire the stale connection") { acquired.size == 2 }
     NetworkProxyRuntime.recoverForumReadChannel("linuxdo")
     assertTrue(done.await(12, TimeUnit.SECONDS))
-    assertEquals("retired image context must not silently send a recovery request", 0, successes.get())
-    assertFalse("Fresco must receive a failure instead of interpreting this as consumer cancellation", retired.isCanceled())
-    assertNoReplay()
+    assertEquals("read recovery must preserve an unowned image or explicit save", 1, successes.get())
+    assertFalse(retired.isCanceled())
+    assertEquals(2, server.requestCount)
   }
 
   fun awaitStalledImages(count: Int) = await("all images must acquire the old connection") { acquired.size >= count + 1 }
 
-  fun assertNoReplay() = assertEquals("only the warm request may reach the server", 1, server.requestCount)
+  fun assertBothImagesDelivered() {
+    val paths = List(3) { server.takeRequest(1, TimeUnit.SECONDS)?.path }
+    assertEquals("each mounted image must reach the fresh connection once", setOf("/warm.png", "/fresco.png", "/glide.png"), paths.toSet())
+    assertEquals(3, server.requestCount)
+  }
 
   fun assertWriteFaultObserved() {
     if (blockWrites) assertTrue("the platform must actually enter the blocked raw write", writesBlocked.await(2, TimeUnit.SECONDS))

@@ -4,6 +4,50 @@ import { fetchLinuxDoPollCapabilities, normalizeLinuxDoPollCapabilities } from '
 
 describe('LinuxDo poll capabilities', () => {
   it.each([
+    () => new Response('', { status: 404 }),
+    () => Response.json({ current_user: null }),
+    () => new Response('denied', { status: 403, headers: { 'Discourse-Logged-Out': '1' } })
+  ])('requests account recheck only for a recognized current-session logout', async (session) => {
+    const fetcher = async (url: string) => (url.endsWith('/session/current.json') ? session() : Response.json({}));
+    await expect(fetchLinuxDoPollCapabilities({ fetcher, userAgent: 'test' })).rejects.toMatchObject({
+      reason: 'account-recheck-required'
+    });
+  });
+
+  it('preserves an ordinary current-session permission denial', async () => {
+    const fetcher = async (url: string) =>
+      url.endsWith('/session/current.json')
+        ? Response.json({ error_type: 'permission_denied' }, { status: 403 })
+        : Response.json({});
+    await expect(fetchLinuxDoPollCapabilities({ fetcher, userAgent: 'test' })).rejects.toMatchObject({
+      reason: 'permission'
+    });
+  });
+
+  it.each([401, 403])('cannot infer logout from HTTP %s alone', async (status) => {
+    const fetcher = async (url: string) =>
+      url.endsWith('/session/current.json') ? new Response('', { status }) : Response.json({});
+    let failure: unknown;
+    try {
+      await fetchLinuxDoPollCapabilities({ fetcher, userAgent: 'test' });
+    } catch (error) {
+      failure = error;
+    }
+    expect(failure).toBeInstanceOf(Error);
+    expect(failure).not.toHaveProperty('loginRequired', true);
+  });
+  it.each([null, '', ' '])('does not infer permission from an absent threshold or user level %j', (missing) => {
+    const normalize = (level: unknown, threshold: unknown) =>
+      normalizeLinuxDoPollCapabilities(
+        { site_settings: { poll_enabled: true, poll_minimum_trust_level_to_create: threshold } },
+        { current_user: { trust_level: level } }
+      );
+    expect(normalize(2, missing)).not.toHaveProperty('minTrust');
+    expect(normalize(2, missing).canCreate).not.toBe(true);
+    expect(normalize(missing, 0).canCreate).not.toBe(true);
+    expect(normalize(0, 0).canCreate).toBe(true);
+  });
+  it.each([
     { trust_level: 0, can_create_poll: true },
     { trust_level: 2, can_create_poll: false }
   ])('uses the server poll permission for $can_create_poll regardless of trust level', (current_user) => {

@@ -1,3 +1,4 @@
+import { captureDiagnosticEvents } from '../../../tests/helpers/diagnosticEvents';
 import { createDiscourseReadingClock } from '../../../tests/helpers/discourseReadingClock';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { QueryClient } from '@tanstack/react-query';
@@ -15,7 +16,6 @@ import {
   withDiagnosticFetcher,
   withNativeDiagnosticRequest
 } from '@/platform/diagnostics/diagnostics';
-import type { DiagnosticEvent } from '@/platform/diagnostics/diagnosticPolicy';
 
 const batch = { topicId: '12', topicTime: 1000, timings: { 1: 1000, 40: 1000 } };
 const json = (value: unknown, status = 200, headers = {}) => new Response(JSON.stringify(value), { status, headers });
@@ -41,6 +41,27 @@ function setupReadingRuntime(fetcher: Fetcher) {
 }
 
 describe('LinuxDo reading transport', () => {
+  it('lets another active reading batch finish when the first waiter cancels during token lookup', async () => {
+    const first = new AbortController();
+    const entered = Promise.withResolvers<void>();
+    let lookups = 0;
+    const fetcher = vi.fn<Fetcher>(async (url, init) => {
+      if (!url.endsWith('/session/csrf')) return new Response('');
+      if (++lookups > 1) return json({ csrf: 'fixture' });
+      entered.resolve();
+      return new Promise<Response>((_, reject) =>
+        init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+      );
+    });
+    const send = createLinuxDoReadingSender({ fetcher, scope: () => 'alice', userAgent: () => 'fixture' });
+    const canceled = send(batch, 'alice', first.signal).catch((error: unknown) => error);
+    await entered.promise;
+    const active = send(batch, 'alice', new AbortController().signal);
+    first.abort();
+    await expect(canceled).resolves.toBeInstanceOf(Error);
+    await expect(active).resolves.toBeUndefined();
+    expect(fetcher.mock.calls.filter(([url]) => url.endsWith('/topics/timings'))).toHaveLength(1);
+  });
   it('obtains a new CSRF token when the User-Agent changes within the same identity', async () => {
     let agent = 'first-agent';
     let token = 0;
@@ -154,16 +175,33 @@ describe('LinuxDo reading transport', () => {
 
   it('preserves a confirmed timings response when the scope changes after sending', async () => {
     let identity = 'alice';
+    const dispatched = Promise.withResolvers<{ path: string; method?: string }>();
+    const response = Promise.withResolvers<Response>();
+    const onConfirmed = vi.fn();
     const sender = createLinuxDoReadingSender({
       scope: () => identity,
       userAgent: () => 'fixture-agent',
-      fetcher: async (url) => {
+      fetcher: async (url, init) => {
+        const request = prepareRequestToSend(init);
         if (url.endsWith('/session/csrf')) return json({ csrf: 'fixture' });
-        identity = 'bob';
-        return new Response('');
+        dispatched.resolve({ path: new URL(url).pathname, method: request?.method });
+        return response.promise;
       }
     });
-    await expect(sender(batch, 'alice', new AbortController().signal)).resolves.toBeUndefined();
+    const sending = sender(batch, 'alice', new AbortController().signal).then(onConfirmed);
+    try {
+      expect(await Promise.race([dispatched.promise, sending.then(() => null)])).toEqual({
+        path: '/topics/timings',
+        method: 'POST'
+      });
+      identity = 'bob';
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(onConfirmed).not.toHaveBeenCalled();
+    } finally {
+      response.resolve(new Response(''));
+      await sending;
+    }
+    expect(onConfirmed).toHaveBeenCalledExactlyOnceWith(undefined);
   });
 
   it.each([100_000, 100_001])(
@@ -362,10 +400,7 @@ describe('LinuxDo reading transport', () => {
   });
 
   it('correlates serialized reading and visit fields with consumed responses without exposing private data or adding requests', async () => {
-    const events: DiagnosticEvent[] = [];
-    setDiagnosticWriter((line) => {
-      events.push(JSON.parse(line));
-    });
+    const events = captureDiagnosticEvents();
     const topicId = '31415926';
     const responses: Response[] = [];
     const postRequests: string[] = [];

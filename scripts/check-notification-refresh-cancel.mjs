@@ -3,15 +3,14 @@ import { execFileSync } from 'node:child_process';
 import { setTimeout } from 'node:timers/promises';
 import { captureDeviceScreenshot } from './device-screenshot.mjs';
 
-import { prepareDeviceEvidence, runAgentDevice } from './agent-device-runtime.mjs';
+import { androidGestureCommands, prepareDeviceEvidence } from './agent-device-runtime.mjs';
 
 // Light theme, aggregate notification list at the top. Does not open messages or mark them read.
 const serial = process.env.ANDROID_SERIAL;
 const evidence = process.argv[2];
 assert(serial && evidence, 'Set ANDROID_SERIAL and pass an ignored evidence directory.');
 prepareDeviceEvidence(evidence);
-const device = (...args) =>
-  runAgentDevice([...args, '--platform', 'android', '--serial', serial], { capture: true, echoCapture: false });
+const { run: device, snapshot } = androidGestureCommands(serial);
 device('wait', 'id="notification-source-all"', '10000');
 device('press', 'id="notification-source-all"');
 device(
@@ -20,7 +19,7 @@ device(
   '60000'
 );
 await setTimeout(1000);
-const nodes = JSON.parse(device('snapshot', '--json')).data.nodes;
+const nodes = snapshot();
 const list = nodes.find((node) => /^notification-outcome-(data|empty|partial)-all$/.test(node.identifier || ''))?.rect;
 assert(list?.x === 0 && list.height > 0, 'Start on a full, settled notification list.');
 

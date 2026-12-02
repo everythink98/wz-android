@@ -264,9 +264,10 @@ const browserFetchOwnerByReadOperation: Record<ForumReadOperation, BrowserFetchI
 };
 
 type ReadAttemptRequests = 'none' | 'foreground-read' | 'unsafe-only' | 'mixed';
-type ReadAttempt = { requests: ReadAttemptRequests };
+type ReadAttempt = { requests: ReadAttemptRequests; interruptedRequests: Set<unknown> };
 type ReadAttemptOutcome<T> =
-  { kind: 'succeeded'; result: T } | { kind: 'failed'; error: unknown; requests: ReadAttemptRequests };
+  | { kind: 'succeeded'; result: T }
+  | { kind: 'failed'; error: unknown; requests: ReadAttemptRequests; interrupted: boolean };
 type AccountFailureReason = 'http-401' | 'account-recheck-required';
 type AccountFailure = { phase: 'pending' | 'reported'; reason: AccountFailureReason };
 type ReadResultHandoff<T> = {
@@ -299,7 +300,19 @@ function withManagedReadIntent(fetcher: Fetcher, operation: ForumReadOperation, 
         ? 'unsafe'
         : 'foreground-read';
     attempt.requests = observeReadRequest(attempt.requests, request);
-    return fetcher(input, existingIntent ? init : withBrowserFetchIntent(init || {}, defaultIntent));
+    return fetcher(input, existingIntent ? init : withBrowserFetchIntent(init || {}, defaultIntent)).catch(
+      (error: unknown) => {
+        if (
+          request === 'foreground-read' &&
+          error instanceof Error &&
+          (error.name === 'AbortError' ||
+            error.message === REQUEST_CANCELED_MESSAGE ||
+            (error instanceof TypeError && error.message === 'Network request failed'))
+        )
+          attempt.interruptedRequests.add(error);
+        throw error;
+      }
+    );
   };
 }
 
@@ -373,13 +386,12 @@ function blockedReadError(source: Source, plan: Extract<ForumReadPlan, { state: 
 
 export function createReadGateway<Dependencies extends ReadGatewayDependencies>(dependencies: Dependencies) {
   const currentEnabledSources = () => normalizeEnabledSources(dependencies.getEnabledSources?.());
-  const readSessionSnapshot = (source: SessionSource) => dependencies.readSessionRuntimeSnapshot(source);
   const getReadPlan = (source: Source, operation: ForumReadOperation) =>
     resolveForumReadPlan(
       source,
       operation,
       currentEnabledSources().includes(source),
-      isSessionSource(source) ? readSessionSnapshot(source) : undefined
+      isSessionSource(source) ? dependencies.readSessionRuntimeSnapshot(source) : undefined
     );
   const read = async <T>(
     source: FeedSource,
@@ -437,7 +449,9 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
     const planSources = source === 'all' ? includedSources : [source];
     const sessionSnapshots = new Map(
       planSources.flatMap((planSource) =>
-        isSessionSource(planSource) ? ([[planSource, readSessionSnapshot(planSource)]] as const) : []
+        isSessionSource(planSource)
+          ? ([[planSource, dependencies.readSessionRuntimeSnapshot(planSource)]] as const)
+          : []
       )
     );
     const planSnapshot = new Map(
@@ -477,7 +491,8 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
         planSources.every(
           (planSource) =>
             isSessionSource(planSource) &&
-            readSessionSnapshot(planSource).identityKey === sessionSnapshots.get(planSource)?.identityKey
+            dependencies.readSessionRuntimeSnapshot(planSource).identityKey ===
+              sessionSnapshots.get(planSource)?.identityKey
         ));
     const recoveryCommitIsEligible = () => readIsCurrent() && activeSignal?.aborted !== true;
     const accountFailures = new Map<Source, AccountFailure>();
@@ -613,7 +628,8 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
             linuxDoRecheck ??= Promise.resolve(
               dependencies.requestAccountRecheck('linuxdo', linuxDoSession.sessionEpoch, trace.traceId)
             );
-            if ((await linuxDoRecheck) && !init?.signal?.aborted && recoveryCommitIsEligible()) {
+            const confirmed = await withAbortableTimeout(linuxDoRecheck, { signal: init?.signal ?? activeSignal });
+            if (confirmed && !init?.signal?.aborted && recoveryCommitIsEligible()) {
               return dependencies.fetcher(input, init);
             }
           }
@@ -685,7 +701,7 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
             : undefined
         );
       const runReadAttempt = async (): Promise<ReadAttemptOutcome<T>> => {
-        const attempt: ReadAttempt = { requests: 'none' };
+        const attempt: ReadAttempt = { requests: 'none', interruptedRequests: new Set() };
         try {
           const result =
             source === 'linuxdo' || source === 'nodeseek'
@@ -698,7 +714,14 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
               : await runOperation(operationFetcher, attempt);
           return { kind: 'succeeded', result };
         } catch (error) {
-          return { kind: 'failed', error, requests: attempt.requests };
+          return {
+            kind: 'failed',
+            error,
+            requests: attempt.requests,
+            interrupted:
+              attempt.interruptedRequests.has(error) ||
+              (error instanceof RequestCanceledError && attempt.interruptedRequests.has(error.cause))
+          };
         }
       };
       const runReadAttempts = async () => {
@@ -709,6 +732,7 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
         const recoveryEligible = recoveryCommitIsEligible();
         const retryAfterRotation =
           source !== 'all' &&
+          firstAttempt.interrupted &&
           currentReadNetworkRuntimeGeneration(source) > expectedGeneration &&
           requests === 'foreground-read' &&
           recoveryEligible;
@@ -801,7 +825,7 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
           )
         : await runReadAttempts();
       if (!readIsCurrent()) {
-        throw new Error(REQUEST_CANCELED_MESSAGE);
+        throw new RequestCanceledError();
       }
       if (
         source === 'all' &&
@@ -846,8 +870,9 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
           throw new RequestCanceledError();
         reportAccountFailure(planSource, reason, handoff);
       }
-      if (!readIsCurrent()) throw new Error(REQUEST_CANCELED_MESSAGE);
+      if (!readIsCurrent()) throw new RequestCanceledError();
       if (readingRequest && dependencies.reading && linuxDoAuthenticated) {
+        if (activeSignal?.aborted) throw new RequestCanceledError();
         const expectedReadingScope = discourseAuth?.readingScope;
         const record = result && typeof result === 'object' ? (result as Record<string, unknown>) : {};
         const primaryCandidates: unknown[] = Array.isArray(result)
@@ -995,7 +1020,7 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
       diagnosticOperation,
       'account-data',
       (credentials) => {
-        if (readSessionSnapshot(source).identityKey !== `${source}:${options.userId}`) {
+        if (dependencies.readSessionRuntimeSnapshot(source).identityKey !== `${source}:${options.userId}`) {
           throw new RequestCanceledError();
         }
         return operation(credentials);
@@ -1181,10 +1206,6 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
     },
     getReadingBatch,
     getReadPlan,
-    async hasYaohuoCredential() {
-      const plan = getReadPlan('yaohuo', 'feed');
-      return plan.state === 'ready' && plan.lane === 'authenticated';
-    },
     getCategories(options: ManagedGetCategoriesOptions = {}, context?: ReadGatewayReadContext) {
       const source = options.source || 'all';
       return read(
@@ -1431,21 +1452,24 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
             trace
           );
           if (options.isPrivateMessage || result.isPrivateMessage)
-            return { ...result, isPrivateMessage: true, reading: undefined };
+            return copySourceDiagnosticSummary({ ...result, isPrivateMessage: true, reading: undefined }, result);
           return options.source === 'linuxdo'
-            ? {
-                ...result,
-                reading: {
-                  ...result.reading,
-                  topicId: options.id,
-                  readPostNumbers: [
-                    ...new Set([
-                      ...(result.reading?.readPostNumbers || []),
-                      ...result.items.flatMap((reply) => (reply.serverRead && reply.floor ? [reply.floor] : []))
-                    ])
-                  ]
-                }
-              }
+            ? copySourceDiagnosticSummary(
+                {
+                  ...result,
+                  reading: {
+                    ...result.reading,
+                    topicId: options.id,
+                    readPostNumbers: [
+                      ...new Set([
+                        ...(result.reading?.readPostNumbers || []),
+                        ...result.items.flatMap((reply) => (reply.serverRead && reply.floor ? [reply.floor] : []))
+                      ])
+                    ]
+                  }
+                },
+                result
+              )
             : result;
         },
         context,

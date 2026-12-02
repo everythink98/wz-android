@@ -1,6 +1,5 @@
 // @vitest-environment node
 import { describe, expect, it, vi } from 'vitest';
-import path from 'node:path';
 import {
   backgroundCycleReceipt,
   backgroundJobRegistration,
@@ -80,8 +79,8 @@ async function runBackgroundFixture({
       positionals: []
     })
   }));
-  vi.doMock('node:fs', () => ({
-    existsSync: () => false,
+  vi.doMock('node:fs', async (actual) => ({
+    ...(await actual<typeof import('node:fs')>()),
     mkdirSync: () => {},
     writeFileSync: (file: string, value: string) => {
       if (!file.endsWith('.json')) return;
@@ -106,16 +105,14 @@ async function runBackgroundFixture({
       }
     }
   }));
-  const argv = process.argv;
   let outcome: { kind: 'passed' } | { kind: 'failed'; error: unknown } = { kind: 'passed' };
   try {
-    // Exercise the real CLI body without exporting or replacing its control flow.
-    process.argv = [argv[0]!, path.resolve('scripts/run-notification-background-device-proof.mjs')];
-    await import('../../scripts/run-notification-background-device-proof.mjs');
+    const { runNotificationBackgroundProof } =
+      await import('../../scripts/run-notification-background-device-proof.mjs');
+    await runNotificationBackgroundProof();
   } catch (error) {
     outcome = { kind: 'failed', error };
   } finally {
-    process.argv = argv;
     vi.doUnmock('node:util');
     vi.doUnmock('node:fs');
     vi.doUnmock('../../scripts/review-proof-checkpoint.mjs');

@@ -55,20 +55,14 @@ import {
   loadNotificationState,
   saveNotificationState,
   recordNotificationSnapshot,
-  recordNotificationDelivery,
-  clearNotificationSourceForContentDisable,
+  notificationWorkerStore,
   resetNotificationSourceIdentity
 } from '@/platform/notifications/notificationStore';
 import {
   runNotificationBackgroundWorker,
   notificationIdentifiersForIdentity
 } from '@/platform/notifications/notificationWorker';
-import {
-  notificationPermissionGranted,
-  presentSourceNotification,
-  reconcileSourceNotificationSlots,
-  dismissSourceNotificationExact
-} from '@/platform/notifications/notificationSystem';
+import { dismissSourceNotificationExact, notificationWorkerSystem } from '@/platform/notifications/notificationSystem';
 import { diagnosticBuildContext } from '@/platform/diagnostics/nativeDiagnosticJournal';
 import { createUserActivityResponse, laneFor } from '../../tests/fixtures/userActivityEvidence';
 import type { Source, Topic } from '@/domain/forum/models';
@@ -97,6 +91,7 @@ import {
 import { readingEntryProofModes, verifyReadingEntryProof, type ReadingProofAction } from './readingEntryProof';
 import { verifyEditorReceiptReview } from './editorReceiptReview';
 import { scopedAggregateFeedFixtureCursor, verifySourcePaginationReview } from './sourcePaginationReview';
+import { assertProofStorageBindings } from '../reader-storage-proof/bindings';
 
 // Isolated developer entry only. Synthetic payloads test boundaries, never upstream protocol claims.
 // HTTP fixtures use the supplied fetcher; the platform-export route uses an instrumentation-owned loopback server.
@@ -184,6 +179,7 @@ function BrowserProbe({
 }
 
 async function execute(token: string, mount: (node: ReactNode) => void, status: (text: string) => void) {
+  await assertProofStorageBindings(token);
   check((await AsyncStorage.getItem('reader-storage-proof-owner')) === 'isolated', 'Refusing unowned device storage');
   const environment = await acquireReviewProofEnvironment(
     () => AsyncStorage.getItem(NOTIFICATION_STORAGE_KEY),
@@ -1436,7 +1432,7 @@ async function execute(token: string, mount: (node: ReactNode) => void, status: 
           return useUserController(userOptions('nodeseek', gateway));
         });
         await until(() => get().userProfile?.topics?.length === 15, 'Initial page not loaded');
-        const paging = get().loadMoreUserTopics();
+        const paging = get().loadMoreActivity('topics');
         await until(() => pageStarted, 'Next page not started');
         refreshing = true;
         const refreshingPromise = get().refreshUser();
@@ -1795,7 +1791,7 @@ async function execute(token: string, mount: (node: ReactNode) => void, status: 
     // The guarded runner grants this permission only on the named isolated AVD, then restores its prior state.
     write('grant-notifications');
     const permissionDeadline = Date.now() + 15000;
-    while (!(await notificationPermissionGranted())) {
+    while (!(await notificationWorkerSystem.permissionGranted())) {
       check(Date.now() < permissionDeadline, 'Runner did not grant isolated notification permission');
       await delay(100);
     }
@@ -1858,27 +1854,21 @@ async function execute(token: string, mount: (node: ReactNode) => void, status: 
                 };
               }
             },
-            store: {
-              load: loadNotificationState,
-              record: recordNotificationDelivery,
-              clearForContentDisable: clearNotificationSourceForContentDisable
-            },
+            store: notificationWorkerStore,
             system: {
-              permissionGranted: notificationPermissionGranted,
-              reconcileDigests: reconcileSourceNotificationSlots,
+              ...notificationWorkerSystem,
               presentDigest: async (source, digest, identifier, assertCurrent) => {
                 if (mode === 'native-failure') {
                   nativeFailureSeen = true;
                   throw new Error('Injected Native presentation failure');
                 }
-                const value = await presentSourceNotification(source, digest, identifier, assertCurrent);
+                const value = await notificationWorkerSystem.presentDigest(source, digest, identifier, assertCurrent);
                 if (mode === 'identity-change') {
                   activeIdentity = 'nodeseek:8';
                   await resetNotificationSourceIdentity('nodeseek', activeIdentity);
                 }
                 return value;
-              },
-              dismissDigest: (_source, identifier) => dismissSourceNotificationExact(identifier)
+              }
             }
           });
           const persisted = (await loadNotificationState()).sources.nodeseek;
@@ -2048,7 +2038,7 @@ function ProofApp() {
   const [status, setStatus] = useState('Isolated remediation proof');
   useEffect(() => {
     void Linking.getInitialURL().then((url) => {
-      const background = /^wzreviewproof:\/\/background\/(success|deadline|cleanup)\/([a-f0-9]{32})$/.exec(url || '');
+      const background = /^wzreviewproofv2:\/\/background\/(success|deadline|cleanup)\/([a-f0-9]{32})$/.exec(url || '');
       if (background) {
         void prepareBackgroundProof(background[1] as 'success' | 'deadline' | 'cleanup', background[2]).then(
           () => setStatus(`Background proof ${background[1]} ready`),
@@ -2061,7 +2051,7 @@ function ProofApp() {
         setContent(<PlatformExportsProof token={exports[1]} />);
         return;
       }
-      const acceptance = /^wzreviewproof:\/\/(boundaries|recovery|cold-recovery|notification)\/([a-f0-9]{32})$/.exec(
+      const acceptance = /^wzreviewproofv2:\/\/(boundaries|recovery|cold-recovery|notification)\/([a-f0-9]{32})$/.exec(
         url || ''
       );
       if (acceptance) {
@@ -2069,7 +2059,7 @@ function ProofApp() {
         setStatus('Pro 修复专项设备验收');
         return;
       }
-      const token = /^wzreviewproof:\/\/run\/([a-f0-9]{32})$/.exec(url || '')?.[1];
+      const token = /^wzreviewproofv2:\/\/run\/([a-f0-9]{32})$/.exec(url || '')?.[1];
       if (token) void execute(token, setContent, setStatus).catch((error: unknown) => setStatus(String(error)));
     });
   }, []);

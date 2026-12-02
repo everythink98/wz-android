@@ -1,8 +1,8 @@
 import { composerHostMessages } from '../composerHostMessages';
-import React from 'react';
-import { Alert } from 'react-native';
+import { Alert, TextInput } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { beforeEach, afterEach, describe, expect, it, jest } from '@jest/globals';
+import { cleanup } from '@testing-library/react-native';
 import { act, fireEvent, render, waitFor } from '../render';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { appQueryClient } from '@/platform/query/serverState';
@@ -19,12 +19,11 @@ import { MessageSubmissionFixture } from '../composerMessageFixture';
 import { uploadYaohuoReplyImage } from '@/sources/yaohuo/imageUpload';
 import { appendReplyImageMarkup, replyImageMarkupForSource } from '@/sources/imageUpload';
 import { MAX_COMPOSER_MARKDOWN_LENGTH, type ComposerSnapshot } from '@/domain/forum/structuredComposer';
+import { getAnimatedStyle } from 'react-native-reanimated';
 
 jest.mock('react-native-reanimated', () => ({
   ...jest.requireActual<typeof import('react-native-reanimated')>('react-native-reanimated'),
   __esModule: true,
-  useAnimatedKeyboard: () =>
-    (require('react') as typeof React).useRef({ height: { value: 0 }, state: { value: 4 } }).current,
   useAnimatedReaction: () => {}
 }));
 // This owner tests the production submission wiring, not native sheet geometry.
@@ -40,6 +39,19 @@ jest.mock('react-native-safe-area-context', () => ({
 type Rendered = Awaited<ReturnType<typeof render>>;
 const editorDocuments = new WeakMap<Rendered, { documentEpoch: number | undefined; snapshot: ComposerSnapshot }>();
 const heldSettlements = new WeakSet<Rendered>();
+const acknowledgedFocus = new WeakMap<ReturnType<Rendered['getByTestId']>, number>();
+async function waitForEditorFocus(view: Rendered) {
+  const webView = view.getByTestId('structured-composer-webview', { includeHiddenElements: true });
+  const previous = acknowledgedFocus.get(webView) ?? 0;
+  const count = await waitFor(() => {
+    const commands = composerHostMessages(view).filter(
+      (message) => message.type === 'COMMAND' && message.payload.name === 'focus'
+    );
+    expect(commands.length).toBeGreaterThan(previous);
+    return commands.length;
+  });
+  acknowledgedFocus.set(webView, count);
+}
 async function bridge(view: Rendered, type: string, payload: unknown, updateDocument = true) {
   const documentEpoch = composerHostMessages(view).findLast((message) => message.type === 'INIT')?.payload
     .documentEpoch;
@@ -85,6 +97,7 @@ async function ready(view: Rendered) {
       }
     });
   await bridge(view, 'READY', { revision: 0 });
+  await waitForEditorFocus(view);
 }
 async function submit(
   view: Rendered,
@@ -126,6 +139,7 @@ describe('composer submission through the production controller and sheet', () =
     await AsyncStorage.clear();
   });
   afterEach(async () => {
+    await cleanup();
     await act(async () => transports.splice(0).forEach((transport) => transport.dispose()));
     jest.restoreAllMocks();
   });
@@ -180,7 +194,15 @@ describe('composer submission through the production controller and sheet', () =
     });
     await fireEvent.press(view.getByText('填入测试草稿'));
     await fireEvent.press(view.getByText('打开测试回复'));
-    if (source !== 'yaohuo') await ready(view);
+    if (source === 'yaohuo') {
+      const panel = view.getByTestId('composer-bottom-sheet');
+      expect(TextInput.prototype.focus).not.toHaveBeenCalled();
+      await fireEvent(view.getByTestId('composer-bottom-sheet-content'), 'layout', {
+        nativeEvent: { layout: { x: 0, y: 0, width: 360, height: 320 } }
+      });
+      await waitFor(() => expect(TextInput.prototype.focus).toHaveBeenCalled());
+      expect(getAnimatedStyle(panel).opacity).toBe(1);
+    } else await ready(view);
     return { view, transport };
   }
   async function openMessage(
@@ -224,6 +246,7 @@ describe('composer submission through the production controller and sheet', () =
         expect(composerHostMessages(view).findLast((message) => message.type === 'INIT')!.payload.markdown).toBe('')
       );
       await fireEvent.press(view.getByText('打开测试回复'));
+      await ready(view);
       expect(composerProofState(view).content).toBe('');
       expect(composerProofState(view).visible).toBe(true);
     }
@@ -349,6 +372,11 @@ describe('composer submission through the production controller and sheet', () =
     if (source === 'yaohuo') await fireEvent.press(view.getByLabelText('发送回复'));
     else await submit(view);
     await waitFor(() => expect(composerProofState(view).visible).toBe(false));
+    if (source === 'yaohuo') {
+      await waitFor(() =>
+        expect(view.queryByTestId('composer-bottom-sheet', { includeHiddenElements: true })).toBeNull()
+      );
+    }
     expect(transport.requests).toHaveLength(2);
   });
   it('settles a confirmed reply even if the subsequent refresh fails', async () => {
@@ -378,6 +406,9 @@ describe('composer submission through the production controller and sheet', () =
     const { view, transport } = await open('yaohuo');
     await fireEvent.press(view.getByLabelText('发送回复'));
     await waitFor(() => expect(composerProofState(view)).toEqual({ visible: false, content: '', busy: false }));
+    await waitFor(() =>
+      expect(view.queryByTestId('composer-bottom-sheet', { includeHiddenElements: true })).toBeNull()
+    );
     expect(transport.requests).toHaveLength(1);
   });
   it('does not restore a submitted draft from a late bridge snapshot', async () => {
@@ -413,6 +444,7 @@ describe('composer submission through the production controller and sheet', () =
     });
     expect(composerProofState(view).content).toBe('');
     expect(transport.requests).toHaveLength(1);
+    await waitForEditorFocus(view);
   });
   it('rejects an expired snapshot without sending and accepts a fresh retry', async () => {
     const { view, transport } = await open();
@@ -431,6 +463,7 @@ describe('composer submission through the production controller and sheet', () =
     await waitFor(() => expect(composerProofState(view).visible).toBe(false));
     expect(composerProofState(view).content).toBe(COMPOSER_DRAFT);
     await fireEvent.press(view.getByText('打开测试回复'));
+    await waitForEditorFocus(view);
     expect(composerProofState(view).content).toBe(COMPOSER_DRAFT);
     expect(transport.requests).toHaveLength(0);
     const postMessage = view.getByTestId('structured-composer-webview', { includeHiddenElements: true }).props
@@ -563,7 +596,10 @@ describe('composer submission through the production controller and sheet', () =
       );
     await fireEvent.press(view.getByLabelText(launcher));
     if (source === 'yaohuo') expect(view.getByLabelText('私信回复内容').props.value).toBe('');
-    else expect(composerHostMessages(view).findLast((message) => message.type === 'INIT')!.payload.markdown).toBe('');
+    else {
+      await ready(view);
+      expect(composerHostMessages(view).findLast((message) => message.type === 'INIT')!.payload.markdown).toBe('');
+    }
   });
   it.each(['nodeseek', 'linuxdo'] as const)(
     'preserves private-message text entered before autosnapshot after a confirmed %s submission',
@@ -747,6 +783,7 @@ describe('composer submission through the production controller and sheet', () =
     await waitFor(() => expect(transport.confirmations).toBe(1));
     await waitFor(() => expect(view.getByLabelText('发私信').props.accessibilityState.disabled).toBe(false));
     await fireEvent.press(view.getByLabelText('发私信'));
+    await ready(view);
     expect(sheetOpen(view)).toBe(true);
     expect(composerHostMessages(view).findLast((message) => message.type === 'INIT')!.payload.markdown).toBe('');
   });
@@ -761,6 +798,7 @@ describe('composer submission through the production controller and sheet', () =
     await waitFor(() => expect(composerProofState(view).busy).toBe(false));
     expect(composerProofState(view).visible).toBe(true);
     expect(composerProofState(view).content).toBe(COMPOSER_DRAFT);
+    await ready(view);
   });
   it.each(['nodeseek', 'linuxdo'] as const)('rechecks %s identity before clearing the draft', async (source) => {
     const { view, transport } = await open(source, 'success', true);

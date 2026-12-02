@@ -1,15 +1,32 @@
-import { useCallback, useEffect, useRef } from 'react';
+import { useEffect } from 'react';
 import { AppState, Keyboard, Platform } from 'react-native';
-import { useSharedValue } from 'react-native-reanimated';
+import { KeyboardState } from 'react-native-keyboard-controller';
+import { useAnimatedReaction, useEvent, useSharedValue, type SharedValue } from 'react-native-reanimated';
 import type { ComposerImeInsetsEvent } from '@/ui/composer/ComposerKeyboardHost';
+import type { KeyboardSource } from './useComposerKeyboardSource';
 
-export function useComposerKeyboardAdmission() {
+export function visibleComposerKeyboardHeight(
+  keyboard: KeyboardSource | null,
+  foreground: SharedValue<boolean>,
+  retainedWhileBackground: SharedValue<boolean>,
+  ignoreOldKeyboard: SharedValue<boolean>,
+  resumedKeyboardHeight: SharedValue<number>
+) {
+  'worklet';
+  const animatedHeight = keyboard?.height.value ?? 0;
+  if (!foreground.value) return retainedWhileBackground.value ? animatedHeight : 0;
+  return ignoreOldKeyboard.value && keyboard?.state.value !== KeyboardState.OPENING
+    ? resumedKeyboardHeight.value
+    : animatedHeight;
+}
+
+export function useComposerKeyboardAdmission(keyboard: KeyboardSource | null) {
   const foreground = useSharedValue(true);
   const retainedWhileBackground = useSharedValue(false);
   const ignoreOldKeyboard = useSharedValue(false);
   const resumedKeyboardHeight = useSharedValue(0);
   const focusedWindowEpoch = useSharedValue<number | null>(null);
-  const latestWindowFocus = useRef({ epoch: -1, focused: false });
+  const latestWindowEpoch = useSharedValue(-1);
   const hasWindowInsets = Platform.OS === 'android' && Number(Platform.Version) >= 30;
 
   useEffect(() => {
@@ -30,27 +47,44 @@ export function useComposerKeyboardAdmission() {
     };
   }, [foreground, hasWindowInsets, ignoreOldKeyboard, resumedKeyboardHeight, retainedWhileBackground]);
 
-  const onImeInsets = useCallback(
-    ({ nativeEvent }: ComposerImeInsetsEvent) => {
-      const { focusEpoch, focused, keyboardBottom } = nativeEvent;
+  useAnimatedReaction(
+    () =>
+      keyboard && {
+        epoch: focusedWindowEpoch.value,
+        foreground: foreground.value,
+        state: keyboard.state.value,
+        height: keyboard.height.value
+      },
+    (frame, previous) => {
+      if (!ignoreOldKeyboard.value || !frame?.foreground || !previous?.foreground || frame.epoch === null) return;
+      const moving = frame.state === KeyboardState.OPENING || frame.state === KeyboardState.CLOSING;
+      if (!moving || (frame.state === previous.state && frame.height === previous.height)) return;
+      // A first opening frame can arrive together with the returning window focus.
+      const startsOpening =
+        frame.state === KeyboardState.OPENING &&
+        (previous.state === KeyboardState.CLOSED || previous.state === KeyboardState.UNKNOWN) &&
+        previous.height === 0;
+      if (frame.epoch === previous.epoch || startsOpening) ignoreOldKeyboard.set(false);
+    }
+  );
+
+  const onImeInsets = useEvent<ComposerImeInsetsEvent>(
+    ({ focusEpoch, focused, keyboardBottom }) => {
+      'worklet';
       // Only the Android window advances this epoch. A split-screen Activity may resume in the same window.
-      const previous = latestWindowFocus.current;
-      if (focusEpoch < previous.epoch) return;
+      if (focusEpoch < latestWindowEpoch.value) return;
+      latestWindowEpoch.set(focusEpoch);
       if (!focused) ignoreOldKeyboard.set(true);
       resumedKeyboardHeight.set(focused ? keyboardBottom : 0);
-      if (focusEpoch !== previous.epoch || focused !== previous.focused) {
-        latestWindowFocus.current = { epoch: focusEpoch, focused };
-        focusedWindowEpoch.set(focused ? focusEpoch : null);
-      }
+      focusedWindowEpoch.set(focused ? focusEpoch : null);
     },
-    [focusedWindowEpoch, ignoreOldKeyboard, resumedKeyboardHeight]
+    ['onImeInsets']
   );
   return {
     foreground,
     retainedWhileBackground,
     ignoreOldKeyboard,
     resumedKeyboardHeight,
-    focusedWindowEpoch,
     onImeInsets
   };
 }

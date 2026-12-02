@@ -1,5 +1,10 @@
 package com.wz.reader
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
@@ -144,6 +149,12 @@ class ImageDownloadTest {
   }
 
   @Test fun declaredSvgFallbackStillRequiresValidXmlWithinTheReadBudget() {
+    val shortInvalid = "<svg><g></svg>"
+    withDownload(MockResponse().setHeader("Content-Type", "image/svg+xml").setBody(shortInvalid)) { server, directory ->
+      val call = OkHttpClient().newCall(Request.Builder().url(server.url("/ordinary.svg")).build())
+      assertThrows(IOException::class.java) { streamImageDownload(call, directory) {} }
+      assertEquals(0, directory.listFiles()!!.size)
+    }
     val prolog = "<!--${"x".repeat(1400)}-->"
     val svgDocuments = listOf("$prolog<svg><g></svg>", "$prolog<!DOCTYPE svg><svg/>", "<!--${"x".repeat(MAX_SVG_BYTES)}--><svg/>")
     for (svg in svgDocuments) {
@@ -179,6 +190,51 @@ class ImageDownloadTest {
       }
       assertEquals(3, chunks)
       assertEquals(0, directory.listFiles()!!.size)
+    }
+  }
+
+  @Test fun limitsKnownAndChunkedRasterWritesAndPreservesTheExactBoundary() {
+    val prefix = ByteArray(1024).apply { pngSignature.copyInto(this) }
+    val oversized = MockResponse().setBody(Buffer().write(prefix)).setHeader("Content-Length", 128L * 1024 * 1024 + 1)
+    withDownload(oversized) { server, directory ->
+      val call = OkHttpClient().newCall(Request.Builder().url(server.url("/declared-image")).build())
+      val failure = assertThrows(IOException::class.java) {
+        streamImageDownload(call, directory, openOutput = { error("oversized image opened a writer") }) {}
+      }
+      assertEquals("图片文件过大", failure.message)
+      assertEquals(0, directory.listFiles()!!.size)
+    }
+    for (chunked in listOf(false, true)) for (extra in listOf(0, 1)) {
+      val bytes = ByteArray(64 + extra).apply { pngSignature.copyInto(this) }
+      val response = MockResponse().setHeader("Content-Type", "image/png")
+      if (chunked) response.setChunkedBody(Buffer().write(bytes), 8) else response.setBody(Buffer().write(bytes))
+      withDownload(response) { server, directory ->
+        val call = OkHttpClient().newCall(Request.Builder().url(server.url("/image")).build())
+        if (extra == 0) {
+          assertEquals(64L, streamImageDownload(call, directory, maxRasterBytes = 64) {}.file.length())
+        } else {
+          assertThrows(IOException::class.java) { streamImageDownload(call, directory, maxRasterBytes = 64) {} }
+          assertEquals(0, directory.listFiles()!!.size)
+        }
+      }
+    }
+  }
+
+  @Test fun cancellingTheCoroutineClosesABlockedNetworkRead() {
+    withDownload(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)) { server, directory ->
+      val call = OkHttpClient().newCall(Request.Builder().url(server.url("/image")).build())
+      runBlocking {
+        val transfer = launch(Dispatchers.IO) { downloadCancellableImage(call, directory) {} }
+        try {
+          assertNotNull(server.takeRequest(3, TimeUnit.SECONDS))
+          transfer.cancel()
+          withTimeout(2000) { transfer.join() }
+          assertTrue(call.isCanceled())
+          assertEquals(0, directory.listFiles()!!.size)
+        } finally {
+          call.cancel()
+        }
+      }
     }
   }
 

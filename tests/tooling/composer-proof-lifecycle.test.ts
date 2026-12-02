@@ -54,7 +54,6 @@ async function runFixture(
   vi.doMock('node:child_process', () => ({ execFileSync: exec }));
   vi.doMock('node:fs', async (importOriginal) => ({
     ...(await importOriginal<typeof import('node:fs')>()),
-    existsSync: () => false,
     mkdirSync: vi.fn(),
     readdirSync: () => [],
     readFileSync: (file: string, encoding?: string) =>
@@ -97,7 +96,8 @@ async function runFixture(
       '--cases',
       scenario.id
     ];
-    await import('../../scripts/run-composer-device-proof.mjs');
+    const { runComposerDeviceProof } = await import('../../scripts/run-composer-device-proof.mjs');
+    await runComposerDeviceProof();
     exitCode = process.exitCode;
   } catch (error) {
     outcome = { kind: 'failed', error };

@@ -44,7 +44,7 @@ describe('NodeSeek action request builders', () => {
   it('builds a reply request with a csrf token and the expected payload', () => {
     const request = buildNodeSeekReplyRequest({
       postId: '723704',
-      content: '  谢谢分享  ',
+      content: '    谢谢分享  \n',
       csrfToken: 'fixed-csrf-token'
     });
 
@@ -57,7 +57,7 @@ describe('NodeSeek action request builders', () => {
         'csrf-token': 'fixed-csrf-token'
       },
       body: JSON.stringify({
-        content: '谢谢分享',
+        content: '    谢谢分享  \n',
         mode: 'new-comment',
         postId: 723704
       })
@@ -108,7 +108,7 @@ describe('NodeSeek action request builders', () => {
     });
 
     expect(JSON.parse(request.body || '{}')).toMatchObject({
-      content: `@bob [#${floor}](https://www.nodeseek.com/post-856117-${page}#${floor})\n\n谢谢分享`
+      content: `@bob [#${floor}](https://www.nodeseek.com/post-856117-${page}#${floor})\n\n  谢谢分享  `
     });
   });
 
@@ -173,7 +173,7 @@ describe('NodeSeek action request builders', () => {
       },
       body: JSON.stringify({
         commentId: 812345,
-        content: '更新后的内容',
+        content: '  更新后的内容  ',
         mode: 'edit-comment'
       })
     });

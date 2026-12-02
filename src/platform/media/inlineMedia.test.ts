@@ -165,6 +165,19 @@ describe('inline media layout', () => {
       })
     ).toEqual({ width: 30, height: 26 });
   });
+  it.each([
+    ['4096', '1', { width: 64, height: 1 }],
+    ['1', '4096', { width: 1, height: 64 }]
+  ])('keeps a visible edge for an inline sticker sized %s by %s', (width, height, expected) => {
+    expect(
+      inlineForumImageDisplaySize({
+        class: 'sticker',
+        src: 'https://www.nodeseek.com/static/image/sticker/ac/01.png',
+        width: String(width),
+        height: String(height)
+      })
+    ).toEqual(expected);
+  });
 
   it('caps inline NodeSeek xhj sticker source dimensions without treating them as emoji', () => {
     expect(

@@ -14,6 +14,7 @@ import { randomNodeSeekContentToken } from './actionRequest';
 import {
   parseNodeSeekPageDocument,
   nodeSeekEmbeddedUserId,
+  nodeSeekEditableUserRank,
   nodeSeekTopicUrl,
   throwIfNodeSeekChallenge
 } from './protocol';
@@ -49,7 +50,7 @@ export async function loadNodeSeekTopicEditContext(
   const user = isRecord(data?.user) ? data.user : {};
   const first = Array.isArray(post.comments) && isRecord(post.comments[0]) ? post.comments[0] : {};
   const poster = isRecord(first.poster) ? first.poster : {};
-  const rank = Number(user.rank);
+  const rank = nodeSeekEditableUserRank(user.rank);
   if (
     !response.ok ||
     String(post.postId) !== topicId ||
@@ -63,9 +64,7 @@ export async function loadNodeSeekTopicEditContext(
   if (
     typeof first.markdown !== 'string' ||
     typeof post.title !== 'string' ||
-    !Number.isSafeInteger(rank) ||
-    rank < 0 ||
-    rank >= 255 ||
+    rank === undefined ||
     !Number.isSafeInteger(post.rank) ||
     Number(post.rank) < 0 ||
     Number(post.rank) > 255

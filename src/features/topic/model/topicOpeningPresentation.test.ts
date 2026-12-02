@@ -155,6 +155,19 @@ describe('topic opening presentation', () => {
     ).toBe(false);
   });
 
+  it('keeps two excerpts of the same floor independently expandable in the opening', () => {
+    const quote = (text: string) =>
+      `<aside class="quote" data-topic="77" data-post="8"><blockquote>${text}</blockquote></aside>`;
+    const result = buildTopicOpeningContent({
+      ...topic,
+      contentHtml: quote('First') + '<p>Between</p>' + quote('Second')
+    });
+    const quotes = result.contentItems.filter((row) => row.type === 'quoteSummary');
+    expect(quotes.map((row) => row.quote.preview)).toEqual(['First', 'Second']);
+    expect(quotes[0].quote.reference).toEqual(quotes[1].quote.reference);
+    expect(quotes[0].instanceKey).not.toBe(quotes[1].instanceKey);
+  });
+
   it('projects compiler fail-closed rows for over-deep opening quote candidates', () => {
     const contentHtml = `${'<aside>'.repeat(1_000)}body${'</aside>'.repeat(1_000)}`;
 

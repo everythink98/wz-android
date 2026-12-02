@@ -21,7 +21,7 @@ import { FORUM_AUDIO_TAG, FORUM_LINK_CARD_TAG, FORUM_VIDEO_STICKER_TAG, FORUM_VI
 import { isNodeSeekHost } from '@/domain/forum/sourceCatalog';
 import type { ForumMediaRequestContext } from '@/platform/media/mediaRequestContext';
 import { createForumStickerRenderers } from '@/ui/content/ForumStickerContent';
-import { useTopicBodyMediaLease } from '../media/TopicBodyMediaCoordinator';
+import { useTopicBodyMediaLease, useTopicBodyPlaybackEnabled } from '../media/TopicBodyMediaCoordinator';
 import { ManagedTopicContentAudio, ManagedTopicContentVideo } from '../media/ManagedTopicContentVideo';
 import { ManagedTopicMediaImage } from '../media/ManagedTopicMediaImage';
 import { useForumContentWidth } from '@/ui/content/ForumContentWidth';
@@ -323,18 +323,41 @@ export function createIframeRenderer({
   webViewBlockMessage: string;
 }): CustomBlockRenderer {
   const VideoEmbedWebView = ({ embedUrl }: { embedUrl: string }) => {
+    const enabled = useTopicBodyPlaybackEnabled();
     const lease = useTopicBodyMediaLease({
+      enabled,
       kind: 'video',
       requestIdentity: `iframe:${mediaSessionIdentity}:${embedUrl}`
     });
-    if (!lease.admitted) {
+    const [unmanaged, setUnmanaged] = useState({ attempt: 0, failed: false });
+    const standalone = lease.attemptId === 'unmanaged';
+    if (enabled && (lease.failure || (standalone && unmanaged.failed))) {
+      return (
+        <Pressable
+          accessibilityLabel="视频加载失败，点按重试"
+          accessibilityRole="button"
+          onPress={standalone ? () => setUnmanaged({ attempt: unmanaged.attempt + 1, failed: false }) : lease.retry}
+          style={embedStyles.blockedWebView}
+        >
+          <Text style={{ color: theme.muted }}>视频加载失败，点按重试</Text>
+        </Pressable>
+      );
+    }
+    if (!enabled || !lease.admitted) {
       return <View pointerEvents="none" style={embedStyles.webView} />;
     }
-    const fail = () => lease.settle('error');
+    const fail = () => {
+      if (standalone) {
+        setUnmanaged((current) => (current.attempt === unmanaged.attempt ? { ...current, failed: true } : current));
+      } else {
+        lease.settle('error');
+      }
+    };
     return (
       <WebView
-        key={lease.attemptId}
+        key={standalone ? unmanaged.attempt : lease.attemptId}
         allowsFullscreenVideo
+        thirdPartyCookiesEnabled={false}
         domStorageEnabled
         javaScriptEnabled
         javaScriptCanOpenWindowsAutomatically={false}
@@ -363,7 +386,7 @@ export function createIframeRenderer({
           <Text style={[htmlRendererStyles.inlineForumImageText, { color: theme.muted }]}>{webViewBlockMessage}</Text>
         </View>
       ) : (
-        <VideoEmbedWebView embedUrl={embedUrl} />
+        <VideoEmbedWebView key={embedUrl} embedUrl={embedUrl} />
       )}
     </View>
   );

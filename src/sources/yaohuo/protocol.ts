@@ -4,6 +4,24 @@ import { sourceCatalog } from '@/domain/forum/sourceCatalog';
 
 export const YAOHUO_BASE_URL: string = sourceCatalog.yaohuo.baseUrl;
 export const YAOHUO_LOGIN_URL = `${YAOHUO_BASE_URL}/waplogin.aspx?siteid=1000`;
+
+export function isYaohuoLoginUrl(value: string) {
+  try {
+    const actual = new URL(value);
+    const expected = new URL(YAOHUO_LOGIN_URL);
+    if (
+      actual.origin !== expected.origin ||
+      actual.username ||
+      actual.password ||
+      actual.pathname.toLowerCase() !== expected.pathname
+    )
+      return false;
+    const siteIds = [...actual.searchParams].filter(([name]) => name.toLowerCase() === 'siteid');
+    return siteIds.length === 1 && siteIds[0]?.[1] === expected.searchParams.get('siteid');
+  } catch {
+    return false;
+  }
+}
 export const YAOHUO_BBS_REFERER = `${YAOHUO_BASE_URL}/bbs/`;
 export const YAOHUO_CATEGORIES: Category[] = [
   { source: 'yaohuo', id: '177', name: '妖火茶馆' },
@@ -50,21 +68,33 @@ export function requireYaohuoRequestUrl(url: string, baseUrl = YAOHUO_BASE_URL) 
 }
 
 export function extractYaohuoTopicParts(href?: string) {
-  const url = absoluteUrl(href, YAOHUO_BASE_URL) || '';
-  try {
-    if (url && !isYaohuoHost(new URL(url).hostname)) {
-      return { id: undefined, classId: undefined, url: '' };
+  const url = absoluteUrl(href, YAOHUO_BASE_URL);
+  if (url && isYaohuoRequestUrl(url)) {
+    const parsed = new URL(url);
+    const id =
+      parsed.pathname.match(/^\/bbs-(\d+)\.html$/i)?.[1] ||
+      (/^\/(?:bbs\/)?(?:book_view|book_re|view)\.aspx$/i.test(parsed.pathname) && queryValue(parsed, 'id'));
+    if (id && /^\d+$/.test(id)) {
+      const classId = queryValue(parsed, 'classid');
+      return { id, classId: /^\d+$/.test(classId) ? classId : undefined, url: normalizeYaohuoUrl(parsed) };
     }
-  } catch {
-    return { id: undefined, classId: undefined, url: '' };
   }
-  const id = url.match(/bbs-(\d+)\.html/i)?.[1] || url.match(/[?&]id=(\d+)/i)?.[1];
-  const classId = url.match(/[?&]classid=(\d+)/i)?.[1];
-  return { id, classId, url: url ? normalizeYaohuoUrl(new URL(url)) : '' };
+  return { id: undefined, classId: undefined, url: '' };
 }
 
 export function yaohuoUserUrl(id: string) {
   return `${YAOHUO_BASE_URL}/bbs/userinfo.aspx?touserid=${encodeURIComponent(id)}`;
+}
+
+export function yaohuoBoardFromListLink(href: string, baseUrl = YAOHUO_BASE_URL) {
+  if (!isYaohuoRequestUrl(href, baseUrl)) return undefined;
+  const url = new URL(href, baseUrl);
+  const id = queryValue(url, 'classid');
+  return url.origin === new URL(YAOHUO_BASE_URL).origin &&
+    /^\/bbs\/book_list\.aspx$/i.test(url.pathname) &&
+    /^[1-9]\d*$/.test(id)
+    ? id
+    : undefined;
 }
 
 export function extractYaohuoUserIdFromHref(href?: string) {
@@ -79,7 +109,11 @@ function nextYaohuoPageHref(root: ReturnType<typeof parseHtml>, acceptsHref: (hr
   return (
     root
       .querySelectorAll('a[href]')
-      .filter((link) => /^(下一页|下页)$/.test(elementText(link)))
+      .filter(
+        (link) =>
+          /^(下一页|下页)$/.test(elementText(link)) &&
+          !link.closest('.bbscontent, .retext, .listdata, .content, blockquote')
+      )
       .map((link) => link.getAttribute('href') || '')
       .find((href) => /[?&]page=\d+/i.test(href) && acceptsHref(href)) || ''
   );
@@ -90,7 +124,7 @@ export function nextYaohuoPage(root: ReturnType<typeof parseHtml>, page: number,
     return null;
   }
   const next = nextYaohuoPageHref(root).match(/[?&]page=(\d+)/i)?.[1];
-  if (next) {
+  if (next && Number(next) > 0) {
     return Number(next);
   }
   return yaohuoNextPageFromTotal(root, page, limit);
@@ -125,62 +159,23 @@ export function isYaohuoUserReplyListUrl(url: URL, userId: string) {
   return /\/bbs\/book_re_my\.aspx$/i.test(url.pathname) && queryValue(url, 'touserid') === userId;
 }
 
-export function yaohuoUserProfileTopicListUrlFromRoot(
+export function yaohuoUserProfileActivityUrl(
   root: ReturnType<typeof parseHtml>,
   userId: string,
+  kind: 'topics' | 'replies',
   currentUrl = YAOHUO_BASE_URL
 ) {
-  const href =
-    root
-      .querySelectorAll('a[href]')
-      .find((link) => {
-        const text = elementText(link);
-        const rawHref = link.getAttribute('href') || '';
-        return /贴子|帖子|发帖/.test(text) && /book_list(?:_search)?\.aspx/i.test(rawHref);
-      })
-      ?.getAttribute('href') || '';
-  const nextUrl = absoluteUrl(href, currentUrl);
-  if (!nextUrl) {
-    return '';
+  const activity =
+    kind === 'topics'
+      ? { label: /贴子|帖子|发帖/, path: /book_list(?:_search)?\.aspx/i, matches: isYaohuoUserTopicListUrl }
+      : { label: /回帖|回复/, path: /book_re_my\.aspx/i, matches: isYaohuoUserReplyListUrl };
+  for (const link of root.querySelectorAll('a[href]')) {
+    const href = link.getAttribute('href') || '';
+    if (!activity.label.test(elementText(link)) || !activity.path.test(href)) continue;
+    const url = absoluteUrl(href, currentUrl);
+    if (url && isYaohuoRequestUrl(url) && activity.matches(new URL(url), userId)) return url;
   }
-  try {
-    const parsed = new URL(nextUrl);
-    if (!isYaohuoHost(parsed.hostname) || !isYaohuoUserTopicListUrl(parsed, userId)) {
-      return '';
-    }
-    return parsed.toString();
-  } catch {
-    return '';
-  }
-}
-
-export function yaohuoUserProfileReplyListUrlFromRoot(
-  root: ReturnType<typeof parseHtml>,
-  userId: string,
-  currentUrl = YAOHUO_BASE_URL
-) {
-  const href =
-    root
-      .querySelectorAll('a[href]')
-      .find((link) => {
-        const text = elementText(link);
-        const rawHref = link.getAttribute('href') || '';
-        return /回帖|回复/.test(text) && /book_re_my\.aspx/i.test(rawHref);
-      })
-      ?.getAttribute('href') || '';
-  const nextUrl = absoluteUrl(href, currentUrl);
-  if (!nextUrl) {
-    return '';
-  }
-  try {
-    const parsed = new URL(nextUrl);
-    if (!isYaohuoHost(parsed.hostname) || !isYaohuoUserReplyListUrl(parsed, userId)) {
-      return '';
-    }
-    return parsed.toString();
-  } catch {
-    return '';
-  }
+  return '';
 }
 
 export function yaohuoUserActivityPage(url: URL) {

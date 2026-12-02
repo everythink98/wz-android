@@ -65,6 +65,13 @@ function Harness({
 }
 
 describe('Yaohuo reply composer', () => {
+  it('uses a translucent text selection with separately visible handles', async () => {
+    const view = await render(<Harness />);
+    const input = view.getByPlaceholderText('输入回复内容');
+    expect(input.props.selectionColor).not.toBe(input.props.cursorColor);
+    expect(input.props.selectionHandleColor).toBe(input.props.cursorColor);
+  });
+
   it('previews reply faces as images and preserves the chooser while changing the submitted face', async () => {
     const view = await render(<Harness />);
     await fireEvent.press(view.getByLabelText('表情'));
@@ -98,7 +105,7 @@ describe('Yaohuo reply composer', () => {
           content="保留正文"
           presentation={presentation}
           inputAccessibilityLabel="正文"
-          onContentChange={jest.fn()}
+          onContentChange={jest.fn<(value: string) => void>()}
           onPanelChange={onPanelChange}
           awaitKeyboardSettled={awaitKeyboardSettled}
         />
@@ -131,7 +138,7 @@ describe('Yaohuo reply composer', () => {
       <YaohuoReplyComposer
         actionBusy={false}
         content="保留正文"
-        onContentChange={jest.fn()}
+        onContentChange={jest.fn<(value: string) => void>()}
         onPanelChange={onPanelChange}
         awaitKeyboardSettled={awaitKeyboardSettled}
       />
@@ -161,7 +168,7 @@ describe('Yaohuo reply composer', () => {
           content="保留正文"
           inputAccessibilityLabel="正文"
           presentation={boundary === 'close' ? 'sheet' : 'embedded'}
-          onContentChange={jest.fn()}
+          onContentChange={jest.fn<(value: string) => void>()}
           onPanelChange={onPanelChange}
           onOpenChange={onOpenChange}
           awaitKeyboardSettled={awaitKeyboardSettled}
@@ -199,7 +206,7 @@ describe('Yaohuo reply composer', () => {
         actionBusy={false}
         content="保留正文"
         presentation="embedded"
-        onContentChange={jest.fn()}
+        onContentChange={jest.fn<(value: string) => void>()}
         awaitKeyboardSettled={awaitKeyboardSettled}
       />
     );
@@ -243,7 +250,7 @@ describe('Yaohuo reply composer', () => {
           content="保留正文"
           presentation={presentation}
           inputAccessibilityLabel="正文"
-          onContentChange={jest.fn()}
+          onContentChange={jest.fn<(value: string) => void>()}
           onUploadImage={onUploadImage}
           awaitKeyboardSettled={() => hidden.promise}
         />
@@ -264,7 +271,7 @@ describe('Yaohuo reply composer', () => {
         actionBusy={false}
         content="保留正文"
         presentation="embedded"
-        onContentChange={jest.fn()}
+        onContentChange={jest.fn<(value: string) => void>()}
         onUploadImage={onUploadImage}
         awaitKeyboardSettled={async () => {
           throw new Error('键盘交接失败');
@@ -283,7 +290,7 @@ describe('Yaohuo reply composer', () => {
           complete = resolve;
         })
     );
-    const onContentChange = jest.fn();
+    const onContentChange = jest.fn<(value: string) => void>();
     const view = await render(
       <YaohuoReplyComposer
         awaitKeyboardSettled={async () => undefined}
@@ -314,7 +321,7 @@ describe('Yaohuo reply composer', () => {
   });
   it('keeps an image insertion valid when the parent echoes local typing during upload', async () => {
     const upload = Promise.withResolvers<string>();
-    const onContentChange = jest.fn();
+    const onContentChange = jest.fn<(value: string) => void>();
     const tree = (content: string) => (
       <YaohuoReplyComposer
         awaitKeyboardSettled={async () => undefined}
@@ -348,7 +355,7 @@ describe('Yaohuo reply composer', () => {
   it.each(['cancel', 'failure'] as const)('preserves embedded content after an image %s', async (outcome) => {
     let complete!: (markup: undefined) => void;
     let fail!: (error: Error) => void;
-    const onContentChange = jest.fn();
+    const onContentChange = jest.fn<(value: string) => void>();
     const view = await render(
       <YaohuoReplyComposer
         awaitKeyboardSettled={async () => undefined}
@@ -373,7 +380,7 @@ describe('Yaohuo reply composer', () => {
   });
   it.each(['content', 'draft', 'unmount'] as const)('ignores an embedded image after its %s changes', async (owner) => {
     let complete!: (markup: string) => void;
-    const onContentChange = jest.fn();
+    const onContentChange = jest.fn<(value: string) => void>();
     const onUploadImage = () =>
       new Promise<string>((resolve) => {
         complete = resolve;
@@ -444,7 +451,7 @@ describe('Yaohuo reply composer', () => {
     );
   });
   it('embeds the native input and UBB tools without duplicate page actions', async () => {
-    const onContentChange = jest.fn();
+    const onContentChange = jest.fn<(value: string) => void>();
     const view = await render(
       <YaohuoReplyComposer
         awaitKeyboardSettled={async () => undefined}
@@ -483,7 +490,7 @@ describe('Yaohuo reply composer', () => {
   it.each(['ubb', 'plain-text'] as const)(
     'keeps %s typing current before the parent echoes it through the portal',
     async (format) => {
-      const onContentChange = jest.fn();
+      const onContentChange = jest.fn<(value: string) => void>();
       const composer = (content: string) => (
         <YaohuoReplyComposer actionBusy={false} content={content} format={format} onContentChange={onContentChange} />
       );

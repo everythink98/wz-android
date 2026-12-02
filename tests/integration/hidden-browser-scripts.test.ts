@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import type {} from 'vitest/jsdom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { Linter } from 'eslint';
+import { JSDOM } from 'jsdom';
 import {
   LINUXDO_BROWSER_FETCH_SCRIPT,
   NODESEEK_BROWSER_FETCH_SCRIPT
@@ -13,13 +15,26 @@ import {
 import { parseNodeSeekPageDocument } from '@/sources/nodeseek/protocol';
 import { getNodeSeekPageAccountOverview } from '@/sources/nodeseek/accountData';
 import { getCurrentUserIdentity } from '@/sources/sourceRead';
+import { NODESEEK_LOGIN_PROBE_SCRIPT } from '@/platform/network/loginWebViewScripts';
 import { normalizeCategories, parseHtmlTopics } from '@/sources/nodeseek/feedParser';
 import { requirePreparedForumContent } from '@/domain/forum/topicContentSplit';
 import { loadLinuxDoTopicCreationContext } from '@/sources/linuxdo/topicCreation';
-import { forumBrowserResponse } from '@/features/account/browserFetchQueue';
+import {
+  createBrowserFetchQueue,
+  forumBrowserResponse,
+  NODESEEK_ACCOUNT_DOCUMENT_TIMEOUT_MS,
+  NODESEEK_BROWSER_FETCH_TIMEOUT_MS,
+  type BrowserFetchQueueRequest
+} from '@/features/account/browserFetchQueue';
 import type { BrowserFetchOwner } from '@/platform/network/browserFetchIntent';
 
-function runNodeSeekBrowserFetchScript(url: string, html: string, owner?: BrowserFetchOwner, title = '') {
+function runNodeSeekBrowserFetchScript(
+  url: string,
+  html: string,
+  owner?: BrowserFetchOwner,
+  title = '',
+  bridge?: { id: number; receive: (raw: string) => void }
+) {
   jsdom.reconfigure({ url: new URL(url, 'https://www.nodeseek.com/').href });
   document.title = title;
   document.body.innerHTML = html;
@@ -27,17 +42,17 @@ function runNodeSeekBrowserFetchScript(url: string, html: string, owner?: Browse
     configurable: true,
     value: document.body.textContent ?? ''
   });
-  const postMessage = vi.fn();
+  const postMessage = vi.fn((raw: string) => bridge?.receive(raw));
   Object.defineProperty(window, 'ReactNativeWebView', {
     configurable: true,
     value: { postMessage }
   });
   const stop = vi.spyOn(window, 'stop').mockImplementation(() => undefined);
 
-  const script = NODESEEK_BROWSER_FETCH_SCRIPT.replace('__NODESEEK_BROWSER_FETCH_ID__', '7').replace(
-    '__NODESEEK_BROWSER_FETCH_OWNER__',
-    JSON.stringify(owner ?? null)
-  );
+  const script = NODESEEK_BROWSER_FETCH_SCRIPT.replace(
+    '__NODESEEK_BROWSER_FETCH_ID__',
+    String(bridge?.id ?? 7)
+  ).replace('__NODESEEK_BROWSER_FETCH_OWNER__', JSON.stringify(owner ?? null));
   window.eval(script);
 
   return {
@@ -72,6 +87,74 @@ function runLinuxDoBrowserFetchJson(url: string, body: string) {
 }
 
 describe('hidden browser fetch scripts', () => {
+  it('delivers an expected Connect HTML document immediately even with passive detection enabled', () => {
+    vi.useFakeTimers();
+    try {
+      const body =
+        '<main>Connect 账号信息</main><script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script>';
+      const { postMessage } = runLinuxDoBrowserFetchScript('https://connect.linux.do/', body, undefined, '请稍候');
+      expect(postMessage).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(postMessage.mock.calls[0]![0])).toMatchObject({
+        challenge: false,
+        body: expect.stringContaining('Connect 账号信息')
+      });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  const nodeSeekAccountScripts = [
+    {
+      type: 'nodeseek-browser-fetch',
+      script: NODESEEK_BROWSER_FETCH_SCRIPT.replace('__NODESEEK_BROWSER_FETCH_ID__', '7').replace(
+        '__NODESEEK_BROWSER_FETCH_OWNER__',
+        '"account"'
+      )
+    },
+    { type: 'nodeseek-login', script: NODESEEK_LOGIN_PROBE_SCRIPT }
+  ] as const;
+
+  it.each(nodeSeekAccountScripts)(
+    'parses the shipped $type script under the WebView 83 ECMAScript grammar',
+    ({ script }) => {
+      const errors = new Linter().verify(script, [{ languageOptions: { ecmaVersion: 2020, sourceType: 'script' } }]);
+      expect(errors).toEqual([]);
+    }
+  );
+
+  it.each(nodeSeekAccountScripts)(
+    'reports visible guest navigation from $type with WebView 83 selectors',
+    ({ type, script }) => {
+      const dom = new JSDOM(
+        '<div role="navigation"><a href="/signIn.html">登录</a><a href="/register.html">注册</a></div>',
+        { url: 'https://www.nodeseek.com/', runScripts: 'outside-only' }
+      );
+      const page = dom.window;
+      const querySelectorAll = page.document.querySelectorAll.bind(page.document);
+      vi.spyOn(page.document, 'querySelectorAll').mockImplementation((selector) => {
+        if (selector.includes(':is(')) throw new page.DOMException('Unsupported selector in WebView 83', 'SyntaxError');
+        return querySelectorAll(selector);
+      });
+      const postMessage = vi.fn();
+      Object.defineProperty(page, 'ReactNativeWebView', { value: { postMessage } });
+      try {
+        page.eval(script);
+        expect(postMessage).toHaveBeenCalledTimes(1);
+        const payload = JSON.parse(postMessage.mock.calls[0]![0]);
+        if (type === 'nodeseek-login') {
+          expect(payload).toMatchObject({ type, status: 'logged-out', hasChallengeMarker: false });
+        } else {
+          expect(payload).toMatchObject({ type, challenge: false, id: 7 });
+          const result = parseNodeSeekPageDocument(payload.html).root;
+          expect(result.querySelector('meta[name="nodeseekAccountState"]')?.getAttribute('content')).toBe('anonymous');
+        }
+      } finally {
+        Reflect.get(page, '__WZ_ACCOUNT_PAGE_OBSERVER__')?.observer.disconnect();
+        page.close();
+      }
+    }
+  );
+
   it.each([
     { site: 'nodeseek', deadline: 15_000 },
     { site: 'linuxdo', deadline: 8_000 }
@@ -224,6 +307,69 @@ describe('hidden browser fetch scripts', () => {
     }
   });
 
+  it('reads settings after an ordinary account homepage reaches its document deadline in the active browser queue', async () => {
+    vi.useFakeTimers();
+    const paths: string[] = [];
+    const accepted: boolean[] = [];
+    let nextId = 0;
+    const queue = createBrowserFetchQueue<BrowserFetchQueueRequest & { resolve: (response: Response) => void }>({
+      canStart: () => true,
+      stopLoading: () => {},
+      timeoutMs: NODESEEK_BROWSER_FETCH_TIMEOUT_MS,
+      documentTimeoutMs: NODESEEK_ACCOUNT_DOCUMENT_TIMEOUT_MS,
+      timeoutMessage: 'NodeSeek 页面读取超时',
+      onActiveRequest: (request) => {
+        if (!request) return;
+        const path = new URL(request.url).pathname;
+        paths.push(path);
+        setTimeout(() => {
+          if (path === '/') queue.documentLoaded(request.id);
+          if (path === '/setting')
+            Object.defineProperty(window, '__config__', {
+              configurable: true,
+              value: { user: { member_id: 7, member_name: 'fixture' } }
+            });
+          runNodeSeekBrowserFetchScript(
+            path,
+            '<main><ul><li class="post-list-item">Public topic</li></ul></main>',
+            'account',
+            '',
+            {
+              id: request.id,
+              receive(raw) {
+                const data = JSON.parse(raw);
+                accepted.push(
+                  queue.complete(data.id, (pending) =>
+                    pending.resolve(forumBrowserResponse(data.html, data.challenge, undefined, data.url))
+                  )
+                );
+              }
+            }
+          );
+        }, 400);
+      }
+    });
+    try {
+      const identity = getCurrentUserIdentity({
+        source: 'nodeseek',
+        nodeSeekAuthenticated: true,
+        fetcher: (url, init) =>
+          new Promise<Response>((resolve, reject) =>
+            queue.enqueue({ id: ++nextId, url: String(url), abortSignal: init?.signal ?? undefined, resolve, reject })
+          )
+      });
+      const result = identity.catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(17_000);
+      expect(paths).toEqual(['/', '/setting']);
+      expect(accepted).toEqual([true, true]);
+      await expect(result).resolves.toMatchObject({ id: '7', username: 'fixture' });
+    } finally {
+      queue.dispose();
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
   it('settles an explicit null NodeSeek runtime user without waiting for mobile guest controls', () => {
     Object.defineProperty(window, '__config__', {
       configurable: true,
@@ -251,7 +397,7 @@ describe('hidden browser fetch scripts', () => {
     expect(postMessage).toHaveBeenCalledTimes(1);
   });
 
-  it.each([false, undefined, {}])('keeps an unproven NodeSeek runtime user unknown: %p', (user) => {
+  it.each([false, undefined, {}])('keeps an unproven NodeSeek runtime user %o unknown', (user) => {
     vi.useFakeTimers();
     try {
       Object.defineProperty(window, '__config__', {
@@ -782,8 +928,8 @@ describe('hidden browser fetch scripts', () => {
       `
       <main>
         <div id="9" data-comment-id="10990421" class="content-item">
-          <article class="post-content"><p>渲染后的 Markdown</p></article>
-          <div class="signature"><a href="/space/54874">个人签名</a></div>
+          <article class="post-content">&lt;literal&gt; &amp;lt; <p>渲染后的 Markdown</p></article>
+          <div class="signature">&lt;signature&gt;<a href="/space/54874">个人签名</a></div>
         </div>
         <div id="10" data-comment-id="10990422" class="content-item">
           <article class="post-content">
@@ -803,8 +949,8 @@ describe('hidden browser fetch scripts', () => {
       commentId: 10990421,
       floorIndex: 9,
       markdown: '原始 **Markdown**',
-      content: '<p>渲染后的 Markdown</p>',
-      signature: '<a href="/space/54874">个人签名</a>',
+      content: '&lt;literal&gt; &amp;lt; <p>渲染后的 Markdown</p>',
+      signature: '&lt;signature&gt;<a href="/space/54874">个人签名</a>',
       poster: { uid: 54874, isMe: true }
     });
     expect(data.postData.comments[1]).toMatchObject({
@@ -940,6 +1086,23 @@ describe('hidden browser fetch scripts', () => {
     const payload = JSON.parse(postMessage.mock.calls[0]?.[0] || '{}');
     expect(payload.html).toContain('id="temp-script"');
     expect(stop).toHaveBeenCalled();
+  });
+
+  it.each(['vote-42', 'vote-&quot;42', 'vote-]42'])('recognizes the associated vote label for %s', (id) => {
+    const { postMessage } = runNodeSeekBrowserFetchScript(
+      '/post-42-1',
+      `
+      <article class="post-content">投票</article><div class="embed-vote">
+        <input name="vote-item" id="${id}" value="a">
+        <label for="${id}"><span class="vote-item-text">选项甲</span></label>
+      </div>`,
+      'topic'
+    );
+    expect(postMessage).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(postMessage.mock.calls[0]![0])).toMatchObject({
+      challenge: false,
+      html: expect.stringContaining('选项甲')
+    });
   });
 
   it.each(

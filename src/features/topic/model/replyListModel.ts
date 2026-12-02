@@ -93,11 +93,13 @@ type ReplyBodyContentEntry = {
 const replyBodyContentCache = new WeakMap<Reply, Map<string, ReplyBodyContentEntry>>();
 
 type PlannedReplyContentEntry = {
+  inlineQuoteOffsets: number[];
   bodyRows: QuotedPostContentRow[];
   canMaterializeInOneCell: boolean;
   previewImages: readonly ForumImagePreviewDescriptor[];
   previewWithReadingOrigin?: { topicId: string; floor: number; descriptors: readonly ForumImagePreviewDescriptor[] };
   signatureRows: { content: ReplyRenderableContent; key: string }[];
+  unquotedItems?: TopicReplyListItem[];
 };
 const plannedReplyContentCache = new WeakMap<Reply, Map<Source, PlannedReplyContentEntry>>();
 
@@ -146,6 +148,10 @@ function plannedReplyContent(reply: Reply, source: Source): PlannedReplyContentE
     source
   });
   const bodyRows = body.rows;
+  const inlineQuoteOffsets: number[] = [];
+  body.compilation.rows.forEach((row, index) => {
+    if (row.type === 'quote') inlineQuoteOffsets.push(index - inlineQuoteOffsets.length);
+  });
   const signatureRows = signature.rows.flatMap((row) =>
     row.type !== 'poll' && row.type !== 'quote'
       ? [
@@ -158,6 +164,7 @@ function plannedReplyContent(reply: Reply, source: Source): PlannedReplyContentE
   );
   const entry = {
     bodyRows,
+    inlineQuoteOffsets,
     canMaterializeInOneCell: canCoalesceForumContentRows([
       body.compilation.materializationBudget,
       signature.materializationBudget
@@ -205,6 +212,7 @@ export function buildVirtualizedReplyItems({
   expandedQuotes,
   loadedQuotedReplies,
   loadingQuotedFloors,
+  materializeAllQuotes = false,
   primedQuoteContentTokens,
   replies,
   repliesByFloor,
@@ -214,6 +222,7 @@ export function buildVirtualizedReplyItems({
   expandedQuotes: Record<string, boolean>;
   loadedQuotedReplies: Record<string, Reply>;
   loadingQuotedFloors: Record<string, boolean>;
+  materializeAllQuotes?: boolean;
   primedQuoteContentTokens?: ReadonlyMap<string, string>;
   replies: Reply[];
   repliesByFloor: Map<number, Reply>;
@@ -221,10 +230,12 @@ export function buildVirtualizedReplyItems({
   topicId: string | undefined;
 }): TopicReplyListItem[] {
   return replies.flatMap((reply) => {
+    const ownContent = !reply.systemAction && source ? plannedReplyContent(reply, source) : undefined;
+    // Quote expansion, loading and materialization cannot change a reply with no quoted rows.
+    if (ownContent?.unquotedItems) return ownContent.unquotedItems;
     const key = getReplyKey(reply);
     const replyFloor = reply.floor ?? 0;
-    const quotes = reply.systemAction ? [] : quotedPostsForSource(reply, source);
-    const ownContent = !reply.systemAction && source ? plannedReplyContent(reply, source) : undefined;
+    const quotes = !reply.systemAction && reply.quotedPosts?.length ? quotedPostsForSource(reply, source) : [];
     const bodyRows = ownContent?.bodyRows || [];
     const signatureRows = ownContent?.signatureRows || [];
     const virtualizesOwnContent =
@@ -233,9 +244,9 @@ export function buildVirtualizedReplyItems({
       signatureRows.length > 1 ||
       Boolean(ownContent && !ownContent.canMaterializeInOneCell);
     if (!quotes.length && !virtualizesOwnContent) {
-      return [
+      const items: TopicReplyListItem[] = [
         {
-          type: 'reply' as const,
+          type: 'reply',
           key,
           reply,
           replyFloor,
@@ -247,17 +258,40 @@ export function buildVirtualizedReplyItems({
           signatureContent: signatureRows[0]?.content
         }
       ];
+      if (ownContent) ownContent.unquotedItems = items;
+      return items;
     }
 
     const rows: TopicReplyListItem[] = [{ type: 'replyStart', key, reply, replyFloor }];
-    quotes.forEach((quote) => {
-      const instanceKey = replyQuotedPostInstanceKey(key, quote.reference);
+    let bodyIndex = 0;
+    const appendBodyUntil = (end: number) => {
+      while (bodyIndex < end) {
+        const item = bodyRows[bodyIndex];
+        rows.push({
+          type: 'replyContent',
+          key: `${key}:body:${item.key}`,
+          reply,
+          replyFloor,
+          content: item.content,
+          first: bodyIndex === 0,
+          last: bodyIndex === bodyRows.length - 1
+        });
+        bodyIndex++;
+      }
+    };
+    quotes.forEach((quote, index) => {
+      appendBodyUntil(ownContent?.inlineQuoteOffsets[index] ?? 0);
+      const instanceKey = replyQuotedPostInstanceKey(key, quote.reference, quote.occurrence);
       const expanded = Boolean(expandedQuotes[instanceKey]);
       const quotedReply = replyForQuotedPost(quote.reference, source, topicId, repliesByFloor, loadedQuotedReplies);
-      const contentEntry = expanded && quotedReply ? quotedPostContent(quotedReply, quote.reference.source) : undefined;
+      const contentEntry =
+        expanded && quotedReply?.preparedContent ? quotedPostContent(quotedReply, quote.reference.source) : undefined;
       const content = contentEntry?.rows || [];
       const fullyMaterialized =
-        !contentEntry || content.length <= 2 || primedQuoteContentTokens?.get(instanceKey) === contentEntry.token;
+        materializeAllQuotes ||
+        !contentEntry ||
+        content.length <= 2 ||
+        primedQuoteContentTokens?.get(instanceKey) === contentEntry.token;
       const visibleContent = fullyMaterialized ? content : content.slice(0, 2);
       rows.push({
         type: 'replyQuoteSummary',
@@ -286,17 +320,7 @@ export function buildVirtualizedReplyItems({
         });
       });
     });
-    bodyRows.forEach((item, index) => {
-      rows.push({
-        type: 'replyContent',
-        key: `${key}:body:${item.key}`,
-        reply,
-        replyFloor,
-        content: item.content,
-        first: index === 0,
-        last: index === bodyRows.length - 1
-      });
-    });
+    appendBodyUntil(bodyRows.length);
     signatureRows.forEach((item, index) => {
       rows.push({
         type: 'replySignatureContent',
@@ -313,9 +337,10 @@ export function buildVirtualizedReplyItems({
       key: `${key}:body`,
       reply,
       replyFloor,
-      bodyVirtualized: bodyRows.length > 0,
+      bodyVirtualized: bodyRows.length > 0 || Boolean(ownContent?.inlineQuoteOffsets.length),
       signatureVirtualized: signatureRows.length > 0
     });
+    if (!quotes.length && ownContent) ownContent.unquotedItems = rows;
     return rows;
   });
 }

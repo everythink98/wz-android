@@ -41,6 +41,8 @@ function isFailedActionPayload(data: unknown) {
   if (typeof record.error === 'string' && record.error.trim()) {
     return true;
   }
+  if (Array.isArray(record.errors) && record.errors.some((entry) => typeof entry === 'string' && entry.trim()))
+    return true;
   if (record.success !== true && typeof record.message === 'string') {
     return /high risk|risk|fail|error|invalid|csrf|unauthorized|forbidden|拒绝|失败|错误|风险|无效|登录/i.test(
       record.message
@@ -110,8 +112,8 @@ export async function fetchNodeSeekVoteInfo({
   if (!response.ok) {
     throw nodeSeekActionError(data, response.status);
   }
-  const poll = normalizeNodeSeekVoteInfo(data, cleanPollId);
-  if (!poll) {
+  const poll = normalizeNodeSeekVoteInfo(data);
+  if (!poll || poll.id !== cleanPollId) {
     throw new Error('NodeSeek 返回内容格式不正确');
   }
   return poll;
@@ -180,8 +182,7 @@ export async function runNodeSeekAction({
 }
 
 export async function readNodeSeekActionPayload(response: Response, url: string) {
-  const readChallengeBody =
-    (response.status === 403 || response.status === 503) && canContainCloudflareChallengePage(response.headers);
+  const readChallengeBody = canContainCloudflareChallengePage(response.headers);
   const body = readChallengeBody ? await response.text().catch(() => '') : undefined;
   if (
     (body !== undefined || response.headers.has('cf-mitigated')) &&

@@ -26,6 +26,8 @@ export type DiagnosticPhase =
 export type DiagnosticOutcome = 'success' | 'partial' | 'blocked' | 'noop' | 'canceled' | 'stale' | 'failure';
 
 const DIAGNOSTIC_REASONS = [
+  'scroll_anchor_reset',
+  'scroll_reattach',
   'canceled',
   'timeout',
   'preparation_timeout',
@@ -71,7 +73,7 @@ export type DiagnosticReason = (typeof DIAGNOSTIC_REASONS)[number];
 
 export type DiagnosticScalar = string | number | boolean | null;
 
-export type DiagnosticWriter = (line: string) => void | Promise<void>;
+export type DiagnosticWriter = (event: DiagnosticEvent) => void | Promise<void>;
 
 export type DiagnosticFetcher = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -249,6 +251,7 @@ const operationValues = closedValues(
   'save-preview',
   'screen-change',
   'scroll-command',
+  'scroll-correction',
   'scroll-window',
   'scroll-position',
   'searchSemanticTopics',
@@ -902,6 +905,8 @@ const numberFieldKeys = closedValues(
   'contentHeight',
   'viewportHeight',
   'correction',
+  'scrollCycleId',
+  'scrollRequestId',
   'attempt',
   'latencyMs',
   'timeoutMs',
@@ -980,10 +985,6 @@ const reservedFieldKeys = new Set([
   'outcome',
   'durationMs'
 ]);
-
-export function diagnosticRef(kind: string, raw: unknown) {
-  return referenceFor(kind, raw);
-}
 
 export function linkDiagnosticRefs(kind: string, rawValues: readonly unknown[]) {
   const safeKind = kind === 'topic' || kind === 'user' || kind === 'cursor' || kind === 'media' ? kind : 'ref';
@@ -1175,7 +1176,7 @@ function rememberIssuedReference(issued: Set<string>, reference: string) {
   }
 }
 
-function referenceFor(kind: string, raw: unknown) {
+export function diagnosticRef(kind: string, raw: unknown) {
   const safeKind = kind === 'topic' || kind === 'user' || kind === 'cursor' || kind === 'media' ? kind : 'ref';
   if (raw !== null && !['string', 'number', 'boolean'].includes(typeof raw)) {
     return `${safeKind}-0`;

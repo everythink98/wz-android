@@ -37,6 +37,16 @@ describe('NodeSeek topic creation', () => {
     });
   });
 
+  it.each([null, '', ' ', false])('rejects a missing or non-numeric rank %j', async (rank) => {
+    const config = Buffer.from(
+      JSON.stringify({ user: { rank }, allCategory: [{ key: 'tech', cn_text: '技术' }] })
+    ).toString('base64');
+    const fetcher = vi.fn(async () => new Response(`<script>decode('${config}')</script>`));
+    await expect(loadNodeSeekTopicCreationContext({ fetcher, userAgent: 'test' })).rejects.toMatchObject({
+      loginRequired: true
+    });
+  });
+
   it('sends new-discussion JSON once and uses only an explicit success response', async () => {
     const fetcher = vi.fn(
       async (_url: string, _init?: RequestInit) =>
@@ -62,8 +72,10 @@ describe('NodeSeek topic creation', () => {
     [{ success: true }, 'posted'],
     [{ success: false, message: '等级不足' }, 'rejected'],
     [{ success: true, errors: ['发帖失败'] }, 'rejected'],
+    [{ errors: ['标题过短'] }, 'rejected'],
+    [{ errors: [] }, 'unknown'],
     [{ redirect: '/post-123-1' }, 'unknown']
-  ])('classifies authoritative and ambiguous responses without retrying', async (payload, status) => {
+  ])('classifies response %j as %s without retrying', async (payload, status) => {
     const fetcher = vi.fn(async () => new Response(JSON.stringify(payload)));
     expect(await createNodeSeekTopic({ input: input(), fetcher, userAgent: 'test' })).toHaveProperty('status', status);
     expect(fetcher).toHaveBeenCalledTimes(1);

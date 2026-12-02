@@ -3,7 +3,9 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { NavigationContainer, createNavigationContainerRef } from '@react-navigation/native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { File, Paths } from 'expo-file-system';
-import { deleteDatabaseAsync, openDatabaseAsync, SQLiteDatabase } from 'expo-sqlite';
+import { openDatabaseAsync, SQLiteDatabase } from 'expo-sqlite';
+import { stageProofReader } from '../reader-storage-proof/seed';
+import { assertProofStorageBindings } from '../reader-storage-proof/bindings';
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import { Button, Text, ToastAndroid, View } from 'react-native';
 import { createEmptyReaderData, MAX_HISTORY_RECORDS, type ReaderData } from '@/domain/reader/readerData';
@@ -63,6 +65,8 @@ export function AcceptanceProof({ mode, token }: { mode: string; token: string }
       throw new Error('Remote network denied by device acceptance');
     };
     void (async () => {
+      await assertProofStorageBindings(token);
+      if (!active) return;
       const owner = await AsyncStorage.getItem('reader-storage-proof-owner');
       if (!active) return;
       check(owner === 'isolated', 'Refusing unowned data');
@@ -101,9 +105,9 @@ function RecoveryProof({
   responder: RefObject<typeof fetch | null>;
 }) {
   const cold = mode === 'cold-recovery';
-  const [AppRoot] = useState(() => {
+  const [AppComposition] = useState(() => {
     // eslint-disable-next-line @typescript-eslint/no-require-imports -- Only this mode owns the production splash lifecycle.
-    return (require('@/app/AppRoot') as typeof import('@/app/AppRoot')).AppRoot;
+    return (require('@/app/AppComposition') as typeof import('@/app/AppComposition')).AppComposition;
   });
   const [mounted, setMounted] = useState(false);
   const [status, setStatus] = useState('准备恢复验收');
@@ -211,12 +215,7 @@ function RecoveryProof({
         }
         control.original = legacy;
         // The runner has checkpointed the isolated fixture. Leave only pre-migration reader data at bootstrap.
-        await deleteDatabaseAsync('reader-data.db');
-        if (!active) return;
-        await AsyncStorage.setMany({
-          'reader-data': JSON.stringify(legacy),
-          'reader-settings': JSON.stringify(legacy.settings)
-        });
+        await stageProofReader(legacy, token, false);
         if (!active) return;
         AsyncStorage.getItem = (key) => {
           if (key === 'reader-data' && ++control.legacyReads === 1) {
@@ -266,7 +265,7 @@ function RecoveryProof({
       AsyncStorage.getItem = originalLegacyRead;
       ToastAndroid.show = originalToast;
     };
-  }, [cold, control, responder, save]);
+  }, [cold, control, responder, save, token]);
   const inspect = async (restored: boolean) => {
     check(control.failures === 1, 'Bootstrap fault was not exercised');
     const actual = await snapshot();
@@ -351,7 +350,7 @@ function RecoveryProof({
         <Button title="核对恢复" onPress={() => run(() => inspect(true))} />
         <Button title="结束恢复验收" onPress={() => run(finish)} />
       </View>
-      {mounted && <AppRoot />}
+      {mounted && <AppComposition />}
     </View>
   );
 }
@@ -450,10 +449,12 @@ function NotificationProof({ token }: { token: string }) {
     permission: 'denied',
     ready: true,
     retryInitialization: async () => undefined,
+    sourceCleanupFailures: {},
     openSystemSettings: async () => undefined,
     onNavigationReady: () => undefined,
     setCenterVisible: () => undefined,
-    setGlobalEnabled: async () => false,
+    requestPermission: async () => ({ status: 'invalidated' }),
+    setGlobalEnabled: async () => ({ status: 'invalidated' }),
     setSourceEnabled: async () => undefined,
     state: defaultNotificationState(),
     unreadTotal: 1,

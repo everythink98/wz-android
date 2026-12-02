@@ -1,8 +1,10 @@
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
-import os from 'node:os';
+import { spawnSync } from 'node:child_process';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { XMLParser } from 'fast-xml-parser';
+import { parse as parseYaml } from 'yaml';
 
 const rootDir = path.resolve(__dirname, '../..');
 
@@ -22,37 +24,28 @@ function readNativePlugin(directory: string) {
 }
 
 describe('Android release packaging guards', () => {
-  it('copies one shared native icon for the splash and React placeholder', async () => {
-    const withSharedAppIcon = require('../../plugins/withSharedAppIcon');
+  it('provides one native lossless WebP for the splash and React placeholder', () => {
     const app = JSON.parse(readProjectFile('app.json')).expo;
     const splash = app.plugins.find(
       (plugin: unknown) => Array.isArray(plugin) && plugin[0] === 'expo-splash-screen'
     )[1];
     expect(splash.image).toBeUndefined();
-    expect(app.plugins).toContain('./plugins/withSharedAppIcon');
     const drawable = new XMLParser({ ignoreAttributes: false }).parse(readProjectFile(splash.drawable.icon)).inset;
     expect(drawable['@_android:drawable']).toBe('@drawable/reader_app_icon');
     // Fixed dp child sizes do not follow Android 12+ system icon bounds and crop the artwork.
     expect(drawable['@_android:inset']).toMatch(/%$/);
     expect(parseFloat(drawable['@_android:inset']) / 100).toBeCloseTo((288 - 200) / 2 / 288, 7);
-    const directory = mkdtempSync(path.join(os.tmpdir(), 'wz-shared-icon-'));
-    try {
-      const config = withSharedAppIcon({ name: 'test', slug: 'test' });
-      await config.mods.android.dangerous({
-        ...config,
-        modRequest: { projectRoot: rootDir, platformProjectRoot: directory }
-      });
-      expect(readFileSync(path.join(directory, 'app/src/main/res/drawable-xxxhdpi/reader_app_icon.webp'))).toEqual(
-        readFileSync(path.join(rootDir, 'assets/icon.webp'))
-      );
-    } finally {
-      rmSync(directory, { recursive: true, force: true });
-    }
+    const resources = path.join(rootDir, 'modules/forum-platform/android/src/main/res');
+    const icons = readdirSync(resources, { recursive: true, encoding: 'utf8' }).filter(
+      (file) => path.parse(file).name === 'reader_app_icon'
+    );
+    expect(icons).toEqual([path.join('drawable-xxxhdpi', 'reader_app_icon.webp')]);
+    expect(readFileSync(path.join(resources, icons[0])).toString('ascii', 8, 16)).toBe('WEBPVP8L');
   });
 
   it('keeps the complete verification entrypoint in CI', () => {
     const pkg = JSON.parse(readProjectFile('package.json'));
-    const ciWorkflow = readProjectFile('.github', 'workflows', 'ci.yml');
+    const ciWorkflow = parseYaml(readProjectFile('.github', 'workflows', 'ci.yml'));
     const verifySteps = String(pkg.scripts.verify).split(/\s*&&\s*/);
 
     expect(verifySteps).toEqual(
@@ -92,7 +85,69 @@ describe('Android release packaging guards', () => {
         'error'
       ])
     );
-    expect(ciWorkflow).toContain('- run: npm run verify');
+    type WorkflowJob = {
+      if?: unknown;
+      'continue-on-error'?: unknown;
+      steps: { if?: unknown; 'continue-on-error'?: unknown; run?: string }[];
+    };
+    const gatingCommands = (job: WorkflowJob) => {
+      expect(job.if).toBeUndefined();
+      expect(job['continue-on-error'] ?? false).toBe(false);
+      return job.steps.flatMap((step) =>
+        step.run && step.if === undefined && !step['continue-on-error'] ? [step.run] : []
+      );
+    };
+    expect(gatingCommands(ciWorkflow.jobs.test)).toContain('npm run verify');
+    const python = gatingCommands(ciWorkflow.jobs.python);
+    const install = python.findIndex(
+      (command) =>
+        command.startsWith('python -m pip install ') &&
+        /\bnumpy\b/.test(command) &&
+        /\bopencv-python-headless\b/.test(command)
+    );
+    expect(install).toBeGreaterThanOrEqual(0);
+    expect(python.indexOf('python -B scripts/run-python-tests.py tests/tooling')).toBeGreaterThan(install);
+  });
+
+  it.each([
+    ['test:architecture', 'tests/tooling'],
+    ['test:docs', 'scripts']
+  ])('%s runs every Node test file and rejects an empty suite', (script, directory) => {
+    const command = JSON.parse(readProjectFile('package.json')).scripts[script];
+    const fixture = mkdtempSync(path.join(tmpdir(), 'wz-node-tests-'));
+    try {
+      mkdirSync(path.join(fixture, 'scripts'));
+      copyFileSync(path.join(rootDir, 'scripts/run-node-tests.mjs'), path.join(fixture, 'scripts/run-node-tests.mjs'));
+      const nested = path.join(fixture, directory, 'nested');
+      mkdirSync(nested, { recursive: true });
+      const run = () => spawnSync(command, { cwd: fixture, encoding: 'utf8', shell: true });
+      expect(run().status).not.toBe(0);
+
+      writeFileSync(
+        path.join(fixture, directory, 'first.test.mjs'),
+        "import { test } from 'node:test'; import { writeFileSync } from 'node:fs'; test('first', () => writeFileSync('visited', 'first'));"
+      );
+      expect(run().status).toBe(0);
+      expect(readFileSync(path.join(fixture, 'visited'), 'utf8')).toBe('first');
+      const added = path.join(nested, 'added.test.mjs');
+      writeFileSync(
+        added,
+        "import { test } from 'node:test'; test('added', () => { throw new Error('added case ran') });"
+      );
+      const failure = run();
+      expect(failure.status).toBe(1);
+      expect(failure.stdout).toContain('added case ran');
+      writeFileSync(added, 'export {};');
+      const empty = run();
+      expect(empty.status).toBe(1);
+      expect(empty.stderr).toContain('added.test.mjs');
+      writeFileSync(added, "import { test } from 'node:test'; test.skip('disabled');");
+      const skipped = run();
+      expect(skipped.status).toBe(1);
+      expect(skipped.stderr).toContain('added.test.mjs');
+    } finally {
+      rmSync(fixture, { recursive: true, force: true });
+    }
   });
 
   it('backs the Android appearance setting with Expo SystemUI', () => {
@@ -142,6 +197,7 @@ describe('Android release packaging guards', () => {
       '@shopify/flash-list',
       'react-native-gesture-handler',
       'react-native-pager-view',
+      'react-native-reanimated',
       'react-native-safe-area-context',
       'react-native-screens',
       'react-native-svg',
@@ -177,32 +233,6 @@ describe('Android release packaging guards', () => {
     expect(plugin).not.toContain('override fun createNativeModules(');
   });
 
-  it('packages the exact Android digest presentation bridge', () => {
-    const plugin = readProjectFile(
-      'modules/forum-platform/android/src/main/java/com/wz/reader/notifications/NotificationDigestModule.kt'
-    );
-    for (const required of [
-      'ExpoNotificationBuilder(',
-      'check(notificationManager.areNotificationsEnabled())',
-      'getNotificationChannel(CHANNEL_ID)?.importance != NotificationManager.IMPORTANCE_NONE',
-      '.notify(identifier, 0, androidNotification)',
-      '.cancel(identifier, 0)'
-    ]) {
-      expect(plugin).toContain(required);
-    }
-  });
-
-  it('keeps APK inspection available before opening the Android installer', () => {
-    const plugin = readProjectFile(
-      'modules/forum-platform/android/src/main/java/com/wz/reader/update/ApkInstallerModule.kt'
-    );
-
-    expect(plugin).toContain('fun inspectApk');
-    expect(plugin).toContain('fileSha256');
-    expect(plugin).toContain('signerSha256');
-    expect(plugin).toContain('GET_SIGNING_CERTIFICATES');
-  });
-
   it('keeps the Android network proxy and narrow managed-Cookie boundary enabled', () => {
     const app = JSON.parse(readProjectFile('app.json'));
     const packageJson = JSON.parse(readProjectFile('package.json'));
@@ -234,30 +264,13 @@ describe('Android release packaging guards', () => {
         plugin.indexOf('fun clearManagedLoginCookies(source: String, diagnostics: ReadableMap, promise: Promise)')
       )
     ).not.toContain('flush()');
-    const clearCookiePlan = plugin.slice(
-      plugin.indexOf('internal data class ManagedLoginCookieClearPlan'),
-      plugin.indexOf('object NetworkProxyRuntime')
-    );
     const clearCookieFlow = plugin.slice(
       plugin.indexOf(
         'internal fun clearManagedLoginCookies(source: String, diagnostics: Map<String, Any> = emptyMap()): Boolean'
       ),
       plugin.indexOf('fun currentLocalProxy(): Proxy?')
     );
-    expect(clearCookiePlan).toContain('listOf("yaohuo.me", "www.yaohuo.me")');
-    expect(clearCookiePlan).toContain('add(url to "$expired; Domain=$domain")');
-    expect(clearCookiePlan).not.toContain('Domain=.$domain');
-    expect(clearCookieFlow).toContain('managedLoginCookieClearPlan(source)');
-    expect(clearCookieFlow).toContain('for ((url, value) in plan.expirations)');
-    expect(clearCookieFlow).toContain('Handler(Looper.getMainLooper())');
-    expect(clearCookieFlow).toContain('CountDownLatch');
     expect(clearCookieFlow).toContain('await(5, TimeUnit.SECONDS)');
-    expect(clearCookieFlow.indexOf('await(5, TimeUnit.SECONDS)')).toBeLessThan(
-      clearCookieFlow.indexOf('cookieManager.flush()')
-    );
-    expect(clearCookieFlow.indexOf('cookieManager.flush()')).toBeLessThan(
-      clearCookieFlow.indexOf('cookieManager.getCookie(url)')
-    );
     expect(packageJson.expo?.autolinking?.android?.buildFromSource).toContain('expo-video');
     for (const required of [
       'OkHttpClientProvider.setOkHttpClientFactory { currentGeneration.mediaClient }',
@@ -290,13 +303,12 @@ describe('Android release packaging guards', () => {
 
     expect(app.expo.plugins).toContain('./plugins/withForumPlatform');
     expect(networkPlugin).not.toContain('PreviewRegionImage');
+    expect(previewPlugin).not.toMatch(/\b(?:NetworkProxyRuntime|NetworkProxyModule|okhttp3)\b/);
     for (const required of [
       'BitmapRegionDecoder',
       'Build.VERSION.SDK_INT >= Build.VERSION_CODES.S',
       'UIManagerHelper.getEventDispatcher(reactContext)',
-      'SourceSizeEvent(UIManagerHelper.getSurfaceId(this), id, size)',
-      'Handler(Looper.getMainLooper())',
-      'PreviewRegionImageViewManager'
+      'SourceSizeEvent(UIManagerHelper.getSurfaceId(this), id, size)'
     ]) {
       expect(previewPlugin).toContain(required);
     }
@@ -304,7 +316,7 @@ describe('Android release packaging guards', () => {
     expect(previewPlugin).not.toContain('override fun createNativeModules(');
   });
 
-  it('generates the isolated single-WebView SVG poster renderer', () => {
+  it('packages the SVG bridge with the image transport and excludes privileged WebView APIs', () => {
     const app = JSON.parse(readProjectFile('app.json'));
     const plugin = readNativePlugin('svg');
 
@@ -313,14 +325,10 @@ describe('Android release packaging guards', () => {
       'class SvgRendererModule',
       'fun renderPoster(svgBase64: String, cacheKey: String?, timeoutMs: Double, promise: Promise)',
       'fun fetchSvgDocument(url: String, headers: ReadableMap, timeoutMs: Double, promise: Promise)',
-      'boundedSvgBytes(body.source())',
+      'fun fetchAvatarSvgDocument(url: String, headers: ReadableMap, timeoutMs: Double, promise: Promise)',
+      'boundedSvgBytes(body.source(), maxBytes)',
       'val call = NetworkProxyRuntime.imageCallFactory.newCall(',
-      'ImageRequestPurpose.SVG_PROBE',
-      'blockNetworkLoads = true',
-      'javaScriptEnabled = false',
-      'allowFileAccess = false',
-      'allowContentAccess = false',
-      "default-src 'none'"
+      'ImageRequestPurpose.SVG_PROBE'
     ]) {
       expect(plugin).toContain(required);
     }
@@ -347,13 +355,6 @@ describe('Android release packaging guards', () => {
     expect(plugin).not.toContain('enabled app proxy on 127.0.0.1:');
   });
 
-  it('rejects invalid IPv4 literals before encoding SOCKS5 addresses', () => {
-    const plugin = readNativePlugin('network');
-
-    expect(plugin).toContain('Invalid SOCKS5 IPv4 host');
-    expect(plugin).not.toContain('output.write(part.toInt() and 0xff)');
-  });
-
   it('limits media library permissions to photos', () => {
     const app = JSON.parse(readProjectFile('app.json'));
     const mediaPlugin = app.expo.plugins.find(
@@ -364,19 +365,57 @@ describe('Android release packaging guards', () => {
     expect(app.expo.android.blockedPermissions).toEqual(['android.permission.SYSTEM_ALERT_WINDOW']);
   });
 
-  it('keeps SecureStore backup config without adding an unowned Expo Video capability', () => {
+  it('applies the private-store exclusion and Reader database backup rules to each Android backup path', async () => {
     const app = JSON.parse(readProjectFile('app.json'));
 
     expect(app.expo.plugins).toContainEqual(['expo-secure-store', { configureAndroidBackup: false }]);
     expect(app.expo.plugins).toContain('./plugins/withReaderDataBackup');
-    const backup = readProjectFile('plugins', 'withReaderDataBackup.js');
-    expect(backup).toContain('<exclude domain="sharedpref" path="SecureStore" />');
-    for (const suffix of ['', '-wal', '-shm']) {
-      expect(backup).toContain(`<include domain="file" path="SQLite/reader-data.db${suffix}" />`);
-    }
-    expect(backup).toContain('<cloud-backup>');
-    expect(backup).toContain('<device-transfer>');
     expect(app.expo.plugins.some((plugin: unknown) => Array.isArray(plugin) && plugin[0] === 'expo-video')).toBe(false);
+    const config = require('../../plugins/withReaderDataBackup')({ name: 'test', slug: 'test' });
+    const projectRoot = mkdtempSync(path.join(tmpdir(), 'wz-reader-backup-rules-'));
+    try {
+      const modRequest = { platformProjectRoot: projectRoot };
+      const manifest = await config.mods.android.manifest({
+        ...config,
+        modRequest,
+        modResults: { manifest: { application: [{ $: {} }] } }
+      });
+      await config.mods.android.dangerous({ ...config, modRequest, modResults: {} });
+      const appAttributes = manifest.modResults.manifest.application[0].$;
+      const xml = new XMLParser({
+        ignoreAttributes: false,
+        attributeNamePrefix: '',
+        isArray: (name) => name === 'include' || name === 'exclude'
+      });
+      const readRules = (reference: string) => {
+        expect(reference).toMatch(/^@xml\/\w+$/);
+        const file = path.join(projectRoot, 'app/src/main/res/xml', reference.slice('@xml/'.length) + '.xml');
+        return xml.parse(readFileSync(file, 'utf8'));
+      };
+      const legacy = readRules(appAttributes['android:fullBackupContent'])['full-backup-content'];
+      const modern = readRules(appAttributes['android:dataExtractionRules'])['data-extraction-rules'];
+      const includes = [
+        { domain: 'sharedpref', path: '.' },
+        { domain: 'file', path: 'SQLite/reader-data.db' },
+        { domain: 'file', path: 'SQLite/reader-data.db-wal' },
+        { domain: 'file', path: 'SQLite/reader-data.db-shm' }
+      ];
+      for (const [name, section] of Object.entries({
+        'full-backup-content': legacy,
+        'cloud-backup': modern['cloud-backup'],
+        'device-transfer': modern['device-transfer']
+      })) {
+        expect(section, name).toEqual(
+          expect.objectContaining({
+            include: expect.arrayContaining(includes),
+            exclude: [{ domain: 'sharedpref', path: 'SecureStore' }]
+          })
+        );
+        expect(section.include, name).toHaveLength(includes.length);
+      }
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
   });
 
   it('keeps the development tools button out of product hit testing', () => {

@@ -1,5 +1,7 @@
 import type { NotificationPage } from './models';
 
+export const NOTIFICATION_DELIVERY_ROW_LIMIT = 60;
+
 export function notificationPageQuality(
   candidateCount: number,
   validCount: number,

@@ -169,17 +169,17 @@ function scanRawTextEndTagEnd(html: string, afterTagName: number) {
   return -1;
 }
 
-function findStyleCloseTag(html: string, from: number): [number, number] | null {
+function findRawTextCloseTag(html: string, from: number, tag: string): [number, number] | null {
   let cursor = from;
   while (cursor < html.length) {
     const closeStart = html.indexOf('</', cursor);
     if (closeStart < 0) return null;
     const nameStart = closeStart + 2;
-    if (!matchesAsciiTagName(html, nameStart, 'style')) {
+    if (!matchesAsciiTagName(html, nameStart, tag)) {
       cursor = nameStart;
       continue;
     }
-    const afterName = nameStart + 5;
+    const afterName = nameStart + tag.length;
     if (afterName >= html.length || !isRawTextTagBoundary(html.charCodeAt(afterName))) {
       cursor = afterName;
       continue;
@@ -331,8 +331,9 @@ function findScriptCloseTag(html: string, from: number): [number, number] | null
 export function transformHtmlSegments(
   html: string,
   transformText: (text: string) => string,
-  transformTag: (tag: string, trailingUnquotedValueStart?: number) => string,
-  transformRawText: (rawText: string) => string = transformText
+  transformTag: (tag: string, trailingUnquotedValueStart: number | undefined, sourceOffset: number) => string,
+  transformRawText: (rawText: string) => string = transformText,
+  blockTextElements?: ReadonlySet<string>
 ) {
   let output = '';
   let textStart = 0;
@@ -514,18 +515,22 @@ export function transformHtmlSegments(
       continue;
     }
     output += transformText(html.slice(textStart, openIndex));
-    output += transformTag(html.slice(openIndex, tagEnd), trailingUnquotedValueStart);
+    const opening = html.slice(openIndex, tagEnd);
+    output += transformTag(opening, trailingUnquotedValueStart, openIndex);
     index = tagEnd;
     textStart = tagEnd;
-    const rawTextTag = rawTextElementName(html, openIndex, tagEnd);
+    const blockTag = blockTextElements && /^<([a-z][\w:-]*)(?=[\s/>])/i.exec(opening)?.[1].toLowerCase();
+    const rawTextTag =
+      (blockTag && blockTextElements?.has(blockTag) && blockTag) || rawTextElementName(html, openIndex, tagEnd);
     if (rawTextTag) {
-      const closeTag = rawTextTag === 'script' ? findScriptCloseTag(html, index) : findStyleCloseTag(html, index);
+      const closeTag =
+        rawTextTag === 'script' ? findScriptCloseTag(html, index) : findRawTextCloseTag(html, index, rawTextTag);
       if (!closeTag) {
         return output + transformRawText(html.slice(textStart));
       }
       const [closeStart, closeEnd] = closeTag;
       output += transformRawText(html.slice(textStart, closeStart));
-      output += transformTag(html.slice(closeStart, closeEnd));
+      output += transformTag(html.slice(closeStart, closeEnd), undefined, closeStart);
       index = closeEnd;
       textStart = closeEnd;
     }
@@ -533,8 +538,7 @@ export function transformHtmlSegments(
   return output + transformText(html.slice(textStart));
 }
 
-export function htmlTagAttribute(tag: string, name: string): string | undefined {
-  const target = name.toLowerCase();
+function visitHtmlTagAttributes(tag: string, visit: (key: string, value: string) => boolean | void) {
   if (tag.length < 4 || tag.charCodeAt(0) !== 60 || !isAsciiAlpha(tag.charCodeAt(1))) {
     return undefined;
   }
@@ -571,7 +575,35 @@ export function htmlTagAttribute(tag: string, name: string): string | undefined 
     } else if (requiresValue) {
       return undefined;
     }
-    if (attrName === target) return value;
+    if (visit(attrName, value) === false) return;
   }
   return undefined;
+}
+
+export function htmlTagAttribute(tag: string, name: string): string | undefined {
+  const target = name.toLowerCase();
+  let result: string | undefined;
+  visitHtmlTagAttributes(tag, (key, value) => {
+    if (key !== target) return;
+    result = value;
+    return false;
+  });
+  return result;
+}
+
+export function canonicalForumMarkupTag(tag: string, trailingUnquotedValueStart?: number) {
+  const match = /^<(\/?)([A-Za-z][\w:-]*)/.exec(tag);
+  if (!match) return '';
+  const name = match[2].toLowerCase();
+  if (name === 'script' || name === 'style' || name === 'forum-reply-reference') return '';
+  if (match[1]) return `</${name}>`;
+  const attributes = new Map<string, string>();
+  visitHtmlTagAttributes(tag, (key, raw) => {
+    // Only serialize names which the DOM parser reads as a single, complete attribute.
+    if (!/^[a-z][a-z\d._:-]*$/.test(key) || key in Object.prototype || attributes.has(key)) return;
+    attributes.set(key, raw.replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;'));
+  });
+  const fields = Array.from(attributes, ([key, raw]) => (raw ? ` ${key}="${raw}"` : ` ${key}`)).join('');
+  const closing = trailingUnquotedValueStart === undefined && tag.endsWith('/>') ? '/>' : '>';
+  return `<${name}${fields}${closing}`;
 }

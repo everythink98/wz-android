@@ -97,12 +97,8 @@ function sourceErrorRequiresVerification(error?: SourceErrorInfo) {
 }
 
 export function yaohuoErrorRequiresLoginPanel(error?: SourceErrorInfo) {
-  const kind = sourceErrorKind(error);
+  const kind = error?.kind;
   return kind === 'login-required' || kind === 'login-expired' || kind === 'verification-required';
-}
-
-export function sourceErrorKind(error?: SourceErrorInfo): SourceErrorKind {
-  return error?.kind || 'ordinary';
 }
 
 export function formatSourceErrorMessages(errors: SourceErrors, sourceLabel: (source: FeedSource) => string) {

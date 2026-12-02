@@ -5,23 +5,26 @@ import csv
 import io
 import json
 from pathlib import Path
+import re
 from statistics import median
 
 from android_fluidity import analyze_returns, integer, measured_cadence, optional_int, percentile, query
 
+TRANSITION_WINDOW_NS = 3_000_000_000
 
-def hardware_vsync(processor, trace, up, period, *, last_present):
+
+def hardware_vsync(processor, trace, up, period, *, window_end):
     # The Composer can stop publishing hardware pulses between resyncs. For a
     # sparse transition, bracket the actual presentation and check live dispatch.
     rows = query(processor, trace, f"""
         SELECT c.ts,c.value,t.name,t.id AS track FROM counter c JOIN process_counter_track t ON t.id=c.track_id
         JOIN process p USING(upid)
         WHERE (t.name='VsyncPeriod' AND p.name GLOB '/vendor/bin/hw/*display.composer*'
-               AND c.ts BETWEEN {up}-10000000000 AND {last_present}+10000000000)
+               AND c.ts BETWEEN {up}-10000000000 AND {window_end}+10000000000)
            OR (t.name='VSYNC-app' AND p.name GLOB '*surfaceflinger'
-               AND c.ts BETWEEN {up}-100000000 AND {last_present}+100000000)
+               AND c.ts BETWEEN {up}-100000000 AND {window_end}+100000000)
         ORDER BY c.ts
-    """)
+    """, full_sort=True)
     tolerance = min(500_000, .045 * period)
     hw = [row for row in rows if row["name"] == "VsyncPeriod"]
     app = [row for row in rows if row["name"] == "VSYNC-app"]
@@ -33,27 +36,104 @@ def hardware_vsync(processor, trace, up, period, *, last_present):
     def nominal_pulses(samples):
         return sum(abs(delta - period) <= tolerance for delta in intervals(samples))
 
-    direct = nominal_pulses([row for row in hw if up <= int(row["ts"]) <= max(last_present, up + 1_100_000_000)])
+    within = [row for row in hw if up <= int(row["ts"]) <= window_end]
+    times = [up, *sorted({int(row["ts"]) for row in within}), window_end]
+    direct = nominal_pulses(within)
+    continuous = direct >= 3 and max(b-a for a, b in zip(times, times[1:])) <= 1.5 * period
     before = nominal_pulses([row for row in hw if int(row["ts"]) < up])
-    after = nominal_pulses([row for row in hw if int(row["ts"]) > last_present])
+    after = nominal_pulses([row for row in hw if int(row["ts"]) > window_end])
     dispatch = intervals(app)
     dispatch_nominal = sum(abs(delta - period) <= 1_000_000 for delta in dispatch)
     hardware_matches = len({row["track"] for row in hw}) == 1 and all(
         abs(float(row["value"]) - period) <= tolerance for row in hw)
     live_dispatch = (len({row["track"] for row in app}) == 1 and dispatch_nominal >= 8
                      and dispatch_nominal >= .8 * len(dispatch)
-                     and int(app[0]["ts"]) < up and int(app[-1]["ts"]) > last_present
-                     and max(dispatch) <= 2.5 * period)
+                     and int(app[0]["ts"]) < up and int(app[-1]["ts"]) > window_end
+                     and max(dispatch) <= 2.5 * period
+                     and all(abs(d - round(d / period) * period) <= 1_000_000 for d in dispatch))
     return {"pulses": len(hw), "nominalSinglePeriods": direct, "beforeInputPeriods": before,
             "afterPresentationPeriods": after, "dispatchPeriods": len(dispatch),
             "nominalDispatchPeriods": dispatch_nominal,
-            "fixedPeriodVerified": hardware_matches and (direct >= 3 or (before >= 3 and after >= 3 and live_dispatch))}
+            "conflictingPeriodObserved": any(abs(float(r["value"]) - period) > tolerance for r in hw),
+            "fixedPeriodVerified": hardware_matches and (continuous or (before >= 3 and after >= 3 and live_dispatch))}
+
+
+def surfaceflinger_vsync(processor, trace, up, period, display_tokens):
+    """Prove the sparse Search window on its physical display using SurfaceFlinger's gfx traces."""
+    if not display_tokens:
+        return {"fixedPeriodVerified": False, "physicalDisplayId": None, "verifiedCompositeTokens": 0}
+    targets = ",".join(f"({integer(token)})" for token in sorted(display_tokens))
+    end = up + TRANSITION_WINDOW_NS
+    rows = query(processor, trace, f"""
+        WITH wanted(token) AS (VALUES {targets}), composites AS MATERIALIZED (
+          SELECT w.token, s.id FROM wanted w JOIN slice s ON s.name='composite ' || w.token
+          JOIN thread_track t ON t.id=s.track_id JOIN thread th USING (utid) JOIN process p USING (upid)
+          WHERE p.name IN ('/system/bin/surfaceflinger', 'surfaceflinger') AND s.ts BETWEEN {up} AND {end + 250_000_000}
+        ), outputs AS MATERIALIZED (
+          SELECT c.token, c.id composite, d.id stage, substr(d.name,instr(d.name,' for ')+5) label,
+                 d.name GLOB 'presentFrameAndReleaseLayers for *' present
+          FROM composites c JOIN descendant_slice(c.id) d
+          WHERE d.name GLOB 'chooseCompositionStrategy for * ([0-9]*)'
+             OR d.name GLOB 'presentFrameAndReleaseLayers for * ([0-9]*)'
+        )
+        SELECT 'present' kind, token, composite, label, NULL value, NULL ts, NULL track
+        FROM outputs WHERE present
+        UNION ALL
+        SELECT 'mode', o.token, o.composite, o.label, d.name, NULL, NULL
+        FROM outputs o JOIN descendant_slice(o.stage) d
+        WHERE NOT o.present AND d.name GLOB 'NextFrameInterval *_Hz'
+        UNION ALL
+        SELECT 'scheduler', NULL, NULL, s.name, NULL, s.ts, NULL
+        FROM slice s JOIN thread_track t ON t.id=s.track_id JOIN thread th USING (utid) JOIN process p USING (upid)
+        WHERE p.name IN ('/system/bin/surfaceflinger','surfaceflinger')
+          AND s.name GLOB 'renderRate * Hz' AND s.ts>={up} AND s.ts<{end}
+        UNION ALL
+        SELECT 'pulse', NULL, NULL, t.name, c.value, c.ts, t.id
+        FROM counter c JOIN process_counter_track t ON t.id=c.track_id JOIN process p USING (upid)
+        WHERE p.name IN ('/system/bin/surfaceflinger','surfaceflinger')
+          AND t.name GLOB 'HW_VSYNC_[0-9]*' AND c.ts>={up} AND c.ts<{end}
+    """, full_sort=True)
+    hz = 1e9 / period
+    composites = [r for r in rows if r["kind"] in ("mode", "present")]
+    displays = {m[1] for r in composites if (m := re.fullmatch(r".+ \((\d+)\)", r["label"]))}
+    display = next(iter(displays)) if len(displays) == 1 else None
+    verified_tokens = 0
+    for token in display_tokens:
+        output = [r for r in composites if int(r["token"]) == int(token)]
+        modes = [re.fullmatch(r"NextFrameInterval (\d+(?:\.\d+)?)_Hz", r["value"]) for r in output if r["kind"] == "mode"]
+        if (display and len({r["composite"] for r in output}) == 1 and any(r["kind"] == "present" for r in output)
+                and all(r["label"].endswith(f" ({display})") for r in output)
+                and modes and all(m and abs(float(m[1]) - hz) < .05 for m in modes)):
+            verified_tokens += 1
+    scheduler = sorted((int(r["ts"]), r["label"]) for r in rows if r["kind"] == "scheduler")
+    rates = {label for _, label in scheduler}
+    rate = re.fullmatch(r"renderRate (\d+(?:\.\d+)?) Hz", next(iter(rates))) if len(rates) == 1 else None
+    target_times = [up] + [ts for ts, _ in scheduler] + [end]
+    max_gap = max(b - a for a, b in zip(target_times, target_times[1:]))
+
+    pulses = sorted((int(r["ts"]), r["track"], r["label"], float(r["value"])) for r in rows if r["kind"] == "pulse")
+    tracks = {(track, label) for _, track, label, _ in pulses}
+    intervals = [b[0] - a[0] for a, b in zip(pulses, pulses[1:])]
+    bins = [0] * 12
+    for ts, *_ in pulses:
+        bins[(ts - up) // 250_000_000] += 1
+    # Each quarter-second bin can straddle a boundary and one delayed HAL notification.
+    # Counting short intervals separately rejects a mid-window mode change hidden by a 3s mean.
+    fixed = (verified_tokens == len(display_tokens) and display is not None and rate and abs(float(rate[1]) - hz) < .05
+             and max_gap < 4 * period and len(tracks) == 1 and pulses[0][2] == f"HW_VSYNC_{display}"
+             and {p[3] for p in pulses} == {0., 1.} and all(a[3] != b[3] for a, b in zip(pulses, pulses[1:]))
+             and all(delta > 0 for delta in intervals) and abs(len(pulses) - 3 * hz) <= max(2, .01 * 3 * hz)
+             and all(abs(n - .25 * hz) <= 2 for n in bins))
+    return {"fixedPeriodVerified": bool(fixed), "physicalDisplayId": display, "verifiedCompositeTokens": verified_tokens,
+            "targetObservations": len(scheduler), "schedulerRates": sorted(rates), "maxUnmarkedTargetGapMs": round(max_gap/1e6, 3),
+            "displayPulseCount": len(pulses), "pulseIntervals": len(intervals), "quarterSecondPulseCounts": bins,
+            "meanPulseIntervalMs": round(sum(intervals)/len(intervals)/1e6, 3) if intervals else None}
 
 
 def transition_frames(processor, trace, action, hz):
     marker, pid = integer(action["markerNs"]), integer(action["pid"])
-    clock = query(processor, trace, "SELECT int_value FROM metadata WHERE name='trace_time_clock_id'")
-    errors = query(processor, trace, "SELECT name,value FROM stats WHERE value>0 AND severity IN ('data_loss','error')")
+    clock = query(processor, trace, "SELECT int_value FROM metadata WHERE name='trace_time_clock_id'", full_sort=True)
+    errors = query(processor, trace, "SELECT name,value FROM stats WHERE value>0 AND severity IN ('data_loss','error')", full_sort=True)
     # The OEM power rail packet is independent of input and FrameTimeline coverage.
     if [row["int_value"] for row in clock] != ["6"] or any(row["name"] != "power_rail_empty_packet" for row in errors):
         return {"invalid": "Trace clock or data loss", "traceErrors": errors}
@@ -64,30 +144,43 @@ def transition_frames(processor, trace, action, hz):
             AND (name GLOB 'publishMotionEvent(inputChannel=*com.wz.reader.MainActivity (server), action=UP)*'
               OR name GLOB 'publishMotionEvent(inputChannel=*com.wz.reader/com.wz.reader.MainActivity, action=UP[),]*')
         ), display AS (
-          SELECT display_frame_token, min(a.ts+a.dur) AS presented
+          SELECT display_frame_token, min(a.ts+a.dur) AS presented, min(a.present_type) AS display_type
           FROM actual_frame_timeline_slice a JOIN process p USING(upid)
           WHERE p.name GLOB '*surfaceflinger' AND surface_frame_token IS NULL AND a.dur>0
           GROUP BY display_frame_token HAVING count(*)=1
         )
-        SELECT tap.*, a.surface_frame_token AS token, a.present_type, display.presented
-        FROM tap LEFT JOIN actual_frame_timeline_slice a
+        SELECT tap.*, bounds.start_ts, bounds.end_ts, a.surface_frame_token AS token, a.display_frame_token, a.dur, a.present_type,
+               display.presented, display.display_type
+        FROM tap CROSS JOIN trace_bounds bounds LEFT JOIN actual_frame_timeline_slice a
           ON a.upid IN (SELECT upid FROM process WHERE pid={pid} AND name='com.wz.reader')
-          AND a.layer_name GLOB '*MainActivity*' AND a.ts BETWEEN tap.up AND tap.up+3000000000
+          AND a.layer_name GLOB '*MainActivity*' AND a.ts BETWEEN tap.up AND tap.up+{TRANSITION_WINDOW_NS}
         LEFT JOIN display USING(display_frame_token) ORDER BY display.presented
-    """)
+    """, full_sort=True)
     if len(rows) == 0 or rows[0]["taps"] != "1":
         return {"invalid": "Expected one app-delivered tap UP"}
     up = int(rows[0]["up"])
+    end = up + TRANSITION_WINDOW_NS
+    if int(rows[0]["start_ts"]) > up or int(rows[0]["end_ts"]) < end:
+        return {"invalid": "Trace does not cover the full three-second transition"}
     period = 1e9 / hz
-    delivered = {row["token"]: int(row["presented"]) for row in rows
-                 if optional_int(row["presented"]) is not None and "Dropped" not in row["present_type"]}
-    cadence = measured_cadence(processor, trace, [(0, up, pid)], period)[0]
-    verified = all(value["fixedPeriodVerified"] for value in cadence.values())
-    if not verified and "direction" in action and delivered and not any(
-            value["shortOffGridPeriods"] for value in cadence.values()):
-        cadence["hardware"] = hardware_vsync(processor, trace, up, period, last_present=max(delivered.values()))
-        verified = cadence["hardware"]["fixedPeriodVerified"]
-    if not verified:
+    delivered = {row["token"]: int(row["presented"]) for row in rows if (optional_int(row["dur"]) or 0) > 0
+                 and optional_int(row["presented"]) is not None and up <= int(row["presented"]) <= end
+                 and "Dropped" not in row["present_type"] and "Dropped" not in row["display_type"]}
+    cadence = measured_cadence(processor, trace, [(0, up, pid)], period, window_ns=TRANSITION_WINDOW_NS)[0]
+    expected_fixed = (all(value["fixedPeriodVerified"] for value in cadence.values())
+                      and cadence["display"]["maxTargetGapNs"] <= 1.5 * period)
+    source = "expectedFrameTimeline" if expected_fixed else None
+    if not source and "direction" in action and delivered and not any(
+            value["shortOffGridPeriods"] or len(value["expectedBudgetMsCounts"]) > 1 for value in cadence.values()):
+        cadence["hardware"] = hardware_vsync(processor, trace, up, period, window_end=end)
+        if cadence["hardware"]["fixedPeriodVerified"]:
+            source = "vendorVsyncPeriod"
+        elif not cadence["hardware"]["conflictingPeriodObserved"]:
+            display_tokens = {row["display_frame_token"] for row in rows if row["token"] in delivered}
+            cadence["surfaceFlinger"] = surfaceflinger_vsync(processor, trace, up, period, display_tokens)
+            if cadence["surfaceFlinger"]["fixedPeriodVerified"]:
+                source = "surfaceFlingerDisplay"
+    if not source:
         return {"invalid": "Refresh cadence unconfirmed", "cadence": cadence}
     frames = {}
     for section in action["frameStats"].split("---PROFILEDATA---")[1::2]:
@@ -105,7 +198,7 @@ def transition_frames(processor, trace, action, hz):
     ordered = sorted(frames.values())
     adjacent = sum(0.5*period < b[0]-a[0] < 1.5*period and a[1]>a[2] and b[1]>b[2]
                    for a, b in zip(ordered, ordered[1:]))
-    return {"associatedFrames": len(frames), "presentedFrames": len(delivered), "cadence": cadence,
+    return {"associatedFrames": len(frames), "presentedFrames": len(delivered), "cadence": cadence, "cadenceSource": source,
             "p95Ms": percentile(costs, .95), "worstMs": max(costs), "over35": sum(cost > 35 for cost in costs),
             "adjacentDeadlinePairs": adjacent, "firstPresentationMs": (min(delivered.values())-up)/1e6,
             "traceErrors": errors, "gfxFrames": ordered}

@@ -1,18 +1,12 @@
-import { createContext, useContext, type ReactNode } from 'react';
+import { createRouteRuntime } from '@/ui/navigation/createRouteRuntime';
 import type { NotificationSource } from '@/domain/forum/sourceCatalog';
 import type { AccountReconcileResult } from '@/domain/session/sessionContracts';
 import type { LinuxDoVerificationRequest } from '@/platform/query/readRecovery';
 import type { WritableSessionTicket } from '@/domain/session/writableSessionGate';
 import type { ReadGateway } from '@/sources/readGateway';
-import type { NotificationOperationOutcome, NotificationsRuntimeValue } from './useNotificationsRuntime';
+import type { NotificationsRuntimeValue } from './useNotificationsRuntime';
 
-export type NotificationRouteRuntimeValue = Omit<
-  NotificationsRuntimeValue,
-  'readPermissionState' | 'requestPermission' | 'setGlobalEnabled'
-> & {
-  readPermissionState?: NotificationsRuntimeValue['readPermissionState'];
-  requestPermission?: NotificationsRuntimeValue['requestPermission'];
-  setGlobalEnabled: (enabled: boolean) => Promise<NotificationOperationOutcome | boolean>;
+export type NotificationRouteRuntimeValue = NotificationsRuntimeValue & {
   composer: {
     ensureNodeImageApiKey: () => Promise<string | null>;
     ensureWritableSession: (source: NotificationSource) => Promise<WritableSessionTicket>;
@@ -29,20 +23,5 @@ export type NotificationRouteRuntimeValue = Omit<
   ) => Promise<void>;
 };
 
-const NotificationRouteRuntimeContext = createContext<NotificationRouteRuntimeValue | null>(null);
-
-export function NotificationRouteRuntimeProvider({
-  children,
-  value
-}: {
-  children: ReactNode;
-  value: NotificationRouteRuntimeValue;
-}) {
-  return <NotificationRouteRuntimeContext.Provider value={value}>{children}</NotificationRouteRuntimeContext.Provider>;
-}
-
-export function useNotificationRouteRuntime() {
-  const runtime = useContext(NotificationRouteRuntimeContext);
-  if (!runtime) throw new Error('NotificationRouteRuntimeProvider is required');
-  return runtime;
-}
+export const { Provider: NotificationRouteRuntimeProvider, useRuntime: useNotificationRouteRuntime } =
+  createRouteRuntime<NotificationRouteRuntimeValue>('NotificationRouteRuntimeProvider');

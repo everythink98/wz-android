@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { beginDiagnosticTrace, setDiagnosticWriter, withDiagnosticFetcher } from '@/platform/diagnostics/diagnostics';
 import type { DiagnosticEvent } from '@/platform/diagnostics/diagnosticPolicy';
+import { captureDiagnosticEvents } from '../../tests/helpers/diagnosticEvents';
 import { forumReadEvidenceFetcher } from '../../tests/helpers/forumReadEvidence';
 import {
   acceptForumReadResponse,
@@ -12,12 +13,9 @@ import {
 } from './forumSourceReadAttempt';
 
 describe('forum source read-attempt eligibility', () => {
-  const events: DiagnosticEvent[] = [];
+  let events: DiagnosticEvent[];
   beforeEach(() => {
-    events.length = 0;
-    setDiagnosticWriter((line) => {
-      events.push(JSON.parse(line));
-    });
+    events = captureDiagnosticEvents();
   });
   afterEach(() => setDiagnosticWriter(null));
 

@@ -22,7 +22,7 @@ afterEach(() => {
   for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
 });
 
-function fixture() {
+function fixture(receiptOverrides: (launch: number) => Record<string, unknown> = () => ({})) {
   const parent = path.resolve('.codex-tmp');
   mkdirSync(parent, { recursive: true });
   const directory = mkdtempSync(path.join(parent, 'storage-device-tooling-'));
@@ -62,6 +62,8 @@ function fixture() {
     hashAfterInstall: digest,
     scratch: '',
     token: '',
+    mode: '',
+    profile: '',
     installs: 0,
     launches: 0
   };
@@ -97,18 +99,102 @@ function fixture() {
     if (operation === 'shell am force-stop com.wz.reader') return '';
     if (operation?.startsWith('shell am start ')) {
       state.launches++;
-      state.token = operation.split('/').at(-1) || '';
+      const launch = new URL(String(args?.at(-1)));
+      state.mode = launch.hostname;
+      [, state.profile, state.token] = launch.pathname.split('/');
       return '';
     }
-    if (operation === 'shell pidof com.wz.reader') return '123';
+    if (operation === 'shell pidof com.wz.reader') return String(123 + state.launches);
     if (operation === 'shell run-as com.wz.reader cat cache/reader-storage-proof.json')
-      return JSON.stringify({ token: state.token, checkpoint: 'passed', isDev: false, isHermes: true, elapsedMs: 1 });
+      return JSON.stringify({
+        token: state.token,
+        mode: state.mode,
+        profile: state.profile,
+        checkpoint: 'passed',
+        buildId: 'a'.repeat(32),
+        processSessionId: `process-${state.launches.toString(16).padStart(32, '0')}`,
+        isDev: false,
+        isHermes: true,
+        elapsedMs: 1,
+        ...receiptOverrides(state.launches)
+      });
     throw new Error(`Unexpected fixture command: ${command} ${operation}`);
   });
   return { state, output };
 }
 
+const exerciseTransport = { transportAttempts: 4, durableClaimObservedBeforeSend: true, pendingAtCheckpoint: true };
+const reopenedTransport = { pendingTransportRetained: true, retryTransports: 0 };
+
+function journalFixture(receiptOverrides: (launch: number) => Record<string, unknown> = () => ({})) {
+  const proof = fixture((launch) => ({
+    capability: 'WRITE-05',
+    ...(launch === 1
+      ? { actionTransport: exerciseTransport }
+      : { actionTransport: reopenedTransport, ownFixtureRemoved: true }),
+    ...receiptOverrides(launch)
+  }));
+  vi.mocked(parseArgs).mockReturnValue({
+    values: { serial: 'emulator-fixture', output: proof.output, 'journal-only': true },
+    positionals: []
+  });
+  return proof;
+}
+
 describe('reader storage proof installation boundary', () => {
+  it.each([
+    ['wrong mode', { mode: 'seed' }],
+    ['wrong profile', { profile: 'overbytes' }],
+    ['missing build identity', { buildId: undefined }],
+    ['different build', { buildId: 'b'.repeat(32) }],
+    ['missing process identity', { processSessionId: undefined }],
+    ['reused process', { processSessionId: `process-${'1'.padStart(32, '0')}` }]
+  ] as const)('rejects a journal reopen with %s', async (_description, override) => {
+    journalFixture((launch) => (launch === 2 ? override : {}));
+    await expect(import('../../scripts/run-reader-storage-device-proof.mjs')).rejects.toThrow(/receipt|process|build/i);
+  });
+
+  it.each([
+    [1, 'generic passed checkpoint', { actionTransport: undefined }],
+    [
+      1,
+      'only three of the four transport attempts',
+      { actionTransport: { ...exerciseTransport, transportAttempts: 3 } }
+    ],
+    [
+      1,
+      'claim missing before dispatch',
+      { actionTransport: { ...exerciseTransport, durableClaimObservedBeforeSend: false } }
+    ],
+    [1, 'request already settled', { actionTransport: { ...exerciseTransport, pendingAtCheckpoint: false } }],
+    [2, 'generic passed checkpoint', { actionTransport: undefined, ownFixtureRemoved: undefined }],
+    [2, 'lost pending request', { actionTransport: { ...reopenedTransport, pendingTransportRetained: false } }],
+    [2, 'one duplicate transport', { actionTransport: { ...reopenedTransport, retryTransports: 1 } }],
+    [2, 'fixture left behind', { ownFixtureRemoved: false }]
+  ] as const)('rejects journal phase %i with %s before saving it', async (phase, _description, override) => {
+    const { state, output } = journalFixture((launch) => (launch === phase ? override : {}));
+    const mode = phase === 1 ? 'poll-journal-exercise' : 'poll-journal-reopen';
+    await expect(import('../../scripts/run-reader-storage-device-proof.mjs')).rejects.toThrow(mode);
+    expect(state.launches).toBe(phase);
+    if (phase === 1) expect(existsSync(output)).toBe(false);
+    else expect(JSON.parse(readFileSync(output, 'utf8')).results).toMatchObject([{ mode: 'poll-journal-exercise' }]);
+  });
+
+  it('records an in-flight journal request and its recovery without a duplicate transport in the next process', async () => {
+    const { output } = journalFixture();
+    await import('../../scripts/run-reader-storage-device-proof.mjs');
+    const { results } = JSON.parse(readFileSync(output, 'utf8'));
+    expect(results).toMatchObject([
+      { mode: 'poll-journal-exercise', actionTransport: { pendingAtCheckpoint: true } },
+      {
+        mode: 'poll-journal-reopen',
+        actionTransport: { pendingTransportRetained: true, retryTransports: 0 },
+        ownFixtureRemoved: true
+      }
+    ]);
+    expect(results[0].buildId).toBe(results[1].buildId);
+    expect(results[0].processSessionId).not.toBe(results[1].processSessionId);
+  });
   it.each([
     { name: 'missing APK', change: { apkPath: '' } },
     { name: 'missing first install time', change: { firstInstallTime: '' } },

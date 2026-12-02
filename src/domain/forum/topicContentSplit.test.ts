@@ -15,6 +15,57 @@ import {
 import { topicOpeningPostAsReply } from './quotedPosts';
 import { sanitizeContentHtml } from './contentSanitizer';
 
+it('preserves neighboring prose without a complexity notice for empty code or tables', () => {
+  const compiled = compileForumContent({
+    html: '<p>before</p><pre><code></code></pre><table><tbody></tbody></table><p>after</p>',
+    role: 'opening',
+    source: 'linuxdo'
+  });
+  const prose = compiled.rows.flatMap((row) => ('html' in row ? [row.html] : [])).join('');
+  expect(prose).toContain('before');
+  expect(prose).toContain('after');
+  expect(prose).not.toContain('内容过于复杂');
+});
+
+it('keeps the label when recompiling old HTML containing a source-supplied reply reference', () => {
+  const plan = compileForumContent({
+    html: '<p><forum-reply-reference data-floor-href="#old">历史文字</forum-reply-reference></p>',
+    role: 'reply',
+    source: 'nodeseek'
+  });
+  const prose = plan.rows.flatMap((row) => ('html' in row ? [row.html] : [])).join('');
+  expect(prose).toContain('历史文字');
+  expect(prose).not.toContain('forum-reply-reference');
+});
+
+it('preserves an ordinary compact reply even when a dimension label or stray closing div appears', () => {
+  for (const raw of [
+    '图片 800x600 1 MB 只是这段文字的开头',
+    '<div>图片 800x600 1 MB 只是这段文字的开头</div>',
+    '<p>first</p></div><p>last</p>'
+  ]) {
+    const prepared = prepareSanitizedForumContent(raw, {
+      source: 'linuxdo',
+      role: 'reply',
+      baseUrl: 'https://linux.do/'
+    });
+    expect(prepared.contentHtml).toContain(raw.includes('first') ? '<p>last</p>' : raw);
+  }
+});
+
+it.each(['1 &lt; 2', '<img src="https://example.org/image.png" alt="1 < 2">'])(
+  'recompiles sanitized text and images consistently: %s',
+  (html) => {
+    const options = { source: 'linuxdo', role: 'reply' } as const;
+    const prepared = prepareSanitizedForumContent(html, { ...options, baseUrl: 'https://linux.do/' });
+    const restored = compileForumContent({ html: prepared.contentHtml, ...options });
+    expect(restored.previewImages).toEqual(prepared.contentPlan.previewImages);
+    expect(restored.rows.map((row) => row.selectionToken)).toEqual(
+      prepared.contentPlan.rows.map((row) => row.selectionToken)
+    );
+  }
+);
+
 async function withUnavailableHtmlParser(run: (compile: typeof compileForumContent) => void) {
   vi.resetModules();
   vi.doMock('./html', () => ({
@@ -1022,9 +1073,9 @@ describe('Android topic content splitting', () => {
       topicId: topic.id
     });
 
-    const quotedReply = prepareReplyContent(topicOpeningPostAsReply(topic), topic.source);
+    const quotedReply = prepareReplyContent(topicOpeningPostAsReply(topic), topic.source, 'quoted-reply');
     const quotedPlan = requirePreparedForumContent(quotedReply.preparedContent, quotedReply.contentHtml, {
-      role: 'reply',
+      role: 'quoted-reply',
       source: topic.source
     });
 
@@ -1032,6 +1083,7 @@ describe('Android topic content splitting', () => {
     expect(quotedReply.preparedContent).not.toBe(topic.preparedContent);
     expect(quotedPlan.rows.length).toBeGreaterThan(0);
     expect(quotedPlan.rows.every((row) => row.type === 'richText')).toBe(true);
+    expect(quotedPlan.rows[0]).toMatchObject({ html: expect.stringContaining('preview') });
   });
 
   it('compiles nested opening quotes and polls into ordered typed parent rows', () => {
@@ -1848,6 +1900,19 @@ describe('Android topic content splitting', () => {
     expect(plan.rows.every((row) => row.html.length <= 16_384)).toBe(true);
   });
 
+  it('treats consecutive direct rows as one implicit group for rowspan zero', () => {
+    const cells = Array.from(
+      { length: 6 },
+      (_, index) =>
+        `<tr><td${index === 0 ? ' rowspan="0"' : ''}>r${index}</td><td><img src="https://img.example/${index}.png"></td></tr>`
+    ).join('\n');
+    const wrapped = planForumContent(`<table><tbody>${cells}</tbody></table>`);
+    const direct = planForumContent(`<table>${cells}</table>`);
+    expect(wrapped.rows).toHaveLength(1);
+    expect(direct.rows.map((row) => row.html)).toEqual(wrapped.rows.map((row) => row.html));
+    expect(planForumContent(`<table>${cells.replace(' rowspan="0"', '')}</table>`).rows).toHaveLength(2);
+  });
+
   it('never splits an active rowspan-connected table region', () => {
     const connectedRows = [
       '<tr><td rowspan="4">connected</td><td><img src="https://img.example/rowspan-0.webp"></td></tr>',
@@ -2219,6 +2284,12 @@ describe('Android topic content splitting', () => {
   });
 
   it('continues ordered-list numbering across planned rows', () => {
+    const zero = planForumContent('<ol><li value="0">zero</li><li>one</li></ol>').rows;
+    expect(
+      zero.map(
+        (row) => row.ancestorFrames.find((frame: ForumContentAncestorFrame) => frame.kind === 'listItem')?.marker
+      )
+    ).toEqual([0, 1]);
     const html = `<ol start="3">${Array.from(
       { length: 9 },
       (_, index) => `<li>item ${index}<img src="https://img.example/list-${index}.webp"></li>`
@@ -2512,6 +2583,22 @@ describe('Android topic content splitting', () => {
           type: 'video'
         })
       ]);
+    });
+  });
+
+  it('keeps both videos and the text between them readable in parser fallback', async () => {
+    await withUnavailableHtmlParser((compileWithFallback) => {
+      const first = 'https://media.example/first.mp4';
+      const second = 'https://media.example/second.mp4';
+      const rows = compileWithFallback({
+        html: `<forum-video src="${first}"></forum-video>between<forum-video src="${second}"></forum-video>`,
+        role: 'reply',
+        source: 'yaohuo'
+      }).rows;
+      const rendered = rows.map((row) => (row.type === 'video' ? row.src : 'html' in row ? row.html : '')).join('');
+      expect(rendered.indexOf(first)).toBeGreaterThanOrEqual(0);
+      expect(rendered.indexOf('between')).toBeGreaterThan(rendered.indexOf(first));
+      expect(rendered.indexOf(second)).toBeGreaterThan(rendered.indexOf('between'));
     });
   });
 

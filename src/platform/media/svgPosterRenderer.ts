@@ -3,7 +3,8 @@ import type { BoundedSvgDocumentResult, SvgPosterRenderResult } from './svgPoste
 export async function fetchBoundedSvgDocument(
   _url: string,
   _headers: Record<string, string>,
-  _timeoutMs: number
+  _timeoutMs: number,
+  _purpose?: 'avatar'
 ): Promise<BoundedSvgDocumentResult | null | undefined> {
   return undefined;
 }

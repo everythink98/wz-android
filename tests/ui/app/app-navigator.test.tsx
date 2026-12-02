@@ -1,3 +1,4 @@
+import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { afterAll, afterEach, beforeAll, describe, expect, it, jest } from '@jest/globals';
 import { cleanup } from '@testing-library/react-native';
 import { CommonActions, DefaultTheme, useIsFocused, useScrollToTop } from '@react-navigation/native';
@@ -292,6 +293,35 @@ async function renderNavigator(moreHasBadge = false) {
 }
 
 describe('App navigator UI state', () => {
+  it('enables foreground work when navigation opens a topic before Feed has settled', async () => {
+    function Harness() {
+      const lifecycle = useAppLifecycleRuntime();
+      return (
+        <>
+          <Text testID="startup-readiness">
+            {JSON.stringify([
+              lifecycle.getCurrentScreen(),
+              lifecycle.initialForegroundReady,
+              lifecycle.feedContentReady
+            ])}
+          </Text>
+          <Navigator onScreenChange={lifecycle.onScreenChange} />
+        </>
+      );
+    }
+    const view = await render(<Harness />);
+    await waitFor(() => expect(navigationRef.isReady()).toBe(true));
+    const readiness = () => JSON.parse(view.getByTestId('startup-readiness').props.children);
+    expect(readiness().slice(1)).toEqual([false, false]);
+    await act(async () => {
+      pushTopicRoute({ topic: topicA });
+    });
+    await waitFor(() => expect(readiness()).toEqual(['topic', true, false]));
+    await act(async () => {
+      navigateMainTab('feed');
+    });
+    expect(readiness()[1]).toBe(true);
+  });
   it('switches the retained Android tabs without starting instant native animations', async () => {
     const timing = jest.spyOn(Animated, 'timing');
     const instantAnimations = () =>
@@ -653,10 +683,7 @@ describe('App navigator UI state', () => {
   });
 
   it('distinguishes same-screen topic and user navigation with stable anonymous targets', async () => {
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const recordedEvents = captureDiagnosticEvents();
     const view = await render(<DiagnosticNavigator />);
     await waitFor(() => expect(navigationRef.isReady()).toBe(true));
     const privateTopicA = {
@@ -699,9 +726,7 @@ describe('App navigator UI state', () => {
     captureRouteKey();
     await act(async () => navigationRef.goBack());
     await waitFor(() => expect(view.getByText('用户详情页面 PRIVATE_USER_A')).toBeTruthy());
-    const events = lines
-      .map((line) => JSON.parse(line))
-      .filter((event) => event.operation === 'screen-change' && event.phase === 'finish');
+    const events = recordedEvents.filter((event) => event.operation === 'screen-change' && event.phase === 'finish');
     const topics = events.filter((event) => event.topicRef);
     expect(topics).toEqual([
       expect.objectContaining({ outcome: 'success', source: 'linuxdo', hasTargetReply: true }),
@@ -717,15 +742,15 @@ describe('App navigator UI state', () => {
     expect(users[0].userRef).toBe(users[2].userRef);
     await act(async () => navigationRef.setParams({ user: privateUserA }));
     await waitFor(() =>
-      expect(lines.map((line) => JSON.parse(line)).at(-1)).toMatchObject({
+      expect(recordedEvents.at(-1)).toMatchObject({
         operation: 'screen-change',
         phase: 'finish',
         outcome: 'noop',
         userRef: users[0].userRef
       })
     );
-    expect(lines.join('')).not.toMatch(/PRIVATE_|https:\/\//);
-    routeKeys.forEach((routeKey) => expect(lines.join('')).not.toContain(routeKey));
+    expect(JSON.stringify(recordedEvents)).not.toMatch(/PRIVATE_|https:\/\//);
+    routeKeys.forEach((routeKey) => expect(JSON.stringify(recordedEvents)).not.toContain(routeKey));
   });
 
   it.each<[MoreBadgeState, string, string]>([
@@ -761,13 +786,10 @@ describe('App navigator UI state', () => {
   it('updates the rendered unread badge without removing an update badge or resetting the active tab', async () => {
     const view = await render(<Navigator moreBadgeState="both" />);
     await waitFor(() => expect(navigationRef.isReady()).toBe(true));
-    const hasBadge = (destination: 'notifications' | 'more') =>
-      view.getByTestId(`main-tab-${destination}`).queryAll((node) => {
-        const style = StyleSheet.flatten(node.props.style);
-        return style?.width === 8 && style?.height === 8 && style?.borderRadius === 999;
-      }).length > 0;
-    expect(hasBadge('notifications')).toBe(true);
-    expect(hasBadge('more')).toBe(true);
+    const badge = (destination: 'notifications' | 'more') =>
+      within(view.getByTestId(`main-tab-${destination}`)).queryByTestId('tab-badge');
+    expect(badge('notifications')).toBeVisible();
+    expect(badge('more')).toBeVisible();
     await fireEvent.press(view.getByTestId('main-tab-notifications'));
     await fireEvent.changeText(view.getByLabelText('消息状态'), 'keep-message-state');
     const routeKey = navigationRef.getCurrentRoute()!.key;
@@ -775,8 +797,8 @@ describe('App navigator UI state', () => {
     await view.rerender(<Navigator moreBadgeState="update" />);
     expect(view.getByLabelText('消息')).toBeTruthy();
     expect(view.getByLabelText('我的，有可用更新')).toBeTruthy();
-    expect(hasBadge('notifications')).toBe(false);
-    expect(hasBadge('more')).toBe(true);
+    expect(badge('notifications')).toBeNull();
+    expect(badge('more')).toBeVisible();
 
     for (const [state, unread] of [
       ['none', false],
@@ -784,8 +806,9 @@ describe('App navigator UI state', () => {
       ['none', false]
     ] as const) {
       await view.rerender(<Navigator moreBadgeState={state} />);
-      expect(hasBadge('notifications')).toBe(unread);
-      expect(hasBadge('more')).toBe(false);
+      if (unread) expect(badge('notifications')).toBeVisible();
+      else expect(badge('notifications')).toBeNull();
+      expect(badge('more')).toBeNull();
       expect(navigationRef.getCurrentRoute()?.key).toBe(routeKey);
       expect(view.getByLabelText('消息状态').props.value).toBe('keep-message-state');
     }

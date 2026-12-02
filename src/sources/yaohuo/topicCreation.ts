@@ -1,5 +1,5 @@
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
-import { decodeHtml, elementText, parseHtml, textContentFromHtml } from '@/domain/forum/html';
+import { elementText, parseHtml, textContentFromHtml } from '@/domain/forum/html';
 import { parseForumTopicLink } from '@/domain/forum/links';
 import type {
   CreateTopicInput,
@@ -60,7 +60,7 @@ export async function loadYaohuoTopicCreationContext(options: Options): Promise<
   const seen = new Set<string>();
   const categories = entry.root.querySelectorAll('a[href]').flatMap((link) => {
     try {
-      const url = new URL(requireYaohuoRequestUrl(decodeHtml(link.getAttribute('href') || ''), entry.url));
+      const url = new URL(requireYaohuoRequestUrl(link.getAttribute('href') || '', entry.url));
       const id = url.searchParams.get('classid') || '';
       const name = elementText(link);
       if (url.pathname.toLowerCase() !== PATHS.normal || !/^\d+$/.test(id) || !name || seen.has(id)) return [];
@@ -79,9 +79,8 @@ export async function loadYaohuoTopicCreationContext(options: Options): Promise<
       first.root.querySelectorAll('a[href]').some((link) => {
         try {
           return (
-            new URL(
-              requireYaohuoRequestUrl(decodeHtml(link.getAttribute('href') || ''), first.url)
-            ).pathname.toLowerCase() === PATHS[kind]
+            new URL(requireYaohuoRequestUrl(link.getAttribute('href') || '', first.url)).pathname.toLowerCase() ===
+            PATHS[kind]
           );
         } catch {
           return false;
@@ -97,10 +96,7 @@ export async function loadYaohuoTopicCreationContext(options: Options): Promise<
       .querySelectorAll('a[href]')
       .find((item) => /book_view_addfile\.aspx/i.test(item.getAttribute('href') || ''));
     if (link) {
-      const files = await readPage(
-        requireYaohuoRequestUrl(decodeHtml(link.getAttribute('href') || ''), resources.url),
-        options
-      );
+      const files = await readPage(requireYaohuoRequestUrl(link.getAttribute('href') || '', resources.url), options);
       const accept = files.root.querySelector('input[type="file"]')?.getAttribute('accept');
       if (accept) {
         allowedFileExtensions = accept
@@ -157,7 +153,7 @@ function postingResult(html: string, response: Response, input: CreateTopicInput
     const links =
       tip
         ?.querySelectorAll('a[href]')
-        .map((link) => parseForumTopicLink(decodeHtml(link.getAttribute('href') || ''), YAOHUO_BASE_URL))
+        .map((link) => parseForumTopicLink(link.getAttribute('href') || '', YAOHUO_BASE_URL))
         .filter((topic) => topic?.source === 'yaohuo') || [];
     const topic =
       links.length === 1 && links[0]
@@ -190,7 +186,7 @@ export async function createYaohuoTopic({
     try {
       return (
         new URL(
-          requireYaohuoRequestUrl(decodeHtml(candidate.getAttribute('action') || page.url), page.url)
+          requireYaohuoRequestUrl(candidate.getAttribute('action') || page.url, page.url)
         ).pathname.toLowerCase() === path &&
         candidate.getAttribute('method')?.toLowerCase() === 'post' &&
         candidate.querySelector('[name="classid"]')?.getAttribute('value') === draft.categoryId &&
@@ -220,7 +216,7 @@ export async function createYaohuoTopic({
     }
   );
   if (Object.keys(errors).length) throw new Error(Object.values(errors).join('；'));
-  const action = requireYaohuoRequestUrl(decodeHtml(form.getAttribute('action') || page.url), page.url);
+  const action = requireYaohuoRequestUrl(form.getAttribute('action') || page.url, page.url);
   const fields = new URLSearchParams();
   for (const field of form.querySelectorAll('input[type="hidden"]')) {
     const name = field.getAttribute('name');

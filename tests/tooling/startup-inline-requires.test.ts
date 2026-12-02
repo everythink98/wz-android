@@ -7,6 +7,7 @@ import type { ConfigT } from '@expo/metro/metro-config';
 import type { transform } from '@expo/metro-config/build/transform-worker/metro-transform-worker';
 import type { NotificationAdapterAccess } from '@/sources/notificationAdapter';
 import type { NotificationWorkerDependencies } from '@/platform/notifications/notificationWorker';
+import { createKeyedSerialRunner } from '@/platform/concurrency/keyedSerialRunner';
 import { createNotificationSourceLifecycleRegistry } from '@/platform/notifications/notificationSourceLifecycle';
 import { createNotificationWorkerDeadline } from '@/platform/notifications/notificationWorkerDeadline';
 import { accountSessionAccess, type AccountSessionSnapshot } from '@/domain/session/siteSessionState';
@@ -82,10 +83,7 @@ describe('experimental startup inline requires', () => {
     expect({ ...proposed, transform: { ...proposed.transform, inlineRequires: false } }).toEqual(baseline);
     expect(proposed.transform?.inlineRequires).toEqual({
       blockList: Object.fromEntries(
-        ['index.ts', 'App.tsx', 'src/app/AppRoot.tsx', 'src/app/AppComposition.tsx'].map((file) => [
-          path.join(root, file),
-          true
-        ])
+        ['index.ts', 'App.tsx', 'src/app/AppComposition.tsx'].map((file) => [path.join(root, file), true])
       )
     });
   });
@@ -102,6 +100,7 @@ describe('experimental startup inline requires', () => {
       '@/platform/notifications/notificationSourceLifecycle',
       '@/domain/session/siteSessionState',
       '@/platform/network/networkProxyAuthority',
+      '@/platform/concurrency/keyedSerialRunner',
       './networkProxy'
     ];
     for (const config of [defaults, candidate]) {
@@ -133,7 +132,7 @@ describe('experimental startup inline requires', () => {
         expect(await dependencies.privateAccessAllowed!('nodeseek', access.identityKey)).toBe(true);
         await dependencies.network.restoreProxy();
         expect(dependencies.network.probeAccess).toBe(probeAccess);
-        await dependencies.network.listPage('nodeseek', access, new AbortController().signal, 'next');
+        await dependencies.network.listPage('nodeseek', access, new AbortController().signal, 'next', 60);
         expect(dependencies.store).toEqual({ clearForContentDisable: clear, load: loadState, record });
         return { status: 'success', delivered: 0, failedSources: 0 };
       });
@@ -157,6 +156,7 @@ describe('experimental startup inline requires', () => {
           notificationSourceLifecycles: createNotificationSourceLifecycleRegistry()
         },
         '@/domain/session/siteSessionState': { accountSessionAccess },
+        '@/platform/concurrency/keyedSerialRunner': { createKeyedSerialRunner },
         './networkProxy': {
           enabledNetworkProxyProfile: () => null,
           loadNetworkProxyState: async () => ({ enabled: false }),
@@ -164,9 +164,7 @@ describe('experimental startup inline requires', () => {
         },
         '@/platform/notifications/notificationSystem': { NOTIFICATION_BACKGROUND_TASK: 'background' },
         '@/platform/notifications/notificationStore': {
-          clearNotificationSourceForContentDisable: clear,
-          loadNotificationState: loadState,
-          recordNotificationDelivery: record
+          notificationWorkerStore: { clearForContentDisable: clear, load: loadState, record }
         },
         '@/platform/diagnostics/diagnostics': {
           beginDiagnosticTrace: () => ({}),
@@ -188,6 +186,7 @@ describe('experimental startup inline requires', () => {
       };
       evaluate(modules.get(filename)!, load);
       expect(task).toBeTypeOf('function');
+      expect(loads.has('@/domain/notifications/notificationQuality')).toBe(false);
       expect(deferred.filter((name) => loads.has(name))).toEqual(config === candidate ? [] : deferred);
       expect(loadAccountSnapshot).not.toHaveBeenCalled();
       expect(await task!()).toBe('success');
@@ -204,7 +203,6 @@ describe('experimental startup inline requires', () => {
     const files = [
       'index.ts',
       'App.tsx',
-      'src/app/AppRoot.tsx',
       'src/app/AppComposition.tsx',
       'src/app/useAppStartupRuntime.ts',
       'src/app/notificationBackgroundTask.ts',

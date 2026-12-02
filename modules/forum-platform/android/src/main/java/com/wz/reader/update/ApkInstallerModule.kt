@@ -4,7 +4,6 @@ import android.content.Intent
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.net.Uri
-import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import com.facebook.react.bridge.Arguments
@@ -19,12 +18,6 @@ import java.util.Locale
 import java.util.concurrent.Executor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asExecutor
-
-@Suppress("UNUSED_PARAMETER")
-internal fun <T> singleCurrentApkSigner(
-  currentSigners: Array<T>?,
-  signingCertificateHistory: Array<T>?
-): T? = currentSigners?.singleOrNull()
 
 class ApkInstallerModule internal constructor(
   private val reactContext: ReactApplicationContext,
@@ -75,7 +68,7 @@ class ApkInstallerModule internal constructor(
       result.putString("sha256", transferDigest ?: fileSha256(file))
       result.putString("packageName", packageInfo.packageName)
       result.putString("versionName", packageInfo.versionName ?: "")
-      result.putDouble("versionCode", apkVersionCode(packageInfo).toDouble())
+      result.putDouble("versionCode", packageInfo.longVersionCode.toDouble())
       result.putString("signerSha256", signerSha256)
       promise.resolve(result)
     } catch (error: Exception) {
@@ -86,7 +79,7 @@ class ApkInstallerModule internal constructor(
   @ReactMethod
   fun installApk(uriString: String, promise: Promise) {
     try {
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !reactContext.packageManager.canRequestPackageInstalls()) {
+      if (!reactContext.packageManager.canRequestPackageInstalls()) {
         val intent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + reactContext.packageName))
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         reactContext.startActivity(intent)
@@ -115,31 +108,11 @@ class ApkInstallerModule internal constructor(
     File(Uri.parse(uriString).path ?: "")
 
   @Suppress("DEPRECATION")
-  private fun apkPackageInfo(file: File): PackageInfo? {
-    val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-      PackageManager.GET_SIGNING_CERTIFICATES
-    } else {
-      PackageManager.GET_SIGNATURES
-    }
-    return reactContext.packageManager.getPackageArchiveInfo(file.absolutePath, flags)
-  }
+  private fun apkPackageInfo(file: File): PackageInfo? =
+    reactContext.packageManager.getPackageArchiveInfo(file.absolutePath, PackageManager.GET_SIGNING_CERTIFICATES)
 
-  @Suppress("DEPRECATION")
-  private fun apkVersionCode(packageInfo: PackageInfo): Long =
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-      packageInfo.longVersionCode
-    } else {
-      packageInfo.versionCode.toLong()
-    }
-
-  @Suppress("DEPRECATION")
   private fun apkSignerSha256(packageInfo: PackageInfo): String? {
-    val signature = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-      val signingInfo = packageInfo.signingInfo ?: return null
-      singleCurrentApkSigner(signingInfo.apkContentsSigners, signingInfo.signingCertificateHistory)
-    } else {
-      singleCurrentApkSigner(packageInfo.signatures, null)
-    } ?: return null
+    val signature = packageInfo.signingInfo?.apkContentsSigners?.singleOrNull() ?: return null
     return sha256Hex(signature.toByteArray())
   }
 

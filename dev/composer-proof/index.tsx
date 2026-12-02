@@ -124,6 +124,7 @@ function Proof({ scenario }: { scenario: Scenario }) {
         {scenario.entry === 'topic' || scenario.entry === 'topic-edit' ? (
           <TopicCreationFixture
             token={scenario.token}
+            appActive={appActive}
             source={scenario.source}
             transport={topicTransport}
             observe={observeTopic}

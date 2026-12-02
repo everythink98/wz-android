@@ -1,11 +1,17 @@
 import {
+  canContainCloudflareChallengePage,
   cloudflareChallengeDiagnostics,
   isCloudflareChallengeResponse,
   LinuxDoCloudflareError,
   responseRetryAfterMs
 } from '@/platform/network/cloudflareChallenge';
 import { browserFetchIntentFromInit, withBrowserFetchIntent } from '@/platform/network/browserFetchIntent';
-import { cancelRequestTimeoutForFallback, withAbortableTimeout, type Fetcher } from '@/platform/network/request';
+import {
+  cancelRequestTimeoutForFallback,
+  DEFAULT_REQUEST_TIMEOUT_MS,
+  withAbortableTimeout,
+  type Fetcher
+} from '@/platform/network/request';
 import {
   beginDiagnosticTrace,
   diagnosticTraceForRequest,
@@ -46,11 +52,16 @@ type LinuxDoReadTransport = { channel: 'direct'; response: Response } | { channe
 
 class LinuxDoDirectFetchTimeoutError extends Error {}
 
-async function fetchLinuxDoDirectly(defaultFetcher: Fetcher, input: string, init?: RequestInit) {
+async function fetchLinuxDoDirectly(
+  defaultFetcher: Fetcher,
+  input: string,
+  init: RequestInit | undefined,
+  hasFallback: boolean
+) {
   return withAbortableTimeout((signal) => defaultFetcher(input, { ...init, signal }), {
     signal: init?.signal,
-    timeoutMs: LINUXDO_DIRECT_FETCH_TIMEOUT_MS,
-    timeoutError: () => new LinuxDoDirectFetchTimeoutError('linux.do direct fetch timeout')
+    timeoutMs: hasFallback ? LINUXDO_DIRECT_FETCH_TIMEOUT_MS : DEFAULT_REQUEST_TIMEOUT_MS,
+    ...(hasFallback ? { timeoutError: () => new LinuxDoDirectFetchTimeoutError('linux.do direct fetch timeout') } : {})
   });
 }
 
@@ -303,12 +314,13 @@ export function createLinuxDoWebViewFallbackFetcher({
       transport = {
         channel: 'direct',
         response: isIdempotentRead
-          ? await fetchLinuxDoDirectly(defaultFetcher, url, init)
+          ? await fetchLinuxDoDirectly(defaultFetcher, url, init, method === 'GET' && allowWebViewFallback(url))
           : await defaultFetcher(input, init)
       };
     } catch (error) {
       if (
         error instanceof LinuxDoDirectFetchTimeoutError &&
+        method === 'GET' &&
         !init?.signal?.aborted &&
         url !== LINUXDO_CONNECT_URL &&
         allowWebViewFallback(url)
@@ -384,8 +396,7 @@ export function createLinuxDoWebViewFallbackFetcher({
           )
         : response;
     }
-    const contentType = response.headers.get('content-type') || '';
-    const shouldInspectBody = !response.ok && /html/i.test(contentType);
+    const shouldInspectBody = canContainCloudflareChallengePage(response.headers);
     const bodyText = shouldInspectBody ? await response.clone().text() : '';
     if (
       shouldInspectBody &&

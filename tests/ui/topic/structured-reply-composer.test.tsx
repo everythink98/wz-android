@@ -1,3 +1,4 @@
+import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { composerHostMessages, postedMessages } from '../composerHostMessages';
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -26,6 +27,13 @@ function message(type: string, payload: unknown) {
 afterEach(() => setDiagnosticWriter(null));
 
 describe('StructuredReplyComposer', () => {
+  it('exposes the editor prewarm prop in the published WebView native component', () => {
+    const component = jest.requireActual<{ __INTERNAL_VIEW_CONFIG: { validAttributes: Record<string, unknown> } }>(
+      'react-native-webview/lib/RNCWebViewNativeComponent'
+    );
+    expect(component.__INTERNAL_VIEW_CONFIG.validAttributes.androidPrewarmOnWindowVisible).toBe(true);
+  });
+
   it.each(['loaded', 'unavailable'] as const)(
     'initializes a replacement site with its own %s mode preference',
     async (outcome) => {
@@ -380,10 +388,7 @@ describe('StructuredReplyComposer', () => {
     'preserves pending initialization through %s and keeps a foreground timeout',
     async (interruption) => {
       jest.useFakeTimers();
-      const lines: string[] = [];
-      setDiagnosticWriter((line) => {
-        lines.push(line);
-      });
+      const recordedEvents = captureDiagnosticEvents();
       const previous = jest.mocked(AppState.addEventListener).mock.calls.length;
       const tree = (visible: boolean) => (
         <StructuredReplyComposer
@@ -410,7 +415,7 @@ describe('StructuredReplyComposer', () => {
         else await act(() => onAppState?.(interruption));
         await act(() => jest.advanceTimersByTime(5000));
         expect(view.queryByText('编辑器启动超时，可重载后继续')).toBeNull();
-        expect(lines.map((line) => JSON.parse(line))).not.toContainEqual(
+        expect(recordedEvents).not.toContainEqual(
           expect.objectContaining({ operation: 'composer-init', outcome: 'failure' })
         );
         if (interruption === 'hidden') await view.rerender(tree(true));
@@ -1438,10 +1443,7 @@ describe('StructuredReplyComposer', () => {
     }
   });
   it('records snapshot timeouts even when the closing caller handles the rejection', async () => {
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const recordedEvents = captureDiagnosticEvents();
     const ref = createRef<StructuredReplyComposerHandle>();
     const view = await render(
       <StructuredReplyComposer
@@ -1469,7 +1471,7 @@ describe('StructuredReplyComposer', () => {
     await act(async () => {
       await ref.current!.requestSnapshot().catch(() => undefined);
     });
-    expect(lines.map((line) => JSON.parse(line))).toContainEqual(
+    expect(recordedEvents).toContainEqual(
       expect.objectContaining({
         operation: 'composer-snapshot',
         phase: 'finish',
@@ -1477,13 +1479,15 @@ describe('StructuredReplyComposer', () => {
         reason: 'timeout'
       })
     );
-    expect(lines.join('')).not.toContain('private draft');
+    expect(JSON.stringify(recordedEvents)).not.toContain('private draft');
   });
   it('can explicitly restart an editor after its foreground startup timeout', async () => {
     jest.useFakeTimers();
     try {
+      const ref = createRef<StructuredReplyComposerHandle>();
       const view = await render(
         <StructuredReplyComposer
+          ref={ref}
           actionBusy={false}
           content="重开仍保留的草稿"
           initialMode="source"
@@ -1503,6 +1507,14 @@ describe('StructuredReplyComposer', () => {
       expect(next).not.toBe(first);
       await act(() => lateLoad({ nativeEvent: {} }));
       expect(postedMessages(next)).not.toContainEqual(expect.objectContaining({ type: 'INIT' }));
+      const closing = new AbortController();
+      const earlyClose = ref.current!.requestCloseSnapshot(closing.signal).catch(() => undefined);
+      try {
+        expect(postedMessages(next)).not.toContainEqual(expect.objectContaining({ type: 'REQUEST_SNAPSHOT' }));
+      } finally {
+        closing.abort();
+        await earlyClose;
+      }
       await fireEvent(next, 'loadEnd');
       const init = postedMessages(next).findLast((entry: { type: string }) => entry.type === 'INIT');
       expect(init.payload).toMatchObject({ markdown: '重开仍保留的草稿', mode: 'source' });
@@ -1630,10 +1642,7 @@ describe('StructuredReplyComposer', () => {
   });
 
   it('records renderer loss and runtime parse failures without the draft', async () => {
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const recordedEvents = captureDiagnosticEvents();
     const view = await render(
       <StructuredReplyComposer
         actionBusy={false}
@@ -1662,80 +1671,112 @@ describe('StructuredReplyComposer', () => {
       message('ERROR', { documentEpoch, code: 'markdown-parse-failed', message: 'private draft', revision: 0 })
     );
     await fireEvent(webView, 'renderProcessGone', { nativeEvent: { didCrash: true } });
-    expect(lines.map((line) => JSON.parse(line))).toEqual(
+    expect(recordedEvents).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ operation: 'composer-error', phase: 'finish', editorError: 'markdown-parse-failed' }),
         expect.objectContaining({ operation: 'composer-error', phase: 'finish', reason: 'renderer_gone' })
       ])
     );
-    expect(lines.join('')).not.toContain('private draft');
+    expect(JSON.stringify(recordedEvents)).not.toContain('private draft');
   });
-  it('waits for the viewport and editor activation ACK before opening an image picker', async () => {
-    const keyboardVisible = jest.spyOn(Keyboard, 'isVisible').mockReturnValue(true);
-    const settled = Promise.withResolvers<void>();
-    const awaitKeyboardSettled = jest.fn(() => settled.promise);
-    const onUploadImage = jest.fn(async () => '![图片](https://example.com/a.png)');
-    try {
-      const view = await render(
-        <StructuredReplyComposer
-          actionBusy={false}
-          content=""
-          initialMode="rich"
-          intent={{ kind: 'reply', site: 'nodeseek', topicId: '42' }}
-          pendingNodeSeekPolls={[]}
-          presentation="sheet"
-          visible
-          onSnapshot={jest.fn()}
-          onUploadImage={onUploadImage}
-          awaitKeyboardSettled={awaitKeyboardSettled}
-        />
-      );
-      const webView = view.getByTestId('structured-composer-webview');
-      const sent = () => postedMessages(webView);
-      await fireEvent(webView, 'loadEnd');
-      await fireEvent(webView, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
-      webView.props.postMessageMock.mockClear();
-      await fireEvent(
-        webView,
-        'message',
-        message('REQUEST_HOST_ACTION', {
-          requestId: 'image',
-          action: 'upload-image',
-          data: { uploadId: 'image-anchor', documentEpoch: 0 }
-        })
-      );
-      expect(onUploadImage).not.toHaveBeenCalled();
-      expect(sent()).not.toContainEqual({ type: 'COMMAND', payload: { name: 'blur' } });
-      await act(() => DeviceEventEmitter.emit('keyboardDidHide', {}));
-      expect(onUploadImage).not.toHaveBeenCalled();
-      expect(awaitKeyboardSettled).toHaveBeenCalledTimes(1);
-      await act(() => settled.resolve());
-      expect(onUploadImage).not.toHaveBeenCalled();
-      expect(sent()).toContainEqual({
-        type: 'COMMAND',
-        payload: { name: 'begin-image-upload', uploadId: 'image-anchor', documentEpoch: 0 }
-      });
-      const ack = (uploadId: string, documentEpoch: number) =>
-        fireEvent(
+  it.each(['reply', 'create-topic'] as const)(
+    'waits for the viewport and editor activation ACK before opening a %s image picker',
+    async (kind) => {
+      const keyboardVisible = jest.spyOn(Keyboard, 'isVisible').mockReturnValue(true);
+      const settled = Promise.withResolvers<void>();
+      const awaitKeyboardSettled = jest.fn(() => settled.promise);
+      const onUploadImage = jest.fn(async () => '![图片](https://example.com/a.png)');
+      const editor = createRef<StructuredReplyComposerHandle>();
+      try {
+        const view = await render(
+          <StructuredReplyComposer
+            ref={editor}
+            actionBusy={false}
+            content=""
+            initialMode="rich"
+            intent={
+              kind === 'reply'
+                ? { kind, site: 'nodeseek', topicId: '42' }
+                : { kind, site: 'nodeseek', draftId: 'draft-42' }
+            }
+            pendingNodeSeekPolls={[]}
+            presentation="sheet"
+            visible
+            onSnapshot={jest.fn()}
+            onUploadImage={onUploadImage}
+            awaitKeyboardSettled={awaitKeyboardSettled}
+          />
+        );
+        const webView = view.getByTestId('structured-composer-webview');
+        const sent = () => postedMessages(webView);
+        await fireEvent(webView, 'loadEnd');
+        await fireEvent(webView, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
+        webView.props.postMessageMock.mockClear();
+        await fireEvent(
           webView,
           'message',
-          message('UPLOAD_COMMAND_RESULT', {
-            command: 'begin-image-upload',
-            uploadId,
-            documentEpoch,
-            accepted: true
+          message('REQUEST_HOST_ACTION', {
+            requestId: 'image',
+            action: 'upload-image',
+            data: { uploadId: 'image-anchor', documentEpoch: 0 }
           })
         );
-      await ack('other-upload', 0);
-      await ack('image-anchor', 99);
-      expect(onUploadImage).not.toHaveBeenCalled();
-      await ack('image-anchor', 0);
-      await waitFor(() => expect(onUploadImage).toHaveBeenCalledTimes(1));
-      expect(sent()).not.toContainEqual({ type: 'COMMAND', payload: { name: 'blur' } });
-    } finally {
-      keyboardVisible.mockRestore();
+        expect(onUploadImage).not.toHaveBeenCalled();
+        expect(sent()).not.toContainEqual({ type: 'COMMAND', payload: { name: 'blur' } });
+        await act(() => DeviceEventEmitter.emit('keyboardDidHide', {}));
+        expect(onUploadImage).not.toHaveBeenCalled();
+        expect(awaitKeyboardSettled).toHaveBeenCalledTimes(1);
+        await act(() => settled.resolve());
+        expect(onUploadImage).not.toHaveBeenCalled();
+        expect(sent()).toContainEqual({
+          type: 'COMMAND',
+          payload: { name: 'begin-image-upload', uploadId: 'image-anchor', documentEpoch: 0 }
+        });
+        const ack = (uploadId: string, documentEpoch: number) =>
+          fireEvent(
+            webView,
+            'message',
+            message('UPLOAD_COMMAND_RESULT', {
+              command: 'begin-image-upload',
+              uploadId,
+              documentEpoch,
+              accepted: true
+            })
+          );
+        await ack('other-upload', 0);
+        await ack('image-anchor', 99);
+        expect(onUploadImage).not.toHaveBeenCalled();
+        await ack('image-anchor', 0);
+        await waitFor(() => expect(onUploadImage).toHaveBeenCalledTimes(1));
+        if (kind === 'create-topic') {
+          expect(editor.current?.hasPendingImageInsert?.()).toBe(true);
+          expect(sent()).toContainEqual({
+            type: 'COMMAND',
+            payload: {
+              name: 'finish-image-upload',
+              uploadId: 'image-anchor',
+              documentEpoch: 0,
+              markdown: '![图片](https://example.com/a.png)'
+            }
+          });
+          await fireEvent(
+            webView,
+            'message',
+            message('UPLOAD_COMMAND_RESULT', {
+              command: 'finish-image-upload',
+              uploadId: 'image-anchor',
+              documentEpoch: 0,
+              accepted: true
+            })
+          );
+          expect(editor.current?.hasPendingImageInsert?.()).toBe(false);
+        }
+        expect(sent()).not.toContainEqual({ type: 'COMMAND', payload: { name: 'blur' } });
+      } finally {
+        keyboardVisible.mockRestore();
+      }
     }
-  });
+  );
 
   it.each(['rejected', 'timeout'] as const)(
     'clears a toolbar upload after its activation ACK is %s and permits a fresh request',
@@ -2023,15 +2064,36 @@ describe('StructuredReplyComposer', () => {
     }
   });
 
-  it('keeps an opened picker valid while its system activity backgrounds the editor', async () => {
+  it.each([
+    { kind: 'reply', transition: 'picker' },
+    { kind: 'create-topic', transition: 'picker' },
+    { kind: 'edit-topic', transition: 'picker' },
+    { kind: 'create-topic', transition: 'route-blur' },
+    { kind: 'edit-topic', transition: 'before-picker' }
+  ] as const)('settles the $kind image after a $transition transition', async ({ kind, transition }) => {
     const upload = Promise.withResolvers<string>();
     const previousSubscriptions = jest.mocked(AppState.addEventListener).mock.calls.length;
-    const onUploadImage = jest.fn(() => upload.promise);
+    let openPicker: (() => void) | undefined;
+    let blur: (() => void) | undefined;
+    const onUploadImage = jest.fn((onPickerOpening?: () => void) => {
+      openPicker = onPickerOpening;
+      if (transition !== 'before-picker') openPicker?.();
+      return upload.promise;
+    });
     const props = {
       actionBusy: false,
       content: '保留正文',
       initialMode: 'rich' as const,
-      intent: { kind: 'reply' as const, site: 'nodeseek' as const, topicId: 'picker-background' },
+      intent: { kind, site: 'nodeseek' as const, topicId: 'picker-background', draftId: 'same-draft' },
+      pickerRoute: {
+        isFocused: () => true,
+        addListener: (_event: 'blur', handler: () => void) => {
+          blur = handler;
+          return () => {
+            blur = undefined;
+          };
+        }
+      },
       pendingNodeSeekPolls: [],
       presentation: 'sheet' as const,
       visible: true,
@@ -2073,23 +2135,58 @@ describe('StructuredReplyComposer', () => {
         AppState.currentState = 'background';
         onAppState?.('background');
       });
-      await view.rerender(<StructuredReplyComposer {...props} actionBusy />);
+      await view.rerender(<StructuredReplyComposer {...props} visible={false} actionBusy={kind === 'reply'} />);
       await act(() => {
         AppState.currentState = 'active';
         onAppState?.('active');
       });
+      await view.rerender(<StructuredReplyComposer {...props} actionBusy={kind === 'reply'} />);
+      if (transition === 'route-blur') await act(() => blur?.());
+      if (transition === 'before-picker') expect(() => openPicker!()).toThrow('编辑文档已变化');
       await act(() => upload.resolve('![图片](https://example.com/picked.png)'));
+      if (transition !== 'picker') {
+        expect(sent()).toContainEqual({
+          type: 'COMMAND',
+          payload: { name: 'host-action-result', requestId: 'opened', error: '编辑文档已变化，请重新选择' }
+        });
+        expect(sent()).not.toContainEqual({
+          type: 'COMMAND',
+          payload: expect.objectContaining({ name: 'finish-image-upload', markdown: expect.any(String) })
+        });
+        return;
+      }
+      if (kind !== 'reply') {
+        expect(sent()).toContainEqual({
+          type: 'COMMAND',
+          payload: {
+            name: 'finish-image-upload',
+            uploadId: 'opened-anchor',
+            documentEpoch: 0,
+            markdown: '![图片](https://example.com/picked.png)'
+          }
+        });
+        await fireEvent(
+          webView,
+          'message',
+          message('UPLOAD_COMMAND_RESULT', {
+            command: 'finish-image-upload',
+            uploadId: 'opened-anchor',
+            documentEpoch: 0,
+            accepted: true
+          })
+        );
+      }
       expect(sent()).toContainEqual({
         type: 'COMMAND',
         payload: {
           name: 'host-action-result',
           requestId: 'opened',
-          result: { markdown: '![图片](https://example.com/picked.png)' }
+          ...(kind === 'reply' ? { result: { markdown: '![图片](https://example.com/picked.png)' } } : {})
         }
       });
       expect(
         sent().some((event: { payload?: { name?: string } }) => event.payload?.name === 'finish-image-upload')
-      ).toBe(false);
+      ).toBe(kind !== 'reply');
     } finally {
       AppState.currentState = state;
       await view.unmount();
@@ -2377,10 +2474,7 @@ describe('StructuredReplyComposer', () => {
   });
 
   it('keeps recoverable Bridge protocol faults out of content feedback', async () => {
-    const diagnosticLines: string[] = [];
-    setDiagnosticWriter((line) => {
-      diagnosticLines.push(line);
-    });
+    const diagnosticEvents = captureDiagnosticEvents();
     const props = {
       actionBusy: false,
       closeLabel: '关闭编辑',
@@ -2432,7 +2526,6 @@ describe('StructuredReplyComposer', () => {
     expect(view.queryByText('编辑器收到无效消息')).toBeNull();
     expect(view.getByLabelText('保存编辑').props.accessibilityState.disabled).toBe(false);
 
-    const diagnosticEvents = diagnosticLines.map((line) => JSON.parse(line));
     expect(
       diagnosticEvents
         .filter((event) => event.phase === 'intent' && event.operation === 'webview-transport')
@@ -2479,8 +2572,8 @@ describe('StructuredReplyComposer', () => {
       { outcome: 'failure', reason: 'invalid_response' },
       { outcome: 'failure', reason: 'invalid_response' }
     ]);
-    expect(diagnosticLines.join('\n')).not.toContain('简单文本');
-    expect(diagnosticLines.join('\n')).not.toContain('not-json');
+    expect(JSON.stringify(diagnosticEvents)).not.toContain('简单文本');
+    expect(JSON.stringify(diagnosticEvents)).not.toContain('not-json');
 
     await fireEvent(
       webView,

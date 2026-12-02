@@ -58,6 +58,7 @@ export type NativeNetworkProxyModule = {
     generation: number
   ) => Promise<boolean>;
   applyProxy?: (profile: NetworkProxyProfile | null) => Promise<NetworkProxyStatus>;
+  normalizeProxyDnsName?: (host: string) => string | null;
   clearManagedLoginCookies?: (source: string) => Promise<unknown>;
   readManagedCookieHeader?: (exactUrl: string) => Promise<unknown>;
   recoverForumReadChannel?: (
@@ -144,7 +145,7 @@ export function normalizeNetworkProxyState(value: unknown): NetworkProxyState {
   };
 }
 
-export function validateNetworkProxyProfile(profile: Partial<NetworkProxyProfile>) {
+function savedNetworkProxyProfileErrors(profile: Partial<NetworkProxyProfile>) {
   const errors: Partial<Record<keyof NetworkProxyProfile, string>> = {};
   const name = cleanText(profile.name);
   const host = cleanText(profile.host);
@@ -178,8 +179,37 @@ export function validateNetworkProxyProfile(profile: Partial<NetworkProxyProfile
   return errors;
 }
 
-export function hasNetworkProxyProfileErrors(profile: Partial<NetworkProxyProfile>) {
-  return Object.keys(validateNetworkProxyProfile(profile)).length > 0;
+function proxyConnectionHost(host: string, native = networkProxyNativeModule()): string | null {
+  if (/[\s\\/?#@%]/u.test(host)) return null;
+  try {
+    if (host.includes(':')) {
+      const literal = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+      return /^[\da-f:.]+$/i.test(literal) && new URL(`http://[${literal}]/`).hostname.startsWith('[') ? host : null;
+    }
+    const parsed = new URL(`http://${host}/`).hostname;
+    const ascii = /[^\x20-\x7e]/u.test(parsed) ? native?.normalizeProxyDnsName?.(parsed) : parsed;
+    if (!ascii) return null;
+    const labels = ascii.replace(/\.$/, '');
+    if (/^\d+\.\d+\.\d+\.\d+$/.test(labels)) return host === labels ? labels : null;
+    return labels.length <= 253 &&
+      labels.split('.').every((label) => /^[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?$/i.test(label))
+      ? ascii
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+export function validateNetworkProxyProfile(profile: Partial<NetworkProxyProfile>) {
+  // Older profiles remain readable and editable without rewriting stored configuration.
+  const errors = savedNetworkProxyProfileErrors(profile);
+  if (!errors.host && !proxyConnectionHost(cleanText(profile.host))) errors.host = '服务器只填 IP 或域名';
+  if (profile.protocol === 'socks5') {
+    const encoder = new TextEncoder();
+    if (encoder.encode(cleanText(profile.username)).length > 255) errors.username = '用户名不能超过 255 字节';
+    if (encoder.encode(profile.password || '').length > 255) errors.password = '密码不能超过 255 字节';
+  }
+  return errors;
 }
 
 export function activeNetworkProxyProfile(state: NetworkProxyState) {
@@ -203,11 +233,14 @@ export function removeNetworkProxyProfile(state: NetworkProxyState, id: string) 
   });
 }
 
-export function networkProxySummary(state: NetworkProxyState, applyError = '') {
+export function networkProxySummary(state: NetworkProxyState, applyError = '', confirmedMode?: NetworkMode) {
   const active = activeNetworkProxyProfile(state);
   if (applyError) {
+    if (confirmedMode === 'system') return '代理异常 · 上次跟随系统';
+    if (confirmedMode === 'proxy') return '代理异常 · 上次使用应用代理';
     return '代理异常';
   }
+  if (confirmedMode === 'system') return '跟随系统';
   if (!state.enabled || !active) {
     return '未启用';
   }
@@ -240,13 +273,8 @@ export function networkProxyWebViewBlockMessage({
   return '';
 }
 
-export function networkProxyModuleFromReactNativeImport(mod: any): NativeNetworkProxyModule | undefined {
-  const nativeModules = mod?.NativeModules || mod?.default?.NativeModules;
-  return nativeModules?.NetworkProxyModule as NativeNetworkProxyModule | undefined;
-}
-
 function networkProxyNativeModule() {
-  return networkProxyModuleFromReactNativeImport({ NativeModules });
+  return NativeModules?.NetworkProxyModule as NativeNetworkProxyModule | undefined;
 }
 
 const systemNetworkLabels = new Map<string, string>([
@@ -293,7 +321,7 @@ export async function loadNetworkProxyState() {
           typeof profile.port !== 'number' ||
           (profile.username !== undefined && typeof profile.username !== 'string') ||
           (profile.password !== undefined && typeof profile.password !== 'string') ||
-          hasNetworkProxyProfileErrors(profile)
+          Object.keys(savedNetworkProxyProfileErrors(profile)).length > 0
       ) ||
       new Set(input.profiles.map((profile) => profile.id.trim())).size !== input.profiles.length
     )
@@ -319,7 +347,8 @@ export async function applyNetworkProxy(profile: NetworkProxyProfile | null, mod
     }
     return { ok: true } satisfies NetworkProxyStatus;
   }
-  const result = await module.applyProxy(profile);
+  const host = profile && proxyConnectionHost(profile.host, module);
+  const result = await module.applyProxy(profile && host && profile.host !== host ? { ...profile, host } : profile);
   if (!result?.ok) {
     throw new Error(result?.message || '代理启动失败');
   }

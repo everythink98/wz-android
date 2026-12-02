@@ -1,3 +1,5 @@
+import type { DiagnosticEvent } from '@/platform/diagnostics/diagnosticPolicy';
+import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { checkForumConnectivity } from '@/features/more/forumConnectivity';
 import { useEffect } from 'react';
 import { createRoot } from 'test-renderer';
@@ -401,6 +403,36 @@ describe('network proxy controller', () => {
     expect(hook.result.current.effectiveMode).toBe('proxy');
   });
 
+  it.each(['succeeds', 'fails'] as const)(
+    'waits for the dispatched background apply before installing the foreground profile when it %s',
+    async (outcome) => {
+      const headless = deferred<unknown>();
+      mockLoadNetworkProxyState
+        .mockResolvedValueOnce({ enabled: true, activeId: profileA.id, profiles: [profileA, profileB] })
+        .mockResolvedValueOnce({ enabled: true, activeId: profileB.id, profiles: [profileA, profileB] });
+      mockApplyNetworkProxy.mockReturnValueOnce(headless.promise);
+      const background = restoreProxyFromNotificationTask();
+      await waitFor(() => expect(mockApplyNetworkProxy).toHaveBeenCalledWith(profileA));
+      const hook = await renderHook(() => useNetworkProxyRuntime({ notify: jest.fn() }));
+      try {
+        expect(mockApplyNetworkProxy.mock.calls).toEqual([[profileA]]);
+        await act(async () => {
+          if (outcome === 'succeeds') headless.resolve({ ok: true });
+          else headless.reject(new Error('old headless profile failed'));
+          await background;
+        });
+        expect(mockApplyNetworkProxy.mock.calls).toEqual([[profileA], [profileB]]);
+        expect(hook.result.current.applyStatus).toBe('applied');
+      } finally {
+        await act(async () => {
+          headless.resolve({ ok: true });
+          await background.catch(() => undefined);
+        });
+        await hook.unmount();
+      }
+    }
+  );
+
   it('restores the saved proxy for a cold notification task without an App owner', async () => {
     mockLoadNetworkProxyState.mockResolvedValueOnce({ enabled: true, activeId: profileA.id, profiles: [profileA] });
 
@@ -488,6 +520,8 @@ describe('network proxy controller', () => {
       await waitFor(() => expect(hook.result.current.applyStatus).toBe('failed'));
       await expect(hook.result.current.ensureNetworkProxyReady()).rejects.toThrow('代理配置读取失败');
       expect(notify).toHaveBeenCalledWith(expect.stringContaining('代理配置读取失败'));
+      expect(hook.result.current.applyError).toContain('跟随系统');
+      expect(hook.result.current.canResetDamagedConfiguration).toBe(true);
 
       await act(async () => {
         await expect(hook.result.current.upsertProxyProfile(profileA)).rejects.toThrow('代理配置已损坏');
@@ -749,8 +783,7 @@ describe('network proxy controller', () => {
         events.push('second:save');
         return state;
       });
-    setDiagnosticWriter((line) => {
-      const event = JSON.parse(line);
+    setDiagnosticWriter((event) => {
       if (
         event.area === 'proxy' &&
         event.operation === 'save' &&
@@ -955,10 +988,7 @@ describe('network proxy controller', () => {
   });
 
   it('keeps an enabled proxy usable when an unchanged profile is saved', async () => {
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const recordedEvents = captureDiagnosticEvents();
     mockLoadNetworkProxyState.mockResolvedValue({
       enabled: true,
       activeId: profileA.id,
@@ -976,13 +1006,13 @@ describe('network proxy controller', () => {
     await expect(hook.result.current.ensureNetworkProxyReady()).resolves.toBeUndefined();
     expect(mockApplyNetworkProxy).toHaveBeenCalledTimes(1);
 
-    const loadEvents = lines.map((line) => JSON.parse(line)).filter((event) => event.operation === 'load');
+    const loadEvents = recordedEvents.filter((event) => event.operation === 'load');
     expect(loadEvents).toEqual([
       expect.objectContaining({ area: 'proxy', phase: 'intent' }),
       expect.objectContaining({ phase: 'persist', store: 'secure-store', hasProxy: true, isEnabled: true }),
       expect.objectContaining({ phase: 'finish', outcome: 'success', hasProxy: true, isEnabled: true })
     ]);
-    expect(lines.join('')).not.toMatch(/proxy-a|a\.proxy\.example|"A"|8080/);
+    expect(JSON.stringify(recordedEvents)).not.toMatch(/proxy-a|a\.proxy\.example|"A"|8080/);
   });
 
   it('does not restart an enabled proxy when only its saved name changes', async () => {
@@ -1008,11 +1038,10 @@ describe('network proxy controller', () => {
   });
 
   it('settles rapid enable then disable commands in order', async () => {
-    const lines: string[] = [];
+    const events: DiagnosticEvent[] = [];
     const commandOrder: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-      const event = JSON.parse(line);
+    setDiagnosticWriter((event) => {
+      events.push(event);
       if (event.operation === 'set-mode' && event.phase === 'intent')
         commandOrder.push(event.isEnabled ? 'enable:start' : 'disable:start');
     });
@@ -1047,7 +1076,6 @@ describe('network proxy controller', () => {
     expect(hook.result.current.applyStatus).toBe('disabled');
     expect(mockApplyNetworkProxy.mock.calls.map(([profile]) => profile?.id || null)).toEqual([null, profileA.id, null]);
 
-    const events = lines.map((line) => JSON.parse(line));
     const enableTraceId = events.find(
       (event) => event.operation === 'set-mode' && event.phase === 'intent' && event.isEnabled === true
     )?.traceId;
@@ -1061,6 +1089,38 @@ describe('network proxy controller', () => {
     expect(persistIndex).toBeLessThan(nativeApplyIndex);
     expect(nativeApplyIndex).toBeLessThan(finishIndex);
     expect(enableEvents[finishIndex]).toEqual(expect.objectContaining({ outcome: 'success', state: 'applied' }));
+  });
+
+  it('does not roll back a newer selected proxy when enabling the original proxy fails', async () => {
+    const originalApply = deferred<unknown>();
+    mockLoadNetworkProxyState.mockResolvedValue({
+      enabled: false,
+      activeId: profileA.id,
+      profiles: [profileA, profileB]
+    });
+    mockApplyNetworkProxy.mockResolvedValueOnce({ ok: true }).mockReturnValueOnce(originalApply.promise);
+    const hook = await renderHook(() => useNetworkProxyRuntime({ notify: jest.fn() }));
+    try {
+      await waitFor(() => expect(hook.result.current.applyStatus).toBe('disabled'));
+      const launched: Promise<unknown>[] = [];
+      await act(async () => {
+        launched.push(hook.result.current.setNetworkMode('proxy').catch((error: unknown) => error));
+      });
+      await waitFor(() => expect(mockApplyNetworkProxy).toHaveBeenCalledWith(profileA));
+      await act(async () => {
+        launched.push(hook.result.current.selectProxyProfile(profileB.id));
+      });
+      await waitFor(() => expect(hook.result.current.proxyState.activeId).toBe(profileB.id));
+      await act(async () => {
+        originalApply.reject(new Error('Original proxy unavailable'));
+        await Promise.all(launched);
+      });
+      expect(hook.result.current.proxyState).toMatchObject({ activeId: profileB.id, enabled: true });
+      expect(mockApplyNetworkProxy.mock.calls).toEqual([[null], [profileA], [profileB]]);
+    } finally {
+      originalApply.resolve({ ok: true });
+      await hook.unmount();
+    }
   });
 
   it('keeps the saved mode and permits retry when both native apply and rollback fail', async () => {

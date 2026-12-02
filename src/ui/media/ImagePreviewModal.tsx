@@ -2,6 +2,7 @@ import { ActivityIndicator } from 'react-native-paper';
 import { recordUserInteraction } from '@/platform/network/userPresence';
 import { isLinuxDoPacketCover } from '@/domain/forum/linuxDoPacket';
 import { LinuxDoPacketCover } from '@/ui/content/LinuxDoPacketCover';
+import type { DisplayedPacketCover } from '@/platform/media/linuxDoPacketDocument';
 import {
   useCallback,
   useEffect,
@@ -10,7 +11,8 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
-  type ReactNode
+  type ReactNode,
+  type Ref
 } from 'react';
 import {
   Modal,
@@ -31,7 +33,13 @@ import {
   type GestureTouchEvent,
   usePanGesture
 } from 'react-native-gesture-handler';
-import Animated, { useAnimatedStyle, useSharedValue, withTiming, type SharedValue } from 'react-native-reanimated';
+import Animated, {
+  cancelAnimation,
+  useAnimatedStyle,
+  useSharedValue,
+  withTiming,
+  type SharedValue
+} from 'react-native-reanimated';
 import { runOnUISync, scheduleOnRN } from 'react-native-worklets';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ResumableZoom, fitContainer, type ResumableZoomRefType } from 'react-native-zoom-toolkit';
@@ -123,7 +131,7 @@ class PreviewLoadOwner {
   constructor(
     readonly requestIdentity: string,
     sourceIdentity: string,
-    startedAt: number
+    startedAt = 0
   ) {
     this.identity = sourceIdentity;
     this.loadMetricsRef = { current: { sourceIdentity, startedAt } };
@@ -210,21 +218,18 @@ class PreviewLoadOwner {
   }
 }
 
-function createPreviewLoadOwner(requestIdentity: string, sourceIdentity: string, startedAt = 0) {
-  return new PreviewLoadOwner(requestIdentity, sourceIdentity, startedAt);
-}
-
 type ImagePreviewModalProps = {
   preview: ImagePreviewList | null;
   nodeSeekMediaUserAgent?: string;
   onClose: () => void;
-  onSave?: () => void;
+  onSave?: (displayedCover?: DisplayedPacketCover) => void;
   onSelect: (index: number) => void;
   onVisibleImageChange?: (item: ImagePreviewItem | null) => void;
   onInteraction?: () => void;
 };
 
 type PreviewPageProps = {
+  packetExportRef?: Ref<DisplayedPacketCover>;
   active: boolean;
   activeZoomed: boolean;
   animatedSvgZoomSuspended: boolean;
@@ -268,8 +273,9 @@ type PreviewRingSlot = {
 };
 
 type PreviewRingState = {
-  activeIndex: number;
-  activeSlot: number;
+  centerIndex: number;
+  centerSlot: number;
+  selectedIndex: number;
   slots: PreviewRingSlot[];
 };
 
@@ -277,6 +283,68 @@ type PreviewRingTransition =
   | { phase: 'idle' }
   | { phase: 'animating'; stepId: number; zoomReset: boolean }
   | { phase: 'committing'; ring: PreviewRingState; stepId: number };
+
+type PreviewPageMotion =
+  | { phase: 'idle' }
+  | { phase: 'settling'; stepId: number }
+  | { phase: 'publishing'; stepId: number; direction: PreviewRingRole };
+
+type PreviewPan =
+  | { phase: 'idle' }
+  | { phase: 'tracking' | 'holding'; epoch: number; startX: number; startY: number; origin: number }
+  | { phase: 'horizontal'; epoch: number; startX: number; startY: number; origin: number }
+  | { phase: 'vertical'; epoch: number };
+
+function clampIndex(index: number, count: number) {
+  'worklet';
+  return Math.max(0, Math.min(index, Math.max(0, count - 1)));
+}
+
+function unresistedPage(page: number, count: number) {
+  'worklet';
+  const last = count - 1;
+  if (page < 0) return page * 4;
+  return page > last ? last + (page - last) * 4 : page;
+}
+
+function dragOffset(page: number, current: number, count: number, width: number, motion: PreviewPageMotion) {
+  'worklet';
+  const last = count - 1;
+  const displayed = page < 0 ? page / 4 : page > last ? last + (page - last) / 4 : page;
+  // Until React publishes the recycled slot it still contains the image from the other end.
+  const recycling = motion.phase === 'publishing' ? motion.direction : 0;
+  const firstVisible = recycling === -1 ? current : current === 0 ? -0.25 : current - 1;
+  const lastVisible = recycling === 1 ? current : current === last ? last + 0.25 : current + 1;
+  return (current - Math.max(firstVisible, Math.min(lastVisible, displayed))) * width;
+}
+
+function pageAtRelease(
+  origin: number,
+  {
+    translationX,
+    translationY,
+    velocityX,
+    velocityY
+  }: { translationX: number; translationY: number; velocityX: number; velocityY: number },
+  width: number,
+  count: number
+) {
+  'worklet';
+  const end = origin - translationX / width;
+  let target = Math.round(end);
+  if (Math.abs(translationX) > Math.abs(translationY)) {
+    if (Math.abs(velocityX) >= PAGE_SWIPE_VELOCITY && Math.abs(velocityX) > Math.abs(velocityY)) {
+      target = velocityX < 0 ? Math.ceil(end) : Math.floor(end);
+    } else if (Math.abs(translationX) >= width * PAGE_SWIPE_DISTANCE_RATIO) {
+      target =
+        translationX < 0
+          ? Math.floor(end + 1 - PAGE_SWIPE_DISTANCE_RATIO)
+          : Math.ceil(end - 1 + PAGE_SWIPE_DISTANCE_RATIO);
+    }
+  }
+  const grabbed = clampIndex(Math.round(origin), count);
+  return clampIndex(Math.min(grabbed + 1, Math.max(grabbed - 1, target)), count);
+}
 
 /** Owns the JS ring and queued destination; UI-thread animation is a separate physical receipt. */
 class PreviewRingController {
@@ -298,15 +366,15 @@ class PreviewRingController {
     private open: boolean
   ) {
     this.currentRing = createPreviewRingState(items, index, overrideIndex, override);
-    this.requestedIndex = this.currentRing.activeIndex;
-    this.destination = this.currentRing.activeIndex;
+    this.requestedIndex = this.currentRing.selectedIndex;
+    this.destination = this.currentRing.selectedIndex;
   }
 
   get ring() {
     return this.currentRing;
   }
   get activeIndex() {
-    return this.currentRing.activeIndex;
+    return this.currentRing.selectedIndex;
   }
   get desiredIndex() {
     return this.destination;
@@ -350,8 +418,9 @@ class PreviewRingController {
 
   commitPublished(ring: PreviewRingState) {
     if (this.transition.phase !== 'committing' || this.transition.ring !== ring) return null;
+    const stepId = this.transition.stepId;
     this.transition = { phase: 'idle' };
-    return this.currentEpoch;
+    return { epoch: this.currentEpoch, stepId };
   }
 
   rebuild(index: number) {
@@ -359,7 +428,7 @@ class PreviewRingController {
     this.currentRing = createPreviewRingState(this.items, index, this.overrideIndex, this.override);
     this.transition = { phase: 'idle' };
     this.pendingExternalRebuild = false;
-    this.destination = this.currentRing.activeIndex;
+    this.destination = this.currentRing.selectedIndex;
     this.lastAppliedRevision = 0;
     return { count: this.items.length, epoch: this.currentEpoch, ring: this.currentRing };
   }
@@ -379,14 +448,14 @@ class PreviewRingController {
     return { reopening, changed };
   }
 
-  requestExternal(index: number, catalogChanged: boolean, reopening: boolean, animationRunning: boolean) {
+  requestExternal(index: number, catalogChanged: boolean, reopening: boolean, pageIsBusy: () => boolean) {
     if (!reopening && !catalogChanged && this.requestedIndex === index) return 'unchanged';
     this.requestedIndex = index;
     this.destination = clampIndex(index, this.items.length);
     if (catalogChanged || reopening) {
       return 'rebuild';
     }
-    if (this.transitioning || animationRunning) {
+    if (this.transitioning || pageIsBusy()) {
       this.pendingExternalRebuild = true;
       return 'deferred';
     }
@@ -403,22 +472,23 @@ class PreviewRingController {
     return true;
   }
 
-  beginStep(epoch: number, stepId: number, targetIndex: number, revision: number) {
+  beginStep(epoch: number, stepId: number, targetIndex: number, revision: number, resetZoomNow: boolean) {
     if (!this.isCurrentEpoch(epoch) || stepId <= this.lastSettledStepId) {
-      return { shouldResetZoom: false, started: false };
+      return false;
     }
-    if (this.transition.phase !== 'idle' && this.transition.stepId === stepId) {
-      return { shouldResetZoom: false, started: false };
+    if (this.transition.phase !== 'idle' && this.transition.stepId >= stepId) {
+      return false;
     }
     if (this.transition.phase === 'committing') {
-      return { shouldResetZoom: false, started: false };
+      return false;
     }
-    this.transition = { phase: 'animating', stepId, zoomReset: true };
+    const zoomReset = this.transition.phase === 'animating' && this.transition.zoomReset;
+    this.transition = { phase: 'animating', stepId, zoomReset: zoomReset || resetZoomNow };
     if (revision > this.lastAppliedRevision) {
       this.lastAppliedRevision = revision;
-      this.destination = clampIndex(targetIndex, this.items.length);
+      if (!this.pendingExternalRebuild) this.destination = clampIndex(targetIndex, this.items.length);
     }
-    return { shouldResetZoom: true, started: true };
+    return resetZoomNow && !zoomReset;
   }
 
   cancelStep(epoch: number, stepId: number, activeIndex: number, revision: number) {
@@ -428,7 +498,7 @@ class PreviewRingController {
     if (this.transition.phase === 'committing') {
       return false;
     }
-    if (this.transition.phase === 'animating' && this.transition.stepId !== stepId) {
+    if (this.transition.phase === 'animating' && this.transition.stepId > stepId) {
       return false;
     }
     this.lastSettledStepId = stepId;
@@ -443,7 +513,8 @@ class PreviewRingController {
   commitStep(
     epoch: number,
     stepId: number,
-    direction: -1 | 1,
+    kind: 'prepare' | 'select',
+    direction: PreviewRingRole,
     targetIndex: number,
     targetSlot: number,
     recycleSlot: number
@@ -454,37 +525,48 @@ class PreviewRingController {
     if (this.transition.phase === 'committing') {
       return null;
     }
-    if (this.transition.phase === 'animating' && this.transition.stepId !== stepId) {
+    if (this.transition.phase === 'animating' && this.transition.stepId > stepId) {
       return null;
     }
-    const shouldResetZoom = !(
-      this.transition.phase === 'animating' &&
-      this.transition.stepId === stepId &&
-      this.transition.zoomReset
-    );
     const currentRing = this.currentRing;
     const target = currentRing.slots.find(({ slot }) => slot === targetSlot);
-    if (target?.page?.index !== targetIndex || targetIndex !== currentRing.activeIndex + direction) {
+    if (target?.page?.index !== targetIndex || targetIndex !== currentRing.centerIndex + direction) {
       this.lastSettledStepId = stepId;
       this.transition = { phase: 'idle' };
-      return null;
+      return { kind: 'rebuild' as const, index: currentRing.selectedIndex };
     }
     const recycledIndex = targetIndex + direction;
     const recycledItem = previewItemAtIndex(this.items, recycledIndex, this.overrideIndex, this.override);
-    const nextSlots = currentRing.slots.map((slot): PreviewRingSlot => {
-      if (slot.slot === currentRing.activeSlot) return { ...slot, role: direction === 1 ? -1 : 1 };
-      if (slot.slot === targetSlot) return { ...slot, role: 0 };
-      if (slot.slot === recycleSlot)
-        return { ...slot, page: recycledItem ? { index: recycledIndex, item: recycledItem } : null, role: direction };
-      return slot;
-    });
-    const nextRing = { activeIndex: targetIndex, activeSlot: targetSlot, slots: nextSlots };
-    const notifySelection = !this.pendingExternalRebuild;
+    const nextSlots =
+      direction === 0
+        ? currentRing.slots
+        : currentRing.slots.map((slot): PreviewRingSlot => {
+            if (slot.slot === currentRing.centerSlot) return { ...slot, role: direction === 1 ? -1 : 1 };
+            if (slot.slot === targetSlot) return { ...slot, role: 0 };
+            if (slot.slot === recycleSlot)
+              return {
+                ...slot,
+                page: recycledItem ? { index: recycledIndex, item: recycledItem } : null,
+                role: direction
+              };
+            return slot;
+          });
+    const selectedIndex = kind === 'select' ? targetIndex : currentRing.selectedIndex;
+    const selectionChanged = currentRing.selectedIndex !== selectedIndex;
+    const shouldResetZoom = selectionChanged && !(this.transition.phase === 'animating' && this.transition.zoomReset);
+    const nextRing = { centerIndex: targetIndex, centerSlot: targetSlot, selectedIndex, slots: nextSlots };
+    const notifySelection = selectionChanged && !this.pendingExternalRebuild;
     if (notifySelection) this.requestedIndex = targetIndex;
     this.lastSettledStepId = stepId;
     this.currentRing = nextRing;
     this.transition = { phase: 'committing', ring: nextRing, stepId };
-    return { leavingIndex: currentRing.activeIndex, notifySelection, ring: nextRing, shouldResetZoom };
+    return {
+      kind: 'published' as const,
+      leavingIndex: currentRing.selectedIndex,
+      notifySelection,
+      ring: nextRing,
+      shouldResetZoom
+    };
   }
 }
 
@@ -546,15 +628,16 @@ function ImagePreviewModalContent({
     () => new PreviewRingController(previewItems, requestedIndex, itemOverrideIndex, itemOverride, Boolean(preview))
   );
   const [ring, setRing] = useState(() => previewRing.ring);
-  const activeIndex = ring.activeIndex;
+  const activeIndex = ring.selectedIndex;
   const [activeZoomed, setActiveZoomed] = useState(false);
   const [chromeVisible, setChromeVisible] = useState(true);
   const [saving, setSaving] = useState(false);
   const savePending = useRef(false);
+  const displayedPacket = useRef<DisplayedPacketCover>(null);
   const [animatedSvgZoomSuspended, setAnimatedSvgZoomSuspended] = useState(false);
   const [resolutions, setResolutions] = useState<Record<string, PreviewResolution>>({});
   const zoomRefs = useRef(new Map<number, ResumableZoomRefType>());
-  const startRingStepRef = useRef<((direction: -1 | 1) => boolean) | null>(null);
+  const startRingStepRef = useRef<(() => void) | null>(null);
   const mountedRef = useRef(true);
   const overlayOpacity = useSharedValue(1);
   const pullTranslateY = useSharedValue(0);
@@ -564,19 +647,16 @@ function ImagePreviewModalContent({
   const zoomGestureActive = useSharedValue(false);
   const lastInteractionAt = useSharedValue(0);
   const activeIndexOnUI = useSharedValue(requestedIndex);
+  const windowCenterOnUI = useSharedValue(requestedIndex);
+  const fingerPageOnUI = useSharedValue(requestedIndex);
   const stepTargetOnUI = useSharedValue(requestedIndex);
   const targetRevisionOnUI = useSharedValue(0);
   const itemCountOnUI = useSharedValue(previewCount);
   const ringEpochOnUI = useSharedValue(previewRing.epoch);
   const nextStepIdOnUI = useSharedValue(0);
-  const activeStepIdOnUI = useSharedValue(0);
   const mountedOnUI = useSharedValue(true);
-  const gestureEpochOnUI = useSharedValue(previewRing.epoch);
-  const transitioning = useSharedValue(false);
-  const gestureAxis = useSharedValue(0);
-  const gestureQueuesTransition = useSharedValue(false);
-  const gestureStartX = useSharedValue(0);
-  const gestureStartY = useSharedValue(0);
+  const pageMotion = useSharedValue<PreviewPageMotion>({ phase: 'idle' });
+  const pan = useSharedValue<PreviewPan>({ phase: 'idle' });
   const slot0Role = useSharedValue<PreviewRingRole>(ring.slots.find(({ slot }) => slot === 0)?.role ?? 0);
   const slot1Role = useSharedValue<PreviewRingRole>(ring.slots.find(({ slot }) => slot === 1)?.role ?? 0);
   const slot2Role = useSharedValue<PreviewRingRole>(ring.slots.find(({ slot }) => slot === 2)?.role ?? 0);
@@ -595,23 +675,39 @@ function ImagePreviewModalContent({
     [slot0Role, slot1Role, slot2Role]
   );
 
+  const pageIsBusy = useCallback(
+    () =>
+      runOnUISync(() => {
+        'worklet';
+        const gesture = pan.value.phase;
+        return pageMotion.value.phase !== 'idle' || gesture === 'horizontal' || gesture === 'holding';
+      }),
+    [pageMotion, pan]
+  );
+
   useLayoutEffect(() => {
     mountedRef.current = true;
     const epoch = previewRing.activate();
     const currentRing = previewRing.ring;
+    const currentIndex = currentRing.selectedIndex;
+    const centerIndex = currentRing.centerIndex;
+    const roles = currentRing.slots.map(({ role }) => role);
     const count = previewRing.itemCount;
     const desired = previewRing.desiredIndex;
     runOnUISync(() => {
       'worklet';
       mountedOnUI.value = true;
       ringEpochOnUI.value = epoch;
-      gestureEpochOnUI.value = epoch;
       itemCountOnUI.value = count;
-      activeIndexOnUI.value = currentRing.activeIndex;
+      activeIndexOnUI.value = currentIndex;
+      windowCenterOnUI.value = centerIndex;
+      fingerPageOnUI.value = currentIndex;
+      roles.forEach((role, slot) => setSlotRole(slot, role));
       stepTargetOnUI.value = desired;
       targetRevisionOnUI.value = 0;
-      activeStepIdOnUI.value = 0;
-      transitioning.value = false;
+      pan.value = { phase: 'idle' };
+      pageMotion.value = { phase: 'idle' };
+      ringTranslateX.value = 0;
     });
     return () => {
       mountedRef.current = false;
@@ -620,35 +716,62 @@ function ImagePreviewModalContent({
         'worklet';
         mountedOnUI.value = false;
         ringEpochOnUI.value = retiredEpoch;
-        activeStepIdOnUI.value = 0;
-        transitioning.value = false;
+        pan.value = { phase: 'idle' };
+        pageMotion.value = { phase: 'idle' };
+        cancelAnimation(ringTranslateX);
       });
     };
   }, [
     activeIndexOnUI,
-    activeStepIdOnUI,
-    gestureEpochOnUI,
+    windowCenterOnUI,
+    fingerPageOnUI,
     itemCountOnUI,
     mountedOnUI,
+    pageMotion,
+    pan,
     previewRing,
     ringEpochOnUI,
+    ringTranslateX,
+    setSlotRole,
     stepTargetOnUI,
-    targetRevisionOnUI,
-    transitioning
+    targetRevisionOnUI
   ]);
 
   useLayoutEffect(() => {
-    const publishedEpoch = previewRing.commitPublished(ring);
-    if (publishedEpoch === null) {
-      return;
-    }
+    const published = previewRing.commitPublished(ring);
+    if (!published) return;
     runOnUISync(() => {
       'worklet';
-      if (ringEpochOnUI.value === publishedEpoch && activeStepIdOnUI.value === 0) {
-        transitioning.value = false;
+      const motion = pageMotion.value;
+      if (
+        ringEpochOnUI.value === published.epoch &&
+        motion.phase === 'publishing' &&
+        motion.stepId === published.stepId
+      ) {
+        pageMotion.value = { phase: 'idle' };
+        if (pan.value.phase === 'horizontal') {
+          ringTranslateX.value = dragOffset(
+            fingerPageOnUI.value,
+            windowCenterOnUI.value,
+            itemCountOnUI.value,
+            width,
+            pageMotion.value
+          );
+        }
       }
     });
-  }, [activeStepIdOnUI, previewRing, ring, ringEpochOnUI, transitioning]);
+  }, [
+    fingerPageOnUI,
+    itemCountOnUI,
+    pageMotion,
+    pan,
+    previewRing,
+    ring,
+    ringEpochOnUI,
+    ringTranslateX,
+    width,
+    windowCenterOnUI
+  ]);
 
   const rebuildRing = useCallback(
     (index: number) => {
@@ -660,11 +783,11 @@ function ImagePreviewModalContent({
       runOnUISync(() => {
         'worklet';
         ringEpochOnUI.value = epoch;
-        gestureEpochOnUI.value = epoch;
         itemCountOnUI.value = count;
-        activeStepIdOnUI.value = 0;
+        pageMotion.value = { phase: 'idle' };
+        pan.value = { phase: 'idle' };
         targetRevisionOnUI.value = 0;
-        stepTargetOnUI.value = nextRing.activeIndex;
+        stepTargetOnUI.value = nextRing.selectedIndex;
         slot0Role.value = nextSlot0Role;
         slot1Role.value = nextSlot1Role;
         slot2Role.value = nextSlot2Role;
@@ -672,8 +795,9 @@ function ImagePreviewModalContent({
         pullTranslateY.value = 0;
         overlayOpacity.value = 1;
         activeZoomScale.value = 1;
-        activeIndexOnUI.value = nextRing.activeIndex;
-        transitioning.value = false;
+        zoomGestureActive.value = false;
+        activeIndexOnUI.value = nextRing.selectedIndex;
+        windowCenterOnUI.value = nextRing.centerIndex;
       });
       setActiveZoomed(false);
       setAnimatedSvgZoomSuspended(false);
@@ -681,11 +805,12 @@ function ImagePreviewModalContent({
     },
     [
       activeIndexOnUI,
-      activeStepIdOnUI,
+      windowCenterOnUI,
       activeZoomScale,
-      gestureEpochOnUI,
       itemCountOnUI,
       overlayOpacity,
+      pageMotion,
+      pan,
       previewRing,
       pullTranslateY,
       ringEpochOnUI,
@@ -695,7 +820,7 @@ function ImagePreviewModalContent({
       slot2Role,
       stepTargetOnUI,
       targetRevisionOnUI,
-      transitioning
+      zoomGestureActive
     ]
   );
 
@@ -707,22 +832,23 @@ function ImagePreviewModalContent({
       itemOverride,
       previewOpen
     );
-    closing.value = false;
-    overlayOpacity.value = 1;
-    pullTranslateY.value = 0;
     if (!previewOpen) {
       return;
     }
     if (reopening) {
+      closing.value = false;
+      overlayOpacity.value = 1;
+      pullTranslateY.value = 0;
       setChromeVisible(true);
       setActiveZoomed(false);
       setAnimatedSvgZoomSuspended(false);
     }
-    if (previewRing.requestExternal(requestedIndex, catalogChanged, reopening, transitioning.value) === 'rebuild')
+    if (previewRing.requestExternal(requestedIndex, catalogChanged, reopening, pageIsBusy) === 'rebuild')
       rebuildRing(requestedIndex);
   }, [
     closing,
     overlayOpacity,
+    pageIsBusy,
     preview,
     previewCount,
     previewItems,
@@ -731,8 +857,7 @@ function ImagePreviewModalContent({
     itemOverrideIndex,
     pullTranslateY,
     rebuildRing,
-    requestedIndex,
-    transitioning
+    requestedIndex
   ]);
 
   const activeItem = previewItemAtIndex(previewItems, activeIndex, itemOverrideIndex, itemOverride);
@@ -805,11 +930,12 @@ function ImagePreviewModalContent({
     (index: number, scale: number) => {
       if (previewRing.activeIndex !== index) return;
       activeZoomScale.value = scale;
+      zoomGestureActive.value = false;
       const zoomed = Math.abs(scale - 1) > 0.001;
       setActiveZoomed(zoomed);
       setAnimatedSvgZoomSuspended(zoomed);
     },
-    [activeZoomScale, previewRing]
+    [activeZoomScale, previewRing, zoomGestureActive]
   );
   useLayoutEffect(() => {
     zoomGestureActive.value = false;
@@ -826,37 +952,22 @@ function ImagePreviewModalContent({
   );
 
   const markTransitionStarted = useCallback(
-    (epoch: number, stepId: number, targetIndex: number, revision: number) => {
-      if (!mountedRef.current) {
-        return;
-      }
-      const started = previewRing.beginStep(epoch, stepId, targetIndex, revision);
-      if (!started.started) {
-        return;
-      }
-      if (started.shouldResetZoom) {
-        zoomRefs.current.get(previewRing.activeIndex)?.reset(false);
-        activeZoomScale.value = 1;
-        setActiveZoomed(false);
-        setAnimatedSvgZoomSuspended(false);
-      }
+    (epoch: number, stepId: number, targetIndex: number, revision: number, resetZoomNow: boolean) => {
+      if (!previewRing.beginStep(epoch, stepId, targetIndex, revision, resetZoomNow)) return;
+      zoomRefs.current.get(previewRing.activeIndex)?.reset(false);
+      activeZoomScale.value = 1;
+      zoomGestureActive.value = false;
+      setActiveZoomed(false);
+      setAnimatedSvgZoomSuspended(false);
     },
-    [activeZoomScale, previewRing]
+    [activeZoomScale, previewRing, zoomGestureActive]
   );
 
   const cancelTransition = useCallback(
-    (epoch: number, stepId: number, activeIndexOnCancel: number, revision: number) => {
-      if (!mountedRef.current) {
-        return;
-      }
-      if (!previewRing.cancelStep(epoch, stepId, activeIndexOnCancel, revision)) {
-        return;
-      }
-      if (previewRing.needsRebuild) {
-        rebuildRing(previewRing.desiredIndex);
-      } else if (previewRing.desiredIndex !== previewRing.activeIndex) {
-        startRingStepRef.current?.(previewRing.desiredIndex > previewRing.activeIndex ? 1 : -1);
-      }
+    (epoch: number, stepId: number, current: number, revision: number) => {
+      if (!previewRing.cancelStep(epoch, stepId, current, revision)) return;
+      if (previewRing.needsRebuild) rebuildRing(previewRing.desiredIndex);
+      else startRingStepRef.current?.();
     },
     [previewRing, rebuildRing]
   );
@@ -865,143 +976,165 @@ function ImagePreviewModalContent({
     (
       epoch: number,
       stepId: number,
-      direction: -1 | 1,
+      kind: 'prepare' | 'select',
+      direction: PreviewRingRole,
       targetIndex: number,
       targetSlot: number,
       recycleSlot: number
     ) => {
-      if (!mountedRef.current) {
-        return;
-      }
-      const committed = previewRing.commitStep(epoch, stepId, direction, targetIndex, targetSlot, recycleSlot);
-      if (!committed) {
-        if (previewRing.isCurrentEpoch(epoch)) {
-          runOnUISync(() => {
-            'worklet';
-            if (ringEpochOnUI.value === epoch && activeStepIdOnUI.value === 0) {
-              transitioning.value = false;
-            }
-          });
-        }
+      const committed = previewRing.commitStep(epoch, stepId, kind, direction, targetIndex, targetSlot, recycleSlot);
+      if (!committed) return;
+      if (committed.kind === 'rebuild') {
+        rebuildRing(committed.index);
         return;
       }
       if (committed.shouldResetZoom) {
         zoomRefs.current.get(committed.leavingIndex)?.reset(false);
         activeZoomScale.value = 1;
+        zoomGestureActive.value = false;
         setActiveZoomed(false);
         setAnimatedSvgZoomSuspended(false);
       }
       setRing(committed.ring);
       if (committed.notifySelection) onSelect(targetIndex);
     },
-    [activeStepIdOnUI, activeZoomScale, onSelect, previewRing, ringEpochOnUI, transitioning]
+    [activeZoomScale, onSelect, previewRing, rebuildRing, zoomGestureActive]
   );
 
-  const animateRingStep = useCallback(
-    (
-      epoch: number,
-      stepId: number,
-      direction: -1 | 1,
-      targetIndex: number,
-      currentSlot: number,
-      targetSlot: number,
-      recycleSlot: number
-    ) => {
+  const slotWithRole = useCallback(
+    (role: PreviewRingRole) => {
       'worklet';
-      ringTranslateX.value = withTiming(-direction * width, { duration: PAGE_TRANSITION_DURATION_MS }, (finished) => {
-        if (!mountedOnUI.value || ringEpochOnUI.value !== epoch || activeStepIdOnUI.value !== stepId) {
-          return;
-        }
-        activeStepIdOnUI.value = 0;
-        if (!finished) {
-          ringTranslateX.value = 0;
-          transitioning.value = false;
-          stepTargetOnUI.value = activeIndexOnUI.value;
-          const cancelRevision = targetRevisionOnUI.value + 1;
-          targetRevisionOnUI.value = cancelRevision;
-          scheduleOnRN(cancelTransition, epoch, stepId, activeIndexOnUI.value, cancelRevision);
-          return;
-        }
-        setSlotRole(currentSlot, direction === 1 ? -1 : 1);
+      if (slot0Role.value === role) return 0;
+      if (itemCountOnUI.value >= 2 && slot1Role.value === role) return 1;
+      return itemCountOnUI.value >= 3 && slot2Role.value === role ? 2 : -1;
+    },
+    [itemCountOnUI, slot0Role, slot1Role, slot2Role]
+  );
+
+  const publishWindowOnUI = useCallback(
+    (stepId: number, direction: PreviewRingRole, kind: 'prepare' | 'select') => {
+      'worklet';
+      const target = windowCenterOnUI.value + direction;
+      const targetSlot = slotWithRole(direction);
+      const recycleSlot = direction !== 0 && itemCountOnUI.value >= 3 ? slotWithRole(direction === 1 ? -1 : 1) : -1;
+      if (direction !== 0) {
+        setSlotRole(slotWithRole(0), direction === 1 ? -1 : 1);
         setSlotRole(targetSlot, 0);
-        if (recycleSlot >= 0) {
-          setSlotRole(recycleSlot, direction);
-        }
-        activeIndexOnUI.value = targetIndex;
+        if (recycleSlot >= 0) setSlotRole(recycleSlot, direction);
+        windowCenterOnUI.value = target;
+      }
+      pageMotion.value = { phase: 'publishing', stepId, direction };
+      if (kind === 'select') {
+        activeIndexOnUI.value = target;
         ringTranslateX.value = 0;
-        scheduleOnRN(commitRingStep, epoch, stepId, direction, targetIndex, targetSlot, recycleSlot);
-      });
+      } else {
+        // The slot positions change origin together; the images stay at the same screen coordinates.
+        ringTranslateX.value += direction * width;
+      }
+      scheduleOnRN(commitRingStep, ringEpochOnUI.value, stepId, kind, direction, target, targetSlot, recycleSlot);
     },
     [
       activeIndexOnUI,
-      activeStepIdOnUI,
-      cancelTransition,
       commitRingStep,
-      mountedOnUI,
+      itemCountOnUI,
+      pageMotion,
       ringEpochOnUI,
       ringTranslateX,
       setSlotRole,
-      stepTargetOnUI,
-      targetRevisionOnUI,
-      transitioning,
-      width
+      slotWithRole,
+      width,
+      windowCenterOnUI
     ]
   );
 
-  const startRingStep = useCallback(
-    (direction: -1 | 1) => {
-      if (!mountedRef.current || previewRing.transitioning) {
-        return false;
+  const settlePageOnUI = useCallback(
+    (fromGesture: boolean) => {
+      'worklet';
+      if (!mountedOnUI.value || pageMotion.value.phase !== 'idle') return null;
+      const epoch = ringEpochOnUI.value;
+      const current = windowCenterOnUI.value;
+      const desired = stepTargetOnUI.value;
+      const revision = targetRevisionOnUI.value;
+      const direction = desired === current ? 0 : desired > current ? 1 : -1;
+      const selects = current + direction !== activeIndexOnUI.value;
+      const stepId = nextStepIdOnUI.value + 1;
+      nextStepIdOnUI.value = stepId;
+      pageMotion.value = { phase: 'settling', stepId };
+      if (selects) {
+        activeZoomScale.value = 1;
+        if (fromGesture) scheduleOnRN(markTransitionStarted, epoch, stepId, desired, revision, false);
       }
-      const epoch = previewRing.epoch;
-      const currentRing = previewRing.ring;
-      const targetIndex = currentRing.activeIndex + direction;
-      const target = currentRing.slots.find(({ page, role }) => role === direction && page?.index === targetIndex);
-      if (!target) {
-        return false;
-      }
-      const recycle =
-        currentRing.slots.length === 3
-          ? (currentRing.slots.find(({ role }) => role === (direction === 1 ? -1 : 1))?.slot ?? -1)
-          : -1;
-      const claimed = runOnUISync(() => {
-        'worklet';
+      ringTranslateX.value = withTiming(-direction * width, { duration: PAGE_TRANSITION_DURATION_MS }, (finished) => {
+        const motion = pageMotion.value;
         if (
           !mountedOnUI.value ||
           ringEpochOnUI.value !== epoch ||
-          transitioning.value ||
-          activeIndexOnUI.value !== currentRing.activeIndex
-        ) {
-          return null;
+          motion.phase !== 'settling' ||
+          motion.stepId !== stepId
+        )
+          return;
+        if (!finished || (direction === 0 && !selects)) {
+          pageMotion.value = { phase: 'idle' };
+          if (current === activeIndexOnUI.value) ringTranslateX.value = 0;
+          let settledRevision = revision;
+          if (!finished && targetRevisionOnUI.value === revision) {
+            settledRevision = revision + 1;
+            targetRevisionOnUI.value = settledRevision;
+            stepTargetOnUI.value = activeIndexOnUI.value;
+          }
+          scheduleOnRN(cancelTransition, epoch, stepId, activeIndexOnUI.value, settledRevision);
+          return;
         }
-        const stepId = nextStepIdOnUI.value + 1;
-        nextStepIdOnUI.value = stepId;
-        activeStepIdOnUI.value = stepId;
-        transitioning.value = true;
-        activeZoomScale.value = 1;
-        return { revision: targetRevisionOnUI.value, stepId };
+        publishWindowOnUI(stepId, direction, 'select');
       });
-      if (!claimed) {
-        return false;
-      }
-      markTransitionStarted(epoch, claimed.stepId, targetIndex, claimed.revision);
-      animateRingStep(epoch, claimed.stepId, direction, targetIndex, currentRing.activeSlot, target.slot, recycle);
-      return true;
+      return selects ? { epoch, stepId, desired, revision } : null;
     },
     [
       activeIndexOnUI,
-      activeStepIdOnUI,
       activeZoomScale,
-      animateRingStep,
+      cancelTransition,
       markTransitionStarted,
       mountedOnUI,
       nextStepIdOnUI,
-      previewRing,
+      pageMotion,
+      publishWindowOnUI,
       ringEpochOnUI,
+      ringTranslateX,
+      stepTargetOnUI,
       targetRevisionOnUI,
-      transitioning
+      width,
+      windowCenterOnUI
     ]
   );
+
+  const startRingStep = useCallback(() => {
+    const epoch = previewRing.epoch;
+    const current = previewRing.ring.centerIndex;
+    const started = runOnUISync(() => {
+      'worklet';
+      if (
+        !mountedOnUI.value ||
+        ringEpochOnUI.value !== epoch ||
+        current !== windowCenterOnUI.value ||
+        pan.value.phase !== 'idle' ||
+        (stepTargetOnUI.value === current && activeIndexOnUI.value === current && ringTranslateX.value === 0)
+      )
+        return null;
+      return settlePageOnUI(false);
+    });
+    if (started) markTransitionStarted(started.epoch, started.stepId, started.desired, started.revision, true);
+  }, [
+    activeIndexOnUI,
+    markTransitionStarted,
+    mountedOnUI,
+    pan,
+    previewRing,
+    ringEpochOnUI,
+    ringTranslateX,
+    settlePageOnUI,
+    stepTargetOnUI,
+    windowCenterOnUI
+  ]);
 
   useLayoutEffect(() => {
     startRingStepRef.current = startRingStep;
@@ -1009,69 +1142,34 @@ function ImagePreviewModalContent({
 
   const syncQueuedStepTarget = useCallback(
     (epoch: number, nextTarget: number, revision: number) => {
-      if (!mountedRef.current) {
-        return;
-      }
-      if (!previewRing.syncTarget(epoch, nextTarget, revision)) {
-        return;
-      }
-      if (!previewRing.transitioning && !transitioning.value && previewRing.desiredIndex !== previewRing.activeIndex) {
-        startRingStep(previewRing.desiredIndex > previewRing.activeIndex ? 1 : -1);
-      }
+      if (previewRing.syncTarget(epoch, nextTarget, revision)) startRingStep();
     },
-    [previewRing, startRingStep, transitioning]
+    [previewRing, startRingStep]
   );
 
   const stepRelativeOnUI = useCallback(
     (direction: -1 | 1) => {
-      if (!mountedRef.current) {
-        return;
-      }
       const epoch = previewRing.epoch;
       const step = runOnUISync(() => {
         'worklet';
-        if (!mountedOnUI.value || ringEpochOnUI.value !== epoch) {
-          return null;
-        }
+        if (!mountedOnUI.value || ringEpochOnUI.value !== epoch) return null;
         const nextTarget = clampIndex(stepTargetOnUI.value + direction, itemCountOnUI.value);
         stepTargetOnUI.value = nextTarget;
         const revision = targetRevisionOnUI.value + 1;
         targetRevisionOnUI.value = revision;
-        return { isTransitioning: transitioning.value, nextTarget, revision };
+        return { nextTarget, revision };
       });
-      if (!step) {
-        return;
-      }
-      previewRing.syncTarget(epoch, step.nextTarget, step.revision);
-      if (!previewRing.transitioning && !step.isTransitioning && step.nextTarget !== previewRing.activeIndex) {
-        startRingStep(step.nextTarget > previewRing.activeIndex ? 1 : -1);
-      }
+      if (step) syncQueuedStepTarget(epoch, step.nextTarget, step.revision);
     },
-    [
-      itemCountOnUI,
-      mountedOnUI,
-      previewRing,
-      ringEpochOnUI,
-      startRingStep,
-      stepTargetOnUI,
-      targetRevisionOnUI,
-      transitioning
-    ]
+    [itemCountOnUI, mountedOnUI, previewRing, ringEpochOnUI, stepTargetOnUI, syncQueuedStepTarget, targetRevisionOnUI]
   );
 
   useEffect(() => {
-    if (previewRing.transitioning || transitioning.value) {
-      return;
-    }
+    if (previewRing.transitioning) return;
     if (previewRing.needsRebuild) {
-      rebuildRing(previewRing.desiredIndex);
-      return;
-    }
-    const desiredIndex = previewRing.desiredIndex;
-    if (desiredIndex !== ring.activeIndex) {
-      startRingStep(desiredIndex > ring.activeIndex ? 1 : -1);
-    }
-  }, [previewRing, rebuildRing, ring, startRingStep, transitioning]);
+      if (!pageIsBusy()) rebuildRing(previewRing.desiredIndex);
+    } else startRingStep();
+  }, [pageIsBusy, previewRing, rebuildRing, ring, startRingStep]);
 
   const handleAccessibilityAction = useCallback(
     (event: AccessibilityActionEvent) => {
@@ -1091,14 +1189,16 @@ function ImagePreviewModalContent({
     savePending.current = true;
     setSaving(true);
     try {
-      await onSave();
+      const packet = displayedPacket.current;
+      if (packet && packet.cover === activeItem?.originalUri) await onSave(packet);
+      else await onSave();
     } finally {
       savePending.current = false;
       if (mountedRef.current) {
         setSaving(false);
       }
     }
-  }, [onSave]);
+  }, [activeItem?.originalUri, onSave]);
 
   const closePreview = useCallback(() => {
     if (mountedRef.current) onClose();
@@ -1126,148 +1226,153 @@ function ImagePreviewModalContent({
     [closePreview, closing, height, overlayOpacity, pullTranslateY]
   );
 
-  const previousSlot = ring.slots.find(({ page, role }) => role === -1 && page?.index === activeIndex - 1)?.slot ?? -1;
-  const nextSlot = ring.slots.find(({ page, role }) => role === 1 && page?.index === activeIndex + 1)?.slot ?? -1;
-  const recycleForPrevious = ring.slots.length === 3 ? (ring.slots.find(({ role }) => role === 1)?.slot ?? -1) : -1;
-  const recycleForNext = ring.slots.length === 3 ? (ring.slots.find(({ role }) => role === -1)?.slot ?? -1) : -1;
+  const releasePage = (target: number) => {
+    'worklet';
+    stepTargetOnUI.value = target;
+    const revision = targetRevisionOnUI.value + 1;
+    targetRevisionOnUI.value = revision;
+    if (pageMotion.value.phase === 'publishing') {
+      scheduleOnRN(syncQueuedStepTarget, ringEpochOnUI.value, target, revision);
+    } else {
+      settlePageOnUI(true);
+    }
+  };
+
+  const followFinger = (origin: number, translationX: number) => {
+    'worklet';
+    const page = origin - translationX / Math.max(1, width);
+    fingerPageOnUI.value = page;
+    const center = windowCenterOnUI.value;
+    const count = itemCountOnUI.value;
+    const selected = activeIndexOnUI.value;
+    const distance = page - center;
+    if (origin !== selected && pageMotion.value.phase === 'idle' && Math.abs(distance) > 0.5) {
+      const direction = distance > 0 ? 1 : -1;
+      const nextCenter = center + direction;
+      // Keep the confirmed page resident for a cancellation, pinch, or a change of direction.
+      if (nextCenter >= 0 && nextCenter < count && Math.abs(nextCenter - selected) <= 1) {
+        const stepId = nextStepIdOnUI.value + 1;
+        nextStepIdOnUI.value = stepId;
+        publishWindowOnUI(stepId, direction, 'prepare');
+      }
+    }
+    ringTranslateX.value = dragOffset(page, windowCenterOnUI.value, count, width, pageMotion.value);
+  };
+
   const singlePreviewTouch = (event: GestureTouchEvent) => {
     'worklet';
     const touch =
-      !mountedOnUI.value || event.numberOfTouches !== 1 || Math.abs(activeZoomScale.value - 1) > 0.001
-        ? undefined
-        : event.allTouches[0];
-    if (!touch) GestureStateManager.fail(event.handlerTag);
-    return touch;
+      event.numberOfTouches === 1 && !zoomGestureActive.value && Math.abs(activeZoomScale.value - 1) <= 0.001
+        ? event.allTouches[0]
+        : undefined;
+    if (mountedOnUI.value && touch) return touch;
+    const gesture = pan.value;
+    pan.value = { phase: 'idle' };
+    if (mountedOnUI.value && gesture.phase !== 'idle' && gesture.epoch === ringEpochOnUI.value) {
+      if (gesture.phase === 'holding' || gesture.phase === 'horizontal') releasePage(activeIndexOnUI.value);
+      if (gesture.phase === 'vertical') {
+        pullTranslateY.value = withTiming(0);
+        overlayOpacity.value = withTiming(1);
+      }
+    }
+    GestureStateManager.fail(event.handlerTag);
+    return undefined;
   };
+
   const previewGesture = usePanGesture({
     manualActivation: true,
     maxPointers: 1,
     onTouchesDown: (event) => {
       'worklet';
       const touch = singlePreviewTouch(event);
-      if (!touch) return;
-      gestureEpochOnUI.value = ringEpochOnUI.value;
-      gestureAxis.value = 0;
-      gestureQueuesTransition.value = transitioning.value;
-      gestureStartX.value = touch.absoluteX;
-      gestureStartY.value = touch.absoluteY;
+      if (!touch || pan.value.phase !== 'idle') return;
+      const holding = pageMotion.value.phase === 'settling';
+      if (holding) {
+        pageMotion.value = { phase: 'idle' };
+        cancelAnimation(ringTranslateX);
+      }
+      const page = windowCenterOnUI.value - ringTranslateX.value / Math.max(1, width);
+      pan.value = {
+        phase: holding ? 'holding' : 'tracking',
+        epoch: ringEpochOnUI.value,
+        origin: unresistedPage(page, itemCountOnUI.value),
+        startX: touch.absoluteX,
+        startY: touch.absoluteY
+      };
       if (onInteraction) scheduleOnRN(reportInteraction);
     },
     onTouchesMove: (event) => {
       'worklet';
-      if (gestureEpochOnUI.value !== ringEpochOnUI.value) {
+      const touch = singlePreviewTouch(event);
+      if (!touch) return;
+      const gesture = pan.value;
+      if (gesture.phase === 'idle' || gesture.epoch !== ringEpochOnUI.value) {
         GestureStateManager.fail(event.handlerTag);
         return;
       }
-      const touch = singlePreviewTouch(event);
-      if (!touch) return;
-      if (transitioning.value) {
-        gestureQueuesTransition.value = true;
-      }
-      const deltaX = touch.absoluteX - gestureStartX.value;
-      const deltaY = touch.absoluteY - gestureStartY.value;
-      if (Math.max(Math.abs(deltaX), Math.abs(deltaY)) < GESTURE_DIRECTION_LOCK_DISTANCE) {
+      if (gesture.phase !== 'holding' && gesture.phase !== 'tracking') return;
+      const deltaX = touch.absoluteX - gesture.startX;
+      const deltaY = touch.absoluteY - gesture.startY;
+      if (Math.max(Math.abs(deltaX), Math.abs(deltaY)) < GESTURE_DIRECTION_LOCK_DISTANCE) return;
+      if (Math.abs(deltaX) > Math.abs(deltaY)) {
+        pan.value = { ...gesture, phase: 'horizontal' };
+        followFinger(gesture.origin, deltaX);
+      } else if (gesture.phase === 'holding' || pageMotion.value.phase === 'publishing') {
+        GestureStateManager.fail(event.handlerTag);
         return;
+      } else {
+        pan.value = { phase: 'vertical', epoch: gesture.epoch };
       }
-      gestureAxis.value = Math.abs(deltaX) > Math.abs(deltaY) ? 1 : 2;
       GestureStateManager.activate(event.handlerTag);
     },
     onUpdate: (event) => {
       'worklet';
+      const gesture = pan.value;
+      if (!mountedOnUI.value || gesture.phase === 'idle' || gesture.epoch !== ringEpochOnUI.value) return;
       reportContinuousInteraction();
-      if (
-        !mountedOnUI.value ||
-        gestureEpochOnUI.value !== ringEpochOnUI.value ||
-        gestureQueuesTransition.value ||
-        transitioning.value
-      ) {
-        return;
-      }
-      if (gestureAxis.value === 1) {
-        const atBoundary = (event.translationX > 0 && previousSlot < 0) || (event.translationX < 0 && nextSlot < 0);
-        ringTranslateX.value = event.translationX * (atBoundary ? 0.25 : 1);
-      } else if (gestureAxis.value === 2) {
-        handleVerticalPull({
-          released: false,
-          translateY: Math.max(0, event.translationY),
-          velocityY: event.velocityY
-        });
+      if (gesture.phase === 'horizontal') {
+        followFinger(gesture.origin, event.absoluteX - gesture.startX);
+      } else if (gesture.phase === 'vertical') {
+        handleVerticalPull({ released: false, translateY: event.translationY, velocityY: event.velocityY });
       }
     },
     onDeactivate: (event) => {
       'worklet';
-      if (event.canceled || !mountedOnUI.value || gestureEpochOnUI.value !== ringEpochOnUI.value) {
+      const gesture = pan.value;
+      if (event.canceled || !mountedOnUI.value || gesture.phase === 'idle' || gesture.epoch !== ringEpochOnUI.value)
         return;
+      pan.value = { phase: 'idle' };
+      if (gesture.phase === 'horizontal') {
+        releasePage(
+          pageAtRelease(
+            gesture.origin,
+            {
+              translationX: event.absoluteX - gesture.startX,
+              translationY: event.absoluteY - gesture.startY,
+              velocityX: event.velocityX,
+              velocityY: event.velocityY
+            },
+            Math.max(1, width),
+            itemCountOnUI.value
+          )
+        );
+      } else if (gesture.phase === 'vertical') {
+        handleVerticalPull({ released: true, translateY: event.translationY, velocityY: event.velocityY });
+        if (!closing.value && stepTargetOnUI.value !== activeIndexOnUI.value) settlePageOnUI(true);
       }
-      if (gestureAxis.value === 2) {
-        if (!gestureQueuesTransition.value && !transitioning.value) {
-          handleVerticalPull({
-            released: true,
-            translateY: Math.max(0, event.translationY),
-            velocityY: event.velocityY
-          });
-        }
-        return;
-      }
-      if (gestureAxis.value !== 1) {
-        return;
-      }
-      const horizontalDistance = Math.abs(event.translationX);
-      const verticalDistance = Math.abs(event.translationY);
-      const horizontalVelocity = Math.abs(event.velocityX);
-      const verticalVelocity = Math.abs(event.velocityY);
-      const shouldMove =
-        horizontalDistance > verticalDistance &&
-        (horizontalDistance >= width * PAGE_SWIPE_DISTANCE_RATIO ||
-          (horizontalVelocity >= PAGE_SWIPE_VELOCITY && horizontalVelocity > verticalVelocity));
-      const signedMovement = horizontalDistance > 1 ? event.translationX : event.velocityX;
-      const direction = signedMovement < 0 ? 1 : -1;
-      const epoch = ringEpochOnUI.value;
-      if (gestureQueuesTransition.value || transitioning.value || activeIndexOnUI.value !== activeIndex) {
-        if (shouldMove && signedMovement !== 0) {
-          const nextTarget = clampIndex(stepTargetOnUI.value + direction, itemCountOnUI.value);
-          stepTargetOnUI.value = nextTarget;
-          const revision = targetRevisionOnUI.value + 1;
-          targetRevisionOnUI.value = revision;
-          scheduleOnRN(syncQueuedStepTarget, epoch, nextTarget, revision);
-        }
-        return;
-      }
-      const targetSlot = direction === 1 ? nextSlot : previousSlot;
-      if (!shouldMove || signedMovement === 0 || targetSlot < 0) {
-        ringTranslateX.value = withTiming(0, { duration: PAGE_TRANSITION_DURATION_MS });
-        return;
-      }
-      const targetIndex = clampIndex(activeIndex + direction, itemCountOnUI.value);
-      const stepId = nextStepIdOnUI.value + 1;
-      nextStepIdOnUI.value = stepId;
-      activeStepIdOnUI.value = stepId;
-      stepTargetOnUI.value = targetIndex;
-      const revision = targetRevisionOnUI.value + 1;
-      targetRevisionOnUI.value = revision;
-      transitioning.value = true;
-      activeZoomScale.value = 1;
-      scheduleOnRN(markTransitionStarted, epoch, stepId, targetIndex, revision);
-      animateRingStep(
-        epoch,
-        stepId,
-        direction,
-        targetIndex,
-        ring.activeSlot,
-        targetSlot,
-        direction === 1 ? recycleForNext : recycleForPrevious
-      );
     },
-    onFinalize: (event) => {
+    onFinalize: () => {
       'worklet';
-      const sameEpoch = mountedOnUI.value && gestureEpochOnUI.value === ringEpochOnUI.value;
-      const queuedTransition = gestureQueuesTransition.value;
-      gestureAxis.value = 0;
-      gestureQueuesTransition.value = false;
-      if (event.canceled && sameEpoch && !queuedTransition && !transitioning.value) {
-        ringTranslateX.value = withTiming(0, { duration: PAGE_TRANSITION_DURATION_MS });
+      const gesture = pan.value;
+      pan.value = { phase: 'idle' };
+      if (!mountedOnUI.value || gesture.phase === 'idle' || gesture.epoch !== ringEpochOnUI.value) return;
+      if (gesture.phase === 'horizontal') {
+        releasePage(activeIndexOnUI.value);
+      } else if (gesture.phase === 'vertical') {
         pullTranslateY.value = withTiming(0);
         overlayOpacity.value = withTiming(1);
+      } else if (gesture.phase === 'holding' || stepTargetOnUI.value !== activeIndexOnUI.value) {
+        settlePageOnUI(true);
       }
     }
   });
@@ -1312,6 +1417,7 @@ function ImagePreviewModalContent({
                         >
                           {page ? (
                             <PreviewPage
+                              packetExportRef={selected ? displayedPacket : undefined}
                               active={selected}
                               activeZoomed={selected && activeZoomed}
                               animatedSvgZoomSuspended={selected && animatedSvgZoomSuspended}
@@ -1514,6 +1620,7 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
 }
 
 function PreviewPage({
+  packetExportRef,
   active,
   activeZoomed,
   animatedSvgZoomSuspended,
@@ -1585,11 +1692,9 @@ function PreviewPage({
   const mountedRef = useRef(true);
   const activeRef = useRef(active);
   const sourceIdentity = `${requestIdentity}\u0000${retryVersion}`;
-  const [logicalLoadOwner, setLogicalLoadOwner] = useState(() =>
-    createPreviewLoadOwner(requestIdentity, sourceIdentity)
-  );
+  const [logicalLoadOwner, setLogicalLoadOwner] = useState(() => new PreviewLoadOwner(requestIdentity, sourceIdentity));
   if (logicalLoadOwner.requestIdentity !== requestIdentity) {
-    setLogicalLoadOwner(createPreviewLoadOwner(requestIdentity, sourceIdentity));
+    setLogicalLoadOwner(new PreviewLoadOwner(requestIdentity, sourceIdentity));
   }
   const { loadMetricsRef, previewDiagnosticRef, svgArtifactConsumer } = logicalLoadOwner;
   useLayoutEffect(() => {
@@ -1765,11 +1870,13 @@ function PreviewPage({
 
   const settleFailure = useCallback(
     (fallback: boolean, terminalReason: 'fallback-error' | 'native-error' | 'timeout') => {
-      if (!mountedRef.current || !activeRef.current || logicalLoadOwner.sourceIdentity !== sourceIdentity) {
+      if (!mountedRef.current || logicalLoadOwner.sourceIdentity !== sourceIdentity) {
         return;
       }
       logicalLoadOwner.settle('failed');
-      finishActiveDiagnostic('failure', fallback, terminalReason, previewImageMetricFields(loadMetricsRef.current));
+      if (activeRef.current) {
+        finishActiveDiagnostic('failure', fallback, terminalReason, previewImageMetricFields(loadMetricsRef.current));
+      }
     },
     [finishActiveDiagnostic, loadMetricsRef, logicalLoadOwner, sourceIdentity]
   );
@@ -1913,7 +2020,7 @@ function PreviewPage({
 
   useLayoutEffect(() => {
     if (svgArtifactConsumer.signal.aborted) {
-      setLogicalLoadOwner(createPreviewLoadOwner(requestIdentity, sourceIdentity, loadMetricsRef.current.startedAt));
+      setLogicalLoadOwner(new PreviewLoadOwner(requestIdentity, sourceIdentity, loadMetricsRef.current.startedAt));
       return;
     }
     return () => {
@@ -1967,6 +2074,7 @@ function PreviewPage({
     }
     progressDeadline.current = Date.now() + IMAGE_LOAD_TIMEOUT_MS;
     const checkProgress = () => {
+      if (!activeRef.current) return;
       const remaining = progressDeadline.current - Date.now();
       if (remaining > 0) timeout = setTimeout(checkProgress, remaining);
       else settleFailure(false, 'timeout');
@@ -2045,7 +2153,7 @@ function PreviewPage({
     unavailableSvgPosterRef.current = '';
     setSvgPresentation({ exitedViewIdentity: '', posterIdentity: '', viewIdentity: '' });
     logicalLoadOwner.dispose();
-    setLogicalLoadOwner(createPreviewLoadOwner(requestIdentity, nextSourceIdentity, Date.now()));
+    setLogicalLoadOwner(new PreviewLoadOwner(requestIdentity, nextSourceIdentity, Date.now()));
     setRetryState({ requestIdentity, version: nextRetryVersion });
   }, [finishActiveDiagnostic, loadMetricsRef, logicalLoadOwner, requestIdentity, retryVersion]);
 
@@ -2070,6 +2178,7 @@ function PreviewPage({
       false
     );
     onZoomClamped(index, maxScale);
+    setRegionSuspended(false);
     const clampedRegion = currentPreviewRegion(zoom);
     setRegionState({
       sourceIdentity,
@@ -2120,6 +2229,7 @@ function PreviewPage({
         <View testID={`preview-zoom-content-${index}`} style={[componentStyles.previewPage, imageSize]}>
           {status !== 'failed' && mediaContext.contentSource === 'linuxdo' && isLinuxDoPacketCover(item.originalUri) ? (
             <LinuxDoPacketCover
+              exportRef={packetExportRef}
               key={JSON.stringify([mediaContext.sessionIdentity, sourceIdentity, retryVersion])}
               cover={item.originalUri}
               dimensions={imageSize}
@@ -2234,7 +2344,8 @@ function PreviewPage({
               }}
               onPosterDisplay={() => settleLoaded(true)}
               onPosterError={() => {
-                void refreshSvgPoster(knownArtifact!, true);
+                if (activeRef.current) void refreshSvgPoster(knownArtifact!, true);
+                else settleFailure(true, 'fallback-error');
               }}
               onProgress={(event) => {
                 if (
@@ -2360,11 +2471,6 @@ function PreviewPage({
   );
 }
 
-function clampIndex(index: number, count: number) {
-  'worklet';
-  return Math.max(0, Math.min(index, Math.max(0, count - 1)));
-}
-
 function previewItemAtIndex(
   items: readonly ImagePreviewItem[],
   index: number,
@@ -2382,7 +2488,7 @@ function createPreviewRingState(
 ): PreviewRingState {
   const clampedActiveIndex = clampIndex(activeIndex, items.length);
   if (items.length === 0) {
-    return { activeIndex: clampedActiveIndex, activeSlot: 0, slots: [] };
+    return { selectedIndex: clampedActiveIndex, centerIndex: clampedActiveIndex, centerSlot: 0, slots: [] };
   }
   const activeSlot =
     items.length <= 2
@@ -2414,7 +2520,7 @@ function createPreviewRingState(
       emptySlot.role = unassignedRole;
     }
   }
-  return { activeIndex: clampedActiveIndex, activeSlot, slots };
+  return { selectedIndex: clampedActiveIndex, centerIndex: clampedActiveIndex, centerSlot: activeSlot, slots };
 }
 
 function previewResolutionIdentity(mediaContext: ForumMediaRequestContext, item: ImagePreviewItem) {

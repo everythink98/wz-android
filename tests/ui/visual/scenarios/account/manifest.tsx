@@ -150,7 +150,7 @@ function NodeSeekServicesScenario() {
       onAuthorizeApiKey={noop}
       onClearApiKey={noop}
       onRecoveryThresholdChange={noop}
-      onSaveApiKey={noop}
+      onSaveApiKey={async () => false}
     />
   );
 }

@@ -6,9 +6,10 @@ import { diagnosticRef, type DiagnosticFields } from '@/platform/diagnostics/dia
 const TRACE_HEADER = 'X-WZ-Image-Trace';
 const MEDIA_HEADER = 'X-WZ-Image-Ref';
 const SESSION_HEADER = 'X-WZ-Image-Session';
+const diagnosticHeaderNames = new Set([TRACE_HEADER, MEDIA_HEADER, SESSION_HEADER].map((name) => name.toLowerCase()));
 
 export function isImageDiagnosticHeader(name: string) {
-  return [TRACE_HEADER, MEDIA_HEADER, SESSION_HEADER].some((header) => header.toLowerCase() === name.toLowerCase());
+  return diagnosticHeaderNames.has(name.toLowerCase());
 }
 
 export function recordImageBudgetTimeout(requestIdentity: string, timeoutMs: number) {
@@ -69,6 +70,15 @@ export function imageLoadDiagnosticAttempt(
   };
 }
 
+const ignoreImageEvent = () => undefined;
+const inactiveImageEvents = {
+  canceled: ignoreImageEvent,
+  displayed: ignoreImageEvent,
+  failed: ignoreImageEvent,
+  loaded: ignoreImageEvent,
+  start: ignoreImageEvent
+};
+
 export function useImageLoadDiagnostics(
   source: ImageURISource,
   attemptIdentity: string | number,
@@ -77,19 +87,26 @@ export function useImageLoadDiagnostics(
   mediaUri = source.uri
 ) {
   // Native sources are JSON records. Equal values must not rotate the trace header and reload the image.
-  const sourceKey = JSON.stringify(source, (_key, value) =>
-    value && typeof value === 'object' && !Array.isArray(value)
-      ? Object.fromEntries(Object.entries(value).sort(([left], [right]) => left.localeCompare(right)))
-      : value
+  const sourceKey = useMemo(
+    () =>
+      enabled
+        ? JSON.stringify(source, (_key, value) =>
+            value && typeof value === 'object' && !Array.isArray(value)
+              ? Object.fromEntries(Object.entries(value).sort(([left], [right]) => left.localeCompare(right)))
+              : value
+          )
+        : null,
+    [enabled, source]
   );
   const diagnostic = useMemo(() => {
     void attemptIdentity;
+    if (sourceKey === null) return null;
     return imageLoadDiagnosticAttempt(JSON.parse(sourceKey) as ImageURISource, imageConsumer, mediaUri);
   }, [attemptIdentity, imageConsumer, mediaUri, sourceKey]);
   useEffect(() => {
-    if (!enabled) return;
+    if (!diagnostic) return;
     diagnostic.start();
     return diagnostic.canceled;
-  }, [diagnostic, enabled]);
-  return diagnostic;
+  }, [diagnostic]);
+  return useMemo(() => diagnostic ?? { ...inactiveImageEvents, source }, [diagnostic, source]);
 }

@@ -19,7 +19,7 @@ import {
   notificationDeliveryAllowed,
   readNotificationDeliveryScope,
   markAndroidNotificationPermissionRequestStarted,
-  recordNotificationDelivery,
+  notificationWorkerStore,
   recordNotificationSnapshot,
   resetNotificationSourceIdentity,
   setGlobalNotificationIntent,
@@ -31,9 +31,8 @@ import {
   dismissSourceNotificationExact,
   ensureMessageNotificationChannel,
   notificationPermissionGranted,
+  notificationWorkerSystem,
   openNotificationSystemSettings,
-  presentSourceNotification,
-  reconcileSourceNotificationSlots,
   requestNotificationPermission,
   syncNotificationBackgroundRegistration
 } from '@/platform/notifications/notificationSystem';
@@ -56,8 +55,6 @@ import { notificationErrorAction } from './notificationPresentation';
 import { createNotificationOpenIntent } from './notificationOpenIntent';
 import { createNotificationBootstrap } from './notificationBootstrap';
 import { createNotificationForegroundDeliveries, type ForegroundDelivery } from './notificationForegroundDeliveries';
-
-export type { NotificationPermissionState } from './notificationBootstrap';
 
 export type NotificationOperationOutcome =
   { status: 'completed'; granted: boolean } | { status: 'permission-read-failed' } | { status: 'invalidated' };
@@ -120,6 +117,13 @@ function identityNeedsTrustedFallback(source: NotificationSource, sessions: Site
 
 type NotificationIdentities = Partial<Record<NotificationSource, string>>;
 type NotificationSnapshotTarget = Parameters<typeof forumQueryKeys.notificationSnapshot>[0];
+type SourceState = NotificationState['sources'][NotificationSource];
+
+function sourceStateAfterRead(saved: SourceState, before: SourceState, local: SourceState) {
+  const savedGeneration = saved.deliveryGeneration ?? 0;
+  const localGeneration = local.deliveryGeneration ?? 0;
+  return savedGeneration > localGeneration || (savedGeneration === localGeneration && before === local) ? saved : local;
+}
 
 function eligibleBackgroundSources(state: NotificationState, deliveryIdentities: NotificationIdentities) {
   return notificationSources.filter((source) => {
@@ -238,22 +242,22 @@ export function useNotificationsRuntime({
       if (activeNotificationsRuntimeOwner === runtimeOwner) activeNotificationsRuntimeOwner = null;
     };
   }, [runtimeOwner]);
-  const privateAccessAllowedRef = useRef(privateAccessAllowed);
-  useCommitRefValue(privateAccessAllowedRef, privateAccessAllowed);
-  const sessionEpochsRef = useRef(sessionEpochs);
-  useCommitRefValue(sessionEpochsRef, sessionEpochs);
+  const privateAccessAllowedRef = useCommittedRef(privateAccessAllowed);
+  const sessionEpochsRef = useCommittedRef(sessionEpochs);
   const readBlocksRef = useRef(
     new Map<NotificationSource, { epoch: number; error: SourceErrorInfo; verifiedAt?: string }>()
   );
   const [, setReadBlockRevision] = useState(0);
-  const sessionsRef = useRef(sessions);
-  useCommitRefValue(sessionsRef, sessions);
-  const getReadBlock = useCallback((source: NotificationSource) => {
-    const block = readBlocksRef.current.get(source);
-    return enabledSourcesRef.current.includes(source) && block?.epoch === sessionEpochsRef.current[source]
-      ? block.error
-      : undefined;
-  }, []);
+  const sessionsRef = useCommittedRef(sessions);
+  const getReadBlock = useCallback(
+    (source: NotificationSource) => {
+      const block = readBlocksRef.current.get(source);
+      return enabledSourcesRef.current.includes(source) && block?.epoch === sessionEpochsRef.current[source]
+        ? block.error
+        : undefined;
+    },
+    [sessionEpochsRef]
+  );
   const clearReadBlock = useCallback((source: NotificationSource, epoch: number) => {
     if (readBlocksRef.current.get(source)?.epoch !== epoch) return;
     readBlocksRef.current.delete(source);
@@ -261,27 +265,30 @@ export function useNotificationsRuntime({
     finishDiagnosticTrace(trace, 'success', { source, state: 'read-resumed' });
     setReadBlockRevision((revision) => revision + 1);
   }, []);
-  const reportReadError = useCallback((source: NotificationSource, error: SourceErrorInfo, epoch: number) => {
-    if (
-      epoch !== sessionEpochsRef.current[source] ||
-      !enabledSourcesRef.current.includes(source) ||
-      notificationErrorAction(error) === '重试' ||
-      error.reason === 'private-access-stale'
-    )
-      return;
-    const previous = readBlocksRef.current.get(source);
-    if (previous?.epoch === epoch && previous.error.kind === error.kind && previous.error.message === error.message)
-      return;
-    readBlocksRef.current.set(source, { epoch, error, verifiedAt: sessionsRef.current[source].lastVerifiedAt });
-    const trace = beginDiagnosticTrace('source', 'notification-runtime', { source });
-    finishDiagnosticTrace(trace, 'blocked', {
-      source,
-      state: 'read-blocked',
-      kind: error.kind,
-      reason: normalizeDiagnosticReason(error.reason ?? error.message)
-    });
-    setReadBlockRevision((revision) => revision + 1);
-  }, []);
+  const reportReadError = useCallback(
+    (source: NotificationSource, error: SourceErrorInfo, epoch: number) => {
+      if (
+        epoch !== sessionEpochsRef.current[source] ||
+        !enabledSourcesRef.current.includes(source) ||
+        notificationErrorAction(error) === '重试' ||
+        error.reason === 'private-access-stale'
+      )
+        return;
+      const previous = readBlocksRef.current.get(source);
+      if (previous?.epoch === epoch && previous.error.kind === error.kind && previous.error.message === error.message)
+        return;
+      readBlocksRef.current.set(source, { epoch, error, verifiedAt: sessionsRef.current[source].lastVerifiedAt });
+      const trace = beginDiagnosticTrace('source', 'notification-runtime', { source });
+      finishDiagnosticTrace(trace, 'blocked', {
+        source,
+        state: 'read-blocked',
+        kind: error.kind,
+        reason: normalizeDiagnosticReason(error.reason ?? error.message)
+      });
+      setReadBlockRevision((revision) => revision + 1);
+    },
+    [sessionEpochsRef, sessionsRef]
+  );
   useEffect(() => {
     for (const [source, block] of readBlocksRef.current) {
       const session = sessions[source];
@@ -316,8 +323,7 @@ export function useNotificationsRuntime({
       }),
     [fetcher, getLinuxDoUserAgent, getNodeSeekUserAgent, sessions]
   );
-  const readAccessRef = useRef(readAccess);
-  useCommitRefValue(readAccessRef, readAccess);
+  const readAccessRef = useCommittedRef(readAccess);
   const gateway = useMemo(
     () =>
       createNotificationGateway({
@@ -331,7 +337,14 @@ export function useNotificationsRuntime({
         requestSessionEpoch: (source) => sessionEpochsRef.current[source],
         sourceAllowed: sourceIsOperational
       }),
-    [onSessionExpired, requestAccountRecheck, sourceIsOperational]
+    [
+      onSessionExpired,
+      privateAccessAllowedRef,
+      readAccessRef,
+      requestAccountRecheck,
+      sessionEpochsRef,
+      sourceIsOperational
+    ]
   );
   const stateRef = useRef<NotificationState>(defaultNotificationState());
   const identityWritesRef = useRef(new Map<NotificationSource, Promise<NotificationState>>());
@@ -345,7 +358,7 @@ export function useNotificationsRuntime({
   const snapshotResultRevisionRef = useRef(0);
   const [openIntent] = useState(createNotificationOpenIntent);
   const [state, setState] = useState(stateRef.current);
-  const [centerVisible, setCenterVisibleState] = useState(false);
+  const [centerVisible, setCenterVisible]: [boolean, (visible: boolean) => void] = useState(false);
   const [backgroundError, setBackgroundError] = useState('');
   const runtimeReady = ready && contentSourcesReady;
   const operationalSourcesKey = runtimeReady
@@ -413,15 +426,7 @@ export function useNotificationsRuntime({
         const latest = stateRef.current;
         const sources = { ...latest.sources };
         for (const source of cleared) {
-          const saved = stored.sources[source];
-          const local = latest.sources[source];
-          const savedGeneration = saved.deliveryGeneration ?? 0;
-          const localGeneration = local.deliveryGeneration ?? 0;
-          if (
-            savedGeneration > localGeneration ||
-            (savedGeneration === localGeneration && local === beforeRead[source])
-          )
-            sources[source] = saved;
+          sources[source] = sourceStateAfterRead(stored.sources[source], beforeRead[source], latest.sources[source]);
         }
         commitState({ ...latest, sources });
         setLoadedLifecycles(sourceLifecycleSnapshot);
@@ -476,10 +481,6 @@ export function useNotificationsRuntime({
       }
     }
   }, [dismissDisabledDigest]);
-
-  const setCenterVisible = useCallback((visible: boolean) => {
-    setCenterVisibleState(visible);
-  }, []);
 
   const deliveryIdentitiesRef = useRef<NotificationIdentities>({});
   const syncBackground = useCallback(async () => {
@@ -613,8 +614,7 @@ export function useNotificationsRuntime({
     }),
     [linuxdoIdentity, nodeseekIdentity, yaohuoIdentity]
   );
-  const identityKeysRef = useRef(identityKeys);
-  useCommitRefValue(identityKeysRef, identityKeys);
+  const identityKeysRef = useCommittedRef(identityKeys);
   const identitySignature = `${enabledSourcesKey}:${enabledNetworkSources
     .map((source) => identityKeys[source] || `${source}:none`)
     .join('|')}`;
@@ -646,6 +646,56 @@ export function useNotificationsRuntime({
     sources: readonly NotificationSource[];
     sourcesKey: string;
   }>(undefined);
+
+  const cleanSource = useCallback((source: NotificationSource, cancelled: Promise<void>) => {
+    const previous = stateRef.current.sources[source];
+    const { operation, started } = notificationSourceLifecycles.runCleanup(source, async () => {
+      let failure = '无法结束之前的消息读取，请重试。';
+      try {
+        await cancelled;
+        failure = '无法撤销之前的系统通知，请重试。';
+        await dismissSourceNotification(source, previous.notificationIdentifier, previous.identityKey);
+        failure = '无法清理之前的本地通知记录，请重试。';
+        await clearNotificationSourceForContentDisable(source, {
+          identityKey: previous.identityKey,
+          identityGeneration: previous.identityGeneration ?? 0,
+          deliveryGeneration: previous.deliveryGeneration ?? 0
+        });
+      } catch (cause) {
+        throw new Error(failure, { cause });
+      }
+    });
+    if (started)
+      void operation.catch((error) => recordDiagnosticError('source', 'notification-cleanup', error, { source }));
+    return operation;
+  }, []);
+
+  const sourceCleanupFailures: Partial<Record<NotificationSource, { message: string; retry(): Promise<void> }>> = {};
+  for (const source of enabledSources) {
+    const failure = sourceLifecycleSnapshot[source];
+    if (failure.phase !== 'cleanup-failed') continue;
+    const identity = identityKeys[source];
+    const epoch = sessionEpochs[source];
+    sourceCleanupFailures[source] = {
+      message: failure.message,
+      async retry() {
+        if (
+          !ownsRuntime() ||
+          !runtimeReadyRef.current ||
+          !enabledSourcesRef.current.includes(source) ||
+          !committedSourcesRef.current.includes(source) ||
+          identityKeysRef.current[source] !== identity ||
+          sessionEpochsRef.current[source] !== epoch ||
+          notificationSourceLifecycles.getSnapshot()[source] !== failure
+        )
+          return;
+        await cleanSource(
+          source,
+          appQueryClient.cancelQueries({ queryKey: forumQueryKeys.notifications(source) })
+        ).catch(() => undefined);
+      }
+    };
+  }
 
   useEffect(() => {
     if (!runtimeReady || !ownsRuntime()) return;
@@ -697,20 +747,9 @@ export function useNotificationsRuntime({
     };
     const cancelled = cancelPreviousQueries();
     void cancelled.catch((error) => recordDiagnosticError('app', 'notification-cleanup', error));
-    for (const source of sourcesToClean) {
-      const previous = stateRef.current.sources[source];
-      const { operation, started } = notificationSourceLifecycles.runCleanup(source, async () => {
-        await cancelled;
-        await dismissSourceNotification(source, previous.notificationIdentifier, previous.identityKey);
-        await clearNotificationSourceForContentDisable(source, {
-          identityKey: previous.identityKey,
-          deliveryGeneration: previous.deliveryGeneration ?? 0
-        });
-      });
-      if (started)
-        void operation.catch((error) => recordDiagnosticError('source', 'notification-cleanup', error, { source }));
-    }
+    for (const source of sourcesToClean) void cleanSource(source, cancelled);
   }, [
+    cleanSource,
     committedSources,
     disableCounts,
     enabledNetworkSources,
@@ -727,19 +766,23 @@ export function useNotificationsRuntime({
     const writes = identityWritesRef.current;
     const reconcile = async (source: NotificationSource) => {
       const pending = writes.get(source);
-      let previous = stateRef.current.sources[source];
+      let before = stateRef.current.sources[source];
+      let previous = before;
       if (pending) {
         // A superseded native write can finish even though its render never published it.
         await pending.catch(() => undefined);
         if (!current) return;
-        previous = (await loadNotificationState()).sources[source];
+        before = stateRef.current.sources[source];
+        const saved = (await loadNotificationState()).sources[source];
         if (!current) return;
+        previous = sourceStateAfterRead(saved, before, stateRef.current.sources[source]);
       }
       const nextIdentity = identityKeys[source];
       let next = previous;
       if (previous.identityKey !== nextIdentity) {
         await dismissSourceNotification(source, previous.notificationIdentifier, previous.identityKey);
         if (!current) return;
+        before = stateRef.current.sources[source];
         const write = resetNotificationSourceIdentity(source, nextIdentity);
         writes.set(source, write);
         next = (await write).sources[source];
@@ -749,7 +792,8 @@ export function useNotificationsRuntime({
       }
 
       const state = stateRef.current;
-      commitState({ ...state, sources: { ...state.sources, [source]: next } });
+      const latest = sourceStateAfterRead(next, before, state.sources[source]);
+      if (latest !== state.sources[source]) commitState({ ...state, sources: { ...state.sources, [source]: latest } });
       writes.delete(source);
       appQueryClient.removeQueries({
         queryKey: forumQueryKeys.notifications(source),
@@ -791,6 +835,8 @@ export function useNotificationsRuntime({
       return {
         queryKey: forumQueryKeys.notificationSnapshot({ source, identityKey, sessionEpoch: epoch }),
         enabled: remoteQueryEnabled,
+        // Each revision owns the exact lifecycle object captured when its read started.
+        structuralSharing: false,
         staleTime: 0,
         refetchOnMount: getReadBlock(source) ? false : ('always' as const),
         refetchInterval: getReadBlock(source) ? false : centerVisible ? 60_000 : 300_000,
@@ -799,14 +845,31 @@ export function useNotificationsRuntime({
           const blocked = getReadBlock(source);
           if (blocked) throw blocked;
           try {
+            const scope = readNotificationDeliveryScope(stateRef.current, source);
+            const delivery =
+              scope?.identityKey === identityKey
+                ? {
+                    ...scope,
+                    source,
+                    epoch,
+                    generation: foregroundDeliveries.generation,
+                    lifecycle: notificationSourceLifecycles.getSnapshot()[source]
+                  }
+                : undefined;
             return {
               owner: runtimeOwner,
               revision: ++snapshotResultRevisionRef.current,
               identityKey,
               epoch,
+              delivery,
               snapshot: await gateway.readUnreadSnapshot(source, {
                 expectedIdentityKey: identityKey,
                 expectedSessionEpoch: epoch,
+                includeDeliveryRows: Boolean(
+                  delivery &&
+                  bootstrap.granted &&
+                  privateAccessAllowedRef.current(source, identityKey, 'settled-session')
+                ),
                 signal
               })
             };
@@ -888,23 +951,43 @@ export function useNotificationsRuntime({
         )
       );
     },
-    [foregroundDeliveries, sourceIsOperational]
+    [foregroundDeliveries, identityKeysRef, sessionEpochsRef, sourceIsOperational]
   );
 
   const runForegroundDelivery = useCallback(
     (jobs: readonly ForegroundDelivery[]): void => {
-      const currentJob = (job: ForegroundDelivery) =>
-        mountedRef.current &&
-        remoteQueryEnabledRef.current &&
-        foregroundDeliveries.generation === job.generation &&
-        bootstrap.granted &&
-        notificationDeliveryAllowed(stateRef.current, job.source, job) &&
-        identityKeysRef.current[job.source] === job.identityKey &&
-        sessionEpochsRef.current[job.source] === job.epoch &&
-        notificationSourceLifecycles.getSnapshot()[job.source] === job.lifecycle &&
-        !getReadBlock(job.source) &&
-        sourceIsOperational(job.source) &&
-        privateAccessAllowedRef.current(job.source, job.identityKey, 'settled-session');
+      const currentJob = (job: ForegroundDelivery) => {
+        if (job.snapshotWindow) {
+          const query = appQueryClient.getQueryState<{ owner: symbol; revision: number }>(
+            forumQueryKeys.notificationSnapshot({
+              source: job.source,
+              identityKey: job.identityKey,
+              sessionEpoch: job.epoch
+            })
+          );
+          if (
+            query?.fetchStatus !== 'idle' ||
+            query.status !== 'success' ||
+            query.isInvalidated ||
+            query.data?.owner !== runtimeOwner ||
+            query.data.revision !== job.snapshotWindow.revision
+          )
+            return false;
+        }
+        return (
+          mountedRef.current &&
+          remoteQueryEnabledRef.current &&
+          foregroundDeliveries.generation === job.generation &&
+          bootstrap.granted &&
+          notificationDeliveryAllowed(stateRef.current, job.source, job) &&
+          identityKeysRef.current[job.source] === job.identityKey &&
+          sessionEpochsRef.current[job.source] === job.epoch &&
+          notificationSourceLifecycles.getSnapshot()[job.source] === job.lifecycle &&
+          !getReadBlock(job.source) &&
+          sourceIsOperational(job.source) &&
+          privateAccessAllowedRef.current(job.source, job.identityKey, 'settled-session')
+        );
+      };
       for (const job of jobs) if (currentJob(job)) foregroundDeliveries.enqueue(job);
       foregroundDeliveries.drain(
         async (batch) => {
@@ -914,6 +997,7 @@ export function useNotificationsRuntime({
           await runNotificationBackgroundWorker({
             sources,
             flow: 'foreground',
+            foregroundRows: (source) => batch.get(source)?.snapshotWindow?.rows,
             captureDeliverySettlement: (settlement) => {
               deliverySettlement = settlement;
             },
@@ -926,27 +1010,33 @@ export function useNotificationsRuntime({
             network: {
               restoreProxy: async () => undefined,
               probeAccess: async (source, signal) => ({ ...(await readAccessRef.current(source)), signal }),
-              listPage: (source, access, signal, cursor) =>
-                notificationAdapters[source].listPage({ ...access, signal, cursor, limit: 60 })
+              listPage: (source, access, signal, cursor, limit) =>
+                notificationAdapters[source].listPage({
+                  ...access,
+                  signal,
+                  cursor,
+                  limit
+                })
             },
-            store: {
-              clearForContentDisable: clearNotificationSourceForContentDisable,
-              load: loadNotificationState,
-              record: recordNotificationDelivery
-            },
-            system: {
-              permissionGranted: notificationPermissionGranted,
-              reconcileDigests: reconcileSourceNotificationSlots,
-              presentDigest: presentSourceNotification,
-              dismissDigest: (_source, identifier) => dismissSourceNotificationExact(identifier)
-            }
+            store: notificationWorkerStore,
+            system: notificationWorkerSystem
           }).catch((error) => recordDiagnosticError('app', 'notification-worker', error));
           await deliverySettlement;
         },
         (error) => recordDiagnosticError('app', 'notification-worker', error)
       );
     },
-    [getReadBlock, sourceIsOperational, bootstrap, foregroundDeliveries]
+    [
+      bootstrap,
+      foregroundDeliveries,
+      getReadBlock,
+      identityKeysRef,
+      privateAccessAllowedRef,
+      readAccessRef,
+      runtimeOwner,
+      sessionEpochsRef,
+      sourceIsOperational
+    ]
   );
 
   const handledSnapshotUpdateRef = useRef(new Map<string, number>());
@@ -974,14 +1064,10 @@ export function useNotificationsRuntime({
       const handledKey = `${source}\u0000${identityKey}`;
       if (handledSnapshotUpdateRef.current.get(handledKey) === revision) return [];
       handledSnapshotUpdateRef.current.set(handledKey, revision);
-      const scope = readNotificationDeliveryScope(stateRef.current, source);
-      if (scope?.identityKey === identityKey) {
+      if (result.delivery) {
         deliveries.push({
-          ...scope,
-          source,
-          epoch,
-          generation: foregroundDeliveries.generation,
-          lifecycle: notificationSourceLifecycles.getSnapshot()[source]
+          ...result.delivery,
+          ...(snapshot.deliveryRows ? { snapshotWindow: { revision, rows: snapshot.deliveryRows } } : {})
         });
       }
       return [
@@ -1012,11 +1098,13 @@ export function useNotificationsRuntime({
     if (writes.length) void Promise.allSettled(writes).then(() => runForegroundDelivery(deliveries));
   }, [
     commitState,
+    identityKeysRef,
+    privateAccessAllowedRef,
     runForegroundDelivery,
     runtimeOwner,
+    sessionEpochsRef,
     snapshotCommitKey,
     snapshotSources,
-    foregroundDeliveries,
     sourceIsOperational
   ]);
 
@@ -1130,8 +1218,6 @@ export function useNotificationsRuntime({
       throw error;
     }
   }, [openSource, sourceIsOperational, openIntent]);
-
-  const readPermissionState = useCallback(() => bootstrap.snapshot.permission, [bootstrap]);
 
   const runAndroidPermissionRequest = useCallback(async (): Promise<'completed' | 'failed' | 'invalidated'> => {
     while (bootstrap.pending) {
@@ -1287,6 +1373,7 @@ export function useNotificationsRuntime({
 
   return {
     clearReadBlock,
+    sourceCleanupFailures,
     getReadBlock,
     reportReadError,
     sessionEpochs,
@@ -1300,7 +1387,6 @@ export function useNotificationsRuntime({
     identitySignature,
     enabledNotificationSources: enabledSources,
     permission,
-    readPermissionState,
     ready: runtimeReady,
     sessions,
     state,

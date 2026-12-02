@@ -749,7 +749,7 @@ describe('Account site panels', () => {
     const onScreenBack = jest.fn(() => true);
     BackHandler.addEventListener('hardwareBackPress', onScreenBack);
     const onAuthorizeNodeImageApiKey = jest.fn();
-    const onSaveNodeImageApiKey = jest.fn();
+    const onSaveNodeImageApiKey = jest.fn<(value: string) => Promise<boolean>>().mockResolvedValue(false);
     const onRecoveryThresholdChange = jest.fn();
     const panel = (active = true) => (
       <NodeSeekServicesPanel
@@ -804,11 +804,20 @@ describe('Account site panels', () => {
     await fireEvent.press(view.getByLabelText('保存 Key'));
     expect(onSaveNodeImageApiKey).toHaveBeenCalledWith('local-test-key');
     expect(view.getByLabelText('NodeImage API Key 输入').props.value).toBe('local-test-key');
+    const success = Promise.withResolvers<boolean>();
+    onSaveNodeImageApiKey.mockReturnValueOnce(success.promise);
+    await fireEvent.press(view.getByLabelText('保存 Key'));
+    expect(view.getByLabelText('NodeImage API Key 输入').props.value).toBe('local-test-key');
+    await act(async () => success.resolve(true));
+    expect(view.getByLabelText('NodeImage API Key 输入').props.value).toBe('');
     await fireEvent.press(view.getByLabelText('收起手动备用'));
     expect(view.queryByLabelText('NodeImage API Key 输入')).toBeNull();
     await fireEvent.press(view.getByLabelText('手动粘贴备用'));
     expect(view.getByLabelText('NodeImage API Key 输入').props.value).toBe('');
     await fireEvent.changeText(view.getByLabelText('NodeImage API Key 输入'), 'local-test-key');
+    const oldSite = Promise.withResolvers<boolean>();
+    onSaveNodeImageApiKey.mockReturnValueOnce(oldSite.promise);
+    await fireEvent.press(view.getByLabelText('保存 Key'));
     await view.rerender(panel(false));
     expect(view.queryByLabelText('NodeImage API Key 输入')).toBeNull();
     await view.rerender(panel());
@@ -817,6 +826,9 @@ describe('Account site panels', () => {
     await fireEvent.press(view.getByText('NodeImage 授权'));
     await fireEvent.press(view.getByLabelText('手动粘贴备用'));
     expect(view.getByLabelText('NodeImage API Key 输入').props.value).toBe('');
+    await fireEvent.changeText(view.getByLabelText('NodeImage API Key 输入'), 'local-test-key');
+    await act(async () => oldSite.resolve(true));
+    expect(view.getByLabelText('NodeImage API Key 输入').props.value).toBe('local-test-key');
   });
 
   it('settles the App-owned NodeSeek WebView flow and detects only after the user asks', async () => {
@@ -1120,6 +1132,18 @@ describe('Account site panels', () => {
       1
     );
     expect(props.onSetLinuxDoWebViewError).not.toHaveBeenCalled();
+  });
+
+  it('ends the current saved-login attempt on a failed LinuxDo document while leaving an interactive challenge open', async () => {
+    const props = linuxDoVerifyProps({ loginFormMode: true, credentialAttempt: 9 });
+    await render(<LinuxDoVerifyModal {...props} />);
+    const url = 'https://linux.do/login';
+    await act(() => mockLoginWebViewProps.onLoadStart({ nativeEvent: { url } }));
+    jest.mocked(props.onSetLinuxDoWebViewError).mockClear();
+    await act(() => mockLoginWebViewProps.onHttpError({ nativeEvent: { url, statusCode: 403 } }));
+    expect(props.onSetLinuxDoWebViewError).not.toHaveBeenCalled();
+    await act(() => mockLoginWebViewProps.onHttpError({ nativeEvent: { url, statusCode: 503 } }));
+    expect(props.onSetLinuxDoWebViewError).toHaveBeenCalledWith(expect.stringContaining('503'), 1, 9);
   });
 
   it('separates permitted document navigation from display-only history callbacks', async () => {

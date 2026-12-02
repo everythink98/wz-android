@@ -1,4 +1,5 @@
 import type { NotificationSource } from '@/domain/forum/sourceCatalog';
+import type { NotificationDeliveryRow } from '@/domain/notifications/models';
 import type { NotificationDeliveryScope } from '@/platform/notifications/notificationStore';
 import type { NotificationSourceLifecycle } from '@/platform/notifications/notificationSourceLifecycle';
 
@@ -7,6 +8,7 @@ export type ForegroundDelivery = NotificationDeliveryScope & {
   epoch: number;
   generation: number;
   lifecycle: NotificationSourceLifecycle;
+  snapshotWindow?: { revision: number; rows: readonly NotificationDeliveryRow[] };
 };
 type Work = { kind: 'idle' } | { kind: 'running'; identity: object };
 

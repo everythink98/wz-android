@@ -2,11 +2,13 @@ package expo.modules.forumcontentselection
 
 import android.annotation.TargetApi
 import android.app.Activity
+import android.app.ActivityOptions
 import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Rect
 import android.graphics.drawable.Drawable
 import android.os.Build
 import android.util.Log
@@ -163,12 +165,11 @@ internal object TextClassifierApi28 {
       .setDefaultLocales(context.resources.configuration.locales)
       .build()
     val classification = manager.textClassifier.classifyText(request)
-    return fromClassification(hostView, context, classification, startExternalActivity)
+    return fromClassification(hostView, classification, startExternalActivity)
   }
 
   fun fromClassification(
     hostView: View,
-    context: Context,
     classification: TextClassification,
     startExternalActivity: (Intent) -> Boolean
   ): List<ForumSelectionSystemAction> {
@@ -179,13 +180,14 @@ internal object TextClassifierApi28 {
         startExternalActivity
       )
     }
-    return fromRemoteActions(context, classification.actions)
+    return fromRemoteActions(hostView, classification.actions)
   }
 
   fun fromRemoteActions(
-    context: Context,
+    hostView: View,
     remoteActions: List<android.app.RemoteAction>
   ): List<ForumSelectionSystemAction> {
+    val context = hostView.context
     val actions = remoteActions
       .filter { it.isEnabled }
       .distinctBy { it.actionIntent }
@@ -209,8 +211,17 @@ internal object TextClassifierApi28 {
         finishSelectionOnSuccess = true,
         invoke = {
           try {
-            action.actionIntent.send()
-            true
+            dispatchForumClassifierAction(
+              Build.VERSION.SDK_INT,
+              isActivity = { Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && action.actionIntent.isActivity },
+              visible = {
+                hostView.isAttachedToWindow && hostView.isShown && hostView.windowVisibility == View.VISIBLE &&
+                  hostView.getGlobalVisibleRect(Rect())
+              },
+              send = { mode ->
+                if (mode == null) action.actionIntent.send() else sendClassifierActivity(action.actionIntent, mode)
+              }
+            )
           } catch (error: PendingIntent.CanceledException) {
             Log.w(LOG_TAG, "system text action was cancelled", error)
             false
@@ -219,6 +230,33 @@ internal object TextClassifierApi28 {
       )
     }
   }
+}
+
+@TargetApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+private fun sendClassifierActivity(pending: PendingIntent, mode: Int) {
+  val options = ActivityOptions.makeBasic().setPendingIntentBackgroundActivityStartMode(mode)
+  pending.send(options.toBundle())
+}
+
+@Suppress("DEPRECATION")
+internal inline fun dispatchForumClassifierAction(
+  sdk: Int,
+  isActivity: () -> Boolean,
+  visible: () -> Boolean,
+  send: (Int?) -> Unit
+): Boolean {
+  if (sdk < Build.VERSION_CODES.UPSIDE_DOWN_CAKE || !isActivity()) {
+    send(null)
+    return true
+  }
+  if (!visible()) return false
+  val mode = if (sdk >= Build.VERSION_CODES.BAKLAVA) {
+    ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOW_IF_VISIBLE
+  } else {
+    ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+  }
+  send(mode)
+  return true
 }
 
 @TargetApi(Build.VERSION_CODES.O)

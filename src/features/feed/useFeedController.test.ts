@@ -13,7 +13,7 @@ describe('feedOutcomeKind', () => {
     { expected: 'auth', itemCount: 1, errors: { nodeseek: { kind: 'verification-required', message: 'verify' } } },
     { expected: 'auth', itemCount: 0, errors: { linuxdo: { kind: 'login-expired', message: 'login' } } }
   ] satisfies { expected: string; itemCount: number; errors: SourceErrors }[])(
-    'classifies $expected without depending on live data',
+    'classifies $itemCount items and $errors as $expected',
     ({ expected, itemCount, errors }) => {
       expect(feedOutcomeKind(itemCount, errors)).toBe(expected);
     }

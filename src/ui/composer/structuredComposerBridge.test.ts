@@ -78,4 +78,13 @@ describe('structured composer bridge schemas', () => {
       }).success
     ).toBe(false);
   });
+  it('distinguishes a close handoff from an ordinary snapshot and submission settlement', () => {
+    const snapshot = (purpose: object) =>
+      composerHostMessageSchema.safeParse({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'draft-1', ...purpose } });
+    expect(snapshot({}).success).toBe(true);
+    expect(snapshot({ closeDocumentEpoch: 0 }).success).toBe(true);
+    expect(snapshot({ submission: { documentEpoch: 2 } }).success).toBe(true);
+    expect(snapshot({ closeDocumentEpoch: -1 }).success).toBe(false);
+    expect(snapshot({ closeDocumentEpoch: 2, submission: { documentEpoch: 2 } }).success).toBe(false);
+  });
 });

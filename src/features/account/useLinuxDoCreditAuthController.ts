@@ -13,6 +13,7 @@ import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 type CreditAuthMode = 'manual' | 'silent';
 type CreditAuthOpening = {
   ticket: AuthSurfaceTicket;
+  originIsFocused?: () => boolean;
   controller: AbortController;
   mode: CreditAuthMode;
   nonce: { phase: 'unissued' } | { phase: 'issued'; value: string };
@@ -155,6 +156,10 @@ export function useLinuxDoCreditAuthController({
           runtime.sourceEnabled === false
         )
           return;
+        if (opening.originIsFocused?.() === false) {
+          void close('navigation-away');
+          return;
+        }
         const document = { generation: opening.ticket.generation, userAgent };
         if (opening.mode === 'silent') {
           if (!nonce || !/^[0-9a-f]{32}$/.test(nonce)) throw new Error('Invalid authorization nonce');
@@ -173,13 +178,14 @@ export function useLinuxDoCreditAuthController({
     [close, getUserAgent, prepareCookieBarrier, readRuntime]
   );
   const start = useCallback(
-    (mode: CreditAuthMode) => {
+    (mode: CreditAuthMode, originIsFocused?: () => boolean) => {
       let resolve: () => void = () => undefined;
       const completion = new Promise<void>((done) => {
         resolve = done;
       });
       const opening: CreditAuthOpening = {
         ticket: beginSurface(mode),
+        originIsFocused,
         controller: new AbortController(),
         mode,
         nonce: { phase: 'unissued' },
@@ -198,33 +204,37 @@ export function useLinuxDoCreditAuthController({
     },
     [beginSurface, close, prepareDocument]
   );
-  const open = useCallback(async () => {
-    if (creditOpening(authRef.current.opening)?.mode === 'manual') return;
-    const expectedIdentity = readRuntime().identityKey;
-    if (
-      creditOpening(authRef.current.opening)?.mode === 'silent' ||
-      creditClosing(authRef.current.closing)?.mode === 'silent'
-    ) {
-      const closing = close('switch-surface');
-      const closeIntent = authRef.current.manualIntent;
-      await closing;
-      if (authRef.current.manualIntent !== closeIntent) return;
-    }
-    const runtime = readRuntime();
-    if (
-      !screenActiveRef.current ||
-      runtime.sourceEnabled === false ||
-      !runtime.authenticated ||
-      runtime.identityTrust !== 'confirmed' ||
-      runtime.identityKey !== expectedIdentity
-    ) {
-      notify('请先登录 linux.do，再连接 LDC。');
-      return;
-    }
-    prepareSurfaceOpen();
-    authRef.current.attempt = { phase: 'attempted', owner: runtime.identityKey + ':' + runtime.sessionEpoch };
-    await start('manual').prepared;
-  }, [close, notify, prepareSurfaceOpen, readRuntime, screenActiveRef, start]);
+  const open = useCallback(
+    async (originIsFocused?: () => boolean) => {
+      if (originIsFocused?.() === false || creditOpening(authRef.current.opening)?.mode === 'manual') return;
+      const expected = readRuntime();
+      if (
+        creditOpening(authRef.current.opening)?.mode === 'silent' ||
+        creditClosing(authRef.current.closing)?.mode === 'silent'
+      ) {
+        const closing = close('switch-surface');
+        const closeIntent = authRef.current.manualIntent;
+        await closing;
+        if (authRef.current.manualIntent !== closeIntent || originIsFocused?.() === false) return;
+      }
+      const runtime = readRuntime();
+      if (
+        !screenActiveRef.current ||
+        runtime.sourceEnabled === false ||
+        !runtime.authenticated ||
+        runtime.identityTrust !== 'confirmed' ||
+        runtime.identityKey !== expected.identityKey ||
+        runtime.sessionEpoch !== expected.sessionEpoch
+      ) {
+        notify('请先登录 linux.do，再连接 LDC。');
+        return;
+      }
+      prepareSurfaceOpen();
+      authRef.current.attempt = { phase: 'attempted', owner: runtime.identityKey + ':' + runtime.sessionEpoch };
+      await start('manual', originIsFocused).prepared;
+    },
+    [close, notify, prepareSurfaceOpen, readRuntime, screenActiveRef, start]
+  );
   const connectSilently = useCallback((): Promise<void> => {
     const opening = creditOpening(authRef.current.opening);
     if (opening) return opening.mode === 'silent' ? opening.completion : Promise.resolve();

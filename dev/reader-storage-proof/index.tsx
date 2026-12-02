@@ -4,7 +4,7 @@ import '@/platform/diagnostics/diagnosticBootstrap';
 import { registerRootComponent } from 'expo';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { File, Paths } from 'expo-file-system';
-import { deleteDatabaseAsync, openDatabaseAsync, SQLiteDatabase } from 'expo-sqlite';
+import { openDatabaseAsync, SQLiteDatabase } from 'expo-sqlite';
 import { useEffect, useState } from 'react';
 import { Linking, Text, View } from 'react-native';
 import { createEmptyReaderData, MAX_DELETED_RECORDS, type ReaderData } from '@/domain/reader/readerData';
@@ -14,9 +14,10 @@ import { readReaderMeta, readReaderPage, readReaderSnapshot } from '@/platform/s
 import * as store from '@/platform/storage/readerDataStore';
 import { diagnosticBuildContext } from '@/platform/diagnostics/nativeDiagnosticJournal';
 import { exercisePollJournal, verifyReopenedPollJournal } from './pollJournal';
+import { ownerKey as marker, seedReaderProof } from './seed';
+import { assertProofStorageBindings } from './bindings';
 
 // Only the isolated Android runner selects this entry; production has no fault switches.
-const marker = 'reader-storage-proof-owner';
 const at = '2026-09-10T00:00:00.000Z';
 function topic(id: number, padding = 0): Topic {
   return {
@@ -63,19 +64,10 @@ async function execute(mode: string, profile: string, token: string, status: (te
     status(checkpoint);
   };
   try {
+    await assertProofStorageBindings(token);
     if (mode === 'seed') {
-      const keys = await AsyncStorage.getAllKeys();
-      check(keys.length === 0 || (await AsyncStorage.getItem(marker)) === 'isolated', 'Refusing unowned fixture data');
-      const db = await openDatabaseAsync('reader-data.db');
-      await db.closeAsync();
-      await deleteDatabaseAsync('reader-data.db');
       const data = fixture(profile);
-      await AsyncStorage.setMany({
-        [marker]: 'isolated',
-        'reader-data': JSON.stringify(data),
-        'reader-settings': JSON.stringify(data.settings),
-        'reader-storage-unrelated': 'preserved'
-      });
+      await seedReaderProof(data, token);
       write('passed', { bytes: utf8ByteLength(JSON.stringify(data)), history: Object.keys(data.history).length });
       return;
     }
@@ -476,7 +468,7 @@ function ProofApp() {
   const [status, setStatus] = useState('Reader storage proof');
   useEffect(() => {
     void Linking.getInitialURL().then((url) => {
-      const match = /^wzreaderproof:\/\/([a-z-]+)\/(ordinary|supported|large|overbytes)\/([a-f0-9]{32})$/.exec(
+      const match = /^wzreaderproofv2:\/\/([a-z-]+)\/(ordinary|supported|large|overbytes)\/([a-f0-9]{32})$/.exec(
         url || ''
       );
       if (match) return execute(match[1], match[2], match[3], setStatus);

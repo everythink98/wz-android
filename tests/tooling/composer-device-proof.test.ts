@@ -632,6 +632,7 @@ describe('composer device evidence', () => {
   });
   it('passes the exact allowlisted device into replay context variables', () => {
     for (const avd of [
+      'WZ_Performance_Isolated_20261201',
       'WZ_ComposerInsets_0916',
       'WZ_TopicCreation_Test_API35',
       'WZ_ComposerExpressions_Test_API35_20261005',
@@ -683,7 +684,8 @@ describe('composer device evidence', () => {
       'WZ_StateModel_Composer_API35_20261114_copy',
       'WZ_StateModel_Composer_API35_20261114 ',
       'wz_statemodel_composer_api35_20261114',
-      'WZ_Review_Composer_API35_copy'
+      'WZ_Review_Composer_API35_copy',
+      'WZ_Performance_Isolated_20261201_copy'
     ])
       expect(() => assertComposerProofAvd(name)).toThrow('Refusing non-proof device');
   });

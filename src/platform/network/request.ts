@@ -135,8 +135,8 @@ export class RequestTimeoutError extends Error {
 export class RequestCanceledError extends Error {
   readonly name = 'RequestCanceledError';
 
-  constructor() {
-    super(REQUEST_CANCELED_MESSAGE);
+  constructor(options?: ErrorOptions) {
+    super(REQUEST_CANCELED_MESSAGE, options);
   }
 }
 
@@ -250,7 +250,7 @@ export async function fetchWithTimeout(
         if (controller.signal.aborted) return abortPromise;
         const requestInit: RequestInitWithTimeoutCancel = {
           ...init,
-          credentials: 'include',
+          credentials: init.credentials ?? 'include',
           signal: controller.signal,
           [REQUEST_TIMEOUT_CANCEL]: () => {
             cancelTimeout?.();
@@ -261,7 +261,7 @@ export async function fetchWithTimeout(
       })
       .catch((error) => {
         if (isAbortLikeError(error) || controller.signal.aborted) {
-          throw timedOut ? new RequestTimeoutError() : new RequestCanceledError();
+          throw timedOut ? new RequestTimeoutError() : new RequestCanceledError({ cause: error });
         }
         throw error;
       });

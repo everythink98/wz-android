@@ -1318,6 +1318,49 @@ describe('Android local sources', () => {
     expect(replies).toMatchObject({ replies: [], hasMoreReplies: false, nextRepliesCursor: null });
   });
 
+  it('continues user actions past a malformed lookahead without skipping later valid rows', async () => {
+    const raw = Array.from({ length: 33 }, (_, i) =>
+      i === 30 ? {} : { topic_id: i + 1, title: `Topic ${i + 1}`, post_number: 2, post_id: i + 1 }
+    );
+    const fetcher = async (input: string) => {
+      const offset = Number(new URL(input).searchParams.get('offset') || 0);
+      return Response.json({ user_actions: raw.slice(offset, offset + 31) });
+    };
+    const profile = { source: 'linuxdo' as const, id: 'alice', username: 'alice', url: 'https://linux.do/u/alice' };
+    const first = await getLinuxDoUserReplies(profile, { fetcher });
+    expect(first.replies).toHaveLength(30);
+    expect(first.nextRepliesCursor).toBe('30');
+    const next = await getLinuxDoUserReplies(profile, { fetcher, cursor: first.nextRepliesCursor! });
+    expect(next.replies?.map((row) => row.topicId)).toEqual(['32', '33']);
+    expect(next.nextRepliesCursor).toBeNull();
+  });
+
+  it('reads the first real reply when an automatic reading anchor returns only the opening', async () => {
+    const fetcher = vi.fn(async (input: string) => {
+      const url = new URL(input);
+      if (url.pathname === '/t/900/7.json')
+        return jsonResponse({ post_stream: { stream: [10, 20, 30], posts: [{ id: 10, post_number: 1 }] } });
+      expect(url.pathname).toBe('/t/900/posts.json');
+      expect(url.searchParams.getAll('post_ids[]')).toEqual(['20']);
+      return jsonResponse({
+        post_stream: {
+          posts: [
+            { id: 20, post_number: 2, username: 'u', cooked: '<p>Second</p>', created_at: '2026-08-05T00:00:00.000Z' }
+          ]
+        }
+      });
+    });
+    const window = await getReplies({
+      source: 'linuxdo',
+      id: '900',
+      order: 'oldest',
+      position: { kind: 'target', target: { floor: 7, readingResume: true } },
+      limit: 1,
+      fetcher
+    });
+    expect(window).toMatchObject({ items: [{ floor: 2 }], currentOffset: 0, nextOffset: 1, hasMore: true });
+  });
+
   it('opens a linux.do reply near-post as one anchored window', async () => {
     const stream = Array.from({ length: 120 }, (_, index) => 1000 + index);
     const posts = Array.from({ length: 20 }, (_, index) => {
@@ -1581,7 +1624,11 @@ describe('Android local sources', () => {
           preview: 'Short preview.'
         }
       ],
-      contentHtml: '<p>Reply</p>'
+      preparedContent: {
+        contentPlan: {
+          rows: [{ type: 'quote' }, { type: 'richText', html: '<div class="forum-reply-content"><p>Reply</p></div>' }]
+        }
+      }
     });
     expect(completePost.contentHtml).toBe(
       '<p>Complete post first paragraph.</p><p>Complete post second paragraph.</p>'
@@ -1594,10 +1641,11 @@ describe('Android local sources', () => {
         id: 2685882,
         title: 'Topic with cross-topic reply quote',
         created_at: '2026-07-31T00:00:00.000Z',
-        posts_count: 2,
+        posts_count: 3,
         post_stream: {
-          stream: [1, 2],
+          stream: [3, 1, 2],
           posts: [
+            { id: 3, post_number: 1, username: 'op', cooked: '<p>Opening post.</p>' },
             {
               id: 1,
               post_number: 7,
@@ -1620,9 +1668,16 @@ describe('Android local sources', () => {
 
     const topic = await getTopic({ source: 'linuxdo', id: '2685882', fetcher });
 
-    expect(topic.replies[0]).toMatchObject({
+    expect(topic.replies.find((reply) => reply.floor === 8)).toMatchObject({
       floor: 8,
-      contentHtml: '<p>Reply body.</p>',
+      preparedContent: {
+        contentPlan: {
+          rows: [
+            { type: 'quote' },
+            { type: 'richText', html: '<div class="forum-reply-content"><p>Reply body.</p></div>' }
+          ]
+        }
+      },
       quotedPosts: [
         {
           reference: { source: 'linuxdo', topicId: '2679944', postNumber: 7 },

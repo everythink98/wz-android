@@ -33,7 +33,7 @@ export function parseYaohuoDate(value: unknown, now = currentYaohuoClock()) {
     return '';
   }
   let [year, month, day, hour, minute] = parts.map(Number);
-  if (!full && month > now.month) {
+  if (!full && (month > now.month || (month === now.month && day > now.day))) {
     year -= 1;
   }
   const date = beijingDateToIso(year, month, day, hour, minute);
@@ -80,8 +80,8 @@ function parseYaohuoRelativeDate(text: string, now: YaohuoClock) {
     const unitMs = unit === '分钟' ? 60_000 : unit === '小时' ? 60 * 60_000 : 24 * 60 * 60_000;
     return new Date(now.nowMs - value * unitMs).toISOString();
   }
-  const dayAndTime = text.match(/(今天|昨天|前天)\s*(?:(午夜|凌晨|上午|中午|下午|晚上)\s*)?(\d{1,2}):(\d{1,2})/);
-  const periodTime = text.match(/(?:(今天|昨天|前天)\s*)?(午夜|凌晨|上午|中午|下午|晚上)(?:\s*(\d{1,2}):(\d{1,2}))?/);
+  const dayAndTime = text.match(/^(今天|昨天|前天)\s*(?:(午夜|凌晨|上午|中午|下午|晚上)\s*)?(\d{1,2}):(\d{1,2})$/);
+  const periodTime = text.match(/^(?:(今天|昨天|前天)\s*)?(午夜|凌晨|上午|中午|下午|晚上)(?:\s*(\d{1,2}):(\d{1,2}))?$/);
   const match = dayAndTime || periodTime;
   if (!match) {
     return '';
@@ -89,6 +89,7 @@ function parseYaohuoRelativeDate(text: string, now: YaohuoClock) {
   const dayWord = match[1] || '今天';
   const period = match[2] || '';
   const rawHour = match[3] === undefined ? undefined : Number(match[3]);
+  if (rawHour === undefined && period !== '午夜' && period !== '中午') return '';
   const minute = match[4] === undefined ? 0 : Number(match[4]);
   const dayOffset = dayWord === '前天' ? 2 : dayWord === '昨天' ? 1 : 0;
   const beijingDay = new Date(Date.UTC(now.year, now.month - 1, now.day - dayOffset, 0, 0));
@@ -201,7 +202,7 @@ export function topicTitle(root: ReturnType<typeof parseHtml>, content: string) 
   return (
     content.match(/\[标题\]\s*(.*?)\s*\(阅/i)?.[1]?.trim() ||
     elementText(root.querySelector('title'))
-      .replace(/[-_].*$/, '')
+      .replace(/\s*[-_|]\s*妖火(?:网|论坛)?\s*$/i, '')
       .trim()
   );
 }

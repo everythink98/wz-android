@@ -15,7 +15,7 @@ import { findNodeHandle, Platform, StyleSheet, View } from 'react-native';
 import { NavigationContext } from '@react-navigation/native';
 import { BlurTargetView, BlurView } from 'expo-blur';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import { alphaColor, readerRadii, type ReaderTheme } from '@/ui/theme/tokens';
+import { alphaColor, type ReaderTheme } from '@/ui/theme/tokens';
 
 type NavigationBackdrop = { current: View; androidTag: number | null };
 const NavigationBackdropContext = createContext<NavigationBackdrop | null>(null);
@@ -156,16 +156,6 @@ export function NavigationGlass({
   );
 }
 
-export function NavigationGlassGroup({ children, round = false }: { children: ReactNode; round?: boolean }) {
-  const { styles } = useReaderThemeStyles(createStyles);
-  return (
-    <View style={[styles.group, round && styles.round]}>
-      <NavigationGlass variant="control" />
-      {children}
-    </View>
-  );
-}
-
 function createStyles(theme: ReaderTheme) {
   return StyleSheet.create({
     glass: {
@@ -175,25 +165,6 @@ function createStyles(theme: ReaderTheme) {
     toolbar: { backgroundColor: alphaColor(theme.surface, theme.dark ? 0.72 : 0.65) },
     surface: { backgroundColor: alphaColor(theme.surface, theme.dark ? 0.82 : 0.72) },
     media: { backgroundColor: 'rgba(16, 17, 19, 0.52)' },
-    control: { backgroundColor: alphaColor(theme.surface, theme.dark ? 0.5 : 0.38) },
-    group: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      justifyContent: 'center',
-      gap: 4,
-      minHeight: 44,
-      minWidth: 44,
-      borderRadius: readerRadii.surface,
-      borderWidth: StyleSheet.hairlineWidth,
-      borderColor: alphaColor(theme.ink, theme.dark ? 0.2 : 0.12),
-      borderTopColor: alphaColor('#FFFFFF', theme.dark ? 0.28 : 0.9),
-      overflow: 'hidden',
-      elevation: 2,
-      shadowColor: '#000000',
-      shadowOffset: { width: 0, height: 1 },
-      shadowOpacity: 0.08,
-      shadowRadius: 3
-    },
-    round: { borderRadius: readerRadii.pill }
+    control: { backgroundColor: alphaColor(theme.surface, theme.dark ? 0.5 : 0.38) }
   });
 }

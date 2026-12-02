@@ -40,7 +40,6 @@ function runtime(identityKey: string | undefined = 'nodeseek:123', available = t
   return {
     enabledSources: ['nodeseek'],
     account: {
-      linuxDoVerificationVisible: false,
       readGateway: {} as UserRouteRuntimeValue['account']['readGateway'],
       reconcileAccountStatus: jest.fn(async () => undefined),
       requestNodeSeekVerification: jest.fn(),
@@ -49,7 +48,6 @@ function runtime(identityKey: string | undefined = 'nodeseek:123', available = t
       showYaohuoLogin: jest.fn()
     },
     nodeSeekMessaging: { identityKey, available },
-    appActive: true,
     notify: jest.fn(),
     reader: { data, dataRef: { current: data }, commit: jest.fn() },
     topicStateIndex: createTopicListItemStateIndex(data)
@@ -66,8 +64,7 @@ function setProfile(value: UserProfile | null) {
     userLoadingMoreReplies: false,
     userLoadingMoreTopics: false,
     refreshUser: jest.fn(),
-    loadMoreUserReplies: jest.fn(),
-    loadMoreUserTopics: jest.fn()
+    loadMoreActivity: jest.fn()
   } as unknown as ReturnType<typeof useUserController>);
 }
 

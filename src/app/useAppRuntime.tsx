@@ -186,6 +186,21 @@ export function useAppRuntime() {
     sessionsReady,
     statusBusy
   } = accountRuntime.read;
+  const topicMediaLane = (source: 'linuxdo' | 'nodeseek' | 'yaohuo') => {
+    const plan = readGateway.getReadPlan(source, 'topic');
+    return plan.state === 'ready' && plan.lane === 'authenticated' ? ('authenticated' as const) : ('public' as const);
+  };
+  const linuxDoMediaLane = topicMediaLane('linuxdo');
+  const nodeSeekMediaLane = topicMediaLane('nodeseek');
+  const yaohuoMediaLane = topicMediaLane('yaohuo');
+  const mediaReadLanes = useMemo(
+    () => ({
+      linuxdo: linuxDoMediaLane,
+      nodeseek: nodeSeekMediaLane,
+      yaohuo: yaohuoMediaLane
+    }),
+    [linuxDoMediaLane, nodeSeekMediaLane, yaohuoMediaLane]
+  );
   const {
     ensureNodeImageApiKey,
     ensureWritableSession,
@@ -194,6 +209,7 @@ export function useAppRuntime() {
     requestAccountRecheck
   } = accountRuntime.write;
   const {
+    beginLinuxDoPacketAuthorization,
     closeTopmostSurface: closeTopmostAccountSurface,
     linuxDoVerificationVisible: showLinuxDoPanel,
     requestNodeSeekVerification,
@@ -303,13 +319,13 @@ export function useAppRuntime() {
       enabledSources,
       entryPrefetch,
       account: {
+        beginLinuxDoPacketAuthorization,
         sessionEpochs: forumSessionEpochs,
         sessionViewModels: accountSessionViewModels,
         ensureNodeImageApiKey,
         ensureWritableSession,
         isWritableSessionTicketCurrent,
         getLinuxDoUserAgent,
-        linuxDoVerificationVisible: showLinuxDoPanel,
         getNodeSeekUserAgent,
         nodeSeekUserId: effectiveNodeSeekUserId,
         onSessionExpired,
@@ -338,6 +354,7 @@ export function useAppRuntime() {
       enabledSources,
       accountSessionViewModels,
       appActive,
+      beginLinuxDoPacketAuthorization,
       commitReaderData,
       contentWidth,
       effectiveNodeSeekUserId,
@@ -348,7 +365,6 @@ export function useAppRuntime() {
       forumSessionEpochs,
       isWritableSessionTicketCurrent,
       getLinuxDoUserAgent,
-      showLinuxDoPanel,
       networkProxyFetcher,
       networkProxyWebViewBlockMessage,
       nodeSeekMediaUserAgent,
@@ -423,7 +439,6 @@ export function useAppRuntime() {
     () => ({
       enabledSources,
       account: {
-        linuxDoVerificationVisible: showLinuxDoPanel,
         readGateway,
         reconcileAccountStatus,
         requestNodeSeekVerification,
@@ -431,7 +446,6 @@ export function useAppRuntime() {
         showLinuxDoVerification,
         showYaohuoLogin
       },
-      appActive,
       nodeSeekMessaging: {
         identityKey: notificationsRuntime.identityKeys.nodeseek,
         available: notificationsRuntime.activeSources.includes('nodeseek')
@@ -446,7 +460,6 @@ export function useAppRuntime() {
     }),
     [
       enabledSources,
-      appActive,
       commitReaderData,
       forumSessionEpochs,
       notificationsRuntime.identityKeys.nodeseek,
@@ -457,7 +470,6 @@ export function useAppRuntime() {
       readerDataRef,
       reconcileAccountStatus,
       requestNodeSeekVerification,
-      showLinuxDoPanel,
       showLinuxDoVerification,
       showYaohuoLogin,
       topicStateIndex
@@ -665,6 +677,7 @@ export function useAppRuntime() {
       activeProfile: networkRuntime.activeProfile,
       applyError: networkRuntime.applyError,
       applyStatus: networkRuntime.applyStatus,
+      canResetDamagedConfiguration: networkRuntime.canResetDamagedConfiguration,
       confirmedState: networkRuntime.confirmedState,
       effectiveMode: networkRuntime.effectiveMode,
       proxyState: networkRuntime.proxyState,
@@ -679,6 +692,7 @@ export function useAppRuntime() {
       networkRuntime.activeProfile,
       networkRuntime.applyError,
       networkRuntime.applyStatus,
+      networkRuntime.canResetDamagedConfiguration,
       networkRuntime.confirmedState,
       networkRuntime.effectiveMode,
       networkRuntime.proxyState,
@@ -736,6 +750,7 @@ export function useAppRuntime() {
     onUserInteraction: lifecycle.onUserInteraction,
     appStyles,
     mediaTransportIdentity: networkRuntime.applyStatus,
+    mediaReadLanes,
     readerStyleContext,
     routes:
       readerDataLoaded && sessionsReady

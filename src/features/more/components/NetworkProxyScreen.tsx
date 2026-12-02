@@ -19,6 +19,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { AppButton, IconButton } from '@/ui/controls/ButtonControls';
 import { EmptyText } from '@/ui/controls/FeedbackStates';
 import { SettingRail } from '@/ui/controls/SelectionControls';
+import { KeyboardEvents, useKeyboardState } from 'react-native-keyboard-controller';
 import { ModalSheetFrame, ModalSheetHeader } from '@/ui/controls/ModalSheetFrame';
 import { alphaColor, readerRadii, type ReaderTheme } from '@/ui/theme/tokens';
 import {
@@ -118,7 +119,7 @@ export function NetworkProxyScreen({
   const submitted = draftState.mode !== 'closed' && draftState.submitted;
   const [busy, setBusy] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
-  const [draftKeyboardInset, setDraftKeyboardInset] = useState(0);
+  const keyboardHeight = useKeyboardState((keyboard) => (keyboard.isVisible ? keyboard.height : 0));
   const opening = useMemo(() => (active ? {} : null), [active]);
   const activeOpening = useRef<ProxyOpeningState>(opening ? { phase: 'ready', opening } : { phase: 'closed' });
   const draftProfile = useMemo(() => profileFromDraft(draft), [draft]);
@@ -154,7 +155,6 @@ export function NetworkProxyScreen({
       setDraftState({ mode: 'closed' });
       setBusy(false);
       setSelectedIds([]);
-      setDraftKeyboardInset(0);
     }
   }, [active]);
 
@@ -169,22 +169,9 @@ export function NetworkProxyScreen({
   }, [active, navigation, selecting]);
 
   useEffect(() => {
-    if (draftMode === null) {
-      setDraftKeyboardInset(0);
-      return;
-    }
-    const showSubscription = Keyboard.addListener('keyboardDidShow', (event) => {
-      // React Native already excludes the system navigation bar from this height.
-      setDraftKeyboardInset(Math.max(0, event.endCoordinates.height));
-    });
-    const hideSubscription = Keyboard.addListener('keyboardDidHide', () => {
-      Keyboard.dismiss();
-      setDraftKeyboardInset(0);
-    });
-    return () => {
-      showSubscription.remove();
-      hideSubscription.remove();
-    };
+    if (draftMode === null) return;
+    const hide = KeyboardEvents.addListener('keyboardDidHide', () => Keyboard.dismiss());
+    return () => hide.remove();
   }, [draftMode]);
 
   useEffect(() => {
@@ -224,7 +211,6 @@ export function NetworkProxyScreen({
     }
     Keyboard.dismiss();
     setDraftState({ mode: 'closed' });
-    setDraftKeyboardInset(0);
   };
 
   const saveDraft = async () => {
@@ -238,7 +224,6 @@ export function NetworkProxyScreen({
     }
     Keyboard.dismiss();
     setDraftState({ mode: 'closed' });
-    setDraftKeyboardInset(0);
   };
 
   const openCreate = () => {
@@ -301,7 +286,6 @@ export function NetworkProxyScreen({
           if (result) {
             Keyboard.dismiss();
             setDraftState({ mode: 'closed' });
-            setDraftKeyboardInset(0);
           }
         }
       }
@@ -452,7 +436,7 @@ export function NetworkProxyScreen({
       </ScrollView>
       <ModalSheetFrame
         backdropLabel="关闭代理表单"
-        bottomInset={draftKeyboardInset}
+        bottomInset={Math.max(0, keyboardHeight - insets.bottom)}
         keyboardAvoiding={false}
         visible={active && draftMode !== null}
         onRequestClose={closeDraft}

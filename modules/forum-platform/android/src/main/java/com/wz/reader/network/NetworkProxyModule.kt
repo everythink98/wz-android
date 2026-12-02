@@ -24,8 +24,10 @@ import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
 import com.facebook.react.bridge.ReadableMap
+import java.net.IDN
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.Executor
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
@@ -207,14 +209,6 @@ internal class OwnedProxyServerRegistry {
     }
   }
 
-  fun ifLatestOwner(owner: Long, onLatest: () -> Unit): Boolean = synchronized(lock) {
-    if (owner != latestOwner || latestOwnerRetired) {
-      return@synchronized false
-    }
-    onLatest()
-    true
-  }
-
   fun begin(owner: Long, onBegin: () -> Unit): LocalNetworkProxyServer? = synchronized(lock) {
     check(owner == latestOwner && !latestOwnerRetired) { "代理 bridge 已失效" }
     val previous = (ownership as? Ownership.Owned)?.server
@@ -233,6 +227,15 @@ internal class OwnedProxyServerRegistry {
     onCommit()
     stateGeneration += 1
     true
+  }
+
+  fun commitAppliedWebView(
+    owner: Long, next: LocalNetworkProxyServer?, profile: NetworkProxyProfile?, expectedGeneration: Long, onCommit: () -> Unit
+  ): Boolean = synchronized(lock) {
+    // A late callback can invalidate the transition while Chromium applies the override.
+    if (stateGeneration != expectedGeneration || (profile == null) != (next == null)) return@synchronized false
+    if (!commit(owner, next, onCommit)) return@synchronized false
+    confirmWebView(owner, profile, stateGeneration)
   }
 
   fun release(owner: Long, onRelease: () -> Unit): LocalNetworkProxyServer? = synchronized(lock) {
@@ -272,8 +275,15 @@ internal fun restoreWebViewProxyIfStateChanged(
   }
 }
 
+internal class NetworkProxyWorkers {
+  val proxyChanges = Executors.newSingleThreadExecutor()
+  val readsAndCookies = Executors.newSingleThreadExecutor()
+
+  fun shutdownNow(): List<Runnable> = proxyChanges.shutdownNow() + readsAndCookies.shutdownNow()
+}
+
 class NetworkProxyModule(private val reactContext: ReactApplicationContext) : ReactContextBaseJavaModule(reactContext) {
-  private val worker = Executors.newSingleThreadExecutor()
+  private val workers = NetworkProxyWorkers()
   private val owner = ownerIds.incrementAndGet()
   @Volatile private var invalidated = false
 
@@ -297,7 +307,9 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
     }
   }
 
-  private fun runOnWorker(promise: Promise, errorCode: String, action: () -> Unit) {
+  private fun runOnWorker(
+    promise: Promise, errorCode: String, worker: Executor = workers.readsAndCookies, action: () -> Unit
+  ) {
     val task = WorkerTask(promise, errorCode, action)
     try { worker.execute(task) } catch (_: RejectedExecutionException) { task.reject() }
   }
@@ -317,7 +329,7 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
 
   @ReactMethod
   fun applyProxy(profile: ReadableMap?, promise: Promise) {
-    runOnWorker(promise, "proxy_apply_failed") {
+    runOnWorker(promise, "proxy_apply_failed", workers.proxyChanges) {
       var transitionStarted = false
       var nextServer: LocalNetworkProxyServer? = null
       try {
@@ -344,9 +356,10 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
             }
             beginTransition()
             transitionStarted = true
+            val generation = proxyServers.generation()
             val port = if (parsed == null) {
               clearWebViewProxy()
-              if (!commitServer(null)) {
+              if (!commitServer(null, parsed, generation)) {
                 throw IllegalStateException("代理 bridge 已被替换")
               }
               null
@@ -355,15 +368,12 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
               nextServer = server
               server.start()
               applyWebViewProxy(server.port)
-              if (!commitServer(server)) {
+              if (!commitServer(server, parsed, generation)) {
                 throw IllegalStateException("代理 bridge 已被替换")
               }
               nextServer = null // Publication transfers cleanup to the shared owner.
               server.port
             }
-            val generation = proxyServers.generation()
-            synchronizeWebViewProxyWithRuntime()
-            check(!invalidated && proxyServers.confirmWebView(owner, parsed, generation)) { "无法确认 WebView 代理状态" }
             port
           }
         }
@@ -531,6 +541,13 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
     }
   }
 
+  @ReactMethod(isBlockingSynchronousMethod = true)
+  fun normalizeProxyDnsName(host: String): String? = try {
+    IDN.toASCII(host, IDN.USE_STD3_ASCII_RULES)
+  } catch (_: IllegalArgumentException) {
+    null
+  }
+
   private fun parseProfile(profile: ReadableMap): NetworkProxyProfile {
     val protocol = profile.getString("protocol") ?: "http"
     val host = profile.getString("host")?.trim().orEmpty()
@@ -546,7 +563,10 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
     if (port < 1 || port > 65535) {
       throw IllegalArgumentException("端口必须是 1-65535")
     }
-    return NetworkProxyProfile(protocol, host, port, username?.ifBlank { null }, password)
+    val connectionHost = if (host.any { it.code > 127 }) {
+      requireNotNull(normalizeProxyDnsName(host)) { "服务器域名无效" }
+    } else host
+    return NetworkProxyProfile(protocol, connectionHost, port, username?.ifBlank { null }, password)
   }
 
   private fun applyWebViewProxy(port: Int) {
@@ -597,21 +617,6 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
     ) { complete ->
       ProxyController.getInstance().clearProxyOverride({ runnable -> runnable.run() }) {
         complete()
-      }
-    }
-  }
-
-  private fun synchronizeWebViewProxyWithRuntime() {
-    if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
-      return
-    }
-    webViewProxyOperations.run {
-      proxyServers.requireCurrent(owner)
-      val port = NetworkProxyRuntime.currentLocalProxyPort()
-      if (port == null) {
-        awaitWebViewProxyClear()
-      } else {
-        awaitWebViewProxySet(port)
       }
     }
   }
@@ -674,8 +679,8 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
     previous?.stop()
   }
 
-  private fun commitServer(next: LocalNetworkProxyServer?): Boolean = webViewProxyOperations.run {
-    proxyServers.commit(owner, next) {
+  private fun commitServer(next: LocalNetworkProxyServer?, profile: NetworkProxyProfile?, generation: Long): Boolean = webViewProxyOperations.run {
+    !invalidated && proxyServers.commitAppliedWebView(owner, next, profile, generation) {
       NetworkProxyRuntime.setLocalProxyPort(next?.port)
     }
   }
@@ -695,7 +700,7 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
   override fun invalidate() {
     invalidated = true
     LinuxDoCookieResponses.loginDeletionListener.compareAndSet(loginDeletionListener, null)
-    worker.shutdownNow().filterIsInstance<WorkerTask>().forEach { it.reject() }
+    workers.shutdownNow().filterIsInstance<WorkerTask>().forEach { it.reject() }
     var released = false
     val server = proxyServers.retire(owner) {
       released = true

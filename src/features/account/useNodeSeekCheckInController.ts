@@ -232,6 +232,7 @@ export function useNodeSeekCheckInController({
         if (serverDayId !== null && today !== null && serverDayId !== today) {
           return { state: IDLE, serverConfirmed, serverDayId: today };
         }
+        serverDayId ??= today;
       } catch (error) {
         expireIfUnauthorized(error, ticket);
         assertCurrent(ticket, serverConfirmed, signal);
@@ -422,6 +423,8 @@ export function useNodeSeekCheckInController({
       if (board.record) commit(ticket, signedState(board), today);
       else if (previousState.kind === 'idle' || previousState.kind === 'signed' || changedDay) {
         commit(ticket, IDLE, today);
+      } else if (previousScope?.serverDayId == null && today !== null) {
+        commit(ticket, previousState, today);
       }
     },
     [commit, isWritableSessionTicketCurrent]

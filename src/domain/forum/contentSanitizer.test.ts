@@ -3,6 +3,62 @@ import { parseHtml } from './html';
 import { sanitizeContentHtml } from './contentSanitizer';
 
 describe('picture sources in forum posts', () => {
+  it('round-trips the original title and href without turning parts of unusual attribute names into attributes', () => {
+    const input = `<a data-note!title='annotation' TITLE='Visible "title"' HREF='/topic?x=1&amp;y=2'>link</a>`;
+    const output = sanitizeContentHtml(input, 'https://example.org/');
+    const link = parseHtml(output).querySelector('a')!;
+    expect(link.attributes).toEqual({ title: 'Visible "title"', href: 'https://example.org/topic?x=1&y=2' });
+    expect(sanitizeContentHtml(output, 'https://example.org/')).toBe(output);
+  });
+
+  it('keeps following code and prose independent of an incomplete ANSI example in a comment', () => {
+    const output = sanitizeContentHtml(
+      '<!-- <code class="language-ansi"> --><p>独立段落</p><code>ordinary()</code><pre><code class="language-ansi">real</code></pre>',
+      'https://example.org/'
+    );
+    const root = parseHtml(output);
+    expect(root.querySelector('p')?.text).toBe('独立段落');
+    expect(root.querySelector('code')?.text).toBe('ordinary()');
+    expect(root.querySelector('.forum-terminal-code')?.text).toBe('real');
+  });
+  it('uses one checked attribute value for repeated case variants', () => {
+    const html = sanitizeContentHtml('<a HREF="/one" href="/two">text</a>', 'https://linux.do/');
+    const link = parseHtml(html).querySelector('a')!;
+    expect(Object.keys(link.rawAttributes).filter((name) => name.toLowerCase() === 'href')).toHaveLength(1);
+    expect(link.getAttribute('href')).toBe('https://linux.do/one');
+  });
+
+  it('resolves ordinary image candidates and preserves the label of a source-supplied app control', () => {
+    const html = sanitizeContentHtml(
+      '<forum-reply-reference data-floor-href="/one">see reply</forum-reply-reference><img data-src="/a.png" data-original="/orig.png" srcset="/a.png 1x, /b.png 2x">',
+      'https://linux.do/t/2'
+    );
+    const root = parseHtml(html);
+    expect(root.querySelector('forum-reply-reference')).toBeNull();
+    expect(root.text).toContain('see reply');
+    expect(root.querySelector('img')?.attributes).toMatchObject({
+      'data-src': 'https://linux.do/a.png',
+      'data-original': 'https://linux.do/orig.png',
+      srcset: 'https://linux.do/a.png 1x, https://linux.do/b.png 2x'
+    });
+  });
+
+  it('closes a mixed-case link with legal whitespace before its following paragraph', () => {
+    const html = sanitizeContentHtml('<A href="/t/1">In</a ><p>Outside</p>', 'https://linux.do/');
+    expect(parseHtml(html).querySelector('a')?.text).toBe('In');
+    expect(parseHtml(html).querySelector('p')?.text).toBe('Outside');
+  });
+
+  it('preserves the text after mixed-case pre and noscript closing tags', () => {
+    const html = sanitizeContentHtml(
+      '<PRE><code>code()</CODE ></pre ><NOSCRIPT>隐藏</NoScript ><P>正文</P>',
+      'https://example.org/'
+    );
+    const root = parseHtml(html);
+    expect(root.querySelector('pre')?.text).toBe('<code>code()</code>');
+    expect(root.querySelector('p')?.text).toBe('正文');
+    expect(root.text).not.toContain('隐藏');
+  });
   it('resolves the first supported unconditional source for a linked cover without an img src', () => {
     const root = parseHtml(
       sanitizeContentHtml(

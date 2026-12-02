@@ -78,7 +78,7 @@ index 3cdf437..c6a6436 100644
  
    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
 diff --git a/node_modules/expo-image/android/src/main/java/expo/modules/image/ExpoImageViewWrapper.kt b/node_modules/expo-image/android/src/main/java/expo/modules/image/ExpoImageViewWrapper.kt
-index 7abe582b..6929df3b 100644
+index 7abe582..a8685a2 100644
 --- a/node_modules/expo-image/android/src/main/java/expo/modules/image/ExpoImageViewWrapper.kt
 +++ b/node_modules/expo-image/android/src/main/java/expo/modules/image/ExpoImageViewWrapper.kt
 @@ -32,7 +32,7 @@ import expo.modules.image.records.ImageLoadEvent
@@ -90,15 +90,32 @@ index 7abe582b..6929df3b 100644
  import expo.modules.kotlin.AppContext
  import expo.modules.kotlin.tracing.beginAsyncTraceBlock
  import expo.modules.kotlin.tracing.trace
-@@ -55,6 +55,7 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
-   private val secondView = ExpoImageView(activity)
+@@ -52,26 +52,25 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
+   private val progressListener = OkHttpProgressListener(WeakReference(this))
+ 
+   private val firstView = ExpoImageView(activity)
+-  private val secondView = ExpoImageView(activity)
++  private var secondView: ExpoImageView? = null
++  private val imageViewsLayout = FrameLayout(context)
  
    private val mainHandler = Handler(context.mainLooper)
 +  private var resizeRerenderGeneration = 0
++  private data class PendingResize(val generation: Int, val width: Int, val height: Int)
++  private var pendingResize: PendingResize? = null
  
    /**
     * @returns the view which is currently active or will be used when both views are empty
-@@ -71,7 +72,7 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
+    */
+   private val activeView: ExpoImageView
+-    get() {
+-      if (secondView.drawable != null) {
+-        return secondView
+-      }
+-      return firstView
+-    }
++    get() = secondView?.takeIf { it.drawable != null } ?: firstView
+ 
+   private var firstTarget = ImageViewWrapperTarget(WeakReference(this))
    private var secondTarget = ImageViewWrapperTarget(WeakReference(this))
  
    internal val onLoadStart by EventDispatcher<Unit>()
@@ -107,7 +124,7 @@ index 7abe582b..6929df3b 100644
    internal val onError by EventDispatcher<ImageErrorEvent>()
    internal val onLoad by EventDispatcher<ImageLoadEvent>()
    internal val onDisplay by EventDispatcher<Unit>()
-@@ -119,7 +120,7 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
+@@ -119,7 +118,7 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
      set(value) {
        field = value
        // To apply the tint color to the SVG, we need to recreate the drawable.
@@ -116,7 +133,7 @@ index 7abe582b..6929df3b 100644
          shouldRerender = true
        } else {
          activeView.setTintColor(value)
-@@ -146,6 +147,7 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
+@@ -146,6 +145,7 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
  
    var recyclingKey: String? = null
      set(value) {
@@ -124,7 +141,7 @@ index 7abe582b..6929df3b 100644
        clearViewBeforeChangingSource = field != null && value != null && value != field
        field = value
      }
-@@ -156,6 +158,14 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
+@@ -156,6 +156,14 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
        shouldRerender = true
      }
  
@@ -133,13 +150,13 @@ index 7abe582b..6929df3b 100644
 +      if (field == value) return
 +      field = value
 +      firstView.updateSvgHardwareLayer(value)
-+      secondView.updateSvgHardwareLayer(value)
++      secondView?.updateSvgHardwareLayer(value)
 +    }
 +
    internal var decodeFormat: DecodeFormat = DecodeFormat.ARGB_8888
      set(value) {
        field = value
-@@ -208,6 +218,12 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
+@@ -208,6 +216,12 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
     * Currently loaded source
     */
    private var loadedSource: GlideModelProvider? = null
@@ -152,7 +169,7 @@ index 7abe582b..6929df3b 100644
  
    /**
     * Currently loaded placeholder
-@@ -264,7 +280,8 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
+@@ -264,7 +278,8 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
      target: ImageViewWrapperTarget,
      resource: Drawable,
      isPlaceholder: Boolean = false
@@ -162,6 +179,68 @@ index 7abe582b..6929df3b 100644
      // The "onResourceReady" function will be triggered when the new resource is available by the Glide.
      // According to the Glide documentation (https://bumptech.github.io/glide/doc/debugging.html#you-cant-start-or-clear-loads-in-requestlistener-or-target-callbacks),
      // it's not advisable to clear the Glide target within the stack frame.
+@@ -282,12 +297,12 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
+           val (newView, previousView) = if (firstView.drawable == null) {
+             firstView to secondView
+           } else {
+-            secondView to firstView
++            getOrCreateSecondView() to firstView
+           }
+ 
+           val clearPreviousView = {
+             previousView
+-              .recycleView()
++              ?.recycleView()
+               ?.apply {
+                 // When the placeholder is loaded, one target is displayed in both views.
+                 // So we just have to move the reference to a new view instead of clearing the target.
+@@ -310,18 +325,20 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
+             newView.bringToFront()
+           } else {
+             newView.bringToFront()
+-            previousView.alpha = 1f
++            previousView?.alpha = 1f
+             newView.alpha = 0f
+             // A newer source can reuse this view as its `newView` before the fade-out ends. That
+             // cancels this animation, and the end action runs on cancel too, so without this guard
+             // it would recycle the view now holding the new image. See issue #46703.
+-            val previousTarget = previousView.currentTarget
+-            previousView.animate().apply {
+-              duration = transitionDuration
+-              alpha(0f)
+-              withEndAction {
+-                if (previousView.currentTarget === previousTarget) {
+-                  clearPreviousView()
++            previousView?.let {
++              val previousTarget = it.currentTarget
++              it.animate().apply {
++                duration = transitionDuration
++                alpha(0f)
++                withEndAction {
++                  if (it.currentTarget === previousTarget) {
++                    clearPreviousView()
++                  }
+                 }
+               }
+             }
+@@ -333,7 +350,7 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
+         } else {
+           // We don't want to show the placeholder if something is currently displayed.
+           // There is one exception - when we're displaying a different placeholder.
+-          if ((firstView.drawable != null && !firstView.isPlaceholder) || secondView.drawable != null) {
++          if ((firstView.drawable != null && !firstView.isPlaceholder) || secondView?.drawable != null) {
+             return@trace
+           }
+ 
+@@ -350,7 +367,7 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
+           if (transitionDuration > 0) {
+             firstView.bringToFront()
+             firstView.alpha = 0f
+-            secondView.isVisible = false
++            secondView?.isVisible = false
+             firstView.animate().apply {
+               duration = transitionDuration
+               alpha(1f)
 @@ -364,8 +381,13 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
          if (resource is Animatable && !isPlaceholder && !autoplay) {
            resource.stop()
@@ -184,7 +263,7 @@ index 7abe582b..6929df3b 100644
        it.applyTransformationMatrix()
      }
      target.isUsed = true
-@@ -427,16 +450,33 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
+@@ -427,16 +450,38 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
  
    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
      super.onSizeChanged(w, h, oldw, oldh)
@@ -197,19 +276,24 @@ index 7abe582b..6929df3b 100644
 +      contentFit != ContentFit.Fill &&
 +      contentFit != ContentFit.None
 +    if (!shouldRerenderBecauseOfResize) {
++      pendingResize = null
 +      rerenderIfNeeded()
 +      return
 +    }
-+    val generation = ++resizeRerenderGeneration
-+    post {
-+      if (
-+        generation != resizeRerenderGeneration ||
-+        !isAttachedToWindow ||
-+        width != w ||
-+        height != h
-+      ) {
-+        return@post
-+      }
++    val resize = PendingResize(++resizeRerenderGeneration, w, h)
++    pendingResize = resize
++    post { applyPendingResize(resize) }
++  }
++
++  override fun onAttachedToWindow() {
++    super.onAttachedToWindow()
++    pendingResize?.let { resize -> post { applyPendingResize(resize) } }
++  }
++
++  private fun applyPendingResize(resize: PendingResize) {
++    if (pendingResize !== resize || !isAttachedToWindow) return
++    pendingResize = null
++    if (resize.generation == resizeRerenderGeneration && width == resize.width && height == resize.height) {
 +      rerenderIfNeeded(shouldRerenderBecauseOfResize = true)
 +    }
    }
@@ -223,20 +307,30 @@ index 7abe582b..6929df3b 100644
        .customize(`when` = cachePolicy != CachePolicy.MEMORY_AND_DISK && cachePolicy != CachePolicy.MEMORY) {
          skipMemoryCache(true)
        }
-@@ -449,8 +489,12 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
+@@ -449,8 +494,13 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
    }
  
    fun onViewDestroys() {
++    pendingResize = null
 +    resizeRerenderGeneration++
 +    sourcePresentation = null
      firstView.setImageDrawable(null)
-     secondView.setImageDrawable(null)
+-    secondView.setImageDrawable(null)
++    secondView?.setImageDrawable(null)
 +    firstView.updateSvgHardwareLayer(false)
-+    secondView.updateSvgHardwareLayer(false)
++    secondView?.updateSvgHardwareLayer(false)
  
      requestManager.clear(firstTarget)
      requestManager.clear(secondTarget)
-@@ -471,6 +515,7 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
+@@ -464,13 +514,14 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
+     // We only clean the image when the source is set to null and we don't have a placeholder or the view is empty.
+     if (width == 0 || height == 0 || (newBestSource == null || newBestSourceModel == null) && newBestPlaceholderModel == null) {
+       firstView.recycleView()
+-      secondView.recycleView()
++      secondView?.recycleView()
+ 
+       requestManager.clear(firstTarget)
+       requestManager.clear(secondTarget)
  
        shouldRerender = false
        loadedSource = null
@@ -244,7 +338,16 @@ index 7abe582b..6929df3b 100644
        loadedPlaceholder = null
        transformationMatrixChanged = false
        clearViewBeforeChangingSource = false
-@@ -520,13 +565,15 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
+@@ -503,7 +554,7 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
+       }
+ 
+       activeView
+-        .recycleView()
++        ?.recycleView()
+         ?.apply {
+           clear(requestManager)
+         }
+@@ -520,13 +571,15 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
  
        val sourceToLoad = bestSource?.createGlideModelProvider(context)
        val placeholder = bestPlaceholder?.createGlideModelProvider(context)
@@ -261,7 +364,7 @@ index 7abe582b..6929df3b 100644
        if (!shouldRerender && !shouldRerenderBecauseOfResize) {
          // In the case where the source didn't change, but the transformation matrix has to be
          // recalculated, we can apply the new transformation right away.
-@@ -562,7 +609,10 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
+@@ -562,7 +615,10 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
        } else {
          secondTarget
        }
@@ -272,6 +375,46 @@ index 7abe582b..6929df3b 100644
  
        val downsampleStrategy = createDownsampleStrategy(newTarget)
  
+@@ -602,29 +658,32 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
+       clearViewBeforeChangingSource = false
+     }
+ 
++  private fun getOrCreateSecondView(): ExpoImageView {
++    secondView?.let { return it }
++    return ExpoImageView(firstView.context).also {
++      secondView = it
++      imageViewsLayout.addView(it, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
++    }
++  }
++
+   init {
+     val matchParent = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
+ 
+     layoutParams = matchParent
+ 
+     firstView.isVisible = true
+-    secondView.isVisible = true
+ 
+     // We need to add a `FrameLayout` to allow views to overflow.
+     // With the `LinearLayout` is impossible to render two views on each other.
+-    val layout = FrameLayout(context).apply {
++    imageViewsLayout.apply {
+       layoutParams = matchParent
+       addView(
+         firstView,
+         matchParent
+       )
+-      addView(
+-        secondView,
+-        matchParent
+-      )
+     }
+ 
+-    addView(layout, matchParent)
++    addView(imageViewsLayout, matchParent)
+   }
+ 
+   companion object {
 diff --git a/node_modules/expo-image/android/src/main/java/expo/modules/image/GlideModelProvider.kt b/node_modules/expo-image/android/src/main/java/expo/modules/image/GlideModelProvider.kt
 index 617dbf9..ba0d6ec 100644
 --- a/node_modules/expo-image/android/src/main/java/expo/modules/image/GlideModelProvider.kt
@@ -611,10 +754,10 @@ index 40c7fce..b9e928c 100644
  }
 diff --git a/node_modules/expo-image/android/src/test/java/expo/modules/image/ExpoImageViewWrapperTest.kt b/node_modules/expo-image/android/src/test/java/expo/modules/image/ExpoImageViewWrapperTest.kt
 new file mode 100644
-index 00000000..ed4e4f53
+index 0000000..fd58ce3
 --- /dev/null
 +++ b/node_modules/expo-image/android/src/test/java/expo/modules/image/ExpoImageViewWrapperTest.kt
-@@ -0,0 +1,284 @@
+@@ -0,0 +1,345 @@
 +package expo.modules.image
 +
 +import android.app.Activity
@@ -763,10 +906,16 @@ index 00000000..ed4e4f53
 +
 +  @Test
 +  fun detachedViewsDoNotRunQueuedResizeWork() {
++    view.layoutParams = FrameLayout.LayoutParams(200, 200)
 +    view.layout(0, 0, 200, 200)
 +    parent.removeView(view)
 +    shadowOf(Looper.getMainLooper()).idle()
 +    verifyNoInteractions(requests)
++    parent.addView(view, FrameLayout.LayoutParams(200, 200))
++    shadowOf(Looper.getMainLooper()).idle()
++    assertEquals(200, view.width)
++    assertEquals(200, view.height)
++    verify(requests, times(2)).clear(any(Target::class.java))
 +  }
 +
 +  @Test
@@ -884,6 +1033,61 @@ index 00000000..ed4e4f53
 +      assertEquals(listOf("onLoadStart", "onDisplay"), events)
 +      assertSame(second, displayedDrawable())
 +    }
++  }
++
++  @Test
++  fun loadingAndDestroyingOneImageKeepsOnlyItsNativeImageView() {
++    val images = view.getChildAt(0) as FrameLayout
++    assertEquals(1, images.childCount)
++    val drawable = ColorDrawable(Color.RED)
++    val target = ImageViewWrapperTarget(WeakReference(view))
++    view.cacheSvgInHardwareLayer = true
++    view.transition = expo.modules.image.records.ImageTransition(duration = 100)
++    view.onResourceReady(target, drawable)
++    shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(200))
++    assertSame(drawable, displayedDrawable())
++    assertEquals(1f, images.getChildAt(0).alpha)
++    assertEquals(1, images.childCount)
++    view.cacheSvgInHardwareLayer = false
++    view.recyclingKey = "first"
++    view.recyclingKey = "second"
++    view.rerenderIfNeeded()
++    assertEquals(1, images.childCount)
++    clearInvocations(requests)
++    view.onViewDestroys()
++    verify(requests, times(2)).clear(any(Target::class.java))
++    assertEquals(1, images.childCount)
++    assertNull((images.getChildAt(0) as ExpoImageView).drawable)
++  }
++
++  @Test
++  fun replacingADisplayedImageCreatesOneSpareAndReusesItForLaterTransitions() {
++    val images = view.getChildAt(0) as FrameLayout
++    val first = ImageViewWrapperTarget(WeakReference(view))
++    val second = ImageViewWrapperTarget(WeakReference(view))
++    val a = ColorDrawable(Color.RED)
++    val b = ColorDrawable(Color.BLUE)
++    val c = ColorDrawable(Color.GREEN)
++    val loop = shadowOf(Looper.getMainLooper())
++    view.transition = expo.modules.image.records.ImageTransition(duration = 100)
++    view.onResourceReady(first, a)
++    loop.idleFor(java.time.Duration.ofMillis(200))
++    assertEquals(1, images.childCount)
++    val firstContext = images.getChildAt(0).context
++    // The registered Activity can disappear after construction while the delivery is queued.
++    `when`(view.appContext.throwingActivity).thenCallRealMethod()
++    view.onResourceReady(second, b)
++    loop.idleFor(java.time.Duration.ofMillis(20))
++    assertEquals(2, images.childCount)
++    assertTrue((0 until images.childCount).all { images.getChildAt(it).context === firstContext })
++    clearInvocations(requests)
++    view.onResourceReady(first, c)
++    loop.idleFor(java.time.Duration.ofMillis(220))
++    assertEquals(2, images.childCount)
++    assertSame(c, displayedDrawable())
++    verify(requests, never()).clear(first)
++    view.onViewDestroys()
++    assertTrue((0 until images.childCount).all { (images.getChildAt(it) as ExpoImageView).drawable == null })
 +  }
 +
 +  private fun displayedDrawable(): Drawable {

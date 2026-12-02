@@ -40,6 +40,7 @@ internal class DiagnosticLogStore(
   var readFailureCount = 0L; private set
   private val pattern = Regex("${Regex.escape(channel)}-(-?[0-9]+)-([0-9]+)(?:-(-?[0-9]+))?\\.jsonl")
   private val healthFile = File(directory, "$channel-health.properties")
+  private var persistedHealth = health()
 
   init {
     try {
@@ -48,13 +49,17 @@ internal class DiagnosticLogStore(
       droppedCount = count("droppedCount"); rotationCount = count("rotationCount")
       expiredSegmentCount = count("expiredSegmentCount")
       writeFailureCount = count("writeFailureCount"); readFailureCount = count("readFailureCount")
+      persistedHealth = health()
     } catch (_: Exception) { if (healthFile.exists()) readFailureCount++ }
   }
 
   private fun saveHealth() {
+    val current = health()
+    if (current == persistedHealth) return
     try {
-      val values = Properties().apply { health().forEach { (key, value) -> setProperty(key, value.toString()) } }
+      val values = Properties().apply { current.forEach { (key, value) -> setProperty(key, value.toString()) } }
       healthFile.outputStream().use { values.store(it, null) }
+      persistedHealth = current
     } catch (_: Exception) { writeFailureCount++ }
   }
 

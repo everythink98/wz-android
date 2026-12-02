@@ -106,6 +106,9 @@ describe('Android topic content HTML', () => {
     expect(root.querySelector('b')?.textContent).toBe('@carol');
   });
   it('normalizes text and existing HTML into renderable content', () => {
+    expect(normalizeRenderableHtml('<a data-href="/member/bob" href="/t/1">@article</a>')).not.toContain(
+      'forum-user-mention'
+    );
     expect(normalizeRenderableHtml('plain < unsafe & text')).toBe('<p>plain &lt; unsafe &amp; text</p>');
     expect(normalizeRenderableHtml('<h2>Title</h2><p>Body</p>')).toBe('<h2>Title</h2><p>Body</p>');
     expect(normalizeRenderableHtml('see <a href="https://example.com">link</a>')).toBe(

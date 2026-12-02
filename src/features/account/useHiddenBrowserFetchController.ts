@@ -2,6 +2,7 @@ import { useCallback } from 'react';
 import type { WebViewMessageEvent } from 'react-native-webview';
 import { ACCESS_REQUIREMENT_NOTICE_PATTERN_SOURCE } from '@/domain/forum/accessRequirements';
 import { NODESEEK_BROWSER_GUEST_CONTROLS } from '@/platform/network/nodeSeekGuestControls';
+import { NODESEEK_BROWSER_FETCH_TIMEOUT_MS, NODESEEK_BROWSER_POLL_INTERVAL_MS } from './browserFetchQueue';
 
 export const NODESEEK_BROWSER_FETCH_SCRIPT = `
 (() => {
@@ -25,7 +26,7 @@ export const NODESEEK_BROWSER_FETCH_SCRIPT = `
   const isCurrentDocument = () => requestDocument.phase === "polling"
     && window.__wzNodeSeekBrowserFetchDocument === requestDocument;
   const scheduleNextRead = () => {
-    if (isCurrentDocument()) requestDocument.timer = setTimeout(waitForReadablePage, 500);
+    if (isCurrentDocument()) requestDocument.timer = setTimeout(waitForReadablePage, ${NODESEEK_BROWSER_POLL_INTERVAL_MS});
   };
   const bridgeMessageLimit = 900000;
   const challengeTitlePattern = /^\\s*(?:just a moment|checking your browser|attention required|verify you are human|请稍候|正在进行安全验证|请完成验证)[.!…\\s]*$/i;
@@ -105,12 +106,7 @@ export const NODESEEK_BROWSER_FETCH_SCRIPT = `
         return value;
       }
     };
-    const childMarkup = (element) => Array.from(element?.childNodes || []).map((node) => {
-      if (node.nodeType === 3) {
-        return node.textContent || "";
-      }
-      return node.outerHTML || node.textContent || "";
-    }).join("").trim();
+    const childMarkup = (element) => (element?.innerHTML || "").trim();
     const renderedRows = () => Array.from(document.querySelectorAll(".content-item, .comment-item, .comment-list > li, .comments > li, [id^='comment-']")).map((row) => {
       const content = row.querySelector(".post-content, .comment-content, .reply-content, .content");
       if (!content) {
@@ -226,8 +222,7 @@ export const NODESEEK_BROWSER_FETCH_SCRIPT = `
       return true;
     }
     return Array.from(document.querySelectorAll('input[name="vote-item"]')).some((input) => {
-      const inputId = input.getAttribute("id") || "";
-      const label = inputId ? document.querySelector('label[for="' + inputId.replace(/"/g, '\\"') + '"]') : null;
+      const label = input.labels?.[0];
       const labelText = (label?.querySelector(".vote-item-text")?.textContent || label?.textContent || "").trim();
       return !(input.getAttribute("value") || "").trim() || !labelText;
     });
@@ -297,7 +292,7 @@ export const NODESEEK_BROWSER_FETCH_SCRIPT = `
       window.stop();
     } catch {}
   };
-  const deadline = performance.now() + 15000;
+  const deadline = performance.now() + ${NODESEEK_BROWSER_FETCH_TIMEOUT_MS};
   const waitForReadablePage = () => {
     if (!isCurrentDocument()) return;
     if (jsonText()) {
@@ -377,10 +372,11 @@ export const LINUXDO_BROWSER_FETCH_SCRIPT = `
   };
   const pageHtml = () => document.documentElement ? document.documentElement.outerHTML : "";
   const isChallengePage = () => {
-    const hasChallengeElement = Boolean(document.querySelector(".cf-turnstile, [name='cf-turnstile-response'], #cf-challenge-running, #challenge-running, #challenge-stage, form#challenge-form, form[action*='/cdn-cgi/challenge'], iframe[src*='challenges.cloudflare.com'], script[src*='challenge-platform'], script[src*='/cdn-cgi/challenge']"));
+    const hasChallengeElement = Boolean(document.querySelector(".cf-turnstile, [name='cf-turnstile-response'], #cf-challenge-running, #challenge-running, #challenge-stage, form#challenge-form, form[action*='/cdn-cgi/challenge'], iframe[src*='challenges.cloudflare.com']"));
     const hasChallengeHeading = Array.from(document.querySelectorAll("h1, h2")).some((heading) => challengeHeadingPattern.test((heading.textContent || "").trim()));
     const hasChallengeConfig = Array.from(document.scripts || []).some((script) => /window\._cf_chl_opt|__cf_chl|cf_chl_/i.test(script.textContent || ""));
-    return challengeTitlePattern.test(document.title || "") || hasChallengeElement || hasChallengeHeading || hasChallengeConfig;
+    const challengeMessage = /^(?:challenge|verify you are human)[.!…\\s]*$|needs to review the security of your connection|本网站使用安全服务|正在进行安全验证/i.test(pageText(1500));
+    return hasChallengeElement || hasChallengeConfig || (challengeTitlePattern.test(document.title || "") && (hasChallengeHeading || challengeMessage));
   };
   const jsonText = () => {
     const text = pageText();
@@ -401,7 +397,8 @@ export const LINUXDO_BROWSER_FETCH_SCRIPT = `
       return "";
     }
   };
-  const hasReadablePage = () => Boolean(preloadedRulesHtml() || jsonText());
+  const expectsHtml = location.pathname !== '/latest' && !/\\.json\\/?$/i.test(location.pathname);
+  const hasReadablePage = () => Boolean(preloadedRulesHtml() || jsonText() || (expectsHtml && document.readyState !== 'loading' && pageText(1)));
   const postBridgeMessage = (payload) => {
     if (!isCurrentDocument()) return;
     requestDocument.cancel();

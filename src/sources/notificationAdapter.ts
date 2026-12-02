@@ -10,6 +10,7 @@ import type {
   NotificationUnreadSnapshot
 } from '@/domain/notifications/models';
 import type { Fetcher } from '@/platform/network/request';
+import type { NodeSeekNotificationSearchIncomplete } from '@/domain/forum/replySearchContinuation';
 
 export interface NotificationAdapterAccess {
   fetcher?: Fetcher;
@@ -19,6 +20,7 @@ export interface NotificationAdapterAccess {
   signal?: AbortSignal;
   timeoutMs?: number;
   userAgent?: string;
+  nodeSeekScan?: NodeSeekNotificationSearchIncomplete;
 }
 
 export type NotificationListOptions = NotificationAdapterAccess & {
@@ -28,10 +30,12 @@ export type NotificationListOptions = NotificationAdapterAccess & {
   unreadOnly?: boolean;
 };
 
+export type NotificationSnapshotOptions = NotificationAdapterAccess & { includeDeliveryRows?: boolean };
+
 export interface NotificationAdapter {
   getCategories(options: NotificationAdapterAccess): Promise<readonly NotificationCategory[]>;
   listPage(options: NotificationListOptions): Promise<NotificationPage>;
-  readUnreadSnapshot(options: NotificationAdapterAccess): Promise<NotificationUnreadSnapshot>;
+  readUnreadSnapshot(options: NotificationSnapshotOptions): Promise<NotificationUnreadSnapshot>;
   loadDetail(item: ForumNotification, options: NotificationAdapterAccess): Promise<NotificationDetail>;
   loadEarlierMessages?(
     item: ForumNotification,

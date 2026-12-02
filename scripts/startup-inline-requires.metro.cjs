@@ -14,10 +14,7 @@ config.transformer.getTransformOptions = async (...args) => {
       // Keep bootstrap registration and Splash setup eager while deferring other module imports.
       inlineRequires: {
         blockList: Object.fromEntries(
-          ['index.ts', 'App.tsx', 'src/app/AppRoot.tsx', 'src/app/AppComposition.tsx'].map((file) => [
-            path.join(root, file),
-            true
-          ])
+          ['index.ts', 'App.tsx', 'src/app/AppComposition.tsx'].map((file) => [path.join(root, file), true])
         )
       }
     }

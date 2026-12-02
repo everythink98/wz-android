@@ -602,7 +602,7 @@
       "batch": 2,
       "owner": "src/features/account/useAccountRuntime.ts",
       "invariant": "身份/启停改变立即提升单站因果版本，React提交前旧请求也失效。",
-      "consumer": "src/features/account/useSessionReadGateway.ts#readSessionRuntimeSnapshot/getReadPlan",
+      "consumer": "src/features/account/useAccountRuntime.ts#createReadGateway/readForegroundSessionSnapshot",
       "cannotDerive": "单调epoch可区分反复出现的同一登录值，有限phase不能代替；React epoch只是观察投影。",
       "tests": [
         "src/features/account/sessionQueryOwnership.test.ts",
@@ -1324,7 +1324,7 @@
       "implementation": {
         "batch": "B05",
         "outcome": "whole",
-        "delivered": "topicSubmissionWithReceipt与decodeReceipt实际接管status/result关联，所有read/settle/UI快照迁移到准确只读receipt；磁盘posted topic仍为旧id/source/title窄shape。",
+        "delivered": "持久化边界用 resultSchema 校验回执，读取时核对外层 status 与回执 status。topicSubmissionWithReceipt 负责生成状态匹配的只读快照，兼容旧 posted topic 的 id、source、title 字段。",
         "residualControlAuthority": [],
         "validation": "docs/state-model-refactor.md#b05",
         "acceptance": "ACCEPTED_B05_BOUNDED_EVIDENCE",
@@ -3572,19 +3572,19 @@
       "action": "refactor",
       "batch": 4,
       "owner": "src/features/notifications/MessageReplyComposerSheet.tsx",
-      "invariant": "关闭结构化私信编辑器前只请求一次快照，route blur与用户关闭并发不会重复onClose，失败也执行原关闭路径。",
+      "invariant": "主题回复和结构化私信收起时可立即退场，每次关闭只认领一次当前文档的快照。失败后恢复原编辑器，用户可以重试或明确选择上次已确认的草稿。",
       "consumer": "src/features/notifications/NotificationScreens.tsx :: <MessageReplyComposerSheet",
-      "cannotDerive": "closePendingRef是同步claim，presentation是独立显示选择，structuredRef是实际快照能力；visible尚未提交时不能代替claim。",
+      "cannotDerive": "composerDismissal 持有当前关闭请求。文档、请求及回执必须匹配，面板是否可见无法说明最后一笔输入是否已交付。",
       "tests": ["tests/ui/notifications/notifications-screen.test.tsx"],
-      "evidenceGap": "原canonical为空；补充notifications-screen的snapshots exactly once before route blur closes the structured composer是真实宿主证明，但迟到旧opening跨重开分支尚需覆盖。",
+      "evidenceGap": "B04 的运行证据对应旧关闭行为。2026-12-01 调整了主动关闭、重开、输入法交接和失败处理，本轮测试及设备验收后置。",
       "implementation": {
         "batch": "B04",
         "outcome": "whole",
-        "delivered": "messageComposerClose为source+conversation+format及每次可见打开拥有idle/snapshotting/closed；真实关闭先同步认领，snapshot结算只可关闭仍附着的原打开实例。",
+        "delivered": "B04 时私信关闭绑定来源、会话、格式及当次打开。2026-12-01 起，src/ui/sheets/composerDismissal.ts 为私信和主题回复共用的关闭实现。",
         "residualControlAuthority": [],
         "validation": "docs/state-model-refactor.md#b04",
         "acceptance": "ACCEPTED_B04_BOUNDED_EVIDENCE",
-        "retainedIndependentFacts": "presentation remains an independent display choice and structuredRef a concrete snapshot capability. Same-opening snapshot failure still closes; reopening creates a distinct owner."
+        "retainedIndependentFacts": "Panel presentation and the editor's ability to confirm the current document remain independent. B04 evidence covers the earlier close-on-failure behavior."
       }
     },
     {

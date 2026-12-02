@@ -3,6 +3,7 @@ import { createLibraryStyles, type LibraryStyles } from './styles';
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactElement, type RefObject } from 'react';
 import {
   Alert,
+  AppState,
   Platform,
   Pressable,
   ScrollView,
@@ -34,6 +35,7 @@ import { Avatar } from '@/ui/avatar/Avatar';
 import { TopicListCard, TopicListPlaceholder } from '@/ui/topic/TopicCard';
 import { NativeListIcon } from '@/ui/list/NativeListIcon';
 import { TOPIC_LIST_PERFORMANCE_PROPS } from '@/ui/list/performance';
+import { reportScrollPositionSync } from '@/ui/list/reportScrollPositionSync';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 import {
   createLibraryListItems,
@@ -136,6 +138,7 @@ const LibraryViewportList = memo(function LibraryViewportList({
   const androidHistory = tab === 'history' && Platform.OS === 'android';
   const [staggerInitialLayout] = useState(() => androidHistory && data.length === 0);
   const contentStyle = useMemo(() => ({ ...styles.libraryContentInner, paddingBottom: bottom + 16 }), [bottom, styles]);
+  const loadMore = useCallback(() => onLoadMore(tab), [onLoadMore, tab]);
   const positionOptions = useMemo(
     () =>
       tab !== 'history' || !openedTopicKey
@@ -154,18 +157,19 @@ const LibraryViewportList = memo(function LibraryViewportList({
       style={styles.content}
       contentContainerStyle={contentStyle}
       data={data}
-      keyExtractor={(item) => libraryDataItemKey(item, tab)}
-      getItemType={(item) => libraryDataItemType(item, tab)}
+      keyExtractor={libraryDataItemKey}
+      getItemType={libraryDataItemType}
       {...TOPIC_LIST_PERFORMANCE_PROPS}
       // At the top, FlashList adds both sides of the buffer below the visible rows.
       drawDistance={androidHistory ? 80 : 250}
       staggerInitialLayout={staggerInitialLayout}
       maintainVisibleContentPosition={positionOptions}
+      onScrollPositionSync={(sample) => reportScrollPositionSync('library', sample)}
       ListHeaderComponent={header}
       ListEmptyComponent={empty}
       ListFooterComponent={footer}
       renderItem={renderItem}
-      onEndReached={() => onLoadMore(tab)}
+      onEndReached={loadMore}
       onEndReachedThreshold={0.5}
     />
   );
@@ -263,11 +267,33 @@ export const LibraryScreen = memo(function LibraryScreen({
   const userRecords = followedUsers;
   const categoryLabel =
     categoryItems.find((item) => item.value === categoryFilter)?.label || categoryItems[0]?.label || '全部';
+  const [localDay, setLocalDay] = useState(() => new Date().setHours(0, 0, 0, 0));
+  useEffect(() => {
+    if (!active) return;
+    let midnight: ReturnType<typeof setTimeout>;
+    const syncDay = () => {
+      clearTimeout(midnight);
+      const now = new Date();
+      setLocalDay(new Date(now).setHours(0, 0, 0, 0));
+      midnight = setTimeout(syncDay, new Date(now).setHours(24, 0, 0, 0) - now.getTime());
+    };
+    syncDay();
+    const subscription = AppState.addEventListener('change', (state) => {
+      if (state === 'active') syncDay();
+    });
+    return () => {
+      subscription.remove();
+      clearTimeout(midnight);
+    };
+  }, [active]);
   const favoriteListItems = useMemo<LibraryListItem[]>(
-    () => createLibraryListItems(favoriteRecords),
-    [favoriteRecords]
+    () => createLibraryListItems(favoriteRecords, new Date(localDay)),
+    [favoriteRecords, localDay]
   );
-  const historyListItems = useMemo<LibraryListItem[]>(() => createLibraryListItems(historyRecords), [historyRecords]);
+  const historyListItems = useMemo<LibraryListItem[]>(
+    () => createLibraryListItems(historyRecords, new Date(localDay)),
+    [historyRecords, localDay]
+  );
   const positionScope = `${enabledMembershipKey}:${sourceFilter}:${categoryFilter}`;
   const [historyAnchor, setHistoryAnchor] = useState<{ key: string; scope: string }>();
   useEffect(() => setHistoryAnchor(undefined), [enabledMembershipKey]);

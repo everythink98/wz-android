@@ -37,6 +37,7 @@ export function bilibiliEmbedUrlFromUrl(value: unknown, baseUrl = `${sourceCatal
   }
   const host = url.hostname.toLowerCase();
   if (host === BILIBILI_PLAYER_HOST && url.pathname === '/player.html') {
+    url.protocol = 'https:';
     return hasBilibiliPlayerId(url) ? url.toString() : undefined;
   }
   if (!BILIBILI_VIDEO_HOSTS.has(host)) {

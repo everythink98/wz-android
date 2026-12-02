@@ -157,7 +157,8 @@ it.each([
       '--runs',
       '2'
     ];
-    const running = import('../../scripts/check-cold-start.mjs');
+    const { checkColdStart } = await import('../../scripts/check-cold-start.mjs');
+    const running = checkColdStart();
     const succeeds = ['complete', 'delayed-terminal', 'summary-after-terminal', 'empty', 'error'].includes(scenario);
     if (succeeds) await running;
     else {

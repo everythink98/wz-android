@@ -1,3 +1,4 @@
+import { captureDiagnosticEvents } from '../../../tests/helpers/diagnosticEvents';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import { normalizeNativeReadNetworkDiagnosticEvents } from '@/platform/diagnostics/nativeReadNetworkDiagnostics';
@@ -10,10 +11,7 @@ afterEach(() => setDiagnosticWriter(null));
 
 describe('image request diagnostic correlation', () => {
   it('connects a failed display, successful probe and retry without changing cache identity or exposing secrets', () => {
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const recordedEvents = captureDiagnosticEvents();
     const source = {
       uri: 'https://private.example/image?token=SECRET',
       cacheKey: 'original-key',
@@ -32,7 +30,7 @@ describe('image request diagnostic correlation', () => {
     expect(first.source).toMatchObject({ cacheKey: source.cacheKey });
     expect(compatibleImageRequestIdentity(first.source)).toBe(compatibleImageRequestIdentity(source));
     expect(compatibleImageRequestIdentity(retry.source)).toBe(compatibleImageRequestIdentity(source));
-    const events = lines.map((line) => JSON.parse(line) as Record<string, unknown>);
+    const events = recordedEvents.slice();
     const failures = events.filter((event) => event.phase === 'finish' && event.outcome === 'failure');
     expect(failures).toHaveLength(1);
     expect(failures[0]).toMatchObject({
@@ -46,8 +44,8 @@ describe('image request diagnostic correlation', () => {
     const poster = imageLoadDiagnosticAttempt({ uri: 'file:///cache/private-poster.png' }, 'glide', source.uri);
     poster.start();
     poster.displayed();
-    expect(JSON.parse(lines.at(-1)!).mediaRef).toBe(failures[0].mediaRef);
-    expect(lines.join('')).not.toContain('private-poster');
+    expect(recordedEvents.at(-1)!.mediaRef).toBe(failures[0].mediaRef);
+    expect(JSON.stringify(recordedEvents)).not.toContain('private-poster');
     const probe = normalizeNativeReadNetworkDiagnosticEvents([
       {
         timeMs: Date.now(),

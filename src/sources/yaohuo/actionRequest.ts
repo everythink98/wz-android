@@ -58,10 +58,10 @@ function appendIfPresent(params: URLSearchParams, key: string, value?: string | 
   }
 }
 
-function yaohuoDeleteUrl(deletePath: string) {
-  const text = String(deletePath || '')
-    .trim()
-    .replace(/&amp;/gi, '&');
+type YaohuoDeleteTarget = { topicId: string; replyId?: string };
+
+function yaohuoDeleteUrl(deletePath: string, expected?: YaohuoDeleteTarget) {
+  const text = String(deletePath || '').trim();
   let url: URL;
   try {
     url = new URL(text, YAOHUO_BASE_URL);
@@ -80,7 +80,7 @@ function yaohuoDeleteUrl(deletePath: string) {
   }
   const queryNames = [...url.searchParams.keys()].map((name) => name.toLowerCase());
   if (
-    !url.searchParams.get('action')?.trim() ||
+    !/^(go|godel)$/i.test(url.searchParams.get('action') || '') ||
     ['action', 'id', 'reid', 'classid'].some((name) => queryNames.filter((key) => key === name).length > 1)
   ) {
     throw new Error('妖火删除链接不正确');
@@ -88,13 +88,20 @@ function yaohuoDeleteUrl(deletePath: string) {
   cleanPositiveInteger(url.searchParams.get('reid') || '', '回复 id');
   cleanPositiveInteger(url.searchParams.get('id') || '', '帖子 id');
   cleanPositiveInteger(url.searchParams.get('classid') || '', '分区 id');
+  if (
+    expected &&
+    (url.searchParams.get('id') !== expected.topicId ||
+      (expected.replyId !== undefined && url.searchParams.get('reid') !== expected.replyId))
+  ) {
+    throw new Error('妖火删除目标与当前回复不一致');
+  }
   url.protocol = 'https:';
   url.hostname = 'www.yaohuo.me';
   return url;
 }
 
-export function normalizeYaohuoReplyDeletePath(deletePath: string) {
-  const url = yaohuoDeleteUrl(deletePath);
+export function normalizeYaohuoReplyDeletePath(deletePath: string, expected?: YaohuoDeleteTarget) {
+  const url = yaohuoDeleteUrl(deletePath, expected);
   return `${url.pathname}${url.search}`;
 }
 
@@ -162,12 +169,14 @@ export function buildYaohuoReplyRequest({
 
 export function buildYaohuoDeleteReplyRequest({
   deletePath,
+  expectedTopicId,
   sid
 }: {
   deletePath: string;
+  expectedTopicId: string;
   sid?: string;
 }): YaohuoActionRequest {
-  const url = yaohuoDeleteUrl(deletePath);
+  const url = yaohuoDeleteUrl(deletePath, { topicId: expectedTopicId });
   appendIfPresent(url.searchParams, 'sid', sid);
   return {
     path: `${url.pathname}${url.search}`,

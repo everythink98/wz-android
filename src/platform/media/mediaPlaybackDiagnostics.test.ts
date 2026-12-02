@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { captureDiagnosticEvents } from '../../../tests/helpers/diagnosticEvents';
+import { afterEach, assert, describe, expect, it } from 'vitest';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import { linkDiagnosticRefs } from '@/platform/diagnostics/diagnosticPolicy';
 import { playerLoadDiagnosticAttempt, recordMediaBudgetTimeout } from './mediaPlaybackDiagnostics';
@@ -7,10 +8,7 @@ afterEach(() => setDiagnosticWriter(null));
 
 describe('native media diagnostic lifecycle', () => {
   it('preserves a playback failure after readiness and correlates its budget without media contents', () => {
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const events = captureDiagnosticEvents();
     const uri = 'https://private.invalid/media?token=SECRET';
     const identity = `audio:private-session:${uri}`;
     linkDiagnosticRefs('media', [uri, identity]);
@@ -20,28 +18,25 @@ describe('native media diagnostic lifecycle', () => {
     attempt.failed(new Error('codec failed SECRET'));
     attempt.failed(new Error('duplicate SECRET'));
     recordMediaBudgetTimeout(identity, 'audio', 30_000);
-    const events = lines.map((line) => JSON.parse(line));
     const load = events.find((event) => event.operation === 'player-load' && event.phase === 'intent');
-    expect(events.find((event) => event.operation === 'player-error')?.parentTraceId).toBe(load.traceId);
+    assert.exists(load, 'Expected a player-load intent');
+    expect(events.find((event) => event.operation === 'player-error')).toMatchObject({ parentTraceId: load.traceId });
     expect(events.filter((event) => event.phase === 'finish')).toEqual([
       expect.objectContaining({ operation: 'player-load', outcome: 'success' }),
       expect.objectContaining({ operation: 'player-error', outcome: 'failure', mediaFailure: 'decode_error' }),
       expect.objectContaining({ operation: 'media-budget', reason: 'timeout' })
     ]);
     expect(new Set(events.map((event) => event.mediaRef)).size).toBe(1);
-    expect(lines.join('')).not.toMatch(/SECRET|private/);
+    expect(JSON.stringify(events)).not.toMatch(/SECRET|private/);
   });
 
   it('ignores native callbacks after the owning attempt is canceled', () => {
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const recordedEvents = captureDiagnosticEvents();
     const attempt = playerLoadDiagnosticAttempt('https://example.invalid/canceled', 'video', 1);
     attempt.canceled();
     attempt.ready();
     attempt.failed(new Error('late failure'));
-    expect(lines.map((line) => JSON.parse(line)).filter((event) => event.phase === 'finish')).toEqual([
+    expect(recordedEvents.filter((event) => event.phase === 'finish')).toEqual([
       expect.objectContaining({ operation: 'player-load', outcome: 'canceled' })
     ]);
   });
@@ -50,17 +45,14 @@ describe('native media diagnostic lifecycle', () => {
     ['ready', 'success'],
     ['failed', 'failure']
   ] as const)('ignores late player errors after %s and release', (event, outcome) => {
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const recordedEvents = captureDiagnosticEvents();
     const attempt = playerLoadDiagnosticAttempt('https://example.invalid/released', 'video', 2);
     attempt[event]();
     attempt[event]();
     attempt.canceled();
     attempt.ready();
     attempt.failed(new Error('late failure'));
-    expect(lines.map((line) => JSON.parse(line)).filter((entry) => entry.phase === 'finish')).toEqual([
+    expect(recordedEvents.filter((entry) => entry.phase === 'finish')).toEqual([
       expect.objectContaining({ operation: 'player-load', outcome })
     ]);
   });

@@ -74,11 +74,15 @@ function applyInteractionFields<T extends TopicDetail | Reply>(item: T, patch: I
 }
 
 export function applyInteractionToTopic<T extends TopicDetail | null>(topic: T, patch: InteractionPatch): T {
-  return topic ? (applyInteractionFields(topic, patch) as T) : topic;
+  if (!topic) return topic;
+  const opening = applyInteractionFields(topic, patch);
+  const replies = applyInteractionToReplies(topic.replies, patch);
+  return (replies === topic.replies ? opening : { ...opening, replies }) as T;
 }
 
 export function applyInteractionToReplies(replies: Reply[], patch: InteractionPatch) {
-  return replies.map((reply) => applyInteractionFields(reply, patch));
+  const updated = replies.map((reply) => applyInteractionFields(reply, patch));
+  return updated.every((reply, index) => reply === replies[index]) ? replies : updated;
 }
 
 export function applyBookmarkToTopic<T extends TopicDetail | null>(
@@ -173,22 +177,19 @@ function applyPollVoteToPolls(polls: TopicDetail['polls'], patch: PollVotePatch)
 }
 
 export function applyPollVoteToTopic<T extends TopicDetail | null>(topic: T, patch: PollVotePatch): T {
-  if (!topic?.polls?.length) {
-    return topic;
-  }
+  if (!topic) return topic;
   const polls = applyPollVoteToPolls(topic.polls, patch);
-  if (polls === topic.polls) return topic;
-  return prepareTopicContent({
-    ...topic,
-    polls
-  }) as T;
+  const replies = applyPollVoteToReplies(topic.replies, patch, topic.source);
+  if (polls === topic.polls) return (replies === topic.replies ? topic : { ...topic, replies }) as T;
+  return prepareTopicContent({ ...topic, polls, replies }) as T;
 }
 
 export function applyPollVoteToReplies(replies: Reply[], patch: PollVotePatch, source: Source) {
-  return replies.map((reply) => {
+  const updated = replies.map((reply) => {
     const polls = applyPollVoteToPolls(reply.polls, patch);
     return polls === reply.polls ? reply : prepareReplyContent({ ...reply, polls }, source);
   });
+  return updated.every((reply, index) => reply === replies[index]) ? replies : updated;
 }
 
 export function discourseBookmarkIdFromActionResult(value: unknown): number | undefined {

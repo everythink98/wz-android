@@ -1,0 +1,23 @@
+buildscript {
+    repositories { google(); mavenCentral() }
+    dependencies { classpath 'com.android.tools.build:gradle:8.12.0' }
+}
+apply plugin: 'com.android.application'
+
+layout.buildDirectory.set(file(providers.gradleProperty('proofBuildDir').get()))
+android {
+    namespace 'com.wz.reader.hermessamplingtest'
+    compileSdk 36
+    defaultConfig {
+        applicationId 'com.wz.reader.hermessamplingtest'
+        minSdk 28
+        targetSdk 35
+        versionCode 1
+        versionName '1.0'
+    }
+    signingConfigs.debug.storeFile = file('../../android/app/debug.keystore')
+    buildTypes.release {
+        minifyEnabled false
+        signingConfig signingConfigs.debug
+    }
+}

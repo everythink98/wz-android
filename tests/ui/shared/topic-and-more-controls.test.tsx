@@ -4,17 +4,14 @@ import { act, fireEvent, render, waitFor } from '../render';
 import React from 'react';
 import { Dimensions, StatusBar, StyleSheet, View } from 'react-native';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
+import { appQueryClient } from '@/platform/query/serverState';
 import { AppearancePanel } from '@/features/more/components/AppearancePanel';
 import { ReadingSettingsScreen } from '@/features/more/ReadingSettingsScreen';
 import { TopicMenu } from '@/features/topic/components/TopicMenu';
 import { AppButton } from '@/ui/controls/ButtonControls';
-import {
-  NavigationBackdropProvider,
-  NavigationBackdropTarget,
-  NavigationGlass,
-  NavigationGlassGroup
-} from '@/ui/navigation/NavigationGlass';
+import { NavigationBackdropProvider, NavigationBackdropTarget, NavigationGlass } from '@/ui/navigation/NavigationGlass';
 import { createTheme } from '@/ui/theme/tokens';
+import { localReaderFontCatalog } from '@/ui/theme/useReaderFonts';
 import { createTestStyles as createStyles } from '../styleFixture';
 import { createQueryTestWrapper, QueryTestWrapper } from '../QueryTestWrapper';
 import {
@@ -195,9 +192,7 @@ describe('Topic and More controls', () => {
             <View />
           </NavigationBackdropTarget>
         ) : null}
-        <NavigationGlassGroup>
-          <View />
-        </NavigationGlassGroup>
+        <NavigationGlass variant="control" />
       </NavigationBackdropProvider>
     );
     const view = await render(content(true, true, false));
@@ -234,9 +229,7 @@ describe('Topic and More controls', () => {
               <View />
             </NavigationBackdropTarget>
           ) : null}
-          <NavigationGlassGroup>
-            <View />
-          </NavigationGlassGroup>
+          <NavigationGlass variant="control" />
         </NavigationBackdropProvider>
       </NavigationBackdropProvider>
     );
@@ -253,11 +246,7 @@ describe('Topic and More controls', () => {
   });
 
   it('uses a readable fallback for navigation controls without a page backdrop', async () => {
-    const view = await render(
-      <NavigationGlassGroup round>
-        <View />
-      </NavigationGlassGroup>
-    );
+    const view = await render(<NavigationGlass variant="control" />);
     expect(StyleSheet.flatten(view.getByTestId('navigation-glass-control').props.style).backgroundColor).toBe(
       theme.surface
     );
@@ -266,6 +255,7 @@ describe('Topic and More controls', () => {
   it('keeps reading controls close to the native header even with a tall status bar', async () => {
     const statusBarHeight = jest.replaceProperty(StatusBar, 'currentHeight', 64);
     try {
+      await appQueryClient.fetchQuery(localReaderFontCatalog);
       const view = await render(<ReadingSettingsScreen settings={readerData.settings} onUpdateSettings={jest.fn()} />, {
         wrapper: QueryTestWrapper
       });

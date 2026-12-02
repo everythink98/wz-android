@@ -480,8 +480,50 @@ class NetworkProxyRuntimeTest {
     Http2ImageFaultFixture().use { it.assertOfflineTerminates() }
 
   @Test
-  fun retiredRuntimeCannotReplayStaleHttp2ImageContext() =
-    Http2ImageFaultFixture().use { it.assertRetiredRuntimeDoesNotReplay() }
+  fun anUnownedImageMayRecoverWhileAnotherSourceIsRetiring() =
+    Http2ImageFaultFixture().use { it.assertImageFinishesAfterRecovery(false) }
+
+  @Test fun explicitlySavingAnImageContinuesThroughSameSiteReadRecovery() =
+    Http2ImageFaultFixture().use { it.assertImageFinishesAfterRecovery(true) }
+
+  @Test fun aWaitingProxyChangeDoesNotBlockCookieReadsOrReorderOtherChanges() {
+    val workers = NetworkProxyWorkers()
+    val release = CountDownLatch(1)
+    val started = CountDownLatch(1)
+    try {
+      val first = workers.proxyChanges.submit { started.countDown(); release.await(5, TimeUnit.SECONDS) }
+      assertTrue(started.await(2, TimeUnit.SECONDS))
+      val second = workers.proxyChanges.submit { }
+      assertEquals("ready", workers.readsAndCookies.submit<String> { "ready" }.get(2, TimeUnit.SECONDS))
+      assertFalse(second.isDone)
+      release.countDown()
+      first.get(2, TimeUnit.SECONDS)
+      second.get(2, TimeUnit.SECONDS)
+    } finally {
+      release.countDown()
+      workers.shutdownNow()
+    }
+  }
+
+  @Test fun aSingleAppliedWebViewCallbackCanPublishOnlyItsOwnGeneration() {
+    val registry = OwnedProxyServerRegistry()
+    registry.register(1)
+    registry.begin(1) {}
+    val original = registry.generation()
+    registry.markWebViewUnconfirmed()
+    assertFalse(registry.commitAppliedWebView(1, null, null, original) { error("stale callback") })
+    var writes = 0
+    repeat(2) {
+      registry.apply(1, null) {
+        registry.begin(1) {}
+        val generation = registry.generation()
+        writes++
+        assertTrue(registry.commitAppliedWebView(1, null, null, generation) {})
+        null
+      }
+    }
+    assertEquals(1, writes)
+  }
 
   private class ControllableGlideCall(private val request: Request) : Call {
     private var callback: Callback? = null
@@ -841,6 +883,58 @@ class NetworkProxyRuntimeTest {
       assertEquals(1, closes.get())
     } finally {
       finishRead.countDown()
+      pool.shutdownNow()
+    }
+  }
+
+  @Test
+  fun expoImageDoesNotForwardProgressFromAReadThatCompletesAfterGlideStops() {
+    val pool = Executors.newFixedThreadPool(2)
+    try {
+      for (cancel in listOf(false, true)) {
+        val factory = ControllableGlideCallFactory()
+        val callback = RecordingGlideCallback()
+        val readStarted = CountDownLatch(1)
+        val allowRead = CountDownLatch(1)
+        val closes = AtomicInteger()
+        val progress = AtomicInteger()
+        val body = object : okhttp3.ResponseBody() {
+          private val stream = object : ForwardingSource(Buffer().writeUtf8("image")) {
+            override fun read(sink: Buffer, byteCount: Long): Long {
+              readStarted.countDown()
+              check(allowRead.await(5, TimeUnit.SECONDS))
+              return super.read(sink, byteCount)
+            }
+
+            override fun close() {
+              closes.incrementAndGet()
+              super.close()
+            }
+          }.buffer()
+
+          override fun contentLength() = 5L
+          override fun contentType() = null
+          override fun source() = stream
+        }
+        val fetcher = CloseSafeGlideUrlWrapperLoader(factory) { _, _, _, _ -> progress.incrementAndGet() }
+          .buildLoadData(GlideUrlWrapper(testGlideUrl()), 100, 100, Options()).fetcher
+        fetcher.loadData(Priority.NORMAL, callback)
+        factory.latest.respond(200, body)
+        try {
+          val read = pool.submit<Int> { requireNotNull(callback.data).read(ByteArray(5)) }
+          assertTrue(readStarted.await(2, TimeUnit.SECONDS))
+          pool.submit { if (cancel) fetcher.cancel() else fetcher.cleanup() }.get(2, TimeUnit.SECONDS)
+          assertEquals(0, closes.get())
+          allowRead.countDown()
+          assertEquals(5, read.get(2, TimeUnit.SECONDS))
+          assertEquals(0, progress.get())
+          assertEquals(1, closes.get())
+        } finally {
+          allowRead.countDown()
+          fetcher.cleanup()
+        }
+      }
+    } finally {
       pool.shutdownNow()
     }
   }
@@ -1527,19 +1621,22 @@ class NetworkProxyRuntimeTest {
 
   @Test
   fun regAccount034YaohuoClearCoversLegacyWwwDomainCookies() {
-    val expirations = managedLoginCookieClearPlan("yaohuo").expirations
-    assertTrue(
-      expirations.contains(
-        "https://www.yaohuo.me/" to
-          "sidyaohuo=; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0; Domain=www.yaohuo.me"
-      )
-    )
-    assertFalse(
-      expirations.contains(
-        "https://yaohuo.me/" to
-          "sidyaohuo=; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0; Domain=www.yaohuo.me"
-      )
-    )
+    val expected = buildSet {
+      for (name in listOf("sidyaohuo", "ASP.NET_SessionId", "GUID")) {
+        for (domain in listOf(null, "yaohuo.me", "www.yaohuo.me")) {
+          add(Triple("https://www.yaohuo.me/", name, domain))
+          if (domain != "www.yaohuo.me") add(Triple("https://yaohuo.me/", name, domain))
+        }
+      }
+    }
+    val actual = managedLoginCookieClearPlan("yaohuo").expirations.map { (url, header) ->
+      val cookie = java.net.HttpCookie.parse(header).single()
+      assertEquals("", cookie.value)
+      assertEquals("/", cookie.path)
+      assertEquals(0L, cookie.maxAge)
+      Triple(url, cookie.name, cookie.domain)
+    }
+    assertEquals(expected, actual.toSet())
   }
 
   @Test
@@ -1548,13 +1645,27 @@ class NetworkProxyRuntimeTest {
     val expired = "auth.session-token=; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0"
 
     assertTrue(plan.urls.contains("https://connect.linux.do/"))
-    assertTrue(plan.names.contains("auth.session-token"))
+    assertTrue("auth.session-token" in plan.namesByUrl.getValue("https://connect.linux.do/"))
     assertTrue(plan.expirations.contains("https://connect.linux.do/" to expired))
     assertTrue(
       plan.expirations.contains(
         "https://connect.linux.do/" to "$expired; Domain=connect.linux.do"
       )
     )
+  }
+
+  @Test
+  fun regLinuxdoExplicitClearTargetsOnlyTheCreditLoginCookieOnItsHost() {
+    val plan = managedLoginCookieClearPlan("linuxdo")
+    val credit = "https://credit.linux.do/"
+    val creditName = "linux_do_credit_session_id"
+    assertTrue(credit in plan.urls)
+    val creditEntries = plan.expirations.filter { it.first == credit }.map { java.net.HttpCookie.parse(it.second).single() }
+    assertEquals(setOf(creditName), creditEntries.map { it.name }.toSet())
+    assertTrue(creditEntries.any { it.domain == null && it.maxAge == 0L && it.path == "/" })
+    assertEquals(setOf(null, "credit.linux.do", "linux.do"), creditEntries.map { it.domain }.toSet())
+    assertFalse(plan.expirations.any { (url, header) -> url != credit && header.startsWith("$creditName=") })
+    assertFalse(plan.expirations.any { (_, header) -> header.startsWith("cf_clearance=") || header.startsWith("theme=") })
   }
 
   @Test
@@ -1672,6 +1783,12 @@ class NetworkProxyRuntimeTest {
 
   @Test
   fun regProxy012CancelsOnlyExplicitlyOwnedReadRequests() {
+    val media = Request.Builder().url("https://cdn.example.invalid/first.png")
+      .header(FORUM_MEDIA_SOURCE_HEADER, "linuxdo").build()
+    assertTrue(isForumReadChannelRequest("linuxdo", media))
+    assertFalse(isForumReadChannelRequest("nodeseek", media))
+    assertFalse(isForumReadChannelRequest("linuxdo",
+      media.newBuilder().tag(ImageRequestPurpose::class.java, ImageRequestPurpose.IMAGE_SAVE).build()))
     listOf(
       "nodeseek" to "https://www.nodeseek.com/read",
       "linuxdo" to "https://api.linux.do/read",
@@ -2363,6 +2480,52 @@ class NetworkProxyRuntimeTest {
   }
 
   @Test
+  fun aWaitingCronetLookupObservesTheRoutePublishedByTheInterveningSwitch() {
+    val current = NetworkProxyRuntime::class.java.getDeclaredField("currentGeneration").apply { isAccessible = true }.get(NetworkProxyRuntime)
+    val cacheLock = current.javaClass.getDeclaredField("cronetLock").apply { isAccessible = true }.get(current)
+    val generation = NetworkProxyRuntime.currentReadNetworkGeneration()
+    val thread = AtomicReference<Thread>()
+    val worker = Executors.newSingleThreadExecutor { action -> Thread(action).also(thread::set) }
+    try {
+      for (blocked in listOf(false, true)) {
+        NetworkProxyRuntime.setLocalProxyPort(null)
+        val route = AtomicReference<Proxy?>()
+        val result = synchronized(cacheLock) {
+          val pending = worker.submit<CronetMediaTransportHandle> {
+            NetworkProxyRuntime.cronetMediaTransport(generation) { revision, proxy ->
+              route.set(proxy)
+              object : CronetMediaTransportHandle {
+                override val generation = revision
+                override fun execute(request: Request, outerCall: Call): Response? = null
+                override fun activeCallsCount() = 0
+                override fun retire(cancelActive: Boolean) = Unit
+              }
+            }
+          }
+          val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+          while (thread.get()?.let { it.state == Thread.State.BLOCKED && it.stackTrace.any { frame ->
+            frame.methodName == "currentCronetMediaTransport"
+          } } != true) {
+            check(System.nanoTime() < deadline) { "lookup never reached the held Cronet cache lock" }
+            Thread.yield()
+          }
+          if (blocked) NetworkProxyRuntime.blockNetworkRequests() else NetworkProxyRuntime.setLocalProxyPort(18531)
+          pending
+        }
+        val published = result.get(3, TimeUnit.SECONDS)
+        val endpoint = route.get()?.address() as? InetSocketAddress
+        assertNotNull("a lookup delayed across the switch must never cache direct access", endpoint)
+        assertEquals(if (blocked) 9 else 18531, endpoint!!.port)
+        assertEquals(NetworkProxyRuntime.currentMediaTransportGeneration(), published.generation)
+        assertSame(published, NetworkProxyRuntime.cronetMediaTransport(generation) { _, _ -> error("expected cached handle") })
+      }
+    } finally {
+      NetworkProxyRuntime.blockNetworkRequests()
+      worker.shutdownNow()
+    }
+  }
+
+  @Test
   fun resettingTheCronetCacheRetiresItsHandleAndAllowsReplacement() {
     NetworkProxyRuntime.setLocalProxyPort(null)
     val expectedGeneration = NetworkProxyRuntime.currentReadNetworkGeneration()
@@ -2389,7 +2552,7 @@ class NetworkProxyRuntimeTest {
       assertEquals(expectedGeneration, NetworkProxyRuntime.currentReadNetworkGeneration())
       assertTrue(NetworkProxyRuntime.installCronetMediaTransportForTests(expectedGeneration, second))
     } finally {
-      NetworkProxyRuntime.setLocalProxyPort(null)
+      NetworkProxyRuntime.blockNetworkRequests()
     }
   }
 
@@ -3019,8 +3182,8 @@ class NetworkProxyRuntimeTest {
       } finally {
         releaseResponse.countDown()
         call?.cancel()
-        registry.release(2) { NetworkProxyRuntime.setLocalProxyPort(null) }?.stop()
-        registry.release(1) { NetworkProxyRuntime.setLocalProxyPort(null) }?.stop()
+        registry.release(2) { NetworkProxyRuntime.blockNetworkRequests() }?.stop()
+        registry.release(1) { NetworkProxyRuntime.blockNetworkRequests() }?.stop()
         relays.forEach { it.stop() }
         upstream.close()
         executor.shutdownNow()
@@ -3482,6 +3645,43 @@ class NetworkProxyRuntimeTest {
     }
     for (line in listOf("HTTP/1.1 407", "HTTP/1.1 503 upstream 200 unavailable", "HTTP/1.1 2000", "invalid 200 OK")) {
       assertFalse(line, isSuccessfulProxyConnectResponse(line))
+    }
+  }
+
+  @Test
+  fun socks5PreservesIpv4OctetsAndRejectsOutOfRangeLiteralsAtAdmission() {
+    fun request(host: String) = "CONNECT ${host}:443 HTTP/1.1\r\nHost: ${host}:443\r\n\r\n"
+    for (host in listOf("256.51.100.1", "198.256.100.1", "198.51.256.1", "198.51.100.256")) {
+      assertThrows(IllegalArgumentException::class.java) { parseLocalProxyRequest(request(host)) }
+    }
+    ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { upstream ->
+      upstream.soTimeout = 2_000
+      val executor = Executors.newSingleThreadExecutor()
+      val packet = executor.submit<List<Int>> {
+        upstream.accept().use { socket ->
+          socket.soTimeout = 2_000
+          val input = socket.getInputStream()
+          val output = socket.getOutputStream()
+          assertEquals(listOf(5, 1, 0), List(3) { input.read() })
+          output.write(byteArrayOf(5, 0))
+          val command = List(10) { input.read() }
+          output.write(byteArrayOf(5, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+          command
+        }
+      }
+      val server = LocalNetworkProxyServer(NetworkProxyProfile("socks5", "127.0.0.1", upstream.localPort, null, null))
+      try {
+        server.start()
+        Socket("127.0.0.1", server.port).use { client ->
+          client.soTimeout = 2_000
+          client.getOutputStream().write(request("198.51.0.255").toByteArray())
+          assertTrue(readHeaderBlock(client.getInputStream()).startsWith("HTTP/1.1 200 "))
+        }
+        assertEquals(listOf(5, 1, 0, 1, 198, 51, 0, 255, 1, 187), packet.get(2, TimeUnit.SECONDS))
+      } finally {
+        server.stop()
+        executor.shutdownNow()
+      }
     }
   }
 

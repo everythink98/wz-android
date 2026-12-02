@@ -88,7 +88,8 @@ export async function uploadNodeSeekReplyImage({
     } catch {
       data = null;
     }
-    if (!response.ok) {
+    const rejected = data !== null && typeof data === 'object' && 'success' in data && data.success === false;
+    if (!response.ok || rejected) {
       const error = new Error(nodeImageUploadErrorMessage(data, response.status)) as NodeImageUploadError;
       error.nodeImageApiKeyExpired = response.status === 401 || response.status === 403;
       Object.assign(error, {

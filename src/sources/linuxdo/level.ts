@@ -14,9 +14,10 @@ import {
   type DiscourseSummaryInput
 } from '@/sources/discourse/level';
 import { forumNodeText, isRecord } from '@/domain/forum/html';
+import { parseForumUserLink } from '@/domain/forum/links';
 import { withLinuxDoConnectSessionRecoveryIntent } from './browserFallback';
 import { fetchWithTimeout, REQUEST_CANCELED_MESSAGE, type Fetcher } from '@/platform/network/request';
-import { LINUXDO_BASE_URL } from './protocol';
+import { assertLinuxDoCurrentSession, LINUXDO_BASE_URL } from './protocol';
 
 const CONNECT_URL = 'https://connect.linux.do/';
 const SNAPSHOT_KEY_PREFIX = 'linuxdo-level-snapshot:';
@@ -24,7 +25,6 @@ const SNAPSHOT_KEY_PREFIX = 'linuxdo-level-snapshot:';
 type LinuxDoLevelRequirement = DiscourseLevelRequirement;
 export type LinuxDoLevelProfile = DiscourseLevelProfile;
 type LinuxDoSummaryInput = DiscourseSummaryInput;
-export const buildLinuxDoLevelProfileFromSummary = buildDiscourseLevelProfileFromSummary;
 type LinuxDoSnapshot = {
   username: string;
   values: Partial<Record<LinuxDoLevelRequirement['key'], number>>;
@@ -112,14 +112,31 @@ function parseLinuxDoConnectProgress(html: string, summaryProfile: LinuxDoLevelP
       pre: true
     }
   });
-  const card = document.querySelector('div.card');
+  const card = document.querySelector('div.card[itemscope][itemtype~="https://schema.org/Person"]');
   if (!card) {
-    throw new Error('Connect 未返回等级进度');
+    throw new Error('无法核对 Connect 等级卡片所属的论坛账号');
+  }
+  const fields = (selector: string, within = card) =>
+    within.querySelectorAll(selector).filter((field) => field.closest('[itemscope]') === card);
+  const owners = fields('a[itemprop~="sameAs"][href], link[itemprop~="sameAs"][href]')
+    .map((link) => {
+      try {
+        const url = new URL(link.getAttribute('href') || '', CONNECT_URL);
+        return url.origin === LINUXDO_BASE_URL && !url.username && !url.password
+          ? parseForumUserLink(url.href)?.username?.toLowerCase()
+          : undefined;
+      } catch {
+        return undefined;
+      }
+    })
+    .filter((name): name is string => Boolean(name));
+  if (!owners.length || owners.some((name) => name !== summaryProfile.username.toLowerCase())) {
+    throw new Error('无法核对 Connect 等级卡片所属的论坛账号');
   }
   const requirements: LinuxDoLevelRequirement[] = [];
-  for (const item of card.querySelectorAll('.tl3-ring')) {
-    const label = forumNodeText(item.querySelector('.tl3-ring-label')).trim();
-    const circle = item.querySelector('.tl3-ring-circle');
+  for (const item of fields('.tl3-ring')) {
+    const label = forumNodeText(fields('.tl3-ring-label', item)[0]).trim();
+    const circle = fields('.tl3-ring-circle', item)[0];
     if (!label || !circle) {
       continue;
     }
@@ -129,9 +146,9 @@ function parseLinuxDoConnectProgress(html: string, summaryProfile: LinuxDoLevelP
     const met = connectRequirementMet(circle.classNames);
     requirements.push(toConnectRequirement(label, current, required, met, 'minimum'));
   }
-  for (const item of card.querySelectorAll('.tl3-bar-item')) {
-    const label = forumNodeText(item.querySelector('.tl3-bar-label')).trim();
-    const fill = item.querySelector('.tl3-bar-fill');
+  for (const item of fields('.tl3-bar-item')) {
+    const label = forumNodeText(fields('.tl3-bar-label', item)[0]).trim();
+    const fill = fields('.tl3-bar-fill', item)[0];
     if (!label || !fill) {
       continue;
     }
@@ -139,19 +156,19 @@ function parseLinuxDoConnectProgress(html: string, summaryProfile: LinuxDoLevelP
     const fallbackCurrent = parseCssNumber(style, '--val');
     const fallbackRequired = parseCssNumber(style, '--max');
     const parsed = parseCurrentAndRequired(
-      forumNodeText(item.querySelector('.tl3-bar-nums')).trim(),
+      forumNodeText(fields('.tl3-bar-nums', item)[0]).trim(),
       fallbackCurrent,
       fallbackRequired
     );
     const met = connectRequirementMet(fill.classNames);
     requirements.push(toConnectRequirement(label, parsed.current, parsed.required, met, 'minimum'));
   }
-  for (const item of card.querySelectorAll('.tl3-quota-card')) {
-    const label = forumNodeText(item.querySelector('.tl3-quota-label')).trim();
+  for (const item of fields('.tl3-quota-card')) {
+    const label = forumNodeText(fields('.tl3-quota-label', item)[0]).trim();
     if (!label) {
       continue;
     }
-    const value = forumNodeText(item.querySelector('.tl3-quota-nums')).trim();
+    const value = forumNodeText(fields('.tl3-quota-nums', item)[0]).trim();
     const parsed = parseCurrentAndRequired(value, 0, 0);
     if (parsed.required <= 0) {
       continue;
@@ -159,14 +176,14 @@ function parseLinuxDoConnectProgress(html: string, summaryProfile: LinuxDoLevelP
     const met = connectRequirementMet(item.classNames);
     requirements.push(toConnectRequirement(label, parsed.current, parsed.required, met, 'maximum'));
   }
-  for (const item of card.querySelectorAll('.tl3-veto-item')) {
+  for (const item of fields('.tl3-veto-item')) {
     const met = connectRequirementMet(item.classNames);
-    const face = met ? item.querySelector('.tl3-veto-front') || item : item.querySelector('.tl3-veto-back') || item;
-    const label = forumNodeText(face.querySelector('.tl3-veto-label')).trim();
+    const face = fields(met ? '.tl3-veto-front' : '.tl3-veto-back', item)[0] || item;
+    const label = forumNodeText(fields('.tl3-veto-label', face)[0]).trim();
     if (!label) {
       continue;
     }
-    const current = parseFirstNumber(forumNodeText(face.querySelector('.tl3-veto-value')).trim());
+    const current = parseFirstNumber(forumNodeText(fields('.tl3-veto-value', face)[0]).trim());
     requirements.push(toConnectRequirement(label, current, 0, met, 'maximum'));
   }
   if (!requirements.length) {
@@ -288,12 +305,14 @@ async function fetchLinuxDoJson(path: string, options: LinuxDoRequestOptions) {
     try {
       data = JSON.parse(text);
     } catch {
+      if (path === '/session/current.json') assertLinuxDoCurrentSession(response, text);
       if (!response.ok) {
         throw new Error(`linux.do 等级数据读取失败：HTTP ${response.status}`);
       }
       throw new Error('linux.do 等级数据格式不正确');
     }
   }
+  if (path === '/session/current.json') assertLinuxDoCurrentSession(response, text, data);
   if (!response.ok) {
     throw new Error(`linux.do 等级数据读取失败：HTTP ${response.status}`);
   }
@@ -319,7 +338,7 @@ async function fetchLinuxDoConnectHtml(options: LinuxDoRequestOptions, recoverSe
     }
   );
   const text = await response.text();
-  if (!response.ok) {
+  if (!response.ok || response.url !== CONNECT_URL) {
     throw new Error(`Connect 进度读取失败：HTTP ${response.status}`);
   }
   return { text, response };
@@ -337,11 +356,11 @@ function usernameFromCurrentUser(data: unknown) {
   }
   const sessionUser: Record<string, unknown> = { ...user, ...currentUser, username };
   const sessionTrustLevel = Math.max(
-    trustLevelFromRecord(data) ?? 0,
-    trustLevelFromRecord(user) ?? 0,
-    trustLevelFromRecord(currentUser) ?? 0
+    trustLevelFromRecord(data) ?? -1,
+    trustLevelFromRecord(user) ?? -1,
+    trustLevelFromRecord(currentUser) ?? -1
   );
-  if (sessionTrustLevel > 0) {
+  if (sessionTrustLevel >= 0) {
     sessionUser.trust_level = sessionTrustLevel;
   }
   return {
@@ -362,8 +381,8 @@ async function fetchCurrentUser(options: LinuxDoRequestOptions) {
 
 function mergeCurrentUser(summary: LinuxDoSummaryInput, currentUser: LinuxDoCurrentUser) {
   const summaryUser = isRecord(summary.user) ? summary.user : {};
-  const summaryTrustLevel = Math.max(trustLevelFromRecord(summary) ?? 0, trustLevelFromRecord(summaryUser) ?? 0);
-  const sessionTrustLevel = trustLevelFromRecord(currentUser.user) ?? 0;
+  const summaryTrustLevel = Math.max(trustLevelFromRecord(summary) ?? -1, trustLevelFromRecord(summaryUser) ?? -1);
+  const sessionTrustLevel = trustLevelFromRecord(currentUser.user) ?? -1;
   const mergedUser: Record<string, unknown> = {
     ...currentUser.user,
     ...summaryUser,
@@ -438,14 +457,16 @@ export async function getLinuxDoLevelProfile({
       assertNotAborted();
     } catch (error) {
       throwIfCanceled(error);
-      if (isRecord(error) && error.reason === 'cloudflare') throw error;
+      if (isRecord(error) && (error.reason === 'cloudflare' || error.reason === 'account-recheck-required'))
+        throw error;
       currentUser = null;
     }
   }
-  const profile = buildLinuxDoLevelProfileFromSummary(currentUser ? mergeCurrentUser(summary, currentUser) : summary);
+  const profile = buildDiscourseLevelProfileFromSummary(currentUser ? mergeCurrentUser(summary, currentUser) : summary);
   acceptForumReadResponse(summaryRead.response);
   let nextProfile = profile;
-  if (profile.currentLevel >= 2) {
+  const forumOwnerKnown = !!currentUser || hasUsername(summary);
+  if (profile.currentLevel >= 2 && forumOwnerKnown) {
     try {
       const { text, response } = await fetchLinuxDoConnectHtml(requestOptions);
       assertNotAborted();
@@ -463,6 +484,7 @@ export async function getLinuxDoLevelProfile({
     }
   }
   assertNotAborted();
+  if (!forumOwnerKnown) return nextProfile;
   const snapshot = await loadSnapshot(nextProfile.username);
   assertNotAborted();
   const profileWithChange = withSnapshotChange(nextProfile, snapshot);

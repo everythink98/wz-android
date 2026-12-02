@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Alert } from 'react-native';
 import { WebView, type WebViewMessageEvent } from 'react-native-webview';
 import { NODEIMAGE_AUTH_URL, NODEIMAGE_URL } from '@/domain/forum/sourceUrls';
 import { errorMessage } from '@/platform/network/errors';
@@ -77,7 +78,7 @@ type KeyOperation =
       generation: number;
       owner: NodeImageAuthOwner;
       lifetime: object;
-      revokedReason: NodeImageAuthRevocationReason | null;
+      revokedReason: NodeImageAuthRevocationReason | 'account-handoff' | null;
     }
   | { phase: 'clearing'; lifetime: object };
 type NodeImageKeyState = { summary: Pick<NodeImageApiKeyCredential, 'ownership'> | null; operation: KeyOperation };
@@ -263,14 +264,12 @@ export function useNodeImageAuthController({
   useLayoutEffect(() => {
     const runtime = readRuntime();
     const sourceDisabled = access.sourceEnabled === false || runtime.sourceEnabled === false;
-    if (sourceDisabled) {
-      cancelNodeImageAuthOpening(openingRef);
-      const operation = keyRef.current.operation;
-      if (operation.phase === 'saving' && operation.revokedReason !== 'source-disabled') {
-        operation.revokedReason = 'source-disabled';
-        if (currentNodeImageApiKeyGeneration() === operation.generation) {
-          invalidateNodeImageApiKeyAuthorization();
-        }
+    if (sourceDisabled) cancelNodeImageAuthOpening(openingRef);
+    const operation = keyRef.current.operation;
+    if (operation.phase === 'saving' && !operation.revokedReason && (sourceDisabled || runtime.authSurfaceOpen)) {
+      operation.revokedReason = sourceDisabled ? 'source-disabled' : 'account-handoff';
+      if (currentNodeImageApiKeyGeneration() === operation.generation) {
+        invalidateNodeImageApiKeyAuthorization();
       }
     }
     const current = hostRef.current;
@@ -314,6 +313,7 @@ export function useNodeImageAuthController({
       });
     }
   }, [
+    access.authSurfaceOpen,
     access.identityKey,
     access.identityTrust,
     access.sessionEpoch,
@@ -339,6 +339,7 @@ export function useNodeImageAuthController({
         latest.phase === 'document' &&
         latest.document === mountedDocument &&
         flow.state.phase !== 'terminal' &&
+        !(flow.state.phase === 'nodeimage-session' && flow.state.confirmation === 'pending') &&
         mountPermittedRef.current
       ) {
         failFlow(flow, nodeImageAuthTimeoutMessage(flow.state), 'timeout');
@@ -363,15 +364,19 @@ export function useNodeImageAuthController({
   const save = useCallback(
     async (value: string) => {
       const lifetime = hostLifetime(hostRef.current);
-      if (!lifetime || keyRef.current.operation.phase !== 'idle') return;
+      if (!lifetime || keyRef.current.operation.phase !== 'idle') return false;
       const runtime = readRuntime();
       if (runtime.sourceEnabled === false) {
         notify('NodeImage API Key 未保存：NodeSeek 来源已停用');
-        return;
+        return false;
       }
-      if (runtime.identityTrust !== 'confirmed' || runtime.identityKey === 'nodeseek:anonymous') {
+      if (
+        runtime.authSurfaceOpen ||
+        runtime.identityTrust !== 'confirmed' ||
+        runtime.identityKey === 'nodeseek:anonymous'
+      ) {
         notify('请先确认 NodeSeek 登录状态，再手动保存 NodeImage API Key');
-        return;
+        return false;
       }
       const operation: KeyOperation = {
         phase: 'saving',
@@ -389,6 +394,7 @@ export function useNodeImageAuthController({
         const current = readRuntime();
         return (
           current.sourceEnabled !== false &&
+          !current.authSurfaceOpen &&
           current.identityTrust === 'confirmed' &&
           current.identityKey === operation.owner.identityKey &&
           current.sessionEpoch === operation.owner.sessionEpoch
@@ -426,10 +432,12 @@ export function useNodeImageAuthController({
                 ? 'NodeImage API Key 未保存：NodeSeek 来源已停用'
                 : 'NodeImage API Key 未保存：NodeSeek 身份或会话已变化'
             );
-          return;
+          return false;
         }
+        return true;
       } catch (saveError) {
         if (hostLifetime(hostRef.current) === operation.lifetime) notify(errorMessage(saveError));
+        return false;
       } finally {
         if (keyOperationIsCurrent(operation)) publishKey({ ...keyRef.current, operation: { phase: 'idle' } });
       }
@@ -675,6 +683,18 @@ export function useNodeImageAuthController({
             await finish(flow, { kind: 'success', apiKey, owner: flow.owner });
           },
           connectTarget: webViewRef.current,
+          requestReconnect: () =>
+            new Promise<boolean>((resolve) => {
+              Alert.alert(
+                '重新授权 NodeImage？',
+                '现有会话的账号归属无法核对。继续将通过当前 NodeSeek 账号重新连接，可能占用一次 Connect 额度。',
+                [
+                  { text: '取消', style: 'cancel', onPress: () => resolve(false) },
+                  { text: '重新授权', onPress: () => resolve(true) }
+                ],
+                { cancelable: true, onDismiss: () => resolve(false) }
+              );
+            }),
           fail: (message) =>
             failFlow(
               flow,

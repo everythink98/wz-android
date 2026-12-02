@@ -117,3 +117,24 @@ it('rejects malformed short URLs and unsafe or unrelated lookup results', async 
     '显示地址'
   );
 });
+
+it.each(['', '   ', '#only', '?only', '/', 'https://'])(
+  'requires an image resource path in the lookup response: %j',
+  async (url) => {
+    const shortUrl = 'upload://abc.png';
+    const fetcher = async (input: string) =>
+      Response.json(input.endsWith('/session/csrf') ? { csrf: 'fixture' } : [{ short_url: shortUrl, url }]);
+    await expect(resolveLinuxDoUpload({ shortUrl, fetcher, userAgent: '' })).rejects.toThrow('显示地址');
+  }
+);
+
+it('resolves a relative resource in an upload lookup against the forum origin', async () => {
+  const shortUrl = 'upload://abc.png';
+  const fetcher = async (input: string) =>
+    Response.json(
+      input.endsWith('/session/csrf') ? { csrf: 'fixture' } : [{ short_url: shortUrl, url: '/uploads/example.png' }]
+    );
+  await expect(resolveLinuxDoUpload({ shortUrl, fetcher, userAgent: '' })).resolves.toBe(
+    'https://linux.do/uploads/example.png'
+  );
+});

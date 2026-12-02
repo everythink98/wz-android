@@ -5,7 +5,7 @@ import { nodeImageApiKeyFromResponse } from './upload';
 export type NodeImageAuthPhase = 'nodeimage-session' | 'nodeseek-cauth' | 'nodeimage-verify';
 export type NodeImageAuthOwner = Readonly<{ identityKey: string; sessionEpoch: number }>;
 export type NodeImageAuthState =
-  | { phase: 'nodeimage-session' }
+  | { phase: 'nodeimage-session'; confirmation?: 'pending' }
   | { phase: 'nodeseek-cauth'; connect: 'awaiting-ready' | 'started' }
   | { phase: 'nodeimage-verify'; payload: NodeImageAuthPayload }
   | { phase: 'terminal' };
@@ -86,14 +86,6 @@ export function runNodeImageAuthOpening(
     }
     return isCurrent() ? open(nonce) : null;
   });
-}
-
-export function closeNodeImageAuthOpening(
-  slot: { current: NodeImageAuthOpeningState },
-  finish: () => void | Promise<void>
-) {
-  cancelNodeImageAuthOpening(slot);
-  void finish();
 }
 
 export async function createNodeImageAuthNonce(secureRandomHex?: (byteCount: number) => Promise<string>) {
@@ -188,6 +180,7 @@ export async function processNodeImageAuthMessage(
     fail: (message: string) => void;
     mark: (state: 'connect-finished' | 'connect-started' | 'session-expired' | 'session-reused') => void;
     mountCurrentPhase: () => void;
+    requestReconnect?: () => Promise<boolean>;
   }
 ) {
   if (flow.state.phase === 'terminal') {
@@ -217,7 +210,12 @@ export async function processNodeImageAuthMessage(
   const messageType = String(data.type || '');
   const expectedMessage =
     flow.state.phase === 'nodeimage-session'
-      ? ['nodeimage-session-key', 'nodeimage-session-expired', 'nodeimage-session-error'].includes(messageType)
+      ? [
+          'nodeimage-session-key',
+          'nodeimage-session-owner-unconfirmed',
+          'nodeimage-session-expired',
+          'nodeimage-session-error'
+        ].includes(messageType)
       : flow.state.phase === 'nodeseek-cauth'
         ? ['nodeimage-connect-ready', 'nodeimage-auth-data', 'nodeimage-auth-error'].includes(messageType)
         : messageType === 'nodeimage-api-key';
@@ -228,7 +226,28 @@ export async function processNodeImageAuthMessage(
     fail('NodeSeek 身份、会话或 NodeImage 凭据已变化，请关闭后重试。');
     return;
   }
+  const providerOwnerMatches =
+    typeof data.nodeSeekUserId === 'string' &&
+    /^[1-9]\d*$/.test(data.nodeSeekUserId) &&
+    flow.owner.identityKey === 'nodeseek:' + data.nodeSeekUserId;
   if (flow.state.phase === 'nodeimage-session') {
+    if (flow.state.confirmation === 'pending') return;
+    if (
+      messageType === 'nodeimage-session-owner-unconfirmed' ||
+      (messageType === 'nodeimage-session-key' && !providerOwnerMatches)
+    ) {
+      const pending: NodeImageAuthState = { phase: 'nodeimage-session', confirmation: 'pending' };
+      flow.state = pending;
+      const reconnect = await effects.requestReconnect?.();
+      if (flow.state !== pending) return;
+      if (!reconnect) {
+        fail('无法核对当前 NodeImage 会话所属的 NodeSeek 账号。可重新授权或手动粘贴当前账号的 API Key。');
+        return;
+      }
+      flow.state = { phase: 'nodeseek-cauth', connect: 'awaiting-ready' };
+      effects.mountCurrentPhase();
+      return;
+    }
     if (messageType === 'nodeimage-session-key') {
       const apiKey = nodeImageApiKeyFromResponse(data);
       if (!apiKey) {
@@ -308,6 +327,10 @@ export async function processNodeImageAuthMessage(
   const apiKey = nodeImageApiKeyFromResponse(data);
   if (!apiKey) {
     fail(String(data.error || 'NodeImage 授权完成，但未返回 API Key。'));
+    return;
+  }
+  if (!providerOwnerMatches) {
+    fail('无法核对 NodeImage API Key 的账号归属。请核对 NodeSeek 账号后重试。');
     return;
   }
   if (terminateNodeImageAuthFlow(flow)) {

@@ -49,7 +49,7 @@ describe('Discourse action requests', () => {
     const request = buildDiscourseActionRequest({
       type: 'reply',
       topicId: '42',
-      content: '  hello forum  ',
+      content: '    hello forum  \n',
       replyToPostNumber: 3
     });
 
@@ -57,7 +57,7 @@ describe('Discourse action requests', () => {
       path: '/posts.json',
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: 'topic_id=42&raw=hello+forum&reply_to_post_number=3'
+      body: 'topic_id=42&raw=++++hello+forum++%0A&reply_to_post_number=3'
     });
   });
 
@@ -83,7 +83,7 @@ describe('Discourse action requests', () => {
       path: '/posts/1002.json',
       method: 'PUT',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: 'post%5Braw%5D=edited&post%5Boriginal_text%5D=+old%0A'
+      body: 'post%5Braw%5D=++edited++&post%5Boriginal_text%5D=+old%0A'
     });
     expect(buildDiscourseActionRequest({ type: 'delete-post', postId: 1002 })).toEqual({
       path: '/posts/1002.json',

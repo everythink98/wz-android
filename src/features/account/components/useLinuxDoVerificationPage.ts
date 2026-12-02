@@ -245,7 +245,10 @@ export function useLinuxDoVerificationPage({
       if (document.documentUrl && document.documentUrl !== url) return;
       setLoading(false);
       // A 403 may be the interactive challenge itself; keep the site's page usable.
-      if (statusCode !== 403) onSetLinuxDoWebViewError(`页面返回 HTTP ${statusCode}，可以重新打开后再试。`, key);
+      if (statusCode !== 403) {
+        form.retire();
+        onSetLinuxDoWebViewError(`页面返回 HTTP ${statusCode}，可以重新打开后再试。`, key, credentialAttempt);
+      }
     },
     onRenderProcessGone: () => {
       if (!isCurrent()) return;

@@ -8,6 +8,18 @@ vi.mock('expo-secure-store', () => ({
 vi.mock('react-native', () => ({ NativeModules: {} }));
 
 import { readYaohuoAccountStatus } from './accountStatus';
+import { yaohuoLoginRequirementReason } from './sessionParser';
+
+it('matches the actual Yaohuo login form with canonical or reordered return parameters', () => {
+  const form =
+    '<form name="login" method="post"><input id="logname" name="logname"><input id="password" name="logpass"></form>';
+  expect(yaohuoLoginRequirementReason(form, 'https://www.yaohuo.me/WapLogin.aspx?back=%2Fbbs%2F&SiteID=1000')).toBe(
+    'expired'
+  );
+  for (const suffix of ['/bbs/?siteid=1000', '/waplogin.aspx?siteid=42', '/waplogin.aspx?siteid=1000&siteid=42']) {
+    expect(yaohuoLoginRequirementReason(form, 'https://www.yaohuo.me' + suffix)).toBeUndefined();
+  }
+});
 
 const readManagedCookieHeader = vi.fn(async () => ({
   status: 'ok' as const,

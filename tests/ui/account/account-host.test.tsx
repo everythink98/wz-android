@@ -148,18 +148,16 @@ describe('AccountHost NodeImage authorization boundary', () => {
     await act(() => historyChange?.({ nativeEvent: { url: 'https://www.nodeimage.com/#done', loading: false } }));
     expect(baseProps.setLoadingNodeImageAuthPage).not.toHaveBeenCalled();
 
-    await act(async () => {
-      view.rerender(
-        <AccountHost
-          {...baseProps}
-          nodeImageAuthDocument={{
-            injectedJavaScript: 'connect-script',
-            key: '1:nodeseek-cauth',
-            url: 'https://www.nodeseek.com/connect?target=NodeImage'
-          }}
-        />
-      );
-    });
+    await view.rerender(
+      <AccountHost
+        {...baseProps}
+        nodeImageAuthDocument={{
+          injectedJavaScript: 'connect-script',
+          key: '1:nodeseek-cauth',
+          url: 'https://www.nodeseek.com/connect?target=NodeImage'
+        }}
+      />
+    );
 
     expect(nodeImageWebViewProps.source).toEqual({
       uri: 'https://www.nodeseek.com/connect?target=NodeImage'
@@ -167,18 +165,16 @@ describe('AccountHost NodeImage authorization boundary', () => {
     expect(nodeImageWebViewProps.injectedJavaScript).toBe('connect-script');
     expect(nodeImageWebViewMounts).toBe(2);
 
-    await act(async () => {
-      view.rerender(
-        <AccountHost
-          {...baseProps}
-          nodeImageAuthDocument={{
-            injectedJavaScript: 'verify-script',
-            key: '1:nodeimage-verify',
-            url: 'https://www.nodeimage.com/'
-          }}
-        />
-      );
-    });
+    await view.rerender(
+      <AccountHost
+        {...baseProps}
+        nodeImageAuthDocument={{
+          injectedJavaScript: 'verify-script',
+          key: '1:nodeimage-verify',
+          url: 'https://www.nodeimage.com/'
+        }}
+      />
+    );
 
     expect(nodeImageWebViewProps.source).toEqual({ uri: 'https://www.nodeimage.com/' });
     expect(nodeImageWebViewProps.injectedJavaScript).toBe('verify-script');

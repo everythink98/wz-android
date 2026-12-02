@@ -13,6 +13,7 @@ import { getNodeSeekFeed, getNodeSeekTopic } from '@/sources/nodeseek/reader';
 import { getV2exFeed, getV2exTopic } from '@/sources/v2ex/reader';
 import {
   accessRequirementFromObject,
+  accessRequirementFromNoticeText,
   accessRequirementFromPlainText,
   accessRequirementFromText
 } from '@/domain/forum/accessRequirements';
@@ -21,6 +22,11 @@ import { parseYaohuoTopicHtml } from '@/sources/yaohuo/topicParser';
 import { forumAccessRequirementText } from '@/domain/forum/presentation';
 
 describe('Android local access requirement detection', () => {
+  it('preserves literal level markers in plain notices and escaped HTML', () => {
+    const expected = { type: 'level', label: '需等级', detail: '需要等级 <Lv2> 才能查看' };
+    expect(accessRequirementFromNoticeText('需要等级 <Lv2> 才能查看')).toEqual(expected);
+    expect(accessRequirementFromText('<p>需要等级 &lt;Lv2&gt; 才能查看</p>')).toEqual(expected);
+  });
   it('matches already decoded DOM text without reinterpreting literal markup or entities', () => {
     expect(accessRequirementFromPlainText('<script>权限不足</script>')).toEqual({
       type: 'permission',

@@ -1,8 +1,8 @@
+import { captureDiagnosticEvents } from '../../tests/helpers/diagnosticEvents';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { REQUEST_CANCELED_MESSAGE } from '@/platform/network/request';
 import { readWithinAggregateSourceBudget } from './readAggregation';
 import { beginDiagnosticTrace, setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
-import type { DiagnosticEvent } from '@/platform/diagnostics/diagnosticPolicy';
 
 describe('readWithinAggregateSourceBudget', () => {
   afterEach(() => {
@@ -12,10 +12,7 @@ describe('readWithinAggregateSourceBudget', () => {
 
   it('shares one absolute preparation deadline across network readiness and provider identity', async () => {
     vi.useFakeTimers();
-    const events: DiagnosticEvent[] = [];
-    setDiagnosticWriter((line) => {
-      events.push(JSON.parse(line));
-    });
+    const events = captureDiagnosticEvents();
     const trace = beginDiagnosticTrace('feed', 'load', { source: 'all' });
     let finishIdentity!: () => void;
     const identity = new Promise<void>((resolve) => {

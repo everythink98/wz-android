@@ -3,10 +3,9 @@ import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { installDeviceApk } from './device-apk-install.mjs';
-import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { PNG } from 'pngjs';
-import { assertAgentDeviceVersion, runAgentDevice } from './agent-device-runtime.mjs';
+import { assertAgentDeviceVersion, assertCompleteDeviceReplay, runAgentDevice } from './agent-device-runtime.mjs';
 import { buildDeviceProof } from './device-proof-build.mjs';
 import { proofDeviceForSerial, withProofCheckpoint } from './review-proof-checkpoint.mjs';
 
@@ -54,15 +53,37 @@ export function assertVisualEnvironment(expected, actual) {
   if (!isDeepStrictEqual(expected, actual)) throw new Error('Visual environment mismatch; baseline comparison refused');
 }
 
+export function assertVisualFontFrames(directory) {
+  for (const frame of visualFrames.filter((frame) => frame.font > 1)) {
+    const regular = PNG.sync.read(readFileSync(path.join(directory, `${frame.scene}-${frame.theme}-1.png`)));
+    const enlarged = PNG.sync.read(readFileSync(path.join(directory, frame.name)));
+    if (regular.width !== enlarged.width || regular.height !== enlarged.height)
+      throw new Error(`Font frame dimensions differ: ${frame.scene}`);
+    if (regular.data.equals(enlarged.data)) throw new Error(`Font sizes render identical pixels: ${frame.scene}`);
+  }
+}
+
 export function loadApprovedVisualBaseline(directory) {
   const report = readJson(path.join(directory, 'baseline.json'));
-  if (!report.approvedAt || !report.stable || report.frames?.length !== visualFrames.length)
+  if (
+    !report.approvedAt ||
+    report.stable !== true ||
+    report.restoration?.phase !== 'restored' ||
+    report.frames?.length !== visualFrames.length
+  )
     throw new Error('Missing complete approved visual baseline');
   for (const frame of visualFrames) {
     const record = report.frames.find((item) => item.name === frame.name);
-    if (!record || hashFile(path.join(directory, frame.name)) !== record.captures?.[0])
+    if (
+      !Array.isArray(record?.captures) ||
+      record.captures.length !== 3 ||
+      !record.captures.every((hash) => typeof hash === 'string' && /^[a-f0-9]{64}$/u.test(hash))
+    )
+      throw new Error('Approved visual baseline requires three captures per frame');
+    if (hashFile(path.join(directory, frame.name)) !== record.captures[0])
       throw new Error(`Reviewed baseline checksum changed: ${frame.name}`);
   }
+  assertVisualFontFrames(directory);
   return report;
 }
 
@@ -79,6 +100,7 @@ export function approveVisualBaseline(candidate, directory = baselineDirectory) 
         throw new Error('Candidate changed after stability verification');
     }
   }
+  for (let round = 1; round <= 3; round++) assertVisualFontFrames(path.join(candidate, `round-${round}`));
   mkdirSync(directory, { recursive: true });
   for (const frame of visualFrames)
     copyFileSync(path.join(candidate, 'round-1', frame.name), path.join(directory, frame.name));
@@ -131,6 +153,7 @@ async function main() {
   let report;
   try {
     const outcome = await withProofCheckpoint({
+      privateStorage: true,
       directory: path.join(root, '.codex-tmp', 'review-remediation-checkpoints', device.avd),
       device,
       prepare: () => installDeviceApk({ adb: device.adb, pkg: device.package, apk, expected: before }),
@@ -174,9 +197,15 @@ async function main() {
           for (const frame of visualFrames) {
             const image = path.join(target, frame.name);
             const session = `visual-${path.basename(directory)}-${round}-${frame.scene}-${frame.theme}-${frame.font}`;
+            const replayFile = path.join(root, 'dev', 'visual-gallery', 'capture.ad');
+            const junit = path.join(target, `${frame.name}.junit.xml`);
             const args = [
               'test',
-              'dev/visual-gallery/capture.ad',
+              replayFile,
+              '--reporter',
+              'default',
+              '--reporter',
+              `junit:${junit}`,
               '--retries',
               '0',
               '--platform',
@@ -202,6 +231,7 @@ async function main() {
             let output;
             try {
               output = runAgentDevice(args, { capture: true, echoCapture: false });
+              assertCompleteDeviceReplay(readFileSync(junit, 'utf8'), replayFile, session);
             } catch (error) {
               writeFileSync(
                 path.join(target, `${frame.name}.log`),
@@ -242,6 +272,7 @@ async function main() {
                 path.join(target, `diff-${frame.name}`)
               );
           }
+          assertVisualFontFrames(target);
         }
         return report;
       }
@@ -268,4 +299,4 @@ async function main() {
   }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) await main();
+if (import.meta.main) await main();

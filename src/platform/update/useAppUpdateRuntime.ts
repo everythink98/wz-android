@@ -38,8 +38,6 @@ import {
 } from '@/platform/diagnostics/diagnostics';
 import { normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
 
-export type { AppUpdatePhase } from './appUpdateOperation';
-
 type UseAppUpdateRuntimeOptions = {
   autoCheck?: boolean;
   beforeRequest?: () => Promise<void>;

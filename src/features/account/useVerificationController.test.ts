@@ -1,3 +1,4 @@
+import { captureDiagnosticEvents } from '../../../tests/helpers/diagnosticEvents';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const effectCleanups = vi.hoisted(() => [] as (() => void)[]);
@@ -67,7 +68,7 @@ import type { AccountReconcileResult, LinuxDoReadingRecovery } from '@/domain/se
 import type { Fetcher } from '@/platform/network/request';
 import { waitForLinuxDoLoginInitialization } from '@/platform/network/linuxDoLoginInitialization';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
-import type { DiagnosticEvent, DiagnosticFields } from '@/platform/diagnostics/diagnosticPolicy';
+import type { DiagnosticFields } from '@/platform/diagnostics/diagnosticPolicy';
 import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { useVerificationController } from './useVerificationController';
@@ -293,10 +294,7 @@ describe('linux.do visible verification coordinator', () => {
   });
 
   it('preserves one explicit login open while the previous panel is closing', async () => {
-    const events: DiagnosticEvent[] = [];
-    setDiagnosticWriter((line) => {
-      events.push(JSON.parse(line));
-    });
+    const events = captureDiagnosticEvents();
     vi.useFakeTimers();
     const { controller, showLinuxDoPanelRef, onLinuxDoSurfaceOpened, updateLinuxDoSession } = createController();
     expect(controller.changeLinuxDoPanel(true)).toBe(true);
@@ -425,10 +423,7 @@ describe('linux.do visible verification coordinator', () => {
   it.each(['close', 'navigation', 'disabled', 'background', 'unmount'] as const)(
     'discards an explicit login open queued during closing on %s',
     async (exit) => {
-      const events: DiagnosticEvent[] = [];
-      setDiagnosticWriter((line) => {
-        events.push(JSON.parse(line));
-      });
+      const events = captureDiagnosticEvents();
       vi.useFakeTimers();
       let enabled = true;
       const { controller, showLinuxDoPanelRef, onLinuxDoSurfaceOpened } = createController({
@@ -459,10 +454,7 @@ describe('linux.do visible verification coordinator', () => {
   );
 
   it('cancels queued reading recovery when an explicit login open replaces it', async () => {
-    const events: DiagnosticEvent[] = [];
-    setDiagnosticWriter((line) => {
-      events.push(JSON.parse(line));
-    });
+    const events = captureDiagnosticEvents();
     vi.useFakeTimers();
     const { controller, showLinuxDoPanelRef, updateLinuxDoSession } = createController();
     controller.changeLinuxDoPanel(true);
@@ -709,10 +701,7 @@ describe('linux.do visible verification coordinator', () => {
   });
 
   it('does not refresh page evidence or user agent from a stopped document after navigation begins', async () => {
-    const events: DiagnosticEvent[] = [];
-    setDiagnosticWriter((line) => {
-      events.push(JSON.parse(line) as DiagnosticEvent);
-    });
+    const events = captureDiagnosticEvents();
     const { controller, linuxDoWebViewSessionRef, commitLinuxDoWebViewUserAgent } = createController({
       fetcher: vi.fn<Fetcher>()
     });
@@ -757,10 +746,7 @@ describe('linux.do visible verification coordinator', () => {
   it.each(['completed', 'verification-required', 'failed', 'stale'] as const)(
     'links a reading batch to its verification attempt and %s result without an identity probe',
     async (outcome) => {
-      const events: DiagnosticEvent[] = [];
-      setDiagnosticWriter((line) => {
-        events.push(JSON.parse(line) as DiagnosticEvent);
-      });
+      const events = captureDiagnosticEvents();
       const { controller, reconcileAccountStatus, onLinuxDoSurfaceClosed } = createController({
         getLinuxDoSurfaceGeneration: () => 23
       });
@@ -802,10 +788,7 @@ describe('linux.do visible verification coordinator', () => {
     async (state) => {
       vi.useFakeTimers();
       vi.setSystemTime(5000);
-      const events: DiagnosticEvent[] = [];
-      setDiagnosticWriter((line) => {
-        events.push(JSON.parse(line) as DiagnosticEvent);
-      });
+      const events = captureDiagnosticEvents();
       const { controller, linuxDoWebViewSessionRef, reconcileAccountStatus } = createController({
         fetcher: vi.fn<Fetcher>()
       });
@@ -902,15 +885,15 @@ describe('linux.do visible verification coordinator', () => {
   );
 
   it.each([
-    ['https://linux.do', 'https://user@linux.do/latest:1'],
-    ['https://linux.do', 'https://linux.do:443/latest:1'],
-    ['https://linux.do', 'https://linux.do.evil.invalid/latest:1'],
-    ['https://linux.do', 'https://linux.do/latest:NaN'],
-    ['https://linux.do', `https://linux.do/latest:${'9'.repeat(309)}`],
-    ['https://linux.do/latest', 'https://linux.do/challenge:1'],
-    ['https://user@linux.do/latest', 'https://linux.do/latest:1'],
-    ['https://linux.do:443/latest', 'https://linux.do/latest:1']
-  ])('rejects untrusted document authority and clock values through %s', async (url, documentKey) => {
+    ['document userinfo', 'https://linux.do', 'https://user@linux.do/latest:1'],
+    ['explicit document port', 'https://linux.do', 'https://linux.do:443/latest:1'],
+    ['foreign document host', 'https://linux.do', 'https://linux.do.evil.invalid/latest:1'],
+    ['non-numeric document clock', 'https://linux.do', 'https://linux.do/latest:NaN'],
+    ['overflowing document clock', 'https://linux.do', `https://linux.do/latest:${'9'.repeat(309)}`],
+    ['mismatched document path', 'https://linux.do/latest', 'https://linux.do/challenge:1'],
+    ['navigation userinfo', 'https://user@linux.do/latest', 'https://linux.do/latest:1'],
+    ['explicit navigation port', 'https://linux.do:443/latest', 'https://linux.do/latest:1']
+  ])('rejects verification evidence with %s', async (_reason, url, documentKey) => {
     const { controller, linuxDoWebViewSessionRef } = createController({ fetcher: vi.fn<Fetcher>() });
     await controller.showLinuxDoVerification();
     controller.handleLinuxDoMessage(
@@ -932,10 +915,7 @@ describe('linux.do visible verification coordinator', () => {
   it.each(['check', 'close', 'refresh', 'background', 'renderer-error', 'unmount'] as const)(
     'cancels egress diagnostics on %s without waiting for the probe or accepting late results',
     async (exit) => {
-      const events: DiagnosticEvent[] = [];
-      setDiagnosticWriter((line) => {
-        events.push(JSON.parse(line) as DiagnosticEvent);
-      });
+      const events = captureDiagnosticEvents();
       let active = true;
       const { controller, linuxDoWebViewSessionRef, reconcileAccountStatus } = createController({
         fetcher: vi.fn<Fetcher>(),
@@ -1699,10 +1679,7 @@ describe('linux.do visible verification coordinator', () => {
   ])(
     'closes a visible surface once and makes hidden repeated closes no-op after initialization %s',
     async ({ initialized, pageInitialized, hasChallengeMarker }) => {
-      const events: DiagnosticEvent[] = [];
-      setDiagnosticWriter((line) => {
-        events.push(JSON.parse(line));
-      });
+      const events = captureDiagnosticEvents();
       const { controller, onLinuxDoSurfaceClosed, showLinuxDoPanelRef, linuxDoWebViewSessionRef } = createController({
         reconcileAccountStatus: async () => ({ status: 'anonymous', session: anonymousSession })
       });

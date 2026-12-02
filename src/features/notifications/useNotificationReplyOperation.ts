@@ -14,6 +14,7 @@ type Operation =
       dispatchState: RequestDispatchState;
     };
 type Confirmation = {
+  content: string;
   controller: AbortController;
   scope: Scope;
   completed: Promise<void>;
@@ -105,21 +106,30 @@ export function useNotificationReplyOperation(getScope: () => Scope & { canAcces
     current?.controller.abort();
     current?.complete();
   }, []);
-  const beginConfirmation = useCallback(() => {
-    if (confirmation.current) return null;
-    const scope = getScopeRef.current();
-    if (!scope.canAccessSource) return null;
-    const controller = new AbortController();
-    let complete!: () => void;
-    let fail!: (error: unknown) => void;
-    const completed = new Promise<void>((resolve, reject) => {
-      complete = resolve;
-      fail = reject;
-    });
-    const request: Confirmation = { controller, scope, completed, complete, fail };
-    confirmation.current = request;
-    return request;
-  }, [getScopeRef]);
+  const cancelChangedDraft = useCallback(
+    (content: string) => {
+      if (confirmation.current && confirmation.current.content !== content) cancelConfirmation();
+    },
+    [cancelConfirmation]
+  );
+  const beginConfirmation = useCallback(
+    (content: string) => {
+      if (confirmation.current) return null;
+      const scope = getScopeRef.current();
+      if (!scope.canAccessSource) return null;
+      const controller = new AbortController();
+      let complete!: () => void;
+      let fail!: (error: unknown) => void;
+      const completed = new Promise<void>((resolve, reject) => {
+        complete = resolve;
+        fail = reject;
+      });
+      const request: Confirmation = { content, controller, scope, completed, complete, fail };
+      confirmation.current = request;
+      return request;
+    },
+    [getScopeRef]
+  );
   const consumeConfirmation = useCallback(
     (request: Confirmation) => {
       const current = confirmation.current;
@@ -154,6 +164,7 @@ export function useNotificationReplyOperation(getScope: () => Scope & { canAcces
     isUncertain,
     forgetUncertain,
     beginConfirmation,
+    cancelChangedDraft,
     consumeConfirmation,
     cancelConfirmation,
     cancel

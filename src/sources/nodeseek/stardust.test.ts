@@ -1,10 +1,150 @@
 import { describe, expect, it } from 'vitest';
-import { fetchNodeSeekStardustStatus, normalizeNodeSeekStardustStatus } from './stardust';
+import {
+  fetchNodeSeekStardustPaymentPage,
+  fetchNodeSeekStardustStatus,
+  normalizeNodeSeekStardustStatus,
+  summarizeNodeSeekStardustPaymentPages
+} from './stardust';
 import { normalizeNodeSeekStardustMarkers } from './stardustMarkup';
 import { prepareNodeSeekForumContent } from './topicParser';
 import { parseForumContentHtml, parseHtml } from '@/domain/forum/html';
+import { browserFetchIntentFromInit } from '@/platform/network/browserFetchIntent';
 
 describe('NodeSeek composer write protocols', () => {
+  const receipt = { receiverMemberId: '42', amount: 5, refId: 1001, description: '', oneTime: false };
+
+  it.each([
+    { peer: 7, more: false, people: 1 },
+    { peer: undefined, more: false, people: null },
+    { peer: 0, more: true, people: null }
+  ])(
+    'distinguishes payment records from distinct payers across pages ($peer, $more)',
+    async ({ peer, more, people }) => {
+      const options = {
+        receive: receipt,
+        userAgent: 'test-agent',
+        fetcher: async (input: string) =>
+          Response.json(
+            new URL(input).searchParams.has('before_id')
+              ? { success: true, records: [{ id: 8, peer_id: peer, diff: 5 }], exist_more: more }
+              : { success: true, records: [{ id: 9, peer_id: 7, diff: 3 }], exist_more: true, cursor: 9 }
+          )
+      };
+      const first = await fetchNodeSeekStardustPaymentPage(options);
+      const second = await fetchNodeSeekStardustPaymentPage({ ...options, beforeId: 9 });
+      const { totals: result } = summarizeNodeSeekStardustPaymentPages([first, second]);
+      expect(result).toMatchObject({ participantCount: people, paymentCount: 2, totalAmount: 8 });
+      expect(Boolean(result.partial)).toBe(more);
+    }
+  );
+
+  it('reads only the first payment page and payer status when a card appears', async () => {
+    const reads: unknown[] = [];
+    const result = await fetchNodeSeekStardustStatus({
+      receive: receipt,
+      currentMemberId: '7',
+      userAgent: 'test-agent',
+      fetcher: async (input, init) => {
+        const params = new URL(input).searchParams;
+        const before = params.get('before_id');
+        const peer = params.get('peer_id');
+        reads.push([
+          params.get('member_id'),
+          params.get('ref_id'),
+          params.get('count'),
+          peer,
+          before,
+          browserFetchIntentFromInit(init)
+        ]);
+        if (peer)
+          return Response.json({ success: true, records: [{ id: 91, peer_id: 7, diff: 3 }], exist_more: false });
+        return Response.json(
+          before === '90'
+            ? { success: true, records: [{ id: 89, peer_id: 8, diff: 5 }], exist_more: false }
+            : { success: true, records: [{ id: 91, peer_id: 7, diff: 3 }], exist_more: true, cursor: 90 }
+        );
+      }
+    });
+    expect(result).toMatchObject({
+      participantCount: 1,
+      paymentCount: 1,
+      totalAmount: 3,
+      paid: true,
+      closed: false,
+      partial: true
+    });
+    const intent = { owner: 'topic', priority: 'foreground' };
+    expect(reads).toEqual([
+      ['42', '1001', '10', null, null, intent],
+      ['42', '1001', '10', '7', null, intent]
+    ]);
+  });
+
+  it('marks incomplete payment totals when a continuation is unavailable', async () => {
+    for (const cursor of [undefined, 90]) {
+      let requests = 0;
+      const result = await fetchNodeSeekStardustStatus({
+        receive: receipt,
+        userAgent: 'test-agent',
+        fetcher: async () => {
+          if (++requests > 1) return new Response('rate limited', { status: 429 });
+          return Response.json({ success: true, records: [{ id: 91, diff: 3 }], exist_more: true, cursor });
+        }
+      });
+      expect(result).toMatchObject({
+        participantCount: null,
+        paymentCount: 1,
+        totalAmount: 3,
+        paid: false,
+        closed: false,
+        partial: true
+      });
+      expect(result.firstPage?.continuation).toEqual(
+        cursor ? { kind: 'next', beforeId: cursor } : { kind: 'unavailable' }
+      );
+      expect(requests).toBe(1);
+    }
+  });
+
+  it('does not count an overlapping payment again or advance a repeated cursor', async () => {
+    const pages = [
+      {
+        success: true,
+        records: [
+          { id: 100, diff: 2 },
+          { id: 99, diff: 4 }
+        ],
+        exist_more: true,
+        cursor: 99
+      },
+      {
+        success: true,
+        records: [
+          { id: 99, diff: 4 },
+          { id: 98, diff: 5 }
+        ],
+        exist_more: true,
+        cursor: 99
+      }
+    ];
+    let requests = 0;
+    const options = {
+      receive: receipt,
+      userAgent: 'test-agent',
+      fetcher: async () => Response.json(pages[requests++])
+    };
+    const first = await fetchNodeSeekStardustPaymentPage(options);
+    const second = await fetchNodeSeekStardustPaymentPage({ ...options, beforeId: 99 });
+    expect(second.continuation).toEqual({ kind: 'unavailable' });
+    const { totals: result } = summarizeNodeSeekStardustPaymentPages([first, second]);
+    expect(requests).toBe(2);
+    expect(result).toEqual({
+      participantCount: null,
+      paymentCount: 3,
+      totalAmount: 11,
+      partial: true
+    });
+  });
   it('reports an HTTP failure when the status endpoint returns a plain error page', async () => {
     await expect(
       fetchNodeSeekStardustStatus({
@@ -63,14 +203,14 @@ describe('NodeSeek composer write protocols', () => {
         peerPayload: { success: true, records: [{ diff: 5 }], exist_more: false },
         oneTime: false
       })
-    ).toEqual({ participantCount: 3, totalAmount: 8, paid: true, closed: false });
+    ).toEqual({ participantCount: null, paymentCount: 3, totalAmount: 8, paid: true, closed: false });
     expect(
       normalizeNodeSeekStardustStatus({
         listPayload: { success: true, records: [{ diff: 0 }], exist_more: false },
         peerPayload: { success: true, records: [], exist_more: false },
         oneTime: true
       })
-    ).toEqual({ participantCount: 1, totalAmount: 0, paid: false, closed: true });
+    ).toEqual({ participantCount: null, paymentCount: 1, totalAmount: 0, paid: false, closed: true });
     expect(() => normalizeNodeSeekStardustStatus({ listPayload: { success: true, list: [] }, oneTime: false })).toThrow(
       'NodeSeek Stardust 返回内容格式不正确'
     );

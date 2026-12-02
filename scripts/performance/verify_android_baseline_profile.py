@@ -16,6 +16,21 @@ METADATA = "assets/dexopt/baseline.profm"
 BUNDLE = "assets/index.android.bundle"
 
 
+def stored_reader_font(apk, source):
+    font = source.read_bytes()
+    if not font:
+        raise ValueError("Empty source reader font")
+    with zipfile.ZipFile(apk) as archive:
+        matches = [entry for entry in archive.infolist()
+                   if entry.filename.startswith("res/") and entry.file_size == len(font) and archive.read(entry) == font]
+        if len(matches) != 1:
+            raise ValueError("Expected exactly one resource matching the source reader font in the APK")
+        entry = matches[0]
+        if entry.compress_type != zipfile.ZIP_STORED:
+            raise ValueError(f"Reader font cannot be mapped directly: {entry.filename} is compressed")
+        return entry.filename
+
+
 def rules_from(path):
     return {
         match[1] for line in path.read_text(encoding="utf-8").splitlines()
@@ -84,6 +99,7 @@ def main():
     parser.add_argument("--apk", type=Path, required=True)
     parser.add_argument("--mapping", type=Path, required=True)
     parser.add_argument("--project-profile", type=Path)
+    parser.add_argument("--reader-font", type=Path, help="Verify that the candidate APK stores this font uncompressed")
     parser.add_argument("--control-apk", type=Path)
     parser.add_argument("--control-mapping", type=Path)
     parser.add_argument("--startup-profile", type=Path, help="Compare DEX placement with the same project Baseline Profile")
@@ -101,6 +117,8 @@ def main():
 
     code, compiled, size = inspect(args.apk, args.mapping, args.profgen_jar)
     result = {"profileBytes": size, "packagedRules": len(compiled), "dexFiles": len(code) - 1}
+    if args.reader_font:
+        result["storedReaderFont"] = stored_reader_font(args.apk, args.reader_font)
     if args.project_profile:
         project = rules_from(args.project_profile)
         matching = project & compiled

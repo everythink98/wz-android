@@ -69,9 +69,10 @@ export function sensitiveReplayPlan(source, appPackage) {
     else if (/^wait stable (?:500 10000|1500 15000)$/.test(value)) steps.push(value.split(' '));
     else if (value.startsWith('press ')) steps.push(['press', selector(value.slice(6), step)]);
     else {
-      const wait = /^wait (.+) (10000|60000)$/.exec(value);
+      const wait = /^wait (.+) (10000|60000|240000)$/.exec(value);
       const find = /^find (.+) click$/.exec(value);
-      if (wait) steps.push(['wait', selector(wait[1], step), wait[2]]);
+      if (wait && Number(wait[2]) <= Number(headers.get('timeout')))
+        steps.push(['wait', selector(wait[1], step), wait[2]]);
       else if (find) steps.push(['find', selector(find[1], step), 'click']);
       else throw failure('INVALID_SCRIPT', step);
     }

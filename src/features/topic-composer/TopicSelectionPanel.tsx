@@ -2,7 +2,7 @@ import { useMemo } from 'react';
 import { FlatList, ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import { Chip, List, Searchbar } from 'react-native-paper';
 import { CheckCircle2, CheckSquare2, Circle, Plus, Search, Square, X } from 'lucide-react-native';
-import type { TopicTag } from '@/domain/forum/topicComposer';
+import type { TopicDraft, TopicTag } from '@/domain/forum/topicComposer';
 import { AppButton } from '@/ui/controls/ButtonControls';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import {
@@ -86,7 +86,7 @@ export function TopicSelectionPanel({
   error?: string;
   hint?: string;
   tagSearch: Omit<ReturnType<typeof useTopicTagSearch>, 'retry'>;
-  onChangeDraft: ReturnType<typeof useTopicComposerController>['change'];
+  onChangeDraft: (update: (draft: TopicDraft) => TopicDraft) => void;
   onChangeCategory: (id: string) => void;
   onRetryTags: () => void;
   onSelectCategory: () => void;

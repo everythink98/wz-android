@@ -273,6 +273,20 @@ describe('runNodeSeekAction', () => {
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
 
+  it.each([200, 429, 502])('keeps an unlabelled HTML verification response at HTTP %i uncertain', async (status) => {
+    const fetcher = vi.fn(
+      async () =>
+        new Response('<title>Just a moment</title><form id="challenge-form"></form>', {
+          status,
+          headers: { 'content-type': 'text/html' }
+        })
+    );
+    await expect(
+      runNodeSeekAction({ request: buildNodeSeekAttendanceRequest({ random: false }), fetcher })
+    ).rejects.toMatchObject({ source: 'nodeseek', reason: 'cloudflare', status, serverRejected: false });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
   it('does not mark generic 403 refusals as expired login cookies', async () => {
     const rejectedFetcher = vi.fn(async () => jsonResponse({}, 403));
 
@@ -397,3 +411,15 @@ describe('runNodeSeekAction', () => {
     ).rejects.toThrow('NodeSeek 返回内容格式不正确');
   });
 });
+it.each(['8', undefined])(
+  'rejects a write readback whose returned poll ID is %s rather than the requested ID',
+  async (id) => {
+    await expect(
+      fetchNodeSeekVoteInfo({
+        pollId: '7',
+        userAgent: 'fixture',
+        fetcher: async () => jsonResponse({ id, items: [{ id: 'a', text: 'option' }] })
+      })
+    ).rejects.toThrow();
+  }
+);

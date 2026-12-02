@@ -115,7 +115,9 @@ export function MessageSubmissionFixture({
       setCenterVisible: () => {},
       openSystemSettings: async () => {},
       retryInitialization: async () => {},
-      setGlobalEnabled: async () => false,
+      sourceCleanupFailures: {},
+      requestPermission: async () => ({ status: 'invalidated' }),
+      setGlobalEnabled: async () => ({ status: 'invalidated' }),
       setSourceEnabled: async () => {},
       refreshSnapshots: async () => {
         await transport.refresh();

@@ -1,4 +1,6 @@
-const navigation = ':is(header, nav, .header, .navbar, .topbar, [role="banner"], [role="navigation"]) a[href]';
+const navigation = ['header', 'nav', '.header', '.navbar', '.topbar', '[role="banner"]', '[role="navigation"]']
+  .map((container) => `${container} a[href]`)
+  .join(', ');
 const navigationLinks = `${navigation}, body > a.btn[href], :scope > a.btn[href]`;
 const accountPageLinks = `${navigationLinks}, a.btn[href], form a[href]`;
 const excluded =
@@ -36,8 +38,8 @@ export const NODESEEK_BROWSER_GUEST_CONTROLS = String.raw`
         node = node.parentElement;
       }
       if (node) continue;
-      login ||= loginLink;
-      register ||= registerLink;
+      login = login || loginLink;
+      register = register || registerLink;
       if (login && register) return true;
     }
     return false;

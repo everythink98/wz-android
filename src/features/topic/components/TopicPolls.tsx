@@ -13,6 +13,22 @@ function topicPollKey(poll: TopicPoll, index: number) {
   return poll.id || poll.name || `poll-${index}`;
 }
 
+export type TopicPollSelections = Record<string, { baseline: string; choices: string[] }>;
+
+export function pollSelectionBaseline(poll: TopicPoll) {
+  return JSON.stringify([
+    poll.closed,
+    poll.voted,
+    poll.multiple,
+    poll.options.map((option) => [option.id, Boolean(option.selected)])
+  ]);
+}
+
+export function selectedPollOptions(poll: TopicPoll, selection?: TopicPollSelections[string]) {
+  if (!poll.closed && !poll.voted && selection?.baseline === pollSelectionBaseline(poll)) return selection.choices;
+  return poll.options.filter((option) => option.selected).map((option) => option.id);
+}
+
 function pollChoiceRangeLabel(poll: TopicPoll) {
   if (!poll.multiple) {
     return undefined;
@@ -69,7 +85,7 @@ export function TopicPolls({
   onLockPoll?: (poll: TopicPoll) => void;
   onTogglePollSelection: (key: string, poll: TopicPoll, optionId: string) => void;
   onVotePoll: (poll: TopicPoll, optionIds: string[]) => void;
-  pollSelections: Record<string, string[]>;
+  pollSelections: TopicPollSelections;
   polls: TopicPoll[];
   source?: Source;
   styles: TopicStyles;
@@ -93,8 +109,7 @@ export function TopicPolls({
         const pollKey = `${keyPrefix}-${topicPollKey(poll, index)}`;
         const hasCounts = poll.options.some((option) => typeof option.count === 'number');
         const totalVotes = pollTotalVotes(poll);
-        const selectedOptionIds =
-          pollSelections[pollKey] || poll.options.filter((option) => option.selected).map((option) => option.id);
+        const selectedOptionIds = selectedPollOptions(poll, pollSelections[pollKey]);
         const selectedSet = new Set(selectedOptionIds);
         const discoursePollReady = !isDiscourseSource(source) || Boolean(poll.postId && poll.name);
         const pollReadonly = Boolean(poll.readonly || decision.reason === 'unsupported');

@@ -11,6 +11,16 @@ import type { Reply } from './models';
 import { parseForumContentHtml } from './html';
 
 describe('quoted post contract', () => {
+  it('does not borrow the nested quote author or topic link for its outer excerpt', () => {
+    const root = parseForumContentHtml(
+      '<aside class="quote" data-topic="42" data-post="3"><blockquote>Outer <aside class="quote" data-topic="84" data-post="7"><div class="title">Other: <a href="/t/topic/84">Nested</a></div></aside></blockquote></aside>'
+    );
+    const quote = root.querySelector('aside')!;
+    const metadata = discourseQuotedPostMetadataFromNode(quote, 'linuxdo');
+    expect(metadata?.reference).toEqual({ source: 'linuxdo', topicId: '42', postNumber: 3 });
+    expect(metadata?.author).toBeUndefined();
+    expect(metadata?.topicUrl).toBeUndefined();
+  });
   it.each([
     {
       src: '/user_avatar/linux.do/alice/48/1.png',

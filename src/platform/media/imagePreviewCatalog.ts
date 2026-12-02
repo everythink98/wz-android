@@ -146,7 +146,9 @@ function imagePreviewEntryFromDescriptor(
     descriptor.lightboxOriginal,
     descriptor.originalSource,
     descriptor.dataOriginal,
-    bestSrcsetImageUrlFromCandidates(sourceSetCandidates, isAllowedPreviewImageSource),
+    bestSrcsetImageUrlFromCandidates(sourceSetCandidates, (url) =>
+      isPreparedPreviewImageSource(normalizeImagePreviewUrl(url))
+    ),
     descriptor.dataSource,
     displayUri,
     descriptor.source

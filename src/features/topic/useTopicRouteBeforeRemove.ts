@@ -3,6 +3,7 @@ import { createContext, createElement, type ReactNode, useCallback, useContext, 
 
 const InteractionBackContext = createContext<(close: (() => void) | null) => void>(() => undefined);
 const SelectionBackContext = createContext<(cancel: (() => void) | null) => void>(() => undefined);
+export const TopicSelectionBackProvider = SelectionBackContext.Provider;
 
 export function useTopicSelectionBackReport() {
   return useContext(SelectionBackContext);
@@ -26,7 +27,7 @@ export function TopicRouteBackBoundary({
   return createElement(
     InteractionBackContext.Provider,
     { value: reportInteraction },
-    createElement(SelectionBackContext.Provider, { value: report }, children)
+    createElement(TopicSelectionBackProvider, { value: report }, children)
   );
 }
 

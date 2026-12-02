@@ -57,4 +57,12 @@ describe('Yaohuo current account overview', () => {
       getYaohuoAccountOverview({ userId: '123', fetcher: async () => new Response('<p>ID:123</p>') })
     ).rejects.toThrow('身份不匹配');
   });
+
+  it('shows negative balances and experience without treating negative post counts as valid', async () => {
+    const html = accountHtml('123', '-2,123').replace('1,234</span>', '-45</span>').replace('>5</div>', '>-5</div>');
+    const overview = await getYaohuoAccountOverview({ userId: '123', fetcher: async () => new Response(html) });
+    expect(overview).toMatchObject({ crystals: -2123, experience: -45, profile: { replyCount: 91 } });
+    expect(overview.profile.topicCount).toBeUndefined();
+    expect(overview.profile.postCount).toBeUndefined();
+  });
 });

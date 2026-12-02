@@ -28,6 +28,7 @@ import {
   readReaderMeta,
   readReaderPage,
   readReaderSnapshot,
+  readReaderSnapshotWithRows,
   ReaderTransaction
 } from './readerDatabase';
 
@@ -151,14 +152,15 @@ async function cleanupLegacy(db: SQLiteDatabase) {
 
 async function readVerifiedSnapshot(db: SQLiteDatabase) {
   await readReaderBootstrap(db);
-  return validateStoredReaderData(await readReaderSnapshot(db));
+  const { data, rows } = await readReaderSnapshotWithRows(db);
+  return { data: validateStoredReaderData(data), rows };
 }
 
 async function verifyCommitted(expected?: ReaderData | Pick<ReaderData, 'settings'>) {
   await withTemporaryDatabase((db) =>
     transaction(db, false, async () => {
       // A resumed cleanup may follow a failed readback in the previous process.
-      const snapshot = await readVerifiedSnapshot(db);
+      const { data: snapshot } = await readVerifiedSnapshot(db);
       if (!expected) return;
       const actual = 'version' in expected ? snapshot : { settings: snapshot.settings };
       if (JSON.stringify(actual) !== JSON.stringify(expected)) {
@@ -299,7 +301,8 @@ export function readHistoryReplyBaseline(
 export function exportReaderDataBackup() {
   return enqueue(async () => {
     const db = await database();
-    return exportReaderBackupJson(await transaction(db, false, () => readVerifiedSnapshot(db)));
+    const { data } = await transaction(db, false, () => readVerifiedSnapshot(db));
+    return exportReaderBackupJson(data);
   });
 }
 
@@ -310,8 +313,8 @@ function mergeBackup(
 ) {
   return transaction(db, true, async () => {
     const meta = await readReaderMeta(db);
-    const current =
-      meta && (recovery || parsed.kind !== 'settings') ? await readVerifiedSnapshot(db) : recovery?.legacy;
+    const stored = meta && (recovery || parsed.kind !== 'settings') ? await readVerifiedSnapshot(db) : undefined;
+    const current = stored?.data ?? recovery?.legacy;
     if (meta && parsed.kind === 'settings') {
       const settings = { ...(current?.settings ?? parseStoredReaderSettings(meta.settings)), ...parsed.settings };
       const writer = await ReaderTransaction.open(db);
@@ -322,7 +325,8 @@ function mergeBackup(
     if (!current) throw new Error('本机资料尚未完成迁移。');
     const merged = mergeReaderData(current, parsed);
     const writer = meta ? await ReaderTransaction.open(db) : await ReaderTransaction.initialize(db, merged.settings);
-    await writer.replaceBackupSnapshot(merged);
+    if (stored) await writer.writeSnapshot(merged, stored.rows);
+    else await writer.seed(merged);
     await writer.finish(meta ? undefined : utf8ByteLength(JSON.stringify(current)));
     return { state: await readReaderBootstrap(db), merged };
   });

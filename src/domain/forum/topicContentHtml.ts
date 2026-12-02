@@ -1,14 +1,17 @@
 import {
   createForumTextIndex,
+  decodeHtmlEntities,
   elementText,
   escapeHtmlAttribute,
   escapeHtmlText,
   escapeQuotedHtmlTagDelimiters,
   forumElementReplacementNodes,
+  nodeTagName,
   parseHtml,
   transformForumElements,
   type ForumTextSegment
 } from './html';
+import { htmlTagAttribute } from './htmlSegments';
 import { HTMLElement, TextNode, type Node } from 'node-html-parser';
 import { isNodeSeekHost, sourceCatalog } from './sourceCatalog';
 
@@ -31,7 +34,7 @@ function addHtmlClass(attributes: string, className: string) {
 }
 
 function hrefAttribute(attributes: string) {
-  return attributes.match(/\bhref=(["'])(.*?)\1/i)?.[2] || '';
+  return htmlTagAttribute(`<a${attributes}>`, 'href') || '';
 }
 
 function isForumUserMentionHref(href: string) {
@@ -47,7 +50,7 @@ function mentionLabel(label: string) {
 }
 
 function markForumUserMentions(html: string) {
-  return escapeQuotedHtmlTagDelimiters(html)
+  return html
     .replace(
       /@<a\b([^>]*\bhref=(["'])[^"']+\2[^>]*)>([^<]+)<\/a>/gi,
       (match, attributes: string, _quote: string, label: string) =>
@@ -114,7 +117,7 @@ export function markV2exReplyReferenceNodes(root: HTMLElement, topicId?: string)
         children.push(child);
         pending.push(child);
         previousMention = undefined;
-        if (child.rawTagName === 'a' && /^@/.test(child.textContent)) {
+        if (nodeTagName(child) === 'a' && /^@/.test(child.textContent)) {
           try {
             const url = new URL(child.getAttribute('href') || '', sourceCatalog.v2ex.baseUrl);
             const username = url.pathname.match(/^\/member\/([^/]+)\/?$/)?.[1];
@@ -287,7 +290,7 @@ function leadingReplyReferenceParagraphHtml(
   }
   const mentionNode = children[index];
   const mentionInfo =
-    mentionNode && (mentionNode as { rawTagName?: string }).rawTagName === 'a'
+    mentionNode && nodeTagName(mentionNode) === 'a'
       ? linkReferenceInfo(
           mentionNode as ReturnType<ReturnType<typeof parseHtml>['querySelectorAll']>[number],
           baseUrl,
@@ -304,7 +307,7 @@ function leadingReplyReferenceParagraphHtml(
   }
   const floorNode = children[index];
   const floorInfo =
-    floorNode && (floorNode as { rawTagName?: string }).rawTagName === 'a'
+    floorNode && nodeTagName(floorNode) === 'a'
       ? linkReferenceInfo(
           floorNode as ReturnType<ReturnType<typeof parseHtml>['querySelectorAll']>[number],
           baseUrl,
@@ -359,8 +362,9 @@ export function normalizeRenderableHtml(html: string | undefined) {
   if (!clean) {
     return '<p></p>';
   }
-  if (/<\/?[A-Za-z][A-Za-z0-9:-]*(?:\s[^<>]*)?>/.test(clean)) {
-    return markForumUserMentions(clean);
+  const normalized = escapeQuotedHtmlTagDelimiters(clean, { stripReplyReferences: true });
+  if (/<\/?[A-Za-z][A-Za-z0-9:-]*(?=[\s/>])/.test(normalized)) {
+    return markForumUserMentions(normalized);
   }
-  return `<p>${escapeHtmlText(clean)}</p>`;
+  return `<p>${escapeHtmlText(decodeHtmlEntities(normalized))}</p>`;
 }

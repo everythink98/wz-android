@@ -1,5 +1,5 @@
 import { recordUserInteraction } from '@/platform/network/userPresence';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from 'react';
 import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { ScrollView as GestureScrollView } from 'react-native-gesture-handler';
 import { Image as ExpoImage } from 'expo-image';
@@ -242,7 +242,8 @@ export function YaohuoReplyComposer({
   onReturnToEditor,
   dismissPanels = false,
   onSubmit,
-  onUploadImage
+  onUploadImage,
+  pendingImageRef
 }: {
   actionBusy: boolean;
   awaitKeyboardSettled?: () => Promise<void>;
@@ -261,7 +262,7 @@ export function YaohuoReplyComposer({
   status?: string;
   submitLabel?: string;
   title?: string;
-  onContentChange: (value: string) => void;
+  onContentChange: (value: string) => boolean | void;
   onFaceChange?: (value: string) => void;
   onOpenChange?: (open: boolean) => void;
   dismissPanels?: boolean;
@@ -270,6 +271,7 @@ export function YaohuoReplyComposer({
   onReturnToEditor?: () => void;
   onSubmit?: () => void;
   onUploadImage?: (() => void) | (() => Promise<string | undefined | void>);
+  pendingImageRef?: Ref<() => boolean>;
 }) {
   const { styles, theme } = useReaderThemeStyles(createStyles);
   const mediaContext = useForumMediaRequestContext('yaohuo');
@@ -318,6 +320,7 @@ export function YaohuoReplyComposer({
   const [imagePending, setImagePending] = useState<'keyboard' | 'upload' | null>(null);
   const [imageError, setImageError] = useState('');
   const imageRequestRef = useRef<{ version: number } | null>(null);
+  useImperativeHandle(pendingImageRef, () => () => imageRequestRef.current !== null, []);
   const uploadAllowed = useCommittedRef(!actionBusy && !disabledReason);
   useLayoutEffect(() => {
     contentVersionRef.current += 1;
@@ -348,10 +351,10 @@ export function YaohuoReplyComposer({
   );
   const changeContent = useCallback(
     (value: string) => {
+      if (onContentChange(value) === false) return;
       contentVersionRef.current += 1;
       contentRef.current = value;
       setInputContent(value);
-      onContentChange(value);
     },
     [onContentChange]
   );
@@ -576,7 +579,8 @@ export function YaohuoReplyComposer({
         placeholder={placeholder}
         placeholderTextColor={theme.muted}
         cursorColor={theme.primary}
-        selectionColor={theme.primary}
+        selectionColor={theme.primarySoft}
+        selectionHandleColor={theme.primary}
         onChange={recordUserInteraction}
         onChangeText={changeContent}
         onFocus={() => {

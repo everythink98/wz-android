@@ -3,7 +3,6 @@ import {
   linuxDoVerificationNavigationMessage,
   nodeSeekVerificationNavigationMessage,
   sourceErrorFromUnknown,
-  sourceErrorKind,
   yaohuoErrorRequiresLoginPanel
 } from './sourceErrors';
 
@@ -75,7 +74,7 @@ describe('source error navigation helpers', () => {
     expect(sourceErrorFromUnknown('linuxdo', permission)).toMatchObject({
       kind: 'permission-denied'
     });
-    expect(sourceErrorKind(sourceErrorFromUnknown('v2ex', new Error('network')))).toBe('ordinary');
+    expect(sourceErrorFromUnknown('v2ex', new Error('network')).kind).toBe('ordinary');
   });
 
   it('opens the Yaohuo login panel for verification without treating it as expired', () => {

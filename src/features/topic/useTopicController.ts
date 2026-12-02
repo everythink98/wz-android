@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { NodeSeekReplySearchIncomplete, type NodeSeekReplySearchCursor } from '@/domain/forum/replySearchContinuation';
 import {
   hashKey,
   useInfiniteQuery,
@@ -15,6 +16,7 @@ import {
 } from '@tanstack/react-query';
 import { captureDiscoursePolicyRead } from '@/platform/query/discoursePolicyCache';
 import type { ReadGateway } from '@/sources/readGateway';
+import { fillNodeSeekReplyPolls } from '@/sources/nodeseek/topicParser';
 import { topicKey } from '@/domain/reader/readerData';
 import type { ReaderCommand, ReaderView } from '@/domain/reader/readerRecordState';
 import { readHistoryReplyBaseline } from '@/platform/storage/readerDataStore';
@@ -28,6 +30,7 @@ import {
   mergedReplyPages,
   nextReplyPage,
   previousReplyPage,
+  cachedReplyPageAt,
   REPLY_PAGE_SIZE,
   replyEdgePosition,
   type ReplyCursorPosition,
@@ -50,6 +53,7 @@ import {
   yaohuoErrorRequiresLoginPanel
 } from '@/sources/sourceErrors';
 import type {
+  QuotedPostReference,
   Reply,
   ReplyLocationTarget,
   TopicLocationTarget,
@@ -66,7 +70,6 @@ import {
   quotedPostsForSource,
   replyQuotedPostInstanceKey,
   topicOpeningPostAsReply,
-  type QuotedPostReference,
   type ToggleReplyQuoteOptions,
   type ToggleTopicBodyQuoteOptions
 } from '@/domain/forum/quotedPosts';
@@ -105,6 +108,11 @@ type QuoteQueryProjection = Pick<
 
 type ResumedTopicRead = Readonly<{ isCurrent: () => boolean; signal: AbortSignal | undefined }>;
 type TopicReadRun = ReplyWindowRun | ResumedTopicRead;
+const PARTIAL_NODESEEK_POLLS: ReplyFailure = {
+  error: { kind: 'ordinary', message: '部分投票未能载入，可重试。', retryable: true },
+  position: { kind: 'start' },
+  retryMode: { kind: 'polls', silent: true }
+};
 type TopicReadIntent = {
   resume: (read: ResumedTopicRead) => Promise<LinuxDoReadResumeOutcome>;
   isCurrent?: () => boolean;
@@ -483,12 +491,14 @@ export function useTopicController({
     [otherRepliesQueryKey, queryClient, topicQueryKey]
   );
   const topicCacheInvalidated = queryClient.getQueryState(topicQueryKey)?.isInvalidated;
-  const initialReplies = useMemo(
+  const canUseTopicReplies =
+    selectedSource !== 'nodeseek' || (!selectedReadBlocked && topicReadPlan.cacheScope === repliesReadPlan.cacheScope);
+  const openingReplies = useMemo(
     () =>
-      enabled && topicDetail && !topicCacheInvalidated && !replyAccessDenied
+      enabled && topicDetail && canUseTopicReplies && !topicCacheInvalidated && !replyAccessDenied
         ? firstReplyData(topicDetail, replyOrder)
         : undefined,
-    [enabled, replyAccessDenied, replyOrder, topicDetail, topicCacheInvalidated]
+    [canUseTopicReplies, enabled, replyAccessDenied, replyOrder, topicDetail, topicCacheInvalidated]
   );
   const replyCache = queryClient.getQueryState<InfiniteData<ReplyPage, ReplyPageParam>>(repliesQueryKey);
   const cachedReplyPages = replyCache?.data;
@@ -509,7 +519,7 @@ export function useTopicController({
     hasCachedFloor: (floor) =>
       !selectedReadBlocked &&
       !replyCache?.isInvalidated &&
-      Boolean(findReplyLocation(mergedReplyPages(cachedReplyPages ?? initialReplies), { floor })),
+      Boolean(findReplyLocation(mergedReplyPages(cachedReplyPages ?? openingReplies), { floor })),
     visit: entryVisit,
     gateway: readGateway,
     commit: commitReaderData
@@ -545,7 +555,8 @@ export function useTopicController({
       order: ReplyOrder,
       position: ReplyPageParam,
       signal: AbortSignal | undefined,
-      trace: ReturnType<typeof beginDiagnosticTrace>
+      trace: ReturnType<typeof beginDiagnosticTrace>,
+      topicPage?: ReplyPage
     ): Promise<ReplyPage> => {
       if (!canReadReplyWindow() || isTopicAccessNotice(detail)) throw new RequestCanceledError();
       const observePolicy =
@@ -554,6 +565,11 @@ export function useTopicController({
         repliesReadPlan.cacheScope === `authenticated:${policyAccount.sessionEpoch}`
           ? captureDiscoursePolicyRead(queryClient, policyAccount, detail.id)
           : undefined;
+      const nodeSeekTopicPage = topicPage?.nodeSeekPendingPollIds?.length
+        ? { topicId: detail.id, order, page: topicPage, pollIds: topicPage.nodeSeekPendingPollIds }
+        : undefined;
+      const cachedPage = () => cachedReplyPageAt(queryClient.getQueryData(repliesQueryKey), position);
+      const before = nodeSeekTopicPage ? cachedPage() : undefined;
       const loaded = await readGateway.getReplies(
         {
           source: detail.source,
@@ -562,6 +578,7 @@ export function useTopicController({
           ...(detail.isPrivateMessage ? { isPrivateMessage: true } : {}),
           order,
           position,
+          ...(nodeSeekTopicPage ? { nodeSeekTopicPage } : {}),
           replyCount: detail.replyCount,
           limit: REPLY_PAGE_SIZE,
           signal
@@ -592,9 +609,68 @@ export function useTopicController({
       if (loaded.previousPage && !previousReplyPage(page)) {
         throw new Error('原站返回了重复的上一回复游标');
       }
+      if (nodeSeekTopicPage && !signal?.aborted) {
+        const snapshot = queryClient.getQueryState<TopicDetail>(topicQueryKey);
+        const current = snapshot?.data;
+        if (!current) throw new RequestCanceledError();
+        const openingPage =
+          nodeSeekTopicPage.page.currentPage === 1 && detail.nodeSeekReplyPollIds?.length
+            ? firstReplyData(detail, order)?.pages[0]
+            : undefined;
+        const updatesOpening =
+          openingPage &&
+          nodeSeekTopicPage.page.currentOffset === openingPage.currentOffset &&
+          openingPage.items.length === nodeSeekTopicPage.page.items.length &&
+          openingPage.items.every(
+            (reply, index) => replyRenderKey(reply) === replyRenderKey(nodeSeekTopicPage.page.items[index])
+          );
+        if (updatesOpening && !current.nodeSeekReplyPollIds?.length) {
+          const newer = firstReplyData(current, order)?.pages[0];
+          if (newer) return newer;
+          throw new RequestCanceledError();
+        }
+        const deferred = new Set(nodeSeekTopicPage.pollIds);
+        if (updatesOpening && current.nodeSeekReplyPollIds?.some((id) => !detail.nodeSeekReplyPollIds?.includes(id)))
+          throw new RequestCanceledError();
+        const latest = cachedPage();
+        const currentRows =
+          latest && latest !== before && latest.currentPage === page.currentPage
+            ? latest.items
+            : updatesOpening && current.replies !== detail.replies
+              ? firstReplyData(current, order)?.pages[0]?.items
+              : undefined;
+        if (currentRows && currentRows !== nodeSeekTopicPage.page.items) {
+          const polls = page.items.flatMap((reply) =>
+            (reply.polls ?? []).filter((poll) => poll.id && deferred.has(poll.id))
+          );
+          page.items = fillNodeSeekReplyPolls(currentRows, polls);
+        }
+        if (updatesOpening && !snapshot.isInvalidated) {
+          const { nodeSeekReplyPollIds, ...opening } = current;
+          const confirmed = new Set(page.items.flatMap((reply) => reply.polls?.map((poll) => poll.id) ?? []));
+          const remaining = nodeSeekReplyPollIds?.filter((id) => !confirmed.has(id));
+          queryClient.setQueryData<TopicDetail>(
+            topicQueryKey,
+            {
+              ...opening,
+              replies: order === 'newest' ? [...page.items].reverse() : page.items,
+              ...(remaining?.length ? { nodeSeekReplyPollIds: remaining } : {})
+            },
+            { updatedAt: snapshot.dataUpdatedAt }
+          );
+        }
+      }
       return !signal?.aborted && observePolicy ? { ...page, items: page.items.map(observePolicy) } : page;
     },
-    [canReadReplyWindow, policyAccount, queryClient, readGateway, selectedSource, repliesReadPlan.cacheScope]
+    [
+      canReadReplyWindow,
+      policyAccount,
+      queryClient,
+      readGateway,
+      repliesQueryKey,
+      repliesReadPlan.cacheScope,
+      topicQueryKey
+    ]
   );
   const replyEntry = useRef({ key: repliesQueryIdentity, settled: false });
   if (replyEntry.current.key !== repliesQueryIdentity)
@@ -626,8 +702,24 @@ export function useTopicController({
         ...(pageParam.kind === 'cursor' ? { page: pageParam.page } : {})
       });
       try {
-        const page = await loadReplyPage(detail, replyOrder, pageParam, signal, trace);
-        if (!signal.aborted && (!ownsRead || ownsRead())) commitReplySnapshot(page.totalCount, page.replyWatermark);
+        const state = queryClient.getQueryState<InfiniteData<ReplyPage, ReplyPageParam>>(repliesQueryKey);
+        const window =
+          detail.source === 'nodeseek' && !state?.isInvalidated ? (state?.data ?? openingReplies) : undefined;
+        const cached = cachedReplyPageAt(window, pageParam);
+        if (
+          cached &&
+          !cached.nodeSeekPendingPollIds?.length &&
+          window?.pages.some((page) => page.nodeSeekPendingPollIds?.length)
+        ) {
+          if (!canReadReplyWindow() || isTopicAccessNotice(detail) || signal.aborted || (ownsRead && !ownsRead()))
+            throw new RequestCanceledError();
+          finishDiagnosticTrace(trace, 'success', { itemCount: cached.items.length, resolvedPage: cached.currentPage });
+          return cached;
+        }
+        const topicPage = cached?.nodeSeekPendingPollIds?.length ? cached : undefined;
+        const page = await loadReplyPage(detail, replyOrder, pageParam, signal, trace, topicPage);
+        if (!topicPage && !signal.aborted && (!ownsRead || ownsRead()))
+          commitReplySnapshot(page.totalCount, page.replyWatermark);
         finishDiagnosticTrace(trace, 'success', {
           itemCount: page.items.length,
           hasMore: Boolean(nextReplyPage(page)),
@@ -644,7 +736,16 @@ export function useTopicController({
         throw error;
       }
     },
-    [commitReplySnapshot, loadReplyPage, replyOrder, topicDetail]
+    [
+      canReadReplyWindow,
+      commitReplySnapshot,
+      loadReplyPage,
+      openingReplies,
+      queryClient,
+      repliesQueryKey,
+      replyOrder,
+      topicDetail
+    ]
   );
   const repliesQuery = useInfiniteQuery({
     queryKey: repliesQueryKey,
@@ -658,10 +759,13 @@ export function useTopicController({
       !needsOpeningWindow &&
       Boolean(topicDetail) &&
       (!ordinaryLinuxDoTopic || !replyEntry.current.settled) &&
-      (!targetReply || (!ordinaryLinuxDoTopic && Boolean(initialReplies)) || targetBelongsToPreviousWindow),
+      (!targetReply || (!ordinaryLinuxDoTopic && Boolean(openingReplies)) || targetBelongsToPreviousWindow),
     initialPageParam: { kind: 'start' } satisfies ReplyPageParam,
-    initialData: initialReplies,
-    initialDataUpdatedAt: initialReplies ? detailQuery.dataUpdatedAt || undefined : undefined,
+    initialData: openingReplies,
+    initialDataUpdatedAt: openingReplies ? detailQuery.dataUpdatedAt || undefined : undefined,
+    ...((cachedReplyPages ?? openingReplies)?.pages.some((page) => page.nodeSeekPendingPollIds?.length)
+      ? { staleTime: 0 }
+      : {}),
     refetchOnMount: true,
     queryFn: readReplyForQuery,
     getNextPageParam: nextReplyPage,
@@ -692,9 +796,9 @@ export function useTopicController({
   ]);
 
   useEffect(() => {
-    if (!initialReplies || queryClient.getQueryData(repliesQueryKey)) return;
-    queryClient.setQueryData(repliesQueryKey, initialReplies, { updatedAt: detailQuery.dataUpdatedAt });
-  }, [detailQuery.dataUpdatedAt, initialReplies, queryClient, repliesQueryKey]);
+    if (!openingReplies || queryClient.getQueryData(repliesQueryKey)) return;
+    queryClient.setQueryData(repliesQueryKey, openingReplies, { updatedAt: detailQuery.dataUpdatedAt });
+  }, [detailQuery.dataUpdatedAt, openingReplies, queryClient, repliesQueryKey]);
 
   const replyData = replyAccessDenied
     ? undefined
@@ -715,7 +819,7 @@ export function useTopicController({
       (!replyData && topicDetail?.replies.length && topicDetail.replyCompleteness !== 'complete'))
   );
   const rebuildReplyWindow = useCallback(
-    async (detail: TopicDetail, windowRun: TopicReadRun, refresh: 'topic' | 'replies') => {
+    async (detail: TopicDetail, windowRun: TopicReadRun, refresh: 'topic' | 'replies' | 'polls') => {
       const ownsWindow = windowRun.isCurrent;
       if (isTopicAccessNotice(detail)) return ownsWindow();
       const wholeTopic = refresh === 'topic';
@@ -723,8 +827,18 @@ export function useTopicController({
       await Promise.all(replyKeys.map((queryKey) => queryClient.cancelQueries({ queryKey, exact: true })));
       if (!ownsWindow()) return false;
 
-      let rebuilt = wholeTopic ? firstReplyData(detail, replyOrder) : undefined;
+      const fromTopic = wholeTopic && canUseTopicReplies ? firstReplyData(detail, replyOrder) : undefined;
+      let rebuilt = fromTopic?.pages[0]?.nodeSeekPendingPollIds?.length ? undefined : fromTopic;
       if (!rebuilt) {
+        const cachedWindow = queryClient.getQueryState<InfiniteData<ReplyPage, ReplyPageParam>>(repliesQueryKey);
+        const retryWindow =
+          refresh === 'polls' &&
+          !cachedWindow?.isInvalidated &&
+          cachedWindow?.data?.pages.some((page) => page.nodeSeekPendingPollIds?.length)
+            ? cachedWindow.data
+            : undefined;
+        if (refresh === 'polls' && !retryWindow) return false;
+        const pageParams = retryWindow?.pageParams ?? [{ kind: 'start' } as const];
         const resumed = 'signal' in windowRun;
         const queryKey = resumed
           ? [...rebuildRepliesQueryRoot, refresh, 'verification']
@@ -741,19 +855,26 @@ export function useTopicController({
             queryKey,
             staleTime: 0,
             queryFn: ({ signal }: QueryFunctionContext) =>
-              loadReplyPage(detail, replyOrder, { kind: 'start' }, signal, trace),
+              Promise.all(
+                pageParams.map((position, index) => {
+                  const cached = retryWindow?.pages[index];
+                  if (cached && !cached.nodeSeekPendingPollIds?.length) return cached;
+                  return loadReplyPage(detail, replyOrder, position, signal, trace, cached ?? fromTopic?.pages[0]);
+                })
+              ),
             retry: false as const
           };
-          const page = resumed
+          const pages = resumed
             ? await resumeTopicQuery(queryClient, queryOptions, windowRun)
             : await queryClient.query(queryOptions);
           if (!ownsWindow()) {
             finishDiagnosticTrace(trace, 'stale', { reason: 'stale' });
             return false;
           }
-          rebuilt = { pages: [page], pageParams: [{ kind: 'start' }] };
-          commitReplySnapshot(page.totalCount, page.replyWatermark);
-          finishDiagnosticTrace(trace, 'success', { resolvedPage: page.currentPage || page.requestedPage });
+          rebuilt = { pages, pageParams };
+          const first = pages[0];
+          if (!fromTopic && !retryWindow) commitReplySnapshot(first.totalCount, first.replyWatermark);
+          finishDiagnosticTrace(trace, 'success', { resolvedPage: first.currentPage || first.requestedPage });
         } catch (error) {
           if (!ownsWindow()) return false;
           finishDiagnosticTrace(trace, isCanceledRequest(error) ? 'canceled' : 'failure', {
@@ -773,6 +894,7 @@ export function useTopicController({
       return true;
     },
     [
+      canUseTopicReplies,
       clearReplyWindowErrors,
       commitReplySnapshot,
       loadReplyPage,
@@ -838,7 +960,15 @@ export function useTopicController({
       showYaohuoLoginForRead
     ]
   );
-  const replyRefreshFailure = replyAccessDenied ? null : replyWindowFailures.refresh;
+  const partialPollFailure =
+    selectedSource === 'nodeseek' &&
+    !replyCache?.isInvalidated &&
+    !repliesQuery.isFetching &&
+    !repliesQuery.error &&
+    repliesQuery.data?.pages.some((page) => page.nodeSeekPendingPollIds?.length)
+      ? PARTIAL_NODESEEK_POLLS
+      : null;
+  const replyRefreshFailure = replyAccessDenied ? null : (replyWindowFailures.refresh ?? partialPollFailure);
   useEffect(() => {
     if (
       selectedSource === 'yaohuo' &&
@@ -856,9 +986,11 @@ export function useTopicController({
     const previous = recordedTopicUpdateRef.current;
     const sameEntry = previous?.topicKey === key;
     if (sameEntry && previous.updateKey === updateKey) return;
+    const visitRecorded = sameEntry || ordinaryLinuxDoTopic || (entryVisit.started && topicDetail.source === 'linuxdo');
+    if (visitRecorded && topicDetail.isSummaryPlaceholder) return;
     recordedTopicUpdateRef.current = { topicKey: key, updateKey };
     commitReaderData(
-      sameEntry || ordinaryLinuxDoTopic || (entryVisit.started && topicDetail.source === 'linuxdo')
+      visitRecorded
         ? { type: 'topic-summary', topic: topicDetail }
         : { type: 'visit', topic: topicDetail, at: new Date().toISOString() }
     );
@@ -914,8 +1046,8 @@ export function useTopicController({
     };
     topicReplies.forEach((reply) => {
       const replyKey = replyRenderKey(reply);
-      quotedPostsForSource(reply, selectedTopic.source).forEach(({ reference }) => {
-        const instanceKey = replyQuotedPostInstanceKey(replyKey, reference);
+      quotedPostsForSource(reply, selectedTopic.source).forEach(({ reference, occurrence }) => {
+        const instanceKey = replyQuotedPostInstanceKey(replyKey, reference, occurrence);
         if (expandedQuotes[instanceKey] && !active[instanceKey]) {
           active[instanceKey] = { reference };
         }
@@ -1229,15 +1361,19 @@ export function useTopicController({
           resume: (read) => refreshReplies(command, undefined, read)
         });
       };
-      if (command.kind === 'manual') {
-        releaseEntryForManualRefresh();
+      if (command.kind === 'manual' || command.kind === 'polls') {
+        if (command.kind === 'manual') releaseEntryForManualRefresh();
         try {
-          if (!(await rebuildReplyWindow(topicDetail, windowRun, 'replies'))) return 'stale';
-          if (!command.silent) notify('评论已更新');
+          if (!(await rebuildReplyWindow(topicDetail, windowRun, command.kind === 'polls' ? 'polls' : 'replies')))
+            return 'stale';
+          if (command.kind === 'manual' && !command.silent) notify('评论已更新');
           return 'completed';
         } catch (error) {
           if (!ownsWindow()) return 'stale';
-          recordReplyWindowFailure('refresh', replyFailure(selectedTopic.source, error, { kind: 'start' }, 'query'));
+          recordReplyWindowFailure(
+            'refresh',
+            replyFailure(selectedTopic.source, error, { kind: 'start' }, command.kind === 'polls' ? command : 'query')
+          );
           offerRecovery(error, [...rebuildRepliesQueryRoot, 'replies']);
           return readOutcome(selectedTopic.source, error);
         }
@@ -1644,9 +1780,9 @@ export function useTopicController({
   const retryFailedReplies = useCallback(
     (edge?: ReplyWindowEdge) => {
       const slot = edge ?? 'refresh';
-      return retryReplyRead(slot, replyWindowFailures[slot]);
+      return retryReplyRead(slot, edge ? replyWindowFailures[edge] : replyRefreshFailure);
     },
-    [replyWindowFailures, retryReplyRead]
+    [replyWindowFailures, replyRefreshFailure, retryReplyRead]
   );
 
   useEffect(() => {
@@ -1699,13 +1835,35 @@ export function useTopicController({
     readingEntry.failed();
   }, [readingEntry.failed, routeLocationKey, routeLocationKeyRef]);
 
+  const [replySearchChoice, setReplySearchChoice] = useState<{
+    isCurrent: () => boolean;
+    choose: (proceed: boolean) => void;
+  } | null>(null);
+  const replySearchChoiceRef = useCommittedRef(replySearchChoice);
+  useEffect(() => {
+    if (replySearchChoice && (!active || !replySearchChoice.isCurrent())) replySearchChoice.choose(false);
+  });
+  useEffect(
+    () => () => replySearchChoice?.choose(false),
+    [replySearchChoice, active, repliesQueryIdentity, routeTargetKey]
+  );
+
   const cancelReplyLocation = useCallback(() => {
     if (routeLocationKeyRef.current !== routeLocationKey) return;
     const queryKey = replyWindows.cancelLocation();
+    replySearchChoiceRef.current?.choose(false);
     if (!queryKey) return;
     if (routeLocationKey && targetReply) failRouteLocation();
     void queryClient.cancelQueries({ queryKey });
-  }, [failRouteLocation, queryClient, replyWindows, routeLocationKey, routeLocationKeyRef, targetReply]);
+  }, [
+    failRouteLocation,
+    queryClient,
+    replySearchChoiceRef,
+    replyWindows,
+    routeLocationKey,
+    routeLocationKeyRef,
+    targetReply
+  ]);
 
   const locateReply = useCallback(
     async (
@@ -1718,6 +1876,7 @@ export function useTopicController({
         onRecoverySettled?: (outcome: LinuxDoReadResumeOutcome) => void;
       } = {}
     ) => {
+      replySearchChoiceRef.current?.choose(false);
       if (!active || !topicDetail || !canReadReplyWindow()) return 'stale';
       if (topicLocationForReply(selectedTopic.source, target, topicDetail).kind === 'opening') {
         replyWindows.invalidate();
@@ -1762,9 +1921,10 @@ export function useTopicController({
       ] as const;
       const windowRun = replyWindows.beginLocation(repliesQueryIdentity, targetReplyQueryRoot);
       const ownsTargetWindow = windowRun.isCurrent;
-      const loadTargetWindow = async (resumedRead?: ResumedTopicRead) => {
+      const loadTargetWindow = async (resumedRead?: ResumedTopicRead, cursor?: NodeSeekReplySearchCursor) => {
         const ownsWindow = resumedRead?.isCurrent ?? ownsTargetWindow;
-        const queryKey = resumedRead ? [...targetQueryKey, 'verification'] : targetQueryKey;
+        const segmentKey = cursor ? [...targetQueryKey, 'continue', cursor.nextPage] : targetQueryKey;
+        const queryKey = resumedRead ? [...segmentKey, 'verification'] : segmentKey;
         if (!ownsWindow()) {
           return 'stale' as const;
         }
@@ -1802,7 +1962,10 @@ export function useTopicController({
           return 'stale' as const;
         };
         try {
-          const position = { kind: 'target', target: normalizedTarget } satisfies ReplyPageParam;
+          const position = {
+            kind: 'target',
+            target: cursor ? { ...normalizedTarget, nodeSeekScan: cursor } : normalizedTarget
+          } satisfies ReplyPageParam;
           replyWindows.trackRouteQueries(scopedRepliesQueryKey);
           const queryOptions = {
             queryKey,
@@ -1858,14 +2021,29 @@ export function useTopicController({
           if (resumedRead) queryClient.removeQueries({ queryKey, exact: true });
         }
       };
+      let cursor: NodeSeekReplySearchCursor | undefined;
       try {
-        return await loadTargetWindow();
+        for (;;) {
+          try {
+            return await loadTargetWindow(undefined, cursor);
+          } catch (error) {
+            if (!(error instanceof NodeSeekReplySearchIncomplete) || selectedTopic.source !== 'nodeseek') throw error;
+            if (!ownsTargetWindow()) return 'stale';
+            const proceed = await new Promise<boolean>((resolve) => {
+              const choice = { isCurrent: ownsTargetWindow, choose: resolve };
+              setReplySearchChoice(choice);
+            });
+            setReplySearchChoice((current) => (current?.isCurrent === ownsTargetWindow ? null : current));
+            if (!proceed || !ownsTargetWindow()) return 'stale';
+            cursor = error.cursor;
+          }
+        }
       } catch (error) {
         const cancel = onRecoverySettled ? () => onRecoverySettled('failed') : undefined;
         const resume = async (resumedRead: ResumedTopicRead) => {
           queryClient.removeQueries({ queryKey: targetQueryKey, exact: true });
           try {
-            const outcome = await loadTargetWindow(resumedRead);
+            const outcome = await loadTargetWindow(resumedRead, cursor);
             if (!resumedRead.signal?.aborted) onRecoverySettled?.(outcome);
             return outcome;
           } catch (retryError) {
@@ -1906,6 +2084,7 @@ export function useTopicController({
       topicDetail,
       topicQueryKey,
       topicReplies,
+      replySearchChoiceRef,
       repliesQueryIdentity
     ]
   );
@@ -1923,7 +2102,7 @@ export function useTopicController({
       if (!replyWindows.settleRoute(request)) return;
       if (outcome === 'completed') {
         if (!readingEntry.windowReady) readingEntry.windowLoaded();
-      } else if (outcome !== 'stale') {
+      } else {
         failRouteLocation();
       }
     };
@@ -2030,13 +2209,13 @@ export function useTopicController({
   );
 
   const toggleReplyQuote = useCallback(
-    ({ replyKey, reference, quotedReply }: ToggleReplyQuoteOptions) => {
+    ({ replyKey, reference, quotedReply, occurrence }: ToggleReplyQuoteOptions) => {
       if (selectedTopic.source !== reference.source) {
         notify('引用楼层未加载');
         return;
       }
       return toggleLoadedQuotedPost({
-        instanceKey: replyQuotedPostInstanceKey(replyKey, reference),
+        instanceKey: replyQuotedPostInstanceKey(replyKey, reference, occurrence),
         reference,
         quotedPost: quotedReply
       });
@@ -2082,6 +2261,7 @@ export function useTopicController({
     loadPreviousReplies,
     loadMoreReplies,
     cancelReplyLocation,
+    ...(active && replySearchChoice?.isCurrent() ? { continueReplySearch: () => replySearchChoice.choose(true) } : {}),
     locateReply,
     loadedQuotedReplies,
     authorOnlyQuotedReferences,

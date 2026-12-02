@@ -1,24 +1,35 @@
 package com.wz.reader
 
 import android.app.Application
+import android.app.Activity
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
+import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.ImageView
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import expo.modules.kotlin.AppContext
+import expo.modules.kotlin.ModulesProvider
+import expo.modules.kotlin.modules.Module
 import expo.modules.video.FullscreenPlayerActivity
+import expo.modules.video.VideoView
 import expo.modules.video.listeners.VideoManagerListener
 import expo.modules.video.managers.VideoManager
 import java.lang.reflect.Proxy
+import java.lang.ref.WeakReference
+import java.time.Duration
 import java.util.ArrayDeque
 import java.util.UUID
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -27,6 +38,7 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.LooperMode
 
@@ -35,6 +47,48 @@ import org.robolectric.annotation.LooperMode
 @LooperMode(LooperMode.Mode.PAUSED)
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class FullscreenPlayerActivityEarlyExitTest {
+  @Test
+  fun fullscreenActivityHandlesThemeFontAndLanguageChangesInTheMergedManifest() {
+    val context = RuntimeEnvironment.getApplication()
+    val info = context.packageManager.getActivityInfo(ComponentName(context, FullscreenPlayerActivity::class.java), 0)
+    val changes = ActivityInfo.CONFIG_UI_MODE or ActivityInfo.CONFIG_FONT_SCALE or
+      ActivityInfo.CONFIG_LOCALE or ActivityInfo.CONFIG_LAYOUT_DIRECTION
+    assertEquals(changes, info.configChanges and changes)
+  }
+
+  @Test
+  fun onlyAnUnclaimedLaunchExpiresAndTheNextLaunchCanStillBeClaimed() {
+    val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+    val react = FullscreenTestReactContext(activity)
+    val context = AppContext(
+      object : ModulesProvider { override fun getModulesMap(): Map<Class<out Module>, String?> = emptyMap() },
+      expo.modules.core.ModuleRegistry(emptyList(), emptyList()), WeakReference(react)
+    )
+    VideoManager.onModuleCreated(context)
+    try {
+      val view = VideoView(react, context)
+      fun open(): String {
+        view.enterFullscreen()
+        assertTrue(view.isInFullscreen)
+        return requireNotNull(shadowOf(activity).nextStartedActivity.getStringExtra(VideoManager.INTENT_FULLSCREEN_HANDOFF_KEY))
+      }
+      val suppressed = open()
+      shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(16))
+      assertFalse(view.isInFullscreen)
+      assertNull("an unclaimed handoff must stop retaining the previous row", VideoManager.claimFullscreenHandoff(suppressed))
+      val normal = open()
+      val claimed = requireNotNull(VideoManager.claimFullscreenHandoff(normal))
+      shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(16))
+      assertTrue(view.isInFullscreen)
+      assertSame(view, claimed.videoView)
+      assertNull(VideoManager.claimFullscreenHandoff(normal))
+      view.exitFullscreen(restorePlayer = false)
+    } finally {
+      VideoManager.onModuleDestroyed(context)
+      activity.finish()
+    }
+  }
+
   @Test
   fun removingAListenerDuringForegroundDeliveryKeepsTheOtherListeners() {
     val observed = mutableListOf<String>()

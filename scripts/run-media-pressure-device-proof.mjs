@@ -3,12 +3,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { runAgentDevice } from './agent-device-runtime.mjs';
+import { readProofAvd, sharedApi35Avd } from './isolated-proof-avd.mjs';
 
 const pkg = 'com.wz.reader';
-const proofAvd = 'WZ_ImageRuntime_Test_API35';
 const hash = (value) => createHash('sha256').update(value).digest('hex');
 const check = (value, message) => {
   if (!value) throw new Error(message);
@@ -16,7 +15,8 @@ const check = (value, message) => {
 
 export function assertMediaPressureAvd(avd) {
   avd = avd.trim().split(/\r?\n/)[0].trim();
-  check(avd === proofAvd, `Refusing non-proof device: ${avd}`);
+  check(avd === 'WZ_ImageRuntime_Test_API35' || avd === sharedApi35Avd, `Refusing non-proof device: ${avd}`);
+  return avd;
 }
 
 export function mediaPressureIdentity(packageDump, apkPath, apkHash) {
@@ -46,11 +46,44 @@ export function assertMediaPressureReceipt(receipt, expected, complete = false) 
   check(receipt.phase === 'passed', 'Native media proof has not completed');
   check(receipt.completedRounds >= 20 && receipt.elapsedMs >= 180_000, 'Insufficient rounds or duration');
   check(
-    Array.isArray(receipt.roundResults) &&
-      receipt.roundResults.length === receipt.completedRounds &&
-      receipt.roundResults.every((round, index) => round.index === index && round.created === round.released),
-    'Incomplete or unbalanced round results'
+    Array.isArray(receipt.roundResults) && receipt.roundResults.length === receipt.completedRounds,
+    'Incomplete round results'
   );
+  let previousCreated = 0;
+  let externalRounds = 0;
+  for (const [index, round] of receipt.roundResults.entries()) {
+    const external = index % receipt.externalEvery === 0 || index === receipt.rounds - 1;
+    // Each route creates its shared audio, initial video and recycled video. Fullscreen exit remounts another video.
+    check(
+      round.index === index &&
+        Number.isSafeInteger(round.created) &&
+        round.created - previousCreated >= (external ? 4 : 3) &&
+        round.created === round.released,
+      `Missing native player creation or release in round ${index}`
+    );
+    const retained = round.fullscreenRetention;
+    if (external) {
+      externalRounds++;
+      check(
+        Number.isSafeInteger(retained?.serial) &&
+          retained.serial >= previousCreated + 3 &&
+          retained.serial < round.created,
+        `Fullscreen retention does not belong to the recycled player in round ${index}`
+      );
+      check(
+        retained.retainedMs >= 600,
+        'Fullscreen did not retain the player after committed inline removal for 600ms'
+      );
+      check(
+        retained.startedPlaying === true &&
+          Number.isFinite(retained.startPosition) &&
+          Number.isFinite(retained.endPosition) &&
+          retained.endPosition - retained.startPosition >= 0.3,
+        'Retained fullscreen did not advance the real native playback position'
+      );
+    } else check(!retained, `Unexpected fullscreen retention in round ${index}`);
+    previousCreated = round.created;
+  }
   check(
     receipt.created > 0 &&
       receipt.created === receipt.released &&
@@ -60,25 +93,6 @@ export function assertMediaPressureReceipt(receipt, expected, complete = false) 
       receipt.players?.length === 0 &&
       receipt.observerSubscriptions === 0,
     'Native player calls or proof observers did not settle'
-  );
-  const externalRounds = receipt.roundResults.filter(({ index }) => index % 5 === 0 || index === 19).length;
-  check(
-    receipt.roundResults
-      .filter(({ index }) => index % 5 === 0 || index === 19)
-      .every(({ fullscreenRetention }) => fullscreenRetention?.serial > 0 && fullscreenRetention.retainedMs >= 600),
-    'Fullscreen did not retain the player after committed inline removal for 600ms'
-  );
-  check(
-    receipt.roundResults
-      .filter(({ index }) => index % 5 === 0 || index === 19)
-      .every(
-        ({ fullscreenRetention }) =>
-          fullscreenRetention.startedPlaying === true &&
-          Number.isFinite(fullscreenRetention.startPosition) &&
-          Number.isFinite(fullscreenRetention.endPosition) &&
-          fullscreenRetention.endPosition - fullscreenRetention.startPosition >= 0.3
-      ),
-    'Retained fullscreen did not advance the real native playback position'
   );
   check(
     receipt.fullscreenEntries === externalRounds &&
@@ -243,7 +257,7 @@ export async function runMediaPressureDeviceProof(argv = process.argv.slice(2)) 
         '--serial',
         values.serial,
         '--device',
-        proofAvd.replaceAll('_', ' '),
+        result.avd.replaceAll('_', ' '),
         '--session',
         session,
         '--state-dir',
@@ -284,7 +298,7 @@ export async function runMediaPressureDeviceProof(argv = process.argv.slice(2)) 
   };
   persist();
   try {
-    assertMediaPressureAvd(adb(['emu', 'avd', 'name']));
+    result.avd = assertMediaPressureAvd(readProofAvd((...args) => adb(args)));
     result.before = identity();
     check(result.before.apkHash === apkHash, 'Installed APK differs from --apk; runner never installs');
     expected = { token, versionCode: result.before.versionCode, buildId: values['build-id'] };
@@ -426,7 +440,7 @@ export async function runMediaPressureDeviceProof(argv = process.argv.slice(2)) 
   return result;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+if (import.meta.main) {
   runMediaPressureDeviceProof().then(
     (result) =>
       console.log(

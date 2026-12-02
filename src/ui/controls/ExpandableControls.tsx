@@ -151,10 +151,6 @@ function subscribeSystemFontScale(onStoreChange: () => void) {
   };
 }
 
-function getSystemFontScale() {
-  return PixelRatio.getFontScale();
-}
-
 export function MenuButton({
   accessibilityLabel,
   busy = false,
@@ -180,7 +176,11 @@ export function MenuButton({
   expanded?: boolean;
   onPress: () => void;
 }) {
-  const systemFontScale = useSyncExternalStore(subscribeSystemFontScale, getSystemFontScale, getSystemFontScale);
+  const systemFontScale = useSyncExternalStore(
+    subscribeSystemFontScale,
+    PixelRatio.getFontScale,
+    PixelRatio.getFontScale
+  );
   const { styles, theme, settings } = useReaderThemeStyles(createExpandableStyles);
   const inlineValue = Boolean(value) && !nested && systemFontScale * settings.uiFontScale <= 1.25;
   const Icon = icon;

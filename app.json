@@ -29,7 +29,6 @@
           "backgroundColor": "#ffffff"
         }
       ],
-      "./plugins/withSharedAppIcon",
       [
         "expo-build-properties",
         {

@@ -62,6 +62,9 @@ type FeedPage = FeedResponse & FeedPageParam;
 type FeedRead = { queryKey: ReturnType<typeof forumQueryKeys.feed>; plan: ForumReadPlan | AggregateForumReadPlan };
 type FeedSnapshot = { read: FeedRead; data: InfiniteData<FeedPage> };
 
+const emptyFeedPages: FeedPage[] = [];
+const emptyMembership: ReaderView['history'] = {};
+
 type FeedSourceState = {
   hasMore: boolean;
   items: Topic[];
@@ -128,10 +131,7 @@ function validateFeedPage(source: FeedSource, pageParam: FeedPageParam, response
 function mergeFeedPages(pages: FeedPage[], source: FeedSource) {
   const lastPage = pages.at(-1);
   if (!lastPage) return { errors: {}, hasMore: false, items: [], nextPage: null };
-  const merged = mergeTopics(
-    [],
-    pages.flatMap((page) => page.items)
-  );
+  const merged = mergeTopics([], pages.length === 1 ? lastPage.items : pages.flatMap((page) => page.items));
   const hasUpdates = pages.some((page) => Boolean(page.topicUpdates?.length));
   let items = merged;
   if (hasUpdates && merged.length) {
@@ -253,11 +253,14 @@ export function useFeedController({
   readGateway: ReadGateway;
 }) {
   const queryClient = useQueryClient();
-  const serverReading = useDiscourseVisited(readGateway.reading?.scope());
   const feedActive = active;
   const [previousLayoutKey, setPreviousLayoutKey] = useState(feedLayoutKey);
   const [feedSource, setFeedSource] = useState<FeedSource>('all');
   const [readingFilter, setReadingFilter] = useState<ReadingFilter>('all');
+  const appliedReadingFilter = shouldUseReadingFilter(feedSource) ? readingFilter : 'all';
+  const serverReading = useDiscourseVisited(
+    appliedReadingFilter === 'read' || appliedReadingFilter === 'unread' ? readGateway.reading?.scope() : null
+  );
   const [categoryFilter, setCategoryFilterState] = useState('');
   const [feedFilters, setFeedFilters] = useState<FeedFilterState>(defaultFeedFilters);
   if (previousLayoutKey !== feedLayoutKey) {
@@ -508,8 +511,10 @@ export function useFeedController({
     getNextPageParam: nextFeedPage
   };
   const [feedQuery, refreshFeedFirstPage] = useFirstPageInfiniteQuery(feedOptions);
-  const retainedFeed = useMemo(() => safeFeedSnapshot(feedSnapshot, feedRead), [feedSnapshot, feedRead]);
-  const feedData = feedQuery.data ?? retainedFeed;
+  const feedData = useMemo(
+    () => feedQuery.data ?? safeFeedSnapshot(feedSnapshot, feedRead),
+    [feedQuery.data, feedSnapshot, feedRead]
+  );
   useLayoutEffect(() => {
     setFeedSnapshot((current) =>
       current?.read === feedRead && current?.data === feedData
@@ -519,7 +524,7 @@ export function useFeedController({
           : undefined
     );
   }, [feedData, feedRead]);
-  const pages = feedData?.pages || [];
+  const pages = feedData?.pages ?? emptyFeedPages;
   const [refreshIntent] = useState(createFeedRefreshIntent);
   const [manualRefreshing, setManualRefreshing] = useState(refreshIntent.refreshing);
   const publishRefresh = useCallback(() => setManualRefreshing(refreshIntent.refreshing), [refreshIntent]);
@@ -579,15 +584,18 @@ export function useFeedController({
   );
   const feedAllowsRemotePagination =
     feedSourceRequestEnabled && shouldAllowFeedRemotePagination(feedSource, readingFilter);
+  const filterFavorites = appliedReadingFilter === 'favorite' ? readerData.favorites : emptyMembership;
+  const filterHistory =
+    appliedReadingFilter === 'read' || appliedReadingFilter === 'unread' ? readerData.history : emptyMembership;
   const shownFeedItems = useMemo(
     () =>
       applyFeedFilter(
         activeFeedState.items,
-        readerData,
-        shouldUseReadingFilter(feedSource) ? readingFilter : 'all',
+        { favorites: filterFavorites, history: filterHistory },
+        appliedReadingFilter,
         serverReading
       ),
-    [activeFeedState.items, feedSource, readerData.favorites, readerData.history, readingFilter, serverReading]
+    [activeFeedState.items, appliedReadingFilter, filterFavorites, filterHistory, serverReading]
   );
   const settledFeedOutcomeKind = !feedSourceRequestEnabled
     ? 'empty'
@@ -912,6 +920,7 @@ export function useFeedController({
     feedFilter,
     feedFilters,
     feedOutcomeKind: settledFeedOutcomeKind,
+    feedRefreshFailed: feedQuery.isRefetchError && !feedQuery.isFetchNextPageError,
     feedSource,
     loadFeed,
     readingFilter,

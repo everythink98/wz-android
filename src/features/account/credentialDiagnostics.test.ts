@@ -1,8 +1,8 @@
+import { captureDiagnosticEvents } from '../../../tests/helpers/diagnosticEvents';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { CredentialSummary } from '@/platform/storage/credentialVault';
 import type { CredentialSite } from '@/domain/session/sessionContracts';
 import { beginDiagnosticTrace, setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
-import { type DiagnosticEvent } from '@/platform/diagnostics/diagnosticPolicy';
 import { finishCredentialFillTraceForWebViewFailure, loadCredentialSummariesWithTrace } from './credentialDiagnostics';
 
 const summaries: Record<CredentialSite, CredentialSummary> = {
@@ -15,15 +15,12 @@ afterEach(() => setDiagnosticWriter(null));
 
 describe('account credential diagnostics', () => {
   it('records per-site summary results under a distinct operation without secrets', async () => {
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const events = captureDiagnosticEvents();
 
     const result = await loadCredentialSummariesWithTrace(async (site) => summaries[site]);
 
     expect(result).toEqual({ ok: true, summaries });
-    const events = lines.map((line) => JSON.parse(line) as DiagnosticEvent);
+
     expect(events.filter((event) => event.operation === 'load-summary')).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ phase: 'credential', site: 'nodeseek', hasCredential: true }),
@@ -31,14 +28,11 @@ describe('account credential diagnostics', () => {
         expect.objectContaining({ phase: 'finish', outcome: 'success', count: 3, validCount: 1 })
       ])
     );
-    expect(lines.join('')).not.toMatch(/account|password|cookie|key/i);
+    expect(JSON.stringify(events)).not.toMatch(/account|password|cookie|key/i);
   });
 
   it('returns a handled failure and identifies the failing site without logging its error', async () => {
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const events = captureDiagnosticEvents();
     const privateError = new Error('PRIVATE_STORAGE_ERROR_WITH_ACCOUNT');
 
     const result = await loadCredentialSummariesWithTrace(async (site) => {
@@ -56,7 +50,7 @@ describe('account credential diagnostics', () => {
         yaohuo: summaries.yaohuo
       }
     });
-    const events = lines.map((line) => JSON.parse(line) as DiagnosticEvent);
+
     expect(events).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
@@ -73,7 +67,7 @@ describe('account credential diagnostics', () => {
         })
       ])
     );
-    expect(lines.join('')).not.toContain('PRIVATE_STORAGE_ERROR_WITH_ACCOUNT');
+    expect(JSON.stringify(events)).not.toContain('PRIVATE_STORAGE_ERROR_WITH_ACCOUNT');
   });
 
   it('returns successful credential summaries when one site fails', async () => {
@@ -97,10 +91,7 @@ describe('account credential diagnostics', () => {
   });
 
   it('finishes only the matching automatic-fill trace on WebView failure', () => {
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const events = captureDiagnosticEvents();
     const trace = beginDiagnosticTrace('credential', 'load', { site: 'nodeseek' });
 
     expect(
@@ -115,7 +106,6 @@ describe('account credential diagnostics', () => {
       )
     ).toBe(true);
 
-    const events = lines.map((line) => JSON.parse(line) as DiagnosticEvent);
     expect(events).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ phase: 'transport', site: 'nodeseek', reason: 'renderer_gone' }),

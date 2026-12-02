@@ -17,7 +17,7 @@ import { type NativeSyntheticEvent, Platform, StyleSheet, View, type ViewProps }
 import Animated, { cancelAnimation, type SharedValue, useEvent, useSharedValue } from 'react-native-reanimated';
 import { useTopicSelectionBackReport } from '../useTopicRouteBeforeRemove';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
-import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
+import { useCommittedRef, useCommitRefValue } from '@/ui/hooks/useCommittedRef';
 import { beginDiagnosticTrace, finishDiagnosticTrace, recordDiagnosticError } from '@/platform/diagnostics/diagnostics';
 import type { DiagnosticFields } from '@/platform/diagnostics/diagnosticPolicy';
 
@@ -114,7 +114,8 @@ function nativeRowsFor(sessionKey: string, items: readonly TopicSelectionItem[])
     const nativeId = `topic-selection-${hashRevision([sessionKey, item.rowKey])}`;
     rows.push({ ...item, nativeId });
   }
-  return { rows, valid } as const;
+  const documentKey = `${sessionKey}:${hashRevision(rows.flatMap((row) => [row.documentId, row.rowKey, row.selectionToken]))}`;
+  return { sessionKey, documentKey, rows, valid };
 }
 
 export function TopicSelectionSurface({
@@ -133,12 +134,24 @@ export function TopicSelectionSurface({
   } | null>;
   sessionKey: string;
 }) {
-  const snapshot = useMemo(() => nativeRowsFor(sessionKey, items), [items, sessionKey]);
-  const documentKey = useMemo(
-    () =>
-      `${sessionKey}:${hashRevision(snapshot.rows.flatMap((row) => [row.documentId, row.rowKey, row.selectionToken]))}`,
-    [sessionKey, snapshot.rows]
-  );
+  const committed = useRef<ReturnType<typeof nativeRowsFor> | null>(null);
+  const snapshot = useMemo(() => {
+    const previous = committed.current;
+    if (
+      previous?.sessionKey === sessionKey &&
+      previous.rows.length === items.length &&
+      items.every((item, index) => {
+        const row = previous.rows[index];
+        return (
+          item.documentId === row.documentId && item.rowKey === row.rowKey && item.selectionToken === row.selectionToken
+        );
+      })
+    )
+      return previous;
+    return nativeRowsFor(sessionKey, items);
+  }, [items, sessionKey]);
+  useCommitRefValue(committed, snapshot);
+  const { documentKey } = snapshot;
   const nativeRef = useRef<NativeForumSelectionRef | null>(null);
   const nativeEnabled = Boolean(
     Platform.OS === 'android' && NativeForumSelection && routeActive && snapshot.valid && snapshot.rows.length > 0

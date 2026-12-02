@@ -122,7 +122,7 @@ describe('App lifecycle request timeout', () => {
       expect(requestSignal?.aborted).toBe(true);
     } finally {
       caller.abort();
-      runtime.unmount();
+      await runtime.unmount();
       await Promise.resolve();
     }
   });
@@ -162,7 +162,7 @@ describe('App lifecycle request timeout', () => {
       expect(fetcher).toHaveBeenCalledTimes(1);
       expect(requestSignal?.aborted).toBe(false);
     } finally {
-      runtime.unmount();
+      await runtime.unmount();
     }
   });
 });

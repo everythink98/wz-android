@@ -1,3 +1,4 @@
+import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { act, fireEvent, render, renderHook, waitFor } from '@testing-library/react-native';
 import { QueryClientProvider } from '@tanstack/react-query';
@@ -12,7 +13,6 @@ import { runNodeSeekAction } from '@/sources/nodeseek/actionClient';
 import { useNodeSeekCheckInController } from '@/features/account/useNodeSeekCheckInController';
 import { appQueryClient } from '@/platform/query/serverState';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
-import { type DiagnosticEvent } from '@/platform/diagnostics/diagnosticPolicy';
 import {
   type WritableSessionTicket,
   validateWritableSessionTicket,
@@ -655,10 +655,7 @@ describe('NodeSeek account check-in controller', () => {
   });
 
   it('records a late confirmed attendance as stale', async () => {
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const recordedEvents = captureDiagnosticEvents();
     let current = true;
     mockRunNodeSeekAction.mockImplementationOnce(async () => {
       current = false;
@@ -672,11 +669,35 @@ describe('NodeSeek account check-in controller', () => {
     });
 
     expect(notify).not.toHaveBeenCalled();
-    const finishes = lines
-      .map((line) => JSON.parse(line) as DiagnosticEvent)
-      .filter((event) => event.area === 'session' && event.operation === 'attendance' && event.phase === 'finish');
+    const finishes = recordedEvents.filter(
+      (event) => event.area === 'session' && event.operation === 'attendance' && event.phase === 'finish'
+    );
     expect(finishes).toEqual([expect.objectContaining({ outcome: 'stale', reason: 'stale', serverConfirmed: true })]);
   });
+
+  it.each(['reconciliation', 'observation'] as const)(
+    'retains the first known day from %s after an undated attendance receipt',
+    async (stage) => {
+      const empty = { ...attendanceBoard(), list: [] };
+      const readAttendance = jest
+        .fn<() => Promise<NodeSeekAttendanceBoard>>()
+        .mockResolvedValueOnce(empty)
+        .mockResolvedValue(stage === 'reconciliation' ? attendanceBoard(false, 120) : empty);
+      mockRunNodeSeekAction.mockResolvedValue({ message: '结果未确认' });
+      const { hook } = await renderController({ readAttendance });
+      await act(async () => {
+        await hook.result.current.checkIn();
+      });
+      await act(async () => {
+        if (stage === 'observation') hook.result.current.observeBoard(attendanceBoard(false, 120), ticket);
+        await hook.result.current.checkIn();
+      });
+      expect(hook.result.current.state.kind).toBe('result-unknown');
+      expect(mockRunNodeSeekAction).toHaveBeenCalledTimes(1);
+      await act(async () => hook.result.current.observeBoard(attendanceBoard(false, 121), ticket));
+      expect(hook.result.current.state.kind).toBe('idle');
+    }
+  );
 
   it.each([false, true])(
     'unlocks a pending result only after a proven new server day (confirmed=%s)',

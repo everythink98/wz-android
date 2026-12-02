@@ -2,10 +2,38 @@ import type { DiscourseFeedFilter, Topic } from '@/domain/forum/models';
 import { accessRequirementFromObject, accessRequirementFromText } from '@/domain/forum/accessRequirements';
 import { accessRequirementLevelValue, accessRequirementSpecificity } from '@/domain/forum/presentation';
 import { sourceCatalog } from '@/domain/forum/sourceCatalog';
+import { isRecord } from '@/domain/forum/html';
 import { discourseAvatarUrl } from '@/sources/discourse/content';
 
 export const LINUXDO_BASE_URL: string = sourceCatalog.linuxdo.baseUrl;
 export const LINUXDO_UNCATEGORIZED_CATEGORY_NAME = '未分类';
+
+export function linuxDoSessionLogoutEvidence(response: Response, text: string, parsed?: unknown) {
+  if (response.status === 404 && !text.trim()) return 'session-404';
+  if (
+    [401, 403, 404].includes(response.status) &&
+    (response.headers.get('Discourse-Logged-Out')?.trim() === '1' ||
+      (isRecord(parsed) && parsed.error_type === 'not_logged_in'))
+  )
+    return 'server-logged-out';
+  if (response.ok && isRecord(parsed) && (parsed.current_user === null || parsed.user === null)) return 'null-user';
+  return undefined;
+}
+
+export function assertLinuxDoCurrentSession(response: Response, text: string, parsed?: unknown) {
+  if (response.url && response.url.split(/[?#]/, 1)[0] !== `${LINUXDO_BASE_URL}/session/current.json`)
+    throw new Error('linux.do 当前账号接口返回了其他页面');
+  const evidence = linuxDoSessionLogoutEvidence(response, text, parsed);
+  if (evidence)
+    throw Object.assign(new Error('需要重新核对当前 L 站账号'), {
+      source: 'linuxdo',
+      kind: 'login-required',
+      reason: 'account-recheck-required',
+      loginRequired: true,
+      accountEvidence: evidence
+    });
+  if (!response.ok) throw linuxDoRequestError(`L 站账号核对失败：HTTP ${response.status}`, response.status);
+}
 
 export function linuxDoRequestError(message: string, status: number, data?: unknown) {
   const accessRequirement = preferredLinuxDoAccessRequirement(

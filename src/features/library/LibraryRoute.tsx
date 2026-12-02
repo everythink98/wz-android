@@ -9,14 +9,14 @@ import {
   type RouteProp
 } from '@react-navigation/native';
 import type { FlashListRef } from '@shopify/flash-list';
-import type { Topic, UserReference, FeedSource } from '@/domain/forum/models';
+import type { UserReference, FeedSource } from '@/domain/forum/models';
 import { sourceValues } from '@/domain/forum/sourceCatalog';
 import type { LibraryTab } from '@/domain/forum/feed';
 
 import { normalizeUserReference } from '@/domain/forum/userNavigation';
 
 import type { FollowedUserRecord, TopicRecord } from '@/domain/reader/readerData';
-import { dispatchFocusedRoute, dispatchTopicRoute, manageContentSourcesAction } from '@/ui/navigation/appRouteActions';
+import { dispatchFocusedRoute, useTopicListNavigation } from '@/ui/navigation/appRouteActions';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import type { LibraryListItem } from './libraryScreenItems';
 import { LibraryScreen } from './LibraryScreen';
@@ -29,9 +29,17 @@ import { useReaderDataActionsController } from './useReaderDataActionsController
 import { useLibraryRouteRuntime } from './LibraryRouteRuntime';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
-import { allLibraryFilters, resolveLibraryFilters } from './model/libraryFilters';
+import { allLibraryFilters, resolveLibraryFilters, scopeLibraryFilters } from './model/libraryFilters';
 
-function useCollectionPages(request: Omit<ReaderPageRequest, 'after'>, enabled: boolean) {
+type LibraryRecord = TopicRecord | FollowedUserRecord;
+const isTopicRecord = (record: LibraryRecord): record is TopicRecord => 'topic' in record;
+const isUserRecord = (record: LibraryRecord): record is FollowedUserRecord => 'user' in record;
+
+function useCollectionPages<RecordType extends LibraryRecord>(
+  request: Omit<ReaderPageRequest, 'after'>,
+  enabled: boolean,
+  isRecord: (record: LibraryRecord) => record is RecordType
+) {
   const query = useInfiniteQuery({
     queryKey: readerLibraryQueryKeys.page(request),
     enabled,
@@ -41,7 +49,16 @@ function useCollectionPages(request: Omit<ReaderPageRequest, 'after'>, enabled: 
     staleTime: Infinity,
     retry: false
   });
-  const records = useMemo(() => query.data?.pages.flatMap((page) => page.records) ?? [], [query.data]);
+  const pages = query.data?.pages;
+  const records = useMemo(() => {
+    const result: RecordType[] = [];
+    for (const page of pages ?? []) {
+      for (const record of page.records) {
+        if (isRecord(record)) result.push(record);
+      }
+    }
+    return result;
+  }, [isRecord, pages]);
   return { query, records };
 }
 
@@ -79,9 +96,28 @@ export function LibraryRoute() {
     readerDataRef: runtime.reader.dataRef
   });
   const collection = libraryTab === 'users' ? 'followedUsers' : libraryTab;
+  const requestedFilters = scopeLibraryFilters(selection, runtime.enabledSources);
+  const requestFor = (candidate: ReaderPageRequest['collection']): Omit<ReaderPageRequest, 'after'> => ({
+    collection: candidate,
+    sources: runtime.enabledSources,
+    source: candidate === collection ? requestedFilters.source : 'all',
+    category: candidate === collection ? requestedFilters.category : 'all'
+  });
+  const canRead = active && runtime.reader.loaded;
+  const favorites = useCollectionPages(requestFor('favorites'), canRead && collection === 'favorites', isTopicRecord);
+  const history = useCollectionPages(requestFor('history'), canRead && collection === 'history', isTopicRecord);
+  const users = useCollectionPages(
+    requestFor('followedUsers'),
+    canRead && collection === 'followedUsers',
+    isUserRecord
+  );
+  const { query: pages, records } = libraryTab === 'favorites' ? favorites : libraryTab === 'history' ? history : users;
+  // The full category scan shares the SQLite queue with the visible page.
+  // A selected category still needs the catalog to recover when it disappears.
+  const canReadCategories = requestedFilters.category !== 'all' || pages.data !== undefined || pages.isError;
   const categoryQuery = useQuery({
     queryKey: readerLibraryQueryKeys.categories(collection, runtime.enabledSources),
-    enabled: active && runtime.reader.loaded && collection !== 'followedUsers',
+    enabled: canRead && collection !== 'followedUsers' && canReadCategories,
     queryFn: () => queryReaderCategories({ collection, sources: runtime.enabledSources }),
     placeholderData: (previous, previousQuery) =>
       readerLibraryQueryKeys.collection(collection).every((part, index) => previousQuery?.queryKey[index] === part)
@@ -113,25 +149,6 @@ export function LibraryRoute() {
   const retryCategories = useCallback(() => {
     void refetchCategories();
   }, [refetchCategories]);
-  const requestFor = (candidate: ReaderPageRequest['collection']): Omit<ReaderPageRequest, 'after'> => ({
-    collection: candidate,
-    sources: runtime.enabledSources,
-    source: candidate === collection ? source : 'all',
-    category: candidate === collection ? category : 'all'
-  });
-  const favorites = useCollectionPages(
-    requestFor('favorites'),
-    active && runtime.reader.loaded && collection === 'favorites'
-  );
-  const history = useCollectionPages(
-    requestFor('history'),
-    active && runtime.reader.loaded && collection === 'history'
-  );
-  const users = useCollectionPages(
-    requestFor('followedUsers'),
-    active && runtime.reader.loaded && collection === 'followedUsers'
-  );
-  const { query: pages, records } = libraryTab === 'favorites' ? favorites : libraryTab === 'history' ? history : users;
   const { history: historyKeys, counts } = runtime.reader.data;
   const historyPageLoaded = runtime.reader.loaded && history.query.data !== undefined;
   const historyCountToClear = useMemo(() => {
@@ -147,36 +164,21 @@ export function LibraryRoute() {
   const readingScope = runtime.readingGateway?.reading?.scope();
   useEffect(() => {
     if (!active || !readingScope || !runtime.readingGateway || collection === 'followedUsers') return;
-    const ids = records.flatMap((record) => {
-      if (!('topic' in record)) return [];
+    const ids: string[] = [];
+    for (const record of records) {
+      if (!('topic' in record)) continue;
       const { topic } = record;
+      if (topic.source !== 'linuxdo' || topic.isPrivateMessage || runtime.reader.data.history[`linuxdo:${topic.id}`])
+        continue;
       const key = `${readingScope}:${topic.id}`;
-      if (
-        topic.source !== 'linuxdo' ||
-        topic.isPrivateMessage ||
-        runtime.reader.data.history[`linuxdo:${topic.id}`] ||
-        readingAttempts.current.has(key)
-      )
-        return [];
+      if (readingAttempts.current.has(key)) continue;
       readingAttempts.current.add(key);
-      return [topic.id];
-    });
+      ids.push(topic.id);
+    }
     if (!ids.length) return;
     // Returning only republishes local records; previously attempted IDs never trigger a return fetch.
     void runtime.readingGateway.getReadingBatch(ids).catch(() => undefined);
   }, [active, collection, readingScope, records, runtime.readingGateway, runtime.reader.data.history]);
-  const favoriteRecords = useMemo(
-    () => favorites.records.filter((record): record is TopicRecord => 'topic' in record),
-    [favorites.records]
-  );
-  const historyRecords = useMemo(
-    () => history.records.filter((record): record is TopicRecord => 'topic' in record),
-    [history.records]
-  );
-  const followedUsers = useMemo(
-    () => users.records.filter((record): record is FollowedUserRecord => 'user' in record),
-    [users.records]
-  );
   const loadMore = useLatestCallback((tab: LibraryTab) => {
     if (tab !== libraryTab || currentTabRef.current !== tab) return;
     if (pages.hasNextPage && !pages.isFetching && !pages.isError) void pages.fetchNextPage({ cancelRefetch: false });
@@ -186,24 +188,18 @@ export function LibraryRoute() {
     if (pages.isFetchNextPageError) void pages.fetchNextPage({ cancelRefetch: false });
     else void pages.refetch({ cancelRefetch: false });
   });
-  const openTopic = useCallback(
-    (topic: Topic) => dispatchTopicRoute(() => dispatchFocusedRoute(navigation, StackActions.push('Topic', { topic }))),
-    [navigation]
-  );
+  const { openTopic, manageContentSources } = useTopicListNavigation(navigation);
+  const notify = runtime.notify;
   const openUser = useCallback(
     (user: UserReference) => {
       const normalized = normalizeUserReference(user);
       if (!normalized) {
-        runtime.notify('用户信息不完整');
+        notify('用户信息不完整');
         return;
       }
       dispatchFocusedRoute(navigation, StackActions.push('User', { user: normalized }));
     },
-    [navigation, runtime]
-  );
-  const openContentSourceSettings = useCallback(
-    () => dispatchFocusedRoute(navigation, manageContentSourcesAction()),
-    [navigation]
+    [navigation, notify]
   );
 
   return (
@@ -213,9 +209,9 @@ export function LibraryRoute() {
       categoryItems={categoryItems}
       onRetryCategories={categoryQuery.isError ? retryCategories : undefined}
       enabledSources={runtime.enabledSources}
-      favoriteRecords={favoriteRecords}
-      followedUsers={followedUsers}
-      historyRecords={historyRecords}
+      favoriteRecords={favorites.records}
+      followedUsers={users.records}
+      historyRecords={history.records}
       libraryTab={libraryTab}
       loaded={runtime.reader.loaded && Boolean(pages.data)}
       loadingMore={pages.isFetchingNextPage}
@@ -230,7 +226,7 @@ export function LibraryRoute() {
       scrollRef={listRef}
       topicStateIndex={runtime.topicStateIndex}
       onClearHistory={actions.clearHistory}
-      onManageContentSources={openContentSourceSettings}
+      onManageContentSources={manageContentSources}
       onOpenTopic={openTopic}
       onOpenUser={openUser}
       onRemove={actions.removeLibraryTopic}

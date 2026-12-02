@@ -20,6 +20,7 @@ import com.bumptech.glide.load.model.ModelLoaderFactory
 import com.bumptech.glide.load.model.MultiModelLoaderFactory
 import com.bumptech.glide.util.ContentLengthInputStream
 import com.facebook.react.modules.fresco.FrescoModule
+import com.facebook.react.modules.network.ProgressListener
 import com.facebook.react.modules.network.ProgressResponseBody
 import com.facebook.react.modules.network.CookieJarContainer
 import com.facebook.react.modules.network.NetworkingModule
@@ -215,9 +216,7 @@ internal data class ForumMediaRequestTag(
 private class ImageRuntimeGuardInterceptor(private val runtime: ReadNetworkRuntimeGeneration) : Interceptor {
   override fun intercept(chain: Interceptor.Chain): Response {
     val request = chain.request()
-    val source = forumMediaRequestSource(request)
-    if (request.tag(ImageDiagnosticTag::class.java) != null && runtime.retirementSource != null &&
-      (runtime.cancelsOnRetirement(request) || source == null || source == "anonymous")) {
+    if (request.tag(ImageDiagnosticTag::class.java) != null && runtime.cancelsOnRetirement(request)) {
       // A non-recoverable failure must reach the consumer. Call.cancel() would make Fresco
       // treat this as an unmounted image and suppress its failure callback.
       throw java.net.ProtocolException("Image runtime retired")
@@ -433,7 +432,7 @@ private class GlideResponseStream(private val body: ResponseBody) : InputStream(
 internal class CloseSafeGlideStreamFetcher(
   private val callFactory: Call.Factory,
   private val glideUrl: GlideUrl,
-  private val transformBody: (ResponseBody) -> ResponseBody = { body -> body }
+  private val progressListener: ProgressListener? = null
 ) : DataFetcher<InputStream>, okhttp3.Callback {
   private val lock = Any()
   private sealed interface State {
@@ -450,7 +449,7 @@ internal class CloseSafeGlideStreamFetcher(
     data class Cleaned(val call: Call?) : State
     data object Cancelled : State
   }
-  private var state: State = State.Open(null, null)
+  @Volatile private var state: State = State.Open(null, null)
 
   override fun loadData(priority: Priority, callback: DataFetcher.DataCallback<in InputStream>) {
     val requestBuilder = Request.Builder().url(glideUrl.toStringUrl())
@@ -497,7 +496,11 @@ internal class CloseSafeGlideStreamFetcher(
     }
     var transformedBody = originalBody
     val nextStream = try {
-      transformedBody = transformBody(originalBody)
+      transformedBody = progressListener?.let { listener ->
+        ProgressResponseBody(originalBody) { bytesRead, length, done ->
+          if (state is State.Streaming) listener.onProgress(bytesRead, length, done)
+        }
+      } ?: originalBody
       GlideResponseStream(transformedBody)
     } catch (error: Exception) {
       transformedBody.close()
@@ -578,10 +581,8 @@ internal class CloseSafeGlideUrlWrapperLoader(
     options: Options
   ): ModelLoader.LoadData<InputStream> = ModelLoader.LoadData(
     model.glideUrl,
-    CloseSafeGlideStreamFetcher(callFactory, model.glideUrl) { body ->
-      ProgressResponseBody(body) { bytesRead, contentLength, done ->
-        notifyProgress(model, bytesRead, contentLength, done)
-      }
+    CloseSafeGlideStreamFetcher(callFactory, model.glideUrl) { bytesRead, contentLength, done ->
+      notifyProgress(model, bytesRead, contentLength, done)
     }
   )
 
@@ -913,10 +914,11 @@ internal fun hasActiveYaohuoLoginCookie(cookieHeader: String?): Boolean =
     }
 
 internal data class ManagedLoginCookieClearPlan(
-  val urls: List<String>,
-  val names: List<String>,
+  val namesByUrl: Map<String, List<String>>,
   val expirations: List<Pair<String, String>>
-)
+) {
+  val urls get() = namesByUrl.keys
+}
 
 internal data class ForumReadChannelRecovery(
   val rotated: Boolean,
@@ -997,7 +999,7 @@ internal fun isForumReadChannelRequest(source: String, request: Request): Boolea
     (readSource == source && readCancelClass == "content") ||
       (readSource == null && forumMediaRequestSource(request) == source)
   return (request.method == "GET" || request.method == "HEAD") &&
-    explicitlyOwned
+    explicitlyOwned && request.tag(ImageRequestPurpose::class.java) != ImageRequestPurpose.IMAGE_SAVE
 }
 
 internal fun isRetainedVideoReadRequest(request: okhttp3.Request): Boolean =
@@ -1024,19 +1026,21 @@ internal fun managedLoginCookieClearPlan(source: String): ManagedLoginCookieClea
     else -> throw IllegalArgumentException("不支持的 Cookie 来源")
   }
   val (urls, domains, names) = specification
+  val namesByUrl = urls.associateWith { names }.toMutableMap()
+  if (source == "linuxdo") namesByUrl["https://credit.linux.do/"] = listOf("linux_do_credit_session_id")
   val expirations = buildList {
-    for (url in urls) {
-      for (name in names) {
+    for ((url, loginNames) in namesByUrl) {
+      val host = URI(url).host
+      val matchingDomains = if (host == "credit.linux.do") listOf(host, "linux.do")
+        else domains.filter { domain -> host == domain || host.endsWith(".$domain") }
+      for (name in loginNames) {
         val expired = "$name=; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0"
         add(url to expired)
-        val host = URI(url).host
-        domains
-          .filter { domain -> host == domain || host.endsWith(".$domain") }
-          .forEach { domain -> add(url to "$expired; Domain=$domain") }
+        matchingDomains.forEach { domain -> add(url to "$expired; Domain=$domain") }
       }
     }
   }
-  return ManagedLoginCookieClearPlan(urls, names, expirations)
+  return ManagedLoginCookieClearPlan(namesByUrl, expirations)
 }
 
 internal data class ReadNetworkDiagnosticEvent(
@@ -1565,23 +1569,12 @@ private class ReadNetworkRuntimeGeneration(
   }
 
   fun currentCronetMediaTransport(
-    context: Context,
-    proxy: Proxy?,
-    lifecycleExecutor: ScheduledExecutorService
+    create: (Long) -> CronetMediaTransportHandle
   ): CronetMediaTransportHandle = synchronized(cronetLock) {
     check(transportCache !is TransportCache.Sealed) { "媒体网络 generation 已退休" }
     transportCache.handle?.let { return@synchronized it }
-    createCronetMediaTransport(
-      context,
-      currentMediaTransportGeneration(),
-      proxy,
-      lifecycleExecutor
-    ).also { created ->
-      transportCache = if (transportCache is TransportCache.Sealed) {
-        TransportCache.Sealed(created)
-      } else {
-        TransportCache.Ready(created)
-      }
+    create(currentMediaTransportGeneration()).also { created ->
+      transportCache = TransportCache.Ready(created)
       Log.i(
         LOG_TAG,
         "media-cronet phase=publish generation=" + generation +
@@ -1982,17 +1975,21 @@ object NetworkProxyRuntime {
     outerCall: Call
   ): Response? {
     val context = applicationContext ?: throw IllegalStateException("网络运行时尚未安装")
-    val generation = generation(runtimeGeneration)
-      ?: throw IllegalStateException("媒体网络 generation 已退休")
-    return generation.currentCronetMediaTransport(
-      context,
-      localProxy,
-      cronetLifecycleExecutor
-    ).execute(LinuxDoCookieResponses.store.fallbackRequest(request).also {
+    return cronetMediaTransport(runtimeGeneration) { revision, proxy ->
+      createCronetMediaTransport(context, revision, proxy, cronetLifecycleExecutor)
+    }.execute(LinuxDoCookieResponses.store.fallbackRequest(request).also {
       LinuxDoCookieResponses.store.sending(it, outerCall, "cronet")
     }, outerCall)?.also {
       LinuxDoCookieResponses.store.receive(it, outerCall)
     }
+  }
+
+  internal fun cronetMediaTransport(
+    runtimeGeneration: Long,
+    create: (Long, Proxy?) -> CronetMediaTransportHandle
+  ): CronetMediaTransportHandle {
+    val generation = generation(runtimeGeneration) ?: throw IllegalStateException("媒体网络 generation 已退休")
+    return generation.currentCronetMediaTransport { revision -> create(revision, localProxy) }
   }
 
   internal fun imageClientForTests(): OkHttpClient = currentGeneration.imageClient
@@ -2182,8 +2179,6 @@ object NetworkProxyRuntime {
     return true
   }
 
-  internal fun hasReadNetworkGenerationForTests(generation: Long): Boolean = generation(generation) != null
-
   internal fun installCronetMediaTransportForTests(
     generation: Long,
     transport: CronetMediaTransportHandle
@@ -2339,7 +2334,7 @@ object NetworkProxyRuntime {
       throw IllegalStateException("Cookie 删除回调失败", error)
     }
     cookieManager.flush()
-    return plan.urls.all { url ->
+    return plan.namesByUrl.all { (url, loginNames) ->
       val currentHeader = cookieManager.getCookie(url)
       if (source == "yaohuo") {
         return@all !hasActiveYaohuoLoginCookie(currentHeader)
@@ -2351,7 +2346,7 @@ object NetworkProxyRuntime {
           if (separator <= 0) null else part.substring(0, separator).trim()
         }
         .toSet()
-      plan.names.none { currentNames.contains(it) }
+      loginNames.none { currentNames.contains(it) }
     }
   }
 

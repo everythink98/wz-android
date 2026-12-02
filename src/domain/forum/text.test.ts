@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { stripHtml, transformHtmlSegments } from './text';
+import { transformHtmlSegments } from './htmlSegments';
+import { stripHtml } from './text';
 
 describe('plain forum text', () => {
   it('copies reply text and code without decoding entities completed across elements', () => {

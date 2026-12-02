@@ -1,15 +1,34 @@
 import type { NodeSeekStardustReceive } from '@/domain/forum/structuredComposer';
+import { toIsoString } from '@/domain/forum/html';
 import { optionalNonNegativeInteger, NODESEEK_BASE_URL } from './protocol';
 import { NODESEEK_ACTION_HEADERS, readNodeSeekActionPayload } from './actionClient';
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
 import { withBrowserFetchIntent } from '@/platform/network/browserFetchIntent';
-import { fetchWithTimeout, type Fetcher } from '@/platform/network/request';
+import { fetchWithTimeout, RequestCanceledError, type Fetcher } from '@/platform/network/request';
 
-export type NodeSeekStardustStatus = {
-  participantCount: number;
+export type NodeSeekStardustPayment = {
+  id: number | null;
+  payerId: number | null;
+  amount: number;
+  createdAt: string;
+};
+
+export type NodeSeekStardustPaymentPage = {
+  records: NodeSeekStardustPayment[];
+  continuation: { kind: 'end' } | { kind: 'next'; beforeId: number } | { kind: 'unavailable' };
+};
+
+type StardustTotals = {
+  participantCount: number | null;
+  paymentCount: number;
   totalAmount: number;
+  partial?: true;
+};
+
+export type NodeSeekStardustStatus = StardustTotals & {
   paid: boolean;
   closed: boolean;
+  firstPage?: NodeSeekStardustPaymentPage;
 };
 
 export function nodeSeekStardustReceiverName(value: unknown) {
@@ -24,8 +43,11 @@ export function nodeSeekStardustReceiverName(value: unknown) {
   return receiverName;
 }
 
-function stardustRecords(value: unknown, optional = false) {
-  if (optional && value === undefined) return [];
+function positiveId(value: unknown): number | null {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
+function parseStardustPaymentPage(value: unknown, beforeId?: number): NodeSeekStardustPaymentPage {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw new Error('NodeSeek Stardust 返回内容格式不正确');
   }
@@ -40,7 +62,61 @@ function stardustRecords(value: unknown, optional = false) {
   ) {
     throw new Error('NodeSeek Stardust 返回内容格式不正确');
   }
-  return payload.records as Record<string, unknown>[];
+  const cursor = positiveId(payload.cursor);
+  const records = (payload.records as Record<string, unknown>[]).map((record) => ({
+    id: positiveId(record.id),
+    payerId: positiveId(record.peer_id),
+    amount: optionalNonNegativeInteger(record.diff) || 0,
+    createdAt: toIsoString(record.created_at)
+  }));
+  return {
+    records,
+    continuation:
+      payload.exist_more === false
+        ? { kind: 'end' }
+        : payload.exist_more === true &&
+            records.length > 0 &&
+            cursor !== null &&
+            (beforeId === undefined || cursor < beforeId)
+          ? { kind: 'next', beforeId: cursor }
+          : { kind: 'unavailable' }
+  };
+}
+
+export function summarizeNodeSeekStardustPaymentPages(pages: readonly NodeSeekStardustPaymentPage[]) {
+  const recordIds = new Set<number>();
+  const payerIds = new Set<number>();
+  let allPayersKnown = true;
+  let totalAmount = 0;
+  const records: NodeSeekStardustPayment[] = [];
+  for (const page of pages) {
+    for (const record of page.records) {
+      if (record.id !== null) {
+        if (recordIds.has(record.id)) continue;
+        recordIds.add(record.id);
+      }
+      if (record.payerId !== null) payerIds.add(record.payerId);
+      else allPayersKnown = false;
+      records.push(record);
+      totalAmount += record.amount;
+    }
+  }
+  const totals: StardustTotals = {
+    participantCount: allPayersKnown ? payerIds.size : null,
+    paymentCount: records.length,
+    totalAmount,
+    ...(pages.at(-1)?.continuation.kind !== 'end' && { partial: true })
+  };
+  return { records, totals };
+}
+
+function statusForFirstPage(firstPage: NodeSeekStardustPaymentPage, peerPayload: unknown, oneTime: boolean) {
+  const { totals } = summarizeNodeSeekStardustPaymentPages([firstPage]);
+  return {
+    ...totals,
+    paid: peerPayload !== undefined && parseStardustPaymentPage(peerPayload).records.length > 0,
+    closed: oneTime && firstPage.records.length > 0
+  };
 }
 
 export function normalizeNodeSeekStardustStatus({
@@ -51,37 +127,32 @@ export function normalizeNodeSeekStardustStatus({
   listPayload: unknown;
   peerPayload?: unknown;
   oneTime: boolean;
-}): NodeSeekStardustStatus {
-  const list = stardustRecords(listPayload);
-  const peerList = stardustRecords(peerPayload, true);
-  const participantCount = list.length;
-  const totalAmount = list.reduce((sum, item) => {
-    const diff = optionalNonNegativeInteger(item.diff);
-    return sum + (diff && diff > 0 ? diff : 0);
-  }, 0);
-  return {
-    participantCount,
-    totalAmount,
-    paid: peerList.length > 0,
-    closed: oneTime && participantCount > 0
-  };
+}) {
+  return statusForFirstPage(parseStardustPaymentPage(listPayload), peerPayload, oneTime);
 }
 
 async function fetchStardustList({
+  beforeId,
   fetcher,
   peerId,
   receive,
   signal,
   userAgent
 }: {
+  beforeId?: number;
   fetcher: Fetcher;
   peerId?: string;
   receive: NodeSeekStardustReceive;
   signal?: AbortSignal;
   userAgent?: string;
 }) {
-  const params = new URLSearchParams({ member_id: receive.receiverMemberId, ref_id: String(receive.refId) });
+  const params = new URLSearchParams({
+    member_id: receive.receiverMemberId,
+    ref_id: String(receive.refId),
+    count: '10'
+  });
   if (peerId) params.set('peer_id', peerId);
+  if (beforeId !== undefined) params.set('before_id', String(beforeId));
   const url = `${NODESEEK_BASE_URL}/api/stardust/list?${params.toString()}`;
   const response = await fetchWithTimeout(
     url,
@@ -93,7 +164,7 @@ async function fetchStardustList({
           'user-agent': (await resolveWebViewUserAgent(userAgent, signal)).trim()
         }
       },
-      { owner: 'write', priority: 'write' }
+      { owner: 'topic', priority: 'foreground' }
     ),
     { fetcher, signal }
   );
@@ -104,6 +175,14 @@ async function fetchStardustList({
     });
   if (!parsedJson) throw new Error('NodeSeek Stardust 返回内容格式不正确');
   return data;
+}
+
+export async function fetchNodeSeekStardustPaymentPage(
+  options: Omit<Parameters<typeof fetchStardustList>[0], 'peerId'>
+): Promise<NodeSeekStardustPaymentPage> {
+  const data = await fetchStardustList(options);
+  if (options.signal?.aborted) throw new RequestCanceledError();
+  return parseStardustPaymentPage(data, options.beforeId);
 }
 
 export async function fetchNodeSeekStardustStatus({
@@ -118,10 +197,11 @@ export async function fetchNodeSeekStardustStatus({
   receive: NodeSeekStardustReceive;
   signal?: AbortSignal;
   userAgent?: string;
-}) {
-  const [listPayload, peerPayload] = await Promise.all([
-    fetchStardustList({ fetcher, receive, signal, userAgent }),
+}): Promise<NodeSeekStardustStatus> {
+  const [firstPage, peerPayload] = await Promise.all([
+    fetchNodeSeekStardustPaymentPage({ fetcher, receive, signal, userAgent }),
     currentMemberId ? fetchStardustList({ fetcher, peerId: currentMemberId, receive, signal, userAgent }) : undefined
   ]);
-  return normalizeNodeSeekStardustStatus({ listPayload, peerPayload, oneTime: receive.oneTime });
+  if (signal?.aborted) throw new RequestCanceledError();
+  return { ...statusForFirstPage(firstPage, peerPayload, receive.oneTime), firstPage };
 }

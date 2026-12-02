@@ -4,7 +4,8 @@ import {
   visitDecodedHtmlText,
   type HtmlTextSegmentKind
 } from '@/domain/forum/html';
-import { escapeSearchTerm, searchTerms, transformHtmlSegments } from '@/domain/forum/text';
+import { transformHtmlSegments } from '@/domain/forum/htmlSegments';
+import { escapeSearchTerm, searchTerms } from '@/domain/forum/text';
 
 const MAX_HIGHLIGHTED_HTML_CHARS = 16_384;
 const MAX_HIGHLIGHTED_DOM_NODES = 80;

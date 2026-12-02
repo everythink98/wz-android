@@ -122,7 +122,7 @@ export function inlineForumImageDisplaySize(
       displayHeight *= ratio;
     }
   }
-  return { width: Math.round(displayWidth), height: Math.round(displayHeight) };
+  return { width: Math.max(1, Math.round(displayWidth)), height: Math.max(1, Math.round(displayHeight)) };
 }
 
 export function inlineForumImageAttachmentSize(

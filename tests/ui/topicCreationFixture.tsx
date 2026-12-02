@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import { loadLinuxDoTopicCreationContext } from '@/sources/linuxdo/topicCreation';
 import { Button, Text } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -10,7 +10,12 @@ import {
   TopicComposerRouteRuntimeProvider,
   type TopicComposerRouteRuntimeValue
 } from '@/features/topic-composer/TopicComposerRouteRuntime';
-import { emptyTopicDraft, type TopicCreationSource, type YaohuoTopicKind } from '@/domain/forum/topicComposer';
+import {
+  emptyTopicDraft,
+  type TopicCreationSource,
+  type TopicDraft,
+  type YaohuoTopicKind
+} from '@/domain/forum/topicComposer';
 import { editableTopicFields } from '@/domain/forum/topicComposer';
 import type { createTopicEditTransport } from '../helpers/topicEditingTransport';
 import { loadLinuxDoTopicEditContext } from '@/sources/linuxdo/topicEditing';
@@ -43,6 +48,7 @@ export type TopicProofObservation = {
   attempts: Partial<Record<TopicCreationSource, string>>;
   writes: number;
   uploads: number;
+  image?: ReturnType<typeof inspectPickedImage>;
   blockedRequests: number;
   lastWrite?: { path: string; fields: Record<string, number> };
   error?: string;
@@ -59,22 +65,39 @@ export type TopicProofObservation = {
   };
 };
 
+function inspectPickedImage(draft: TopicDraft | null, original: string) {
+  const image = draft?.attachments.find((attachment) => attachment.kind === 'image');
+  const markup = image?.markup;
+  const body = draft?.body ?? '';
+  return {
+    status: image?.status,
+    attachments: draft?.attachments.length ?? 0,
+    confirmed: Boolean(markup?.includes('https://example.invalid/proof-1.png')),
+    insertions: body.split('https://example.invalid/proof-1.png').length - 1,
+    preserved: markup ? body.replace(markup, '').trim() === original.trim() : body === original
+  };
+}
+
 export function TopicCreationFixture({
   token,
+  appActive = true,
   source,
   transport,
   observe,
   onNotice,
   kind,
-  editTransport
+  editTransport,
+  children
 }: {
   token: string;
+  appActive?: boolean;
   source: TopicCreationSource;
   transport: ReturnType<typeof createTopicProofTransport>;
   observe: (value: TopicProofObservation) => void;
   onNotice: (value: string) => void;
   kind: string;
   editTransport?: ReturnType<typeof createTopicEditTransport>;
+  children?: ReactNode;
 }) {
   const editOriginalBody = useMemo(() => editTransport?.state.body, [editTransport]);
   const [ready, setReady] = useState(false);
@@ -119,8 +142,10 @@ export function TopicCreationFixture({
       enabledSources: TOPIC_PROOF_SOURCES,
       sessions,
       sessionEpochs: initialForumSessionEpochs,
-      appActive: true,
+      appActive,
       fetcher: async (input, init) => {
+        if (kind === 'upload-ack' && input === 'https://linux.do/uploads.json' && init?.method === 'POST')
+          return transport.fetcher(input, init);
         if (editTransport) {
           const result = await editTransport.fetcher(input, init);
           if (
@@ -231,7 +256,7 @@ export function TopicCreationFixture({
       },
       notify: onNotice
     };
-  }, [kind, navigation, onNotice, sessions, source, transport, editTransport]);
+  }, [appActive, kind, navigation, onNotice, sessions, source, transport, editTransport]);
   useEffect(() => {
     let active = true;
     let job = seedJob.current;
@@ -340,6 +365,8 @@ export function TopicCreationFixture({
             const identity = siteSessionIdentityKey(sessions[site]);
             const draft = await loadTopicDraft(site, identity);
             const attempt = await readTopicSubmissionAttempt(site, identity);
+            if (site === source && !editTransport && kind === 'upload-ack')
+              value.image = inspectPickedImage(draft, topicProofBody(site));
             value.drafts[site] = {
               exists: Boolean(draft),
               ...(kind === 'pinyin' && site === source ? { body: draft?.body } : {}),
@@ -351,6 +378,7 @@ export function TopicCreationFixture({
         if (ready && editTransport) {
           const identity = siteSessionIdentityKey(sessions[source]);
           const draft = await loadTopicDraft(source, identity, 'edit:123');
+          if (kind === 'upload-ack') value.image = inspectPickedImage(draft, editOriginalBody ?? '');
           const other = await loadTopicDraft(source, identity, 'edit:456');
           const attempt = await readTopicSubmissionAttempt(source, identity, 'edit:123');
           value.edit = {
@@ -387,6 +415,7 @@ export function TopicCreationFixture({
   if (!ready) return <Text>{failure || '准备本机测试草稿'}</Text>;
   return (
     <TopicComposerRouteRuntimeProvider value={runtime}>
+      {children}
       <NavigationContainer ref={navigation}>
         <Stack.Navigator screenOptions={{ headerShown: false }} initialRouteName="MainTabs">
           <Stack.Screen name="MainTabs">

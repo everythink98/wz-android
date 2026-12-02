@@ -1079,6 +1079,18 @@
 | 当前 owner | `src/platform/network/loginWebViewScripts.test.ts`、`src/sources/sourceAccountRead.test.ts` |
 | 修复与证据 | 同站链接按文档 URL 解析后再核对路径及可见性。受控页面覆盖原生与 WebView 两个入口，线上采用该写法的频率未知。 |
 
+## `REG-ACCOUNT-087` NodeSeek 刷新账号后一直等不到核对结果
+
+| 字段 | 内容 |
+| --- | --- |
+| 状态 | `RESOLVED` |
+| 能力 ID | `ACCOUNT-01/02` |
+| 历史症状与根因 | Android 11 的 WebView 83 无法解析后台核对页与登录页共用的 `\|\|=`。修正这处语法后，旧引擎还会在查找游客导航时拒绝 `:is()`。两处错误都发生在账号状态发回 App 之前。现用等价的布尔表达式和后代选择器，继续核对登录与注册两个可见控件。 |
+| 首页判读 | 一个能加载但没有身份线索的首页也能触发超时。原队列在导航开始时计时，页面在脚本开始运行时才计时，两处都是 15 秒。队列可能先丢弃首页回执，读不到 `/setting` 的身份。当前请求的同站首页首次成功加载后，队列给文档一次有上限的判读与回传时间。 |
+| 当前 owner | `tests/integration/hidden-browser-scripts.test.ts` 覆盖两份实际注入脚本，以及从无身份首页经过队列到 `/setting` 读到本人的完整链路。`src/features/account/browserFetchQueue.test.ts` 和 `tests/ui/account/hidden-browser-host.test.tsx` 覆盖导航超时、重复或过期回调及加载地址。 |
+| 设备取证 | API 30 普通包在未登录回放第 10 步复现。手动刷新后，首页直连在 524 毫秒返回 HTTP 200。App 未从中取得身份依据，648 毫秒时已启动 WebView，15.67 秒时核对超时，全程没有请求 `/setting`。同设备 WebView `83.0.4103.106` 在离线页面上分别复现两处语法错误。修复后的共用函数在同一页面上正确识别了可见的登录和注册链接。 |
+| 修后回放 | 同一台 API 30 设备覆盖安装普通包后，原 53 步全部通过，用时 100.1 秒。首次核对显示游客「已验证」，重开后显示「未登录」。第二台相同系统的全新设备首次安装同一 APK，刷新时同修前一样没有受管凭据，5.03 秒确认游客，首尾均显示「未登录」。该轮 53 步全部通过，用时 117.6 秒。两轮均从第 1 步启动，无跳过。两台设备都在首页取得游客证据，转读 `/setting` 的分支由跨层回归测试覆盖。 |
+
 ## `REG-UPDATE-010` 最后一次 APK 校验期间切后台仍会请求安装
 
 | 字段 | 内容 |
@@ -2867,7 +2879,7 @@
 | 状态 | `RESOLVED` |
 | 能力 ID | `SEARCH-02`、`NAV-01`，共享 Reanimated 事件分发 |
 | 历史症状与根因 | 2026-10-03 原生取证确认 NodesManager 的 UI 线程事件分支没有检查监听者，每个 topSvgLayout 都触发 draw-pass nonLayout flush。三次新进程 Search 首次挂载各 146 个无监听布局事件，让同一个仍存在的原生视图被同步应用属性 146 次；不是失效 tag 异常，也不是 React 同一图标重复提交。 |
-| 当前 owner | `patches/react-native-reanimated+4.5.1.patch` 在 UI 事件入口跳过无监听事件，C++ handler 查询同时覆盖指定 tag 与无 tag 全局监听，并沿用 registry mutex。DrawPassDetector 的初始化与 decor 迁移保持在过滤前，避免无先前 RAF 时错过首个 draw；实际 NodesManager JVM oracle 对此先红后绿。`tests/tooling/patch-artifacts.test.ts` 承接真实补丁可逆应用，`dev/reanimated-events-proof/index.tsx` 承接实际 Native scroll、动态全局 handler 与 RAF 行为；操作入口在 `docs/operator-runbook.md`。 |
+| 当前 owner | `patches/react-native-reanimated+4.5.5.patch` 在 UI 事件入口跳过无监听事件，C++ handler 查询同时覆盖指定 tag 与无 tag 全局监听，并沿用 registry mutex。DrawPassDetector 的初始化与 decor 迁移保持在过滤前，避免无先前 RAF 时错过首个 draw；实际 NodesManager JVM oracle 对此先红后绿。`tests/tooling/patch-artifacts.test.ts` 承接真实补丁可逆应用，`dev/reanimated-events-proof/index.tsx` 承接实际 Native scroll、动态全局 handler 与 RAF 行为；操作入口在 `docs/operator-runbook.md`。 |
 | 修复与证据 | 修后私有计数包三次新进程仍各收到 146 个 SVG 事件，但 nonLayout、sync batch、registry visit 和 native apply 均为 0。真实 Release/Hermes 专项完成 10 个 Native RAF，tagged scroll 持续响应；全局 SVG hook 注册后计数 0→12、注销再挂载保持 12、再注册增至 24、再次注销后保持 24。诊断计数完全撤回，正式补丁不携带探针。 |
 | 边界 | 仅关闭确定的重复同步工作；取证时仍有原生创建、GPU 与系统调度慢帧，计数包且存在并行工作负载，不能把本条当作 `REG-PERF-029` 的冷首挂载性能通过，也不承诺所有物理设备无卡顿。 |
 
@@ -8814,7 +8826,8 @@
 | 能力 ID | `TOPIC-02`、`TOPIC-03`、`MORE-01`；诊断展开 `MORE-02`。 |
 | 历史症状与根因 | 2026-09-11 用户导出日志中，两张图片在后台恢复后反复取得同一条先前成功的 HTTP/2 连接，没有响应头；同时另一条媒体连接正常。请求因退出/重开在 30 秒前被取消，重启 App 后新连接约 0.4 秒显示图片。日志不能区分静默断网、客户端状态损坏或阻塞写，也不能据此认定 30 秒定时器失效。已复现的网络层缺口见下行。 |
 | 已确认缺口 | 实际解析的 OkHttp 为 4.12.0、Media3 为 1.9.0。生产 factory 的 TCP DROP oracle 重现旧连接成功→无响应→取消重开仍失败；仅配置 PING 不能救回被阻塞的 HTTP/2 writer。另一个失败 oracle 证明旧 runtime 已退休时匿名图片仍会在新连接上重发。调用方线程中断未被证明是此次手机事故根因。 |
-| 当前 owner | `modules/forum-platform/android/src/main/java/com/wz/reader/network/MediaConnectionHealth.kt` 使用协议 PING 与独立请求头写入 deadline；TLS 关闭直接作用于原始 TCP socket，按 socket 合并关闭，保留平台 TLS 验证。`modules/forum-platform/android/src/main/java/com/wz/reader/network/NetworkProxyRuntime.kt` 的发送前 generation guard 阻止退休图片上下文重发；沿用 OkHttp 原有恢复与图片层有限预算，不清 Cookie/cache、不关闭 HTTP/2、不重启或无条件轮换 runtime。 |
+| 当前 owner | `MediaConnectionHealth.kt` 使用协议 PING 与独立的请求头写入期限，按原始 TCP socket 合并关闭并保留平台 TLS 验证。`NetworkProxyRuntime.kt` 在发送前核对归属。单站内容读取自愈时，只取消明确属于该站的普通读取。其他站、未标明来源和用户主动保存的图片继续使用 OkHttp 的有限恢复预算。 |
+| 2026-12-03 范围修订 | 下方 2026-09 的退休失败和设备耗时保留为旧行为记录。当前 JVM 用例在真实 HTTP/2 回环连接验证无来源图片和同站主动保存均在自愈后完成。挂载图片的 Android 用例相应核对无来源 Fresco 和其他站 Glide 图片各显示一次，本轮未运行该设备用例。 |
 | 失败 oracle | 基线 `24591c27863a855095cbbb5f760276ad9a785aaf` 上静默和阻塞写两用例均在 15 秒失败、仍只有旧连接；PING-only 的阻塞写仍失败。generation guard 前退休图片用例错误成功 1 次，目标为 0 次。canonical owner 为模块内 `NetworkProxyRuntimeTest`，复用 `modules/forum-platform/android/src/testShared/java/com/wz/reader/network/Http2ImageFaultFixture.kt`，测试标题只描述行为。 |
 | 受控结果 | 初轮完整原生 83 项通过：明确断连约 2 ms 开始恢复；静默失联约 7.98 秒建新连接、8.00 秒收完小图；阻塞写约 4 秒，HTTPS 约 4.01 秒。两个消费者最终共用同一新连接；实际可能建 3 条 TCP（旧连接、采用的新连接、被 OkHttp 合并丢弃的候选）。另一条正常连接在恢复期间完成 12 秒慢响应；持续下载 33,792 字节耗时 32.23 秒，仍共用原连接；完全断网仅 2 条连接后进入一个失败终态。夹具收尾断言请求、响应体、线程与退休 executor 释放。最终完整原生 84 项、RN wiring 2 项通过；补充退休失败必须交给 Fresco/Glide，不能伪装成消费者取消。 |
 | 设备与边界 | 独立 `WZ_ImageRuntime_Test_API35` 的 instrumentation 7 项通过，另有 Cookie 持久化写入/重启读取各 1 项通过。真实 Fresco/Glide HTTPS 小图：静默失联 8.045 秒显示 2 张、写阻塞 4.049 秒显示 2 张；平台确实进入阻塞 raw write。退休场景 8.014 秒收到 2 个失败，显示 0、旧上下文重发 0；普通恢复不重启 App、不更换 runtime。正常开发 APK 只读浏览通过，范围见下行；实体手机仍未复测。时间门限仅用于健康新连接可用的受控环境。 |
@@ -9158,7 +9171,7 @@
 | 2026-10-04 复核 | 早期普通回复全屏空稿、真实停靠 Gboard 下，仅执行一次 Back 后等待 8 秒，无关闭或重开。`isolated-back.mp4` 的 36 个实际编码帧经过原帧关键边缘筛查并人工复核关键帧，#16（3.035344s）至 #36（10.757367s）在 IME 消失后贴底，该样本未见旧高位露出帖子。#14→#15 间隔 121.600 ms，面板位置跨约 744 px，不能证明连续动画平滑。先前 `reply-fullscreen-back.mp4` 混入正常关闭，不构成 Back 失败。证据见 ignored `.codex-tmp/known-issues-verify-20261004-2ae8fd38/editor-original-frame-review/isolated-back-review.md`；该次未复现不覆盖下行后续独立失败，完整选图及光标柄矩阵也未覆盖。 |
 | 能力 ID | `WRITE-01/04/05/07`、`NOTIFY-02` |
 | 历史症状与根因 | 用户在真机测试包反馈选图返回时先空缺再闪现，收键盘后重新点输入区仍抽动；此前 `REG-WRITE-086` 的普通开合验证未覆盖 Activity 打断。API 35 原生时序实录：选图打断收起时停在 142 dp，Reanimated 把中间高度认作 OPEN；恢复 Activity 的目标 Insets 又先发布 336 dp，下一帧归零再展开。编辑器选图前未交出焦点，上传完成再次强制聚焦，进一步触发自动重开。 |
-| 当前 owner | `tests/native/ComposerKeyboardTest.kt` 覆盖 onPrepare 先于目标布局、打断后窗口归零及重叠动画；`tests/native/ComposerKeyboardHostTest.kt` 覆盖实际 Host 的公开 IME 控制、Back、命令及取消/焦点/窗口生命周期。`src/ui/composer/editorRuntime.test.ts` 保留正文与逻辑选区；`tests/ui/topic/composer-keyboard-viewport.test.tsx`、`tests/ui/topic/structured-reply-composer.test.tsx`、`tests/ui/topic/yaohuo-reply-composer.test.tsx` 和 `tests/ui/topic-composer/create-topic-screen.test.tsx` 持有交接顺序、safearea 几何、Portal/Topic/Modal 与原生输入接线。 |
+| 当前 owner | `tests/native/ComposerKeyboardTest.kt` 覆盖 Keyboard Controller 的弹出与收起帧、窗口暂停期间忽略回调和恢复后的 Insets 同步；`tests/native/ComposerKeyboardHostTest.kt` 覆盖实际 Host 的公开 IME 控制、Back、命令及取消/焦点/窗口生命周期。`src/ui/composer/editorRuntime.test.ts` 保留正文与逻辑选区；`tests/ui/topic/composer-keyboard-viewport.test.tsx`、`tests/ui/topic/structured-reply-composer.test.tsx`、`tests/ui/topic/yaohuo-reply-composer.test.tsx` 和 `tests/ui/topic-composer/create-topic-screen.test.tsx` 持有交接顺序、safearea 几何、Portal/Topic/Modal 与原生输入接线。 |
 | 初轮根因修复 | `react-native-reanimated+4.5.1.patch` 在 onPrepare 标记动画，在最后一个动画结束时读取窗口真实 Insets；静止高度允许归零。当时编辑器同步 blur 后再请求选图，图片插入与选区调整不再要求 focus；没有二次键盘补偿或清用户状态。后续仍复现独立灰间距，当前交接已改为下述原生收起确认后才 blur，初轮修复不能代表完整视觉问题解决。 |
 | 构建逃逸 | 验证中发现 Gradle 原生包复用旧编辑器 HTML：`BundleHermesCTask` 没有追踪生成 JSON，APK 的 Hermes bundle SHA 与旧包完全相同。生成载荷改为懒加载 JS 模块并同步 ignore 与启动 owner，正常 Gradle 即可感知变化；最终包须核对实际载荷。中间仅原生补丁包不计完整修复通过。 |
 | 失败与通过证据 | 原生回归修复前 expected CLOSING / actual OPEN，修复后 3 项通过。焦点矩阵修复前两模式均仍持有焦点，修复后相关 Vitest 60 项通过，依赖安装 owner 12 项通过；4 组共享 UI 98 项及启动 UI 3 项通过。补丁经过隔离干净依赖的 npm ci、forward 检查、真实 postinstall 与 reverse 检查。 |

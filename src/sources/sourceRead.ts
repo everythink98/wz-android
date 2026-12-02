@@ -4,7 +4,8 @@ import {
   getNodeSeekTopic,
   getNodeSeekUserDetails,
   getNodeSeekUserTopics,
-  getNodeSeekUserReplies
+  getNodeSeekUserReplies,
+  type NodeSeekTopicReplyPage
 } from '@/sources/nodeseek/reader';
 import { getYaohuoUserDetails, getYaohuoUserTopics, getYaohuoUserReplies } from '@/sources/yaohuo/user';
 import { getV2exReplies, getV2exTopic } from '@/sources/v2ex/reader';
@@ -42,6 +43,7 @@ export function getTopic({
   nodeSeekUserAgent,
   discourseAuth,
   diagnosticTrace,
+  deferNodeSeekReplyPolls,
   trackVisit,
   signal,
   timeoutMs
@@ -54,6 +56,7 @@ export function getTopic({
   nodeSeekUserAgent?: string;
   discourseAuth?: LinuxDoReadAuth;
   diagnosticTrace?: DiagnosticTrace;
+  deferNodeSeekReplyPolls?: boolean;
   trackVisit?: boolean;
   signal?: AbortSignal;
   timeoutMs?: number;
@@ -74,7 +77,7 @@ export function getTopic({
     });
   }
   return dispatchSourceRead<TopicDetail>(source, {
-    nodeseek: () => getNodeSeekTopic(id, options, diagnosticTrace),
+    nodeseek: () => getNodeSeekTopic(id, { ...options, deferReplyPolls: deferNodeSeekReplyPolls }, diagnosticTrace),
     v2ex: () => getV2exTopic(id, options)
   });
 }
@@ -91,6 +94,7 @@ export function getReplies({
   nodeSeekUserAgent,
   discourseAuth,
   fillPages,
+  nodeSeekTopicPage,
   replyCount,
   signal,
   timeoutMs
@@ -106,6 +110,7 @@ export function getReplies({
   nodeSeekUserAgent?: string;
   discourseAuth?: LinuxDoReadAuth;
   fillPages?: boolean;
+  nodeSeekTopicPage?: NodeSeekTopicReplyPage;
   replyCount?: number;
   signal?: AbortSignal;
   timeoutMs?: number;
@@ -134,7 +139,7 @@ export function getReplies({
     });
   }
   return dispatchSourceRead<RepliesResponse>(source, {
-    nodeseek: () => getNodeSeekReplies(id, options),
+    nodeseek: () => getNodeSeekReplies(id, { ...options, topicPage: nodeSeekTopicPage }),
     v2ex: () => getV2exReplies(id, options),
     yaohuo: () =>
       getYaohuoRepliesDirect({

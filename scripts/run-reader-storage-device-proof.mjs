@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -8,6 +8,7 @@ import path from 'node:path';
 import { installDeviceApk } from './device-apk-install.mjs';
 import { buildDeviceProof } from './device-proof-build.mjs';
 import { proofDeviceForSerial } from './review-proof-checkpoint.mjs';
+import { resolveNewScratchOutput } from './scratch-output.mjs';
 
 const { values } = parseArgs({
   options: {
@@ -20,14 +21,14 @@ const { values } = parseArgs({
     'seed-only': { type: 'string' }
   }
 });
-const option = (name) => values[name.slice(2)];
-const serial = option('--serial');
-const output = option('--output');
-if (!serial || !output) throw new Error('--serial and --output are required');
+const { serial } = values;
+if (!serial || !values.output) throw new Error('--serial and --output are required');
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const relativeOutput = path.relative(path.join(root, '.codex-tmp'), path.resolve(output));
-if (relativeOutput.startsWith('..') || path.isAbsolute(relativeOutput) || existsSync(output))
-  throw new Error('Use a new output file under .codex-tmp');
+const output = resolveNewScratchOutput(
+  path.join(root, '.codex-tmp'),
+  values.output,
+  'Use a new output file under .codex-tmp'
+);
 if (values.build && values.apk) throw new Error('Choose --build or --apk');
 if ([values['journal-only'], values['sidecar-only'], values['seed-only']].filter(Boolean).length > 1)
   throw new Error('Choose --journal-only, --sidecar-only or --seed-only');
@@ -42,18 +43,20 @@ const api = Number(
 );
 const device = proofDeviceForSerial(serial, api);
 const { adb, package: pkg } = device;
-const identity = () => device.identity();
-const before = identity();
+const before = device.identity();
+let expectedBuildId;
 if (values.build) {
-  values.apk = buildDeviceProof(root, {
+  const build = buildDeviceProof(root, {
     name: 'reader-storage-proof',
     entryFile: 'dev/reader-storage-proof/index.tsx',
-    scheme: 'wzreaderproof'
-  }).apk;
+    scheme: 'wzreaderproofv2'
+  });
+  values.apk = build.apk;
+  expectedBuildId = build.buildId;
   console.log(`Proof APK: ${values.apk}`);
 }
 const installation = values.apk && installDeviceApk({ adb, pkg, apk: path.resolve(values.apk), expected: before });
-const installedIdentity = identity();
+const installedIdentity = device.identity();
 if (!isDeepStrictEqual({ ...installedIdentity, apkSha256: before.apkSha256 }, before))
   throw new Error('Installation identity changed; device changes frozen');
 if (installation && installedIdentity.apkSha256 !== installation.apkSha256)
@@ -78,9 +81,10 @@ async function launch(mode, profile, checkpoint = 'passed') {
     '-a',
     'android.intent.action.VIEW',
     '-d',
-    `wzreaderproof://${mode}/${profile}/${token}`
+    `wzreaderproofv2://${mode}/${profile}/${token}`
   );
   const pid = adb('shell', 'pidof', pkg).trim();
+  if (!/^[1-9]\d*$/u.test(pid)) throw new Error(`Expected one live Reader process for ${mode}/${profile}`);
   const deadline = Date.now() + 180000;
   while (Date.now() < deadline) {
     let receipt;
@@ -88,10 +92,40 @@ async function launch(mode, profile, checkpoint = 'passed') {
       receipt = JSON.parse(adb('shell', 'run-as', pkg, 'cat', 'cache/reader-storage-proof.json'));
     } catch {}
     if (receipt?.token === token) {
-      results.push({ ...receipt, pid });
-      writeFileSync(output, JSON.stringify({ ...context, results }, null, 2));
+      if (receipt.mode !== mode || receipt.profile !== profile)
+        throw new Error(`Receipt does not belong to ${mode}/${profile}`);
+      if (!/^[a-f0-9]{32}$/u.test(receipt.buildId) || (expectedBuildId && receipt.buildId !== expectedBuildId))
+        throw new Error(`Invalid receipt build identity for ${mode}/${profile}`);
+      if (
+        !/^process-[a-f0-9]{32}$/u.test(receipt.processSessionId) ||
+        results.some((previous) => previous.processSessionId === receipt.processSessionId) ||
+        adb('shell', 'pidof', pkg).trim() !== pid
+      )
+        throw new Error(`Invalid or reused process identity for ${mode}/${profile}`);
       if (receipt.checkpoint !== checkpoint || receipt.isDev !== false || receipt.isHermes !== true)
         throw new Error(`Proof ${mode}/${profile} failed: ${JSON.stringify(receipt)}`);
+      const transport = receipt.actionTransport;
+      if (
+        mode === 'poll-journal-exercise' &&
+        (transport?.transportAttempts !== 4 ||
+          transport.durableClaimObservedBeforeSend !== true ||
+          transport.pendingAtCheckpoint !== true)
+      )
+        throw new Error(
+          `Incomplete ${mode} receipt: expected four transport attempts, a durable claim before dispatch and a request still in flight`
+        );
+      if (
+        mode === 'poll-journal-reopen' &&
+        (transport?.retryTransports !== 0 ||
+          transport.pendingTransportRetained !== true ||
+          receipt.ownFixtureRemoved !== true)
+      )
+        throw new Error(
+          `Incomplete ${mode} receipt: expected a recovered pending request, zero retry transports and the fixture removed`
+        );
+      expectedBuildId = receipt.buildId;
+      results.push({ ...receipt, pid });
+      writeFileSync(output, JSON.stringify({ ...context, results }, null, 2));
       console.log(`${context.api} ${mode}/${profile}: ${checkpoint} (${Math.round(receipt.elapsedMs)} ms), PID ${pid}`);
       return receipt;
     }
@@ -100,14 +134,8 @@ async function launch(mode, profile, checkpoint = 'passed') {
   throw new Error(`Proof ${mode}/${profile} timed out`);
 }
 if (values['journal-only']) {
-  const exercise = await launch('poll-journal-exercise', 'ordinary');
-  const reopened = await launch('poll-journal-reopen', 'ordinary');
-  if (
-    !exercise.processSessionId ||
-    exercise.processSessionId === reopened.processSessionId ||
-    exercise.buildId !== reopened.buildId
-  )
-    throw new Error('Poll proof did not reopen in a new process of the same build');
+  await launch('poll-journal-exercise', 'ordinary');
+  await launch('poll-journal-reopen', 'ordinary');
 } else if (values['sidecar-only']) {
   for (const mode of ['settings-hang', 'cleanup-remove-hang', 'cleanup-keys-hang']) {
     await launch('seed', 'ordinary');
@@ -115,7 +143,7 @@ if (values['journal-only']) {
     await launch(mode === 'settings-hang' ? 'verify-updated' : 'verify', 'ordinary');
   }
 } else if (values['seed-only']) {
-  await launch('seed', option('--seed-only'));
+  await launch('seed', values['seed-only']);
 } else {
   for (const profile of ['ordinary', 'supported', 'large', 'overbytes']) {
     await launch('seed', profile);
@@ -136,5 +164,5 @@ if (values['journal-only']) {
   }
 }
 adb('shell', 'am', 'force-stop', pkg);
-if (!isDeepStrictEqual(identity(), installedIdentity)) throw new Error('Installation identity changed');
+if (!isDeepStrictEqual(device.identity(), installedIdentity)) throw new Error('Installation identity changed');
 console.log(`Saved ${results.length} real Android receipts to ${output}`);

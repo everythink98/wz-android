@@ -6,7 +6,7 @@ import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import {
   dispatchFocusedRoute,
   goBackFromFocusedRoute,
-  manageContentSourcesAction
+  openContentSourceSettings
 } from '@/ui/navigation/appRouteActions';
 import { useTopicComposerRouteRuntime } from './TopicComposerRouteRuntime';
 import { useTopicComposerController } from './useTopicComposerController';
@@ -49,9 +49,16 @@ export function TopicComposerRoute({ route, navigation }: NativeStackScreenProps
       }),
     [navigation]
   );
-  const [exitAction, setExitAction] = useState<NavigationAction | null>(null);
-  const posted = useCallback((topic: Topic) => setExitAction(StackActions.replace('Topic', { topic })), []);
-  const accepted = useCallback(() => setExitAction(StackActions.pop()), []);
+  const [exitAction, setExitAction] = useState<{ action: NavigationAction; owner: object } | null>(null);
+  const scheduleExit = useCallback(
+    (action: NavigationAction) => {
+      if (navigation.isFocused() && getTopRouteKey() === route.key)
+        setExitAction({ action, owner: leaveOwner.current });
+    },
+    [getTopRouteKey, navigation, route.key]
+  );
+  const posted = useCallback((topic: Topic) => scheduleExit(StackActions.replace('Topic', { topic })), [scheduleExit]);
+  const accepted = useCallback(() => scheduleExit(StackActions.pop()), [scheduleExit]);
   const edited = useCallback(
     (source: TopicCreationSource, topicId: string) => {
       const { getReadPlan, sessionEpochs, sessions } = runtimeRef.current;
@@ -137,9 +144,9 @@ export function TopicComposerRoute({ route, navigation }: NativeStackScreenProps
         },
         refetchType: 'none'
       });
-      setExitAction(StackActions.pop());
+      scheduleExit(StackActions.pop());
     },
-    [queryClient, runtimeRef]
+    [queryClient, runtimeRef, scheduleExit]
   );
   const controller = useTopicComposerController({
     runtime,
@@ -150,7 +157,7 @@ export function TopicComposerRoute({ route, navigation }: NativeStackScreenProps
     onAccepted: accepted,
     onEdited: edited
   });
-  usePreventRemove(!exitAction, ({ data }) => {
+  usePreventRemove(!exitAction || exitAction.owner !== leaveOwner.current || !focused, ({ data }) => {
     const origin = getTopRouteKey();
     const owner = leaveOwner.current;
     void controller.leave().then((allow) => {
@@ -160,8 +167,13 @@ export function TopicComposerRoute({ route, navigation }: NativeStackScreenProps
     });
   });
   useEffect(() => {
-    if (exitAction) navigation.dispatch(exitAction);
-  }, [exitAction, navigation]);
+    if (!exitAction) return;
+    if (exitAction.owner !== leaveOwner.current || getTopRouteKey() !== route.key || !navigation.isFocused()) {
+      setExitAction(null);
+      return;
+    }
+    navigation.dispatch({ ...exitAction.action, source: route.key, target: navigation.getState().key });
+  }, [exitAction, getTopRouteKey, navigation, route.key]);
   return (
     <TopicComposerScreen
       active={focused && runtime.appActive}
@@ -172,7 +184,7 @@ export function TopicComposerRoute({ route, navigation }: NativeStackScreenProps
       enabledSources={runtime.enabledSources}
       onBack={() => goBackFromFocusedRoute(navigation)}
       onOpenAccount={runtime.openAccount}
-      onManageSources={() => dispatchFocusedRoute(navigation, manageContentSourcesAction())}
+      onManageSources={() => openContentSourceSettings(navigation)}
     />
   );
 }

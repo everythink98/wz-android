@@ -85,10 +85,6 @@ export function searchGroupEmptyText(group: SearchGroup) {
   return `${group.label} 没有匹配结果`;
 }
 
-export function groupFromRemoteSearchResult(result: RemoteSearchSourceResult) {
-  return result.group;
-}
-
 export function nextSearchPage(response: Pick<SearchGroup, 'hasMore' | 'nextPage'>, page: number) {
   return nextPagePosition(response, { page })?.page;
 }

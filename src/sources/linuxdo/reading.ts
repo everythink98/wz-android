@@ -8,7 +8,10 @@ import type { DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 import { getLinuxDoCsrfToken, runLinuxDoAction } from './actionClient';
 import { fetchLinuxDoJson, type LinuxDoOptions } from './reader';
 
-type ReadingCsrfState = { kind: 'empty' } | { kind: 'token'; identity: string; agent: string; token: Promise<string> };
+type ReadingCsrfState =
+  | { kind: 'empty' }
+  | { kind: 'ready'; identity: string; agent: string; token: string }
+  | { kind: 'pending'; identity: string; agent: string; signal: AbortSignal; token: Promise<string> };
 type ReadingDeliveryState =
   { kind: 'preparing'; attempt: 'initial' | 'csrf-refresh' } | { kind: 'posting'; attempt: 'initial' | 'csrf-refresh' };
 
@@ -76,19 +79,28 @@ export function createLinuxDoReadingSender({
     const intent = { owner: 'write', priority: 'background' } as const;
     const token = async () => {
       assertCurrent();
-      if (csrf.kind === 'empty' || csrf.identity !== identity || csrf.agent !== agent) {
-        const promise = getLinuxDoCsrfToken({
-          fetcher: trace ? withDiagnosticFetcher(trace, guardedFetcher) : guardedFetcher,
-          signal,
-          userAgent: agent,
-          browserFetchIntent: intent
-        });
-        csrf = { kind: 'token', identity, agent, token: promise };
-        void promise.catch(() => {
-          if (csrf.kind === 'token' && csrf.token === promise) csrf = { kind: 'empty' };
-        });
+      if (
+        csrf.kind !== 'empty' &&
+        csrf.identity === identity &&
+        csrf.agent === agent &&
+        (csrf.kind === 'ready' || csrf.signal === signal)
+      )
+        return csrf.token;
+      const promise = getLinuxDoCsrfToken({
+        fetcher: trace ? withDiagnosticFetcher(trace, guardedFetcher) : guardedFetcher,
+        signal,
+        userAgent: agent,
+        browserFetchIntent: intent
+      });
+      csrf = { kind: 'pending', identity, agent, signal, token: promise };
+      try {
+        const value = await promise;
+        if (csrf.kind === 'pending' && csrf.token === promise) csrf = { kind: 'ready', identity, agent, token: value };
+        return value;
+      } catch (error) {
+        if (csrf.kind === 'pending' && csrf.token === promise) csrf = { kind: 'empty' };
+        throw error;
       }
-      return csrf.token;
     };
     const body = new URLSearchParams({ topic_id: batch.topicId, topic_time: String(batch.topicTime) });
     for (const [floor, milliseconds] of Object.entries(batch.timings))

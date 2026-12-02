@@ -3,12 +3,11 @@ import {
   type KeyboardSource,
   type PublishKeyboardSource
 } from '@/ui/hooks/useComposerKeyboardSource';
-import { useComposerKeyboardAdmission } from '@/ui/hooks/useComposerKeyboardAdmission';
+import { useComposerKeyboardAdmission, visibleComposerKeyboardHeight } from '@/ui/hooks/useComposerKeyboardAdmission';
 import { type ReactNode, type RefObject, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Pressable, StyleSheet, View, type LayoutChangeEvent, type StyleProp, type ViewStyle } from 'react-native';
 import Animated, {
   cancelAnimation,
-  KeyboardState,
   runOnJS,
   useAnimatedReaction,
   useAnimatedStyle,
@@ -16,6 +15,7 @@ import Animated, {
   withTiming,
   type SharedValue
 } from 'react-native-reanimated';
+import { KeyboardState } from 'react-native-keyboard-controller';
 import type { ComposerPresentation } from '@/domain/forum/structuredComposer';
 import { ComposerKeyboardHost, type ComposerKeyboardHostHandle } from '@/ui/composer/ComposerKeyboardHost';
 
@@ -85,7 +85,7 @@ export function FixedComposerPanel({
   const openProgress = useSharedValue(0);
   const fullscreenProgress = useSharedValue(presentation === 'fullscreen' ? 1 : 0);
   const { foreground, retainedWhileBackground, ignoreOldKeyboard, resumedKeyboardHeight, onImeInsets } =
-    useComposerKeyboardAdmission();
+    useComposerKeyboardAdmission(keyboard);
   const animationGeneration = useRef(0);
   const finish = useCallback(
     (generation: number, opened: boolean) => {
@@ -132,14 +132,13 @@ export function FixedComposerPanel({
   // Read the native IME frame in the drawing mapper itself. Copying its height
   // through reactions/layout/detents lets the panel draw an older keyboard frame.
   const panelStyle = useAnimatedStyle(() => {
-    const animatedHeight = keyboard?.height.value ?? 0;
-    const keyboardHeight = foreground.value
-      ? ignoreOldKeyboard.value && keyboard?.state.value !== KeyboardState.OPENING
-        ? resumedKeyboardHeight.value
-        : animatedHeight
-      : retainedWhileBackground.value
-        ? animatedHeight
-        : 0;
+    const keyboardHeight = visibleComposerKeyboardHeight(
+      keyboard,
+      foreground,
+      retainedWhileBackground,
+      ignoreOldKeyboard,
+      resumedKeyboardHeight
+    );
     // The panel keeps its navigation padding/background while the IME overlaps it.
     // Offset only the excess IME height so the footer stays above both insets.
     const keyboardOverlap = Math.max(0, keyboardHeight - insets.bottom);

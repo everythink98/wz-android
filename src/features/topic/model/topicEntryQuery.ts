@@ -49,6 +49,7 @@ export function createTopicEntryRead({
           id: topic.id,
           topic,
           trackVisit,
+          ...(topic.source === 'nodeseek' ? { deferNodeSeekReplyPolls: true } : {}),
           signal,
           timeoutMs: topic.source === 'nodeseek' || topic.source === 'linuxdo' ? 30000 : undefined
         },

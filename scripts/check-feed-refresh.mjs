@@ -4,7 +4,7 @@ import { writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { captureDeviceScreenshot } from './device-screenshot.mjs';
-import { prepareDeviceEvidence, runAgentDevice } from './agent-device-runtime.mjs';
+import { androidGestureCommands, prepareDeviceEvidence } from './agent-device-runtime.mjs';
 
 // Light theme, a readable source. Only refreshes reads; never opens or modifies posts.
 const serial = process.env.ANDROID_SERIAL;
@@ -14,9 +14,7 @@ assert(serial && evidence, 'Set ANDROID_SERIAL and pass an ignored evidence dire
 assert(['pulls', 'interruptions'].includes(mode), 'Select pulls or interruptions.');
 prepareDeviceEvidence(evidence);
 const adb = (...args) => execFileSync('adb', ['-s', serial, ...args]);
-const device = (...args) =>
-  runAgentDevice([...args, '--platform', 'android', '--serial', serial], { capture: true, echoCapture: false });
-const snapshot = () => JSON.parse(device('snapshot', '--json')).data.nodes;
+const { run: device, snapshot } = androidGestureCommands(serial);
 const results = [];
 device('press', 'id="feed-source-all"');
 device('press', 'id="feed-source-yaohuo"');

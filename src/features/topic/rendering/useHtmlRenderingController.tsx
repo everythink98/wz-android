@@ -8,6 +8,7 @@ import {
 } from 'react-native-render-html';
 import { isHttpOrHttpsUrl } from '@/platform/media/imageRequestSource';
 import { isLinuxDoPacketCover } from '@/domain/forum/linuxDoPacket';
+import { normalizeMediaReferrerPolicy } from '@/domain/forum/mediaReferrer';
 import {
   isPreviewableImageUrl,
   pictureLinkOpensPreview,
@@ -29,13 +30,14 @@ import { buildHtmlRenderingStyles } from '@/ui/content/forumHtmlStyles';
 import { useContentBoundarySpacing } from './TopicContentPresentation';
 import { FORUM_REPLY_REFERENCE_TAG } from '@/domain/forum/topicContentHtml';
 import type { ForumMediaRequestContext } from '@/platform/media/mediaRequestContext';
+import { useForumMediaRequestContext } from '@/platform/media/mediaSessionEpoch';
 import { isDiscourseSource } from '@/domain/forum/sourceCatalog';
 import { createContentMediaRenderers, createIframeRenderer } from './contentMediaRenderers';
 import { createPreviewRenderers, PictureDestinationContext, useImagePreviewPress } from './previewRenderers';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 import { FORUM_MATH_BLOCK_TAG, FORUM_MATH_INLINE_TAG } from '@/domain/forum/html';
 import { useForumContentWidth } from '@/ui/content/ForumContentWidth';
-import { ForumMath } from './ForumMath';
+import { createTopicFormulaCache, ForumMath } from './ForumMath';
 import { forumMathSource } from './forumMathSource';
 
 export function useHtmlRenderingController({
@@ -63,13 +65,21 @@ export function useHtmlRenderingController({
   topicDetail: TopicDetail | null;
   webViewBlockMessage: string;
 }) {
+  const formulaScope = selectedTopic
+    ? `${mediaSessionIdentity}:${selectedTopic.source}:${selectedTopic.id}`
+    : undefined;
+  const formulaCache = useMemo(
+    () => (formulaScope ? createTopicFormulaCache(formulaScope) : undefined),
+    [formulaScope]
+  );
+  const requestContext = useForumMediaRequestContext(selectedTopic?.source);
   const mediaContext = useMemo<ForumMediaRequestContext>(
     () => ({
-      contentSource: selectedTopic?.source || null,
+      ...requestContext,
       sessionIdentity: mediaSessionIdentity,
       ...(topicDetail?.mediaReferrer ? { referrer: topicDetail.mediaReferrer } : {})
     }),
-    [mediaSessionIdentity, selectedTopic?.source, topicDetail?.mediaReferrer]
+    [mediaSessionIdentity, requestContext, topicDetail?.mediaReferrer]
   );
   const { htmlBaseStyle, htmlClassesStyles, htmlIgnoredStyles, htmlTagsStyles } = useMemo(
     () =>
@@ -178,7 +188,7 @@ export function useHtmlRenderingController({
         pictureOpensImage
           ? (event) => {
               event?.stopPropagation?.();
-              openImagePreview(href);
+              openImagePreview(href, undefined, undefined, normalizeMediaReferrerPolicy(image?.referrerpolicy), href);
             }
           : rendererProps.onPress
       );
@@ -254,6 +264,7 @@ export function useHtmlRenderingController({
       return source ? (
         <ForumMath
           boundarySpacing={boundarySpacing}
+          cache={formulaCache}
           color={theme.ink}
           contentWidth={contentWidth}
           display="block"
@@ -267,6 +278,7 @@ export function useHtmlRenderingController({
       const source = forumMathSource(props.tnode);
       return source ? (
         <ForumMath
+          cache={formulaCache}
           color={theme.ink}
           contentWidth={contentWidth}
           display="inline"
@@ -302,6 +314,7 @@ export function useHtmlRenderingController({
       [FORUM_REPLY_REFERENCE_TAG]: ReplyReferenceRenderer
     };
   }, [
+    formulaCache,
     htmlBaseStyle.lineHeight,
     mediaContext,
     mediaSessionIdentity,

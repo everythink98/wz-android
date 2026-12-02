@@ -111,6 +111,7 @@ export function AccountHosts({
         styles={styles}
         onLinuxDoHttpErrorStatus={session.markLinuxDoBrowserFetchHttpError}
         onNodeSeekHttpErrorStatus={session.markNodeSeekBrowserFetchHttpError}
+        onNodeSeekAccountHomeLoaded={session.markNodeSeekAccountHomeLoaded}
       />
       <AccountHost
         onLinuxDoForumDocument={verification.observeLinuxDoForumDocument}

@@ -11,6 +11,7 @@ import {
 import { replyQuotedPostInstanceKey, topicOpeningPostAsReply } from '@/domain/forum/quotedPosts';
 import type { Reply, Source, TopicDetail } from '@/domain/forum/models';
 import { prepareForumContentHtml } from '@/domain/forum/topicContentSplit';
+import { prepareLinuxDoContent } from '@/sources/linuxdo/parser';
 
 function buildVirtualizedReplyItems(options: Parameters<typeof buildVirtualizedReplyItemsFromPlan>[0]) {
   const source = options.source;
@@ -428,6 +429,7 @@ describe('topic reply list model', () => {
     const withoutCommentId: Reply = { ...reply, floor: 68 };
 
     expect(getReplyKey({ ...withoutCommentId, contentHtml: '<p>refreshed</p>' })).toBe(getReplyKey(withoutCommentId));
+    expect(getReplyKey({ ...withoutCommentId, floor: 69 })).not.toBe(getReplyKey(withoutCommentId));
   });
 
   it.each(listCases)(
@@ -487,6 +489,62 @@ describe('topic reply list model', () => {
       last: true,
       reference
     });
+
+    const afterSessionChange = buildVirtualizedReplyItems({
+      expandedQuotes: { [instanceKey]: true },
+      loadedQuotedReplies: {},
+      loadingQuotedFloors: { [instanceKey]: true },
+      replies: [quotingReply],
+      repliesByFloor: new Map([[1, localOpening]]),
+      source: 'linuxdo',
+      topicId: topic.id
+    });
+    expect(afterSessionChange.find((item) => item.type === 'replyQuoteSummary')).toMatchObject({
+      expanded: true,
+      loading: true,
+      hasContent: false
+    });
+    expect(afterSessionChange.some((item) => item.type === 'replyQuoteContent')).toBe(false);
+  });
+
+  it('preserves the source order and independent expansion of two excerpts from the same reply', () => {
+    const excerpt = (preview: string) =>
+      `<aside class="quote" data-post="5"><blockquote>${preview}</blockquote></aside>`;
+    const parsed = prepareLinuxDoContent('<p>A</p>' + excerpt('First') + '<p>B</p>' + excerpt('Second'), [], {
+      role: 'reply',
+      topicId: '80'
+    });
+    const quoting = {
+      ...reply,
+      commentId: 12,
+      contentHtml: parsed.preparedContent.contentHtml,
+      preparedContent: parsed.preparedContent,
+      quotedPosts: parsed.quotedPosts
+    };
+    const options = {
+      replies: [quoting],
+      repliesByFloor: new Map<number, Reply>(),
+      source: 'linuxdo' as const,
+      topicId: '80',
+      loadedQuotedReplies: { 'linuxdo:80:5': preparedReply({ ...reply, floor: 5 }, 'linuxdo') },
+      expandedQuotes: {},
+      loadingQuotedFloors: {}
+    };
+    const rows = buildVirtualizedReplyItemsFromPlan(options);
+    const visible = rows.flatMap((row) =>
+      row.type === 'replyQuoteSummary'
+        ? [row.quote.preview]
+        : row.type === 'replyContent' && 'html' in row.content
+          ? [row.content.html.includes('>A<') ? 'A' : 'B']
+          : []
+    );
+    expect(visible).toEqual(['A', 'First', 'B', 'Second']);
+    const quotes = rows.filter((row) => row.type === 'replyQuoteSummary');
+    expect(quotes[0].key).not.toBe(quotes[1].key);
+    const expanded = buildVirtualizedReplyItemsFromPlan({ ...options, expandedQuotes: { [quotes[1].key]: true } });
+    expect(expanded.filter((row) => row.type === 'replyQuoteContent').map((row) => row.instanceKey)).toEqual([
+      quotes[1].key
+    ]);
   });
 
   it('keeps multiple quote rows ordered and removes only collapsed content', () => {

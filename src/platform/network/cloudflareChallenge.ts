@@ -1,3 +1,5 @@
+import { htmlTagAttribute, transformHtmlSegments } from '@/domain/forum/htmlSegments';
+
 export class LinuxDoCloudflareError extends Error {
   source = 'linuxdo' as const;
   reason = 'cloudflare' as const;
@@ -28,39 +30,59 @@ export function cloudflareChallengeDiagnostics(response: Pick<Response, 'status'
   return {
     status: response.status,
     hasCfMitigatedChallenge: /challenge/i.test(response.headers.get('cf-mitigated') || ''),
-    hasCfChallengeBody: canContainCloudflareChallengePage(response.headers) && isCloudflareChallengeBody(body),
+    hasCfChallengeBody:
+      canContainCloudflareChallengePage(response.headers) && isCloudflareChallengeBody(body, response.status),
     retryAfterMs: responseRetryAfterMs(response.headers),
     ...(ray && /^[a-f0-9]{16,32}-[A-Z]{3}$/i.test(ray) ? { cfRay: ray } : {})
   };
 }
 
-function hasChallengeScript(body: string) {
-  const marker = /window\._cf_chl_opt|__cf_chl|cf_chl_/i;
-  if (!marker.test(body)) return false;
-  const open = /<script\b[^<>]*>/gi;
-  const close = /<\/script\s*>/gi;
-  while (open.test(body)) {
-    close.lastIndex = open.lastIndex;
-    const end = close.exec(body);
-    if (!end) return false;
-    if (marker.test(body.slice(open.lastIndex, end.index))) return true;
-    open.lastIndex = close.lastIndex;
-  }
-  return false;
-}
-
-function isCloudflareChallengeBody(body: string) {
-  return (
-    /<title\b[^>]*>[^<]*(?:just a moment|checking your browser|needs to review the security|attention required|enable javascript and cookies|请稍候|正在检查)[^<]*<\/title>/i.test(
+function isCloudflareChallengeBody(body: string, status: number) {
+  if (
+    !/cf[_-]|challenge|验证|请稍候|正在检查|checking your browser|just a moment|attention required|enable javascript and cookies/i.test(
       body
-    ) ||
+    )
+  )
+    return false;
+  if (/<script\b/i.test(body)) {
+    let executable = false;
+    let challengeScript = false;
+    body = transformHtmlSegments(
+      body,
+      (text) => text,
+      (tag) => {
+        executable = false;
+        if (/^<script\b/i.test(tag)) {
+          const mime = htmlTagAttribute(tag, 'type')?.split(';')[0]?.trim().toLowerCase();
+          executable = !mime || mime === 'module' || /^(?:text|application)\/(?:x-)?(?:java|ecma)script$/.test(mime);
+          return '';
+        }
+        return tag.startsWith('<!--') ? '' : tag;
+      },
+      (script) => {
+        if (executable && /window\._cf_chl_opt|__cf_chl|cf_chl_/i.test(script)) challengeScript = true;
+        return '';
+      }
+    );
+    if (challengeScript) return true;
+  }
+  if (
+    /<(?:form|input|div|iframe)\b[^>]*(?:id|class|name|src|action)=["'][^"']*(?:cf-turnstile|cf-browser-verification|challenge-form|challenge-running|cf_chl_|__cf_chl|challenge-error|challenges\.cloudflare\.com|\/cdn-cgi\/challenge)[^"']*["'][^>]*>/i.test(
+      body
+    )
+  )
+    return true;
+  const title =
+    /<title\b[^>]*>\s*(?:just a moment|checking your browser|attention required|enable javascript and cookies|请稍候|正在检查|请完成验证)[.!…\s]*<\/title>/i.test(
+      body
+    );
+  if (!title) return false;
+  return (
+    (status >= 400 && status <= 599) ||
     /<h[12]\b[^>]*>\s*(?:just a moment|checking your browser|attention required|verify you are human|请稍候|正在检查|正在进行安全验证|请完成验证)[.!…\s]*<\/h[12]>/i.test(
       body
     ) ||
-    /<(?:form|input|div|iframe|script)\b[^>]*(?:id|class|name|src|action)=["'][^"']*(?:cf-turnstile|cf-browser-verification|challenge-running|challenge-platform|cf_chl_|__cf_chl|challenge-error|challenges\.cloudflare\.com|\/cdn-cgi\/challenge)[^"']*["'][^>]*>/i.test(
-      body
-    ) ||
-    hasChallengeScript(body)
+    /(?:needs to review the security of your connection|本网站使用安全服务|正在进行安全验证)/i.test(body)
   );
 }
 
@@ -79,7 +101,7 @@ export function isCloudflareChallengeResponse(response: Pick<Response, 'status' 
     !/^\s*[{[]/.test(response.bodyText) &&
     canContainCloudflareChallengePage(response.headers)
   ) {
-    return isCloudflareChallengeBody(response.bodyText);
+    return isCloudflareChallengeBody(response.bodyText, response.status);
   }
   return false;
 }

@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { File, Paths } from 'expo-file-system';
+import appConfig from '../../../app.json';
 import { NativeModules } from 'react-native';
 
 const boundary = vi.hoisted(() => ({
@@ -172,7 +173,7 @@ vi.mock('expo-sharing', () => {
 });
 
 import {
-  appendDiagnosticLogLine,
+  appendDiagnosticEvent,
   exportDiagnosticLog,
   initializeDiagnosticFileLogging,
   type DiagnosticExportMetadata
@@ -184,7 +185,7 @@ import {
   recordDiagnosticError,
   setDiagnosticWriter
 } from './diagnostics';
-import { diagnosticRef, type DiagnosticFields } from './diagnosticPolicy';
+import { diagnosticRef, type DiagnosticEvent, type DiagnosticFields } from './diagnosticPolicy';
 import { createDiagnosticExport, pruneDiagnosticExports } from './diagnosticExportFiles';
 import { readDiagnosticJournal } from './nativeDiagnosticJournal';
 import { readNativeReadNetworkDiagnosticLines } from './nativeReadNetworkDiagnostics';
@@ -250,6 +251,18 @@ it('retains socket failure categories and actual request budgets without exporti
   expect(lines).not.toContain('PRIVATE_HOST_AND_TOKEN');
 });
 const sharingLoadsAtImport = boundary.sharingModuleLoads;
+
+const fileEvent: DiagnosticEvent = {
+  schemaVersion: 1,
+  time: new Date().toISOString(),
+  appSessionId: 'file-store-session',
+  traceId: 'file-store-trace',
+  area: 'app',
+  operation: 'startup',
+  phase: 'apply',
+  outcome: 'success',
+  durationMs: 0
+};
 
 const metadata: DiagnosticExportMetadata = {
   androidApiLevel: 35,
@@ -417,7 +430,7 @@ describe('diagnostic file store', () => {
     const text = vi.spyOn(File.prototype, 'text').mockImplementation(function (this: File) {
       return this.name.endsWith('-current.jsonl') ? local.promise : originalText.call(this);
     });
-    appendDiagnosticLogLine('{"sequence":"buffered-local-stage"}');
+    appendDiagnosticEvent({ ...fileEvent, sequence: 'buffered-local-stage' });
     const completed = vi.fn();
     const exporting = exportDiagnosticLog(metadata).then(completed);
     try {
@@ -482,8 +495,8 @@ describe('diagnostic file store', () => {
         snapshot: async () => ({ jsLines: '{"sequence":91827}\n', health: { available: true } })
       };
       for (let burst = 0; burst < 3; burst += 1) {
-        for (let index = 0; index < 100; index += 1)
-          appendDiagnosticLogLine(JSON.stringify({ padding: 'x'.repeat(4000) }));
+        for (let index = 0; index < 8; index += 1)
+          appendDiagnosticEvent({ ...fileEvent, padding: 'x'.repeat(32 * 1024) });
         const exported = exportDiagnosticLog(metadata);
         await vi.advanceTimersByTimeAsync(5_001);
         await exported;
@@ -500,7 +513,7 @@ describe('diagnostic file store', () => {
       expect(appendBatch).toHaveBeenCalledTimes(1);
       expect(new TextEncoder().encode(appendBatch.mock.calls[0][0]).length).toBeLessThanOrEqual(128 * 1024);
       expect(boundary.shared[0].content).toContain('"sequence":91827');
-      appendDiagnosticLogLine('{"sequence":91828}');
+      appendDiagnosticEvent({ ...fileEvent, sequence: 91828 });
       await vi.advanceTimersByTimeAsync(0);
       expect(appendBatch).toHaveBeenCalledTimes(1);
       appendBatch.mockImplementation(async () => undefined);
@@ -536,12 +549,12 @@ describe('diagnostic file store', () => {
     try {
       await exportDiagnosticLog(metadata);
       const baseline = coverage();
-      appendDiagnosticLogLine(JSON.stringify({ cell: 'outer', padding: 'x'.repeat(80 * 1024) }));
+      appendDiagnosticEvent({ ...fileEvent, cell: 'outer', padding: 'x'.repeat(80 * 1024) });
       let reenter = true;
       getter.mockImplementation(() => {
         if (reenter) {
           reenter = false;
-          appendDiagnosticLogLine('{"cell":"inner"}');
+          appendDiagnosticEvent({ ...fileEvent, cell: 'inner' });
           exporting.push(exportDiagnosticLog(metadata));
         }
         return boundary.nativeJournal;
@@ -555,7 +568,7 @@ describe('diagnostic file store', () => {
       await vi.advanceTimersByTimeAsync(0);
       await exporting[0];
       expect(completed).not.toHaveBeenCalled();
-      appendDiagnosticLogLine(JSON.stringify({ cell: 'rejected', padding: 'y'.repeat(60 * 1024) }));
+      appendDiagnosticEvent({ ...fileEvent, cell: 'rejected', padding: 'y'.repeat(60 * 1024) });
       await exportDiagnosticLog(metadata);
       expect(coverage().writerStatus).toBe('settled');
       expect(coverage().droppedCount - baseline.droppedCount).toBe(1);
@@ -595,7 +608,7 @@ describe('diagnostic file store', () => {
       persistCrashSync: () => true,
       snapshot: snapshotRead
     };
-    appendDiagnosticLogLine('{"sequence":"pending-stage"}');
+    appendDiagnosticEvent({ ...fileEvent, sequence: 'pending-stage' });
     const completed = vi.fn();
     const exporting = exportDiagnosticLog(metadata).then(completed);
     try {
@@ -604,7 +617,7 @@ describe('diagnostic file store', () => {
       expect(boundary.shared[0]?.content).toContain('"sequence":"pending-stage"');
       const coverage = JSON.parse(boundary.shared[0].content.split('\n')[1]);
       expect(coverage).toMatchObject({ writerStatus: 'timeout', journalStatus: 'timeout' });
-      appendDiagnosticLogLine('{"sequence":"queued-after-export"}');
+      appendDiagnosticEvent({ ...fileEvent, sequence: 'queued-after-export' });
       snapshot.resolve({ jsLines: '{"sequence":"late-snapshot"}', health: { available: true } });
       await vi.advanceTimersByTimeAsync(0);
       expect(appendBatch).toHaveBeenCalledOnce();
@@ -653,15 +666,17 @@ describe('diagnostic file store', () => {
         health: { available: true, js: { rotationCount: 3 } }
       })
     };
-    setDiagnosticWriter(appendDiagnosticLogLine);
+    setDiagnosticWriter(appendDiagnosticEvent);
     try {
       beginDiagnosticTrace('topic', 'open');
       await vi.waitFor(() => expect(appended).toHaveLength(1));
-      const queued = '{"sequence":"queued-before-crash"}\n';
-      appendDiagnosticLogLine(queued);
+      const queued = { ...fileEvent, sequence: 'queued-before-crash' };
+      appendDiagnosticEvent(queued);
       recordDiagnosticError('app', 'js-error', new Error('PRIVATE_SECRET'), { isFatal: true });
-      expect(crash.startsWith(appended[0] + queued)).toBe(true);
-      expect(crash.trim().split('\n')).toHaveLength(3);
+      expect(crash.startsWith(appended[0])).toBe(true);
+      const crashLines = crash.trimEnd().split('\n');
+      expect(crashLines).toHaveLength(3);
+      expect(JSON.parse(crashLines[1])).toMatchObject({ ...queued, buildId: 'b'.repeat(32) });
       expect(crash).toContain('"isFatal":true');
       expect(crash).toContain('"operation":"open"');
     } finally {
@@ -695,7 +710,7 @@ describe('diagnostic file store', () => {
         return { health: { available: true } };
       }
     };
-    appendDiagnosticLogLine('{"sequence":"ordered-stage"}');
+    appendDiagnosticEvent({ ...fileEvent, sequence: 'ordered-stage' });
 
     await exportDiagnosticLog(metadata);
 
@@ -803,7 +818,7 @@ describe('diagnostic file store', () => {
       new File(Paths.cache, 'forum-reader-diagnostic-previous.jsonl').uri,
       new TextEncoder().encode('{"sequence":91827}\nPRIVATE_BROKEN_LINE\n')
     );
-    appendDiagnosticLogLine('{"sequence":2}');
+    appendDiagnosticEvent({ ...fileEvent, sequence: 2 });
     await exportDiagnosticLog(metadata);
     const lines = boundary.shared[0].content
       .trim()
@@ -818,7 +833,7 @@ describe('diagnostic file store', () => {
 
   it('defers business-path file IO and batches consecutive events onto one handle', async () => {
     for (let sequence = 0; sequence < 100; sequence += 1) {
-      appendDiagnosticLogLine(JSON.stringify({ sequence }));
+      appendDiagnosticEvent({ ...fileEvent, sequence });
     }
 
     expect(boundary.openCount).toBe(0);
@@ -842,7 +857,7 @@ describe('diagnostic file store', () => {
       return handle;
     });
     try {
-      appendDiagnosticLogLine('{"sequence":1}');
+      appendDiagnosticEvent({ ...fileEvent, sequence: 1 });
       await vi.waitFor(() => expect(boundary.openCount).toBe(1));
       expect(handles[0]?.close).toHaveBeenCalledOnce();
     } finally {
@@ -876,7 +891,7 @@ describe('diagnostic file store', () => {
     });
     try {
       for (let sequence = 0; sequence < 270; sequence++)
-        appendDiagnosticLogLine(JSON.stringify({ sequence, padding: 'x'.repeat(4_000) }));
+        appendDiagnosticEvent({ ...fileEvent, sequence, padding: 'x'.repeat(4_000) });
       await exportDiagnosticLog(metadata);
 
       expect(events).toEqual(['open:0', 'write:0', 'close:0', 'move', 'open:1', 'write:1', 'close:1']);
@@ -912,8 +927,8 @@ describe('diagnostic file store', () => {
   });
 
   it('keeps the shared diagnostic file readable after the chooser returns', async () => {
-    appendDiagnosticLogLine('{"sequence":1}');
-    appendDiagnosticLogLine('{"sequence":2}');
+    appendDiagnosticEvent({ ...fileEvent, sequence: 1 });
+    appendDiagnosticEvent({ ...fileEvent, sequence: 2 });
 
     await exportDiagnosticLog({
       ...metadata,
@@ -935,21 +950,36 @@ describe('diagnostic file store', () => {
     );
     expect(JSON.parse(lines[1])).toMatchObject({ type: 'diagnostic-coverage', journalStatus: 'unavailable' });
     expect(JSON.parse(lines[2])).toMatchObject({ type: 'diagnostic-account-summary', lastCheckResult: 'unknown' });
-    expect(lines.slice(3).map((line) => JSON.parse(line))).toEqual([{ sequence: 1 }, { sequence: 2 }]);
+    expect(lines.slice(3).map((line) => JSON.parse(line))).toEqual(
+      [1, 2].map((sequence) => ({
+        ...fileEvent,
+        sequence,
+        appVersion: appConfig.expo.version,
+        versionCode: appConfig.expo.android.versionCode
+      }))
+    );
     expect(boundary.shared[0].uri).toMatch(/diagnostic-\d+-\d+\.txt$/);
     expect(boundary.files.has(boundary.shared[0].uri)).toBe(true);
   });
 
   it('keeps two one-megabyte windows and exports the previous window before the current one', async () => {
     for (let sequence = 0; sequence < 540; sequence += 1) {
-      appendDiagnosticLogLine(JSON.stringify({ padding: 'x'.repeat(4000), sequence }));
+      appendDiagnosticEvent({ ...fileEvent, padding: 'x'.repeat(4000), sequence });
     }
+    await vi.waitFor(() => expect(boundary.writeCount).toBeGreaterThan(2));
 
     await exportDiagnosticLog(metadata);
 
     const content = boundary.shared[0].content;
-    expect(content).not.toContain('"sequence":0,');
-    expect(content.indexOf('"sequence":260')).toBeLessThan(content.indexOf('"sequence":539'));
+    const sequences = content
+      .trimEnd()
+      .split('\n')
+      .slice(3)
+      .map((line) => JSON.parse(line).sequence);
+    expect(sequences).not.toContain(0);
+    expect(sequences).toContain(260);
+    expect(sequences.at(-1)).toBe(539);
+    expect(sequences).toEqual([...sequences].sort((left, right) => left - right));
     const persistedLogs = [...boundary.files.entries()].filter(([uri]) => uri.endsWith('.jsonl'));
     expect(persistedLogs).toHaveLength(2);
     expect(persistedLogs.every(([, bytes]) => bytes.byteLength <= 1024 * 1024)).toBe(true);
@@ -958,7 +988,7 @@ describe('diagnostic file store', () => {
   it('never lets a writer failure affect the app', () => {
     boundary.failWrites = true;
 
-    expect(() => appendDiagnosticLogLine('{"sequence":1}')).not.toThrow();
+    expect(() => appendDiagnosticEvent({ ...fileEvent, sequence: 1 })).not.toThrow();
   });
 
   it('deletes the temporary export when the system share chooser is unavailable', async () => {
@@ -998,7 +1028,7 @@ describe('diagnostic file store', () => {
     const body = 'EXPORT_PRIVATE_BODY_91827';
     const url = `https://linux.do/private/${topicId}?token=${secret}`;
     const filePath = `C:\\Users\\private\\${secret}.txt`;
-    setDiagnosticWriter(appendDiagnosticLogLine);
+    setDiagnosticWriter(appendDiagnosticEvent);
     const trace = beginDiagnosticTrace('topic', 'open', {
       topicRef: diagnosticRef('topic', topicId),
       title,
@@ -1211,13 +1241,11 @@ describe('diagnostic file store', () => {
       headers: { 'Set-Cookie': secret },
       url: `https://linux.do/private?${secret}`
     });
-    appendDiagnosticLogLine(
-      JSON.stringify({
-        type: 'test-event',
-        time: new Date(1_786_199_367_300).toISOString(),
-        sequence: 'later-js-event'
-      })
-    );
+    appendDiagnosticEvent({
+      ...fileEvent,
+      time: new Date(1_786_199_367_300).toISOString(),
+      sequence: 'later-js-event'
+    });
 
     await exportDiagnosticLog(metadata);
 

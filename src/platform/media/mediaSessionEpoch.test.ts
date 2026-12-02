@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { mediaSessionIdentityForSource } from './mediaSessionEpoch';
+import { forumMediaSourceHeaderValue } from './mediaRequestContext';
 
 const epochs = {
   ...initialForumSessionEpochs,
@@ -29,6 +30,23 @@ describe('managed media session epoch', () => {
     expect(mediaSessionIdentityForSource('v2ex', epochs, 'blocked')).not.toBe(
       mediaSessionIdentityForSource('v2ex', epochs, 'ready')
     );
+  });
+
+  it('separates public and authenticated media at the same epoch and withholds managed credentials in public reads', () => {
+    const identity = (lane: 'public' | 'authenticated') =>
+      mediaSessionIdentityForSource('linuxdo', epochs, 'ready', lane);
+    expect(identity('public')).not.toBe(identity('authenticated'));
+    expect(identity('public')).toBe(identity('public'));
+    expect(
+      forumMediaSourceHeaderValue({ contentSource: 'linuxdo', sessionIdentity: identity('public'), readLane: 'public' })
+    ).toBe('anonymous');
+    expect(
+      forumMediaSourceHeaderValue({
+        contentSource: 'linuxdo',
+        sessionIdentity: identity('authenticated'),
+        readLane: 'authenticated'
+      })
+    ).toBe('linuxdo');
   });
 
   it('gives private disk cache keys a new namespace after a process restart', async () => {

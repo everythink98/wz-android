@@ -3,7 +3,7 @@ import { Platform } from 'react-native';
 import { createKeyedSerialRunner } from '@/platform/concurrency/keyedSerialRunner';
 import { setDefaultAvatarFetcher } from '@/platform/media/avatarImages';
 import { withNativeForumReadIntent } from './browserFetchIntent';
-import { registerAppNetworkProxy } from './networkProxyAuthority';
+import { applyForegroundNetworkProxy, registerAppNetworkProxy } from './networkProxyAuthority';
 import { prepareRequestToSend, RequestTimeoutError, withAbortableTimeout, type Fetcher } from './request';
 import { errorMessage } from './errors';
 import {
@@ -16,7 +16,6 @@ import { normalizeDiagnosticReason, type DiagnosticTrace } from '@/platform/diag
 import {
   activeNetworkProxyProfile,
   enabledNetworkProxyProfile,
-  applyNetworkProxy,
   createEmptyNetworkProxyState,
   createNetworkProxyProfile,
   InvalidSavedNetworkProxyStateError,
@@ -40,7 +39,7 @@ type ProxyApplyPhase =
   | { kind: 'loading' }
   | { kind: SettledApplyStatus }
   | { kind: 'applying'; operation: ProxyApplyOperation }
-  | { kind: 'failed'; cause: 'storage' | 'apply'; error: string };
+  | { kind: 'failed'; cause: 'storage' | 'damaged' | 'apply'; error: string };
 type ProxyApplyState = ProxyApplyPhase & { confirmed?: NetworkProxyState };
 const RESOLVED_VOID_PROMISE: Promise<void> = Promise.resolve();
 const NETWORK_PROXY_LOAD_TIMEOUT_MS = 3_000;
@@ -133,7 +132,7 @@ export function useNetworkProxyRuntime({
   const effectiveMode = confirmedState ? networkMode(confirmedState) : undefined;
   const loaded = applyStatus !== 'loading';
   const activeProfile = useMemo(() => activeNetworkProxyProfile(proxyState), [proxyState]);
-  const summary = networkProxySummary(confirmedState ?? proxyState, applyError);
+  const summary = networkProxySummary(confirmedState ?? proxyState, applyError, effectiveMode);
 
   const applyPersistedProxyState = useCallback(
     (state: NetworkProxyState, parentTrace?: DiagnosticTrace, notifyOnFailure = false) => {
@@ -145,7 +144,7 @@ export function useNetworkProxyRuntime({
       const task = proxyApplyQueueRef.current
         .then(() => {
           requireNetworkProxyOwner(operation.owner);
-          return applyNetworkProxy(profile);
+          return applyForegroundNetworkProxy(profile, () => requireNetworkProxyOwner(operation.owner));
         })
         .then(() => {
           const status: SettledApplyStatus = profile ? 'applied' : 'disabled';
@@ -218,13 +217,16 @@ export function useNetworkProxyRuntime({
           return;
         }
         const emptyState = createEmptyNetworkProxyState();
+        const damaged = error instanceof InvalidSavedNetworkProxyStateError;
         const loadTimedOut = error instanceof RequestTimeoutError;
-        const message = loadTimedOut
-          ? '代理配置读取超时，已阻止网络请求，请前往“更多”确认代理设置。'
-          : '代理配置读取失败，已阻止网络请求，请重启 App 后重试。';
+        const message = damaged
+          ? '代理配置读取失败，保存的配置已损坏。请在“更多 → 网络设置”中选择“跟随系统”重置配置。'
+          : loadTimedOut
+            ? '代理配置读取超时，已阻止网络请求，请前往“更多”确认代理设置。'
+            : '代理配置读取失败，已阻止网络请求，请重启 App 后重试。';
         proxyStateRef.current = emptyState;
         setProxyState(emptyState);
-        setApplyState({ kind: 'failed', cause: 'storage', error: message });
+        setApplyState({ kind: 'failed', cause: damaged ? 'damaged' : 'storage', error: message });
         notifyRef.current(message);
         markDiagnosticStage(trace, 'persist', { store: 'secure-store', state: 'failure' });
         finishDiagnosticTrace(trace, 'failure', { reason: loadTimedOut ? 'timeout' : 'storage_error' });
@@ -265,7 +267,7 @@ export function useNetworkProxyRuntime({
         requireNetworkProxyOwner(owner);
         const previous = proxyStateRef.current;
         const apply = applyStateRef.current;
-        const unreadable = apply.kind === 'failed' && apply.cause === 'storage';
+        const unreadable = apply.kind === 'failed' && apply.cause !== 'apply';
         const base = unreadable
           ? await readPersistedProxyState().catch((error) => {
               if (options?.resetInvalid && error instanceof InvalidSavedNetworkProxyStateError) return previous;
@@ -343,7 +345,7 @@ export function useNetworkProxyRuntime({
           } catch (error) {
             if (!owner.signal.aborted) {
               const rollback = await replaceProxyState((current) => {
-                if (networkMode(current) !== mode) return current;
+                if (current !== result.state) return current;
                 return {
                   ...current,
                   enabled: result.previous.enabled && Boolean(activeNetworkProxyProfile(current))
@@ -495,7 +497,7 @@ export function useNetworkProxyRuntime({
     [baseFetcher, ensureNetworkProxyReady]
   );
 
-  useEffect(() => registerAppNetworkProxy(ensureNetworkProxyReady), [ensureNetworkProxyReady]);
+  useLayoutEffect(() => registerAppNetworkProxy(ensureNetworkProxyReady), [ensureNetworkProxyReady]);
   useEffect(() => setDefaultAvatarFetcher(networkProxyFetcher), [networkProxyFetcher]);
 
   const webViewBlockMessage = networkProxyWebViewBlockMessage({
@@ -510,6 +512,7 @@ export function useNetworkProxyRuntime({
     applyError,
     applyStatus,
     confirmedState,
+    canResetDamagedConfiguration: applyState.kind === 'failed' && applyState.cause === 'damaged',
     effectiveMode,
     ensureNetworkProxyReady,
     loaded,

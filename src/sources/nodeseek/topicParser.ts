@@ -1,5 +1,6 @@
 import type { HTMLElement, Node } from 'node-html-parser';
 import type { Reply, TopicDetail, TopicPoll, TopicPollOption } from '@/domain/forum/models';
+import { transformHtmlSegments } from '@/domain/forum/htmlSegments';
 import {
   absoluteUrl,
   createForumTextIndex,
@@ -43,8 +44,43 @@ import { NODESEEK_STARDUST_PLACEHOLDER_TAG, normalizeNodeSeekStardustMarkers } f
 
 const BASE_URL = NODESEEK_BASE_URL;
 
-function hasHtmlTag(value: string) {
-  return /<\/?[a-z][\s\S]*>/i.test(value);
+const renderedTag =
+  /<\/?(?:a|article|b|blockquote|br|code|del|details|div|em|figure|h[1-6]|hr|i|iframe|img|li|ol|p|pre|section|span|strong|table|u|ul|video)(?=[\s/>])[^>]*>/i;
+
+function hasNodeSeekRenderedMarkup(value: string) {
+  const first = renderedTag.exec(value);
+  if (!first) return false;
+  // In older content-only responses inline and fenced code can quote a literal tag.
+  if (/^(?:[ \t]*\r?\n)*(?: {4}|\t)/.test(value)) return false;
+  let codeDelimiter = 0;
+  for (const run of value.slice(0, first.index).matchAll(/`+/g)) {
+    if (!codeDelimiter) codeDelimiter = run[0].length;
+    else if (codeDelimiter === run[0].length) codeDelimiter = 0;
+  }
+  return codeDelimiter === 0;
+}
+
+function isNodeSeekMarkdownHtmlBlock(value: string) {
+  const trimmed = value.trim();
+  const envelope = /^<(details|div|section|article|blockquote)(?=[\s>])/i.exec(trimmed);
+  return Boolean(
+    envelope &&
+    trimmed.toLowerCase().endsWith('</' + envelope[1].toLowerCase() + '>') &&
+    (envelope[1].toLowerCase() === 'details' || /\n[ \t]*\n[ \t]*(?:\*\*|__|`|#|[-*>] |\d+\. )/.test(trimmed))
+  );
+}
+
+function isLegacyRenderedMarkdown(value: string) {
+  // Some older payloads put an entire rendered HTML fragment in the Markdown field.
+  // Leading indentation, code spans and ordinary prose remain Markdown source.
+  const stripped = value.trim();
+  return (
+    !/^(?:[ \t]*\r?\n)*(?: {4}|\t)/.test(value) &&
+    stripped.startsWith('<') &&
+    stripped.endsWith('>') &&
+    !isNodeSeekMarkdownHtmlBlock(value) &&
+    renderedTag.exec(stripped)?.index === 0
+  );
 }
 
 function nodeSeekTerminalSourceHtml(renderedHtml: string, markdown: unknown) {
@@ -86,15 +122,16 @@ function nodeSeekTerminalSourceHtml(renderedHtml: string, markdown: unknown) {
 }
 
 function nodeSeekContentCandidateHtml(content: unknown, markdown: unknown) {
-  const renderedHtml = typeof content === 'string' ? content.trim() : '';
-  if (renderedHtml && hasHtmlTag(renderedHtml)) {
+  const renderedHtml = typeof content === 'string' ? content : '';
+  if (renderedHtml && hasNodeSeekRenderedMarkup(renderedHtml)) {
     return nodeSeekTerminalSourceHtml(renderedHtml, markdown);
   }
-  const markdownText = typeof markdown === 'string' ? markdown.trim() : '';
-  if (markdownText && hasHtmlTag(markdownText)) {
-    return markdownText;
+  if (typeof markdown === 'string' && markdown.trim()) {
+    return isLegacyRenderedMarkdown(markdown)
+      ? markdown
+      : nodeSeekMarkdownCandidateHtml(markdown, isNodeSeekMarkdownHtmlBlock(markdown));
   }
-  return nodeSeekMarkdownCandidateHtml(markdownText || renderedHtml);
+  return nodeSeekMarkdownCandidateHtml(renderedHtml);
 }
 
 export function prepareNodeSeekForumContent(
@@ -128,17 +165,18 @@ function nodeSeekDisplayContent(content: unknown, markdown: unknown) {
   return prepareNodeSeekForumContent(nodeSeekContentCandidateHtml(content, markdown), { role: 'reply' });
 }
 
-function nodeSeekEditableMarkdown(markdown: unknown) {
-  const raw = typeof markdown === 'string' ? markdown : '';
-  return raw.trim() && !hasHtmlTag(raw) ? raw : '';
+function nodeSeekEditableMarkdown(markdown: string, content: unknown) {
+  if (!markdown.trim()) return '';
+  if (typeof content === 'string' && content.trim() && hasNodeSeekRenderedMarkup(content) && content !== markdown)
+    return markdown;
+  return isLegacyRenderedMarkdown(markdown) ? '' : markdown;
 }
 
 function nodeSeekSignatureContent(signature: unknown) {
-  const raw = String(signature || '').trim();
-  if (!raw) {
+  if (typeof signature !== 'string' || !signature.trim()) {
     return undefined;
   }
-  return prepareNodeSeekForumContent(hasHtmlTag(raw) ? raw : nodeSeekMarkdownCandidateHtml(raw), {
+  return prepareNodeSeekForumContent(nodeSeekContentCandidateHtml(undefined, signature), {
     role: 'signature'
   });
 }
@@ -646,47 +684,36 @@ function parseRenderedNodeSeekPollForms(root: HTMLElement, html: string, content
     };
   });
   const polls = parsedPolls.filter((poll): poll is TopicPoll => Boolean(poll));
-  const replacements = new Map<string, { end: number; html: string; start: number }>();
-  forms.forEach((form, index) => {
+  const ranges = forms.flatMap((form, index) => {
     const poll = parsedPolls[index];
     const target = poll?.id ? ancestors(form).panel || form : form;
     const start = target.range[0] - contentOffset;
     const end = target.range[1] - contentOffset;
     if (start < 0 || end < start || end > html.length) {
-      return;
+      return [];
     }
-    replacements.set(`${start}:${end}`, {
-      end,
-      html: poll?.id ? nodeSeekPollPlaceholderHtml(poll.id) : '',
-      start
-    });
+    return [{ start, end, index, id: poll?.id }];
   });
-  // Keep right-to-left source offsets, including overlapping ranges, without copying each intermediate document.
-  type Piece = { source: string; start: number; end: number; next: Piece | null };
-  let tail: Piece | null = null;
-  let boundary = html.length;
-  for (const replacement of [...replacements.values()].sort((left, right) => right.start - left.start)) {
-    if (replacement.end < boundary) {
-      tail = { source: html, start: replacement.end, end: boundary, next: tail };
-    } else {
-      let skipped = replacement.end - boundary;
-      while (tail && skipped >= tail.end - tail.start) {
-        skipped -= tail.end - tail.start;
-        tail = tail.next;
-      }
-      if (tail) tail.start += skipped;
-    }
-    tail = { source: replacement.html, start: 0, end: replacement.html.length, next: tail };
-    boundary = replacement.start;
+  // Several forms can share a panel or sit in nested panels. Consume original offsets only once.
+  const groups: { start: number; end: number; forms: typeof ranges }[] = [];
+  for (const range of ranges.sort((left, right) => left.start - right.start || right.end - left.end)) {
+    const previous = groups.at(-1);
+    if (previous && range.start < previous.end) {
+      previous.end = Math.max(previous.end, range.end);
+      previous.forms.push(range);
+    } else groups.push({ start: range.start, end: range.end, forms: [range] });
   }
-  const pieces = [html.slice(0, boundary)];
-  while (tail) {
-    pieces.push(tail.source.slice(tail.start, tail.end));
-    tail = tail.next;
+  let boundary = 0;
+  const pieces: string[] = [];
+  for (const group of groups) {
+    pieces.push(html.slice(boundary, group.start));
+    const ids = new Set(group.forms.sort((left, right) => left.index - right.index).map((form) => form.id));
+    for (const id of ids) if (id) pieces.push(nodeSeekPollPlaceholderHtml(id));
+    boundary = group.end;
   }
-  const replacedHtml = pieces.join('');
+  pieces.push(html.slice(boundary));
   return {
-    html: replacedHtml.trim(),
+    html: pieces.join('').trim(),
     polls: polls.length ? polls : undefined
   };
 }
@@ -710,6 +737,21 @@ export function mergeNodeSeekPolls(...groups: (readonly TopicPoll[] | undefined)
     }
   }
   return polls.length ? polls : undefined;
+}
+
+/** Add newly resolved links to the current bodies without replacing concurrent votes, edits or other reply fields. */
+export function fillNodeSeekReplyPolls(replies: Reply[], resolved: readonly TopicPoll[]) {
+  const byId = new Map(resolved.flatMap((poll) => (poll.id ? [[poll.id, poll] as const] : [])));
+  return replies.map((reply) => {
+    const missing = extractNodeSeekVoteIds(reply.contentHtml).flatMap((id) => {
+      const poll = byId.get(id);
+      return poll && !reply.polls?.some((known) => known.id === id) ? [poll] : [];
+    });
+    if (!missing.length) return reply;
+    const polls = mergeNodeSeekPolls(reply.polls, missing);
+    const preparedContent = prepareNodeSeekForumContent(reply.contentHtml, { polls, role: 'reply' });
+    return { ...reply, contentHtml: preparedContent.contentHtml, polls, preparedContent };
+  });
 }
 
 export function normalizeReplies(
@@ -744,7 +786,7 @@ export function normalizeReplies(
       const authorUrl = absoluteUrl(poster.profile, BASE_URL) || (authorId ? nodeSeekSpaceUrl(authorId) : undefined);
       const authorLevelLabel = nodeSeekRoleLabel(poster);
       const rawMarkdown = typeof comment.markdown === 'string' ? comment.markdown : '';
-      const contentMarkdown = nodeSeekEditableMarkdown(rawMarkdown);
+      const contentMarkdown = nodeSeekEditableMarkdown(rawMarkdown, comment.content);
       const floorIndex = optionalInteger(comment.floorIndex ?? comment.floor);
       const floor = floorIndex ?? floorOffset + start + index + 1;
       const commentId = optionalInteger(comment.commentId);
@@ -752,13 +794,16 @@ export function normalizeReplies(
       const contentOverride =
         (commentId ? overridesByCommentId.get(commentId) : undefined) ||
         (!commentId || !onSameFloor?.commentId ? onSameFloor : undefined);
-      const preparedContent =
-        contentOverride?.preparedContent ||
-        (skipUnmatchedContent ? undefined : nodeSeekDisplayContent(comment.content, rawMarkdown));
+      const renderedBody = nodeSeekReplyHasBody(contentOverride);
+      const preparedContent = renderedBody
+        ? contentOverride?.preparedContent
+        : skipUnmatchedContent && !contentOverride
+          ? undefined
+          : nodeSeekDisplayContent(comment.content, rawMarkdown);
       const preparedSignature =
         contentOverride?.preparedSignature ||
-        (skipUnmatchedContent ? undefined : nodeSeekSignatureContent(comment.signature));
-      const contentHtml = contentOverride?.contentHtml || preparedContent?.contentHtml || '';
+        (skipUnmatchedContent && !contentOverride ? undefined : nodeSeekSignatureContent(comment.signature));
+      const contentHtml = (renderedBody ? contentOverride?.contentHtml : preparedContent?.contentHtml) || '';
       const signatureHtml = contentOverride?.signatureHtml || preparedSignature?.contentHtml;
       return {
         author: String(poster.name || ''),
@@ -778,7 +823,7 @@ export function normalizeReplies(
         upvoted: optionalBoolean(comment.upvoted),
         liked: optionalBoolean(comment.liked),
         disliked: optionalBoolean(comment.disliked),
-        ...(poster.isMe === true ? { canEdit: true, canLike: false } : {}),
+        ...(poster.isMe === true ? { canEdit: true, canLike: false } : poster.isMe === false ? { canEdit: false } : {}),
         isOp: poster.isOp === true || String(poster.info || '').trim() === '楼主' || undefined,
         hot: comment.hot === true || undefined,
         pinned: comment.pined === true || comment.pinned === true || undefined,
@@ -852,7 +897,7 @@ export function normalizePostData(
     excerpt:
       rendered?.excerpt ||
       (typeof first.content === 'string' && first.content.trim()
-        ? hasHtmlTag(first.content)
+        ? hasNodeSeekRenderedMarkup(first.content)
           ? textExcerpt(first.content)
           : textExcerptFromPlainText(first.content)
         : textExcerptFromPlainText(first.markdown || '')),
@@ -877,15 +922,40 @@ export function normalizePostData(
   };
 }
 
+function renderedFields<T extends object>(value: T): Partial<T> {
+  return Object.fromEntries(
+    Object.entries(value).filter(([, field]) => field !== undefined && field !== null && field !== '')
+  ) as Partial<T>;
+}
+
+function nodeSeekReplyHasBody(reply?: Reply) {
+  if (!reply?.contentHtml) return false;
+  let visible = false;
+  transformHtmlSegments(
+    reply.contentHtml,
+    (text) => {
+      if (!visible && !/^(?:\s|&nbsp;)*$/i.test(text)) visible = true;
+      return '';
+    },
+    (tag) => {
+      if (!visible && !/^<\/?(?:p|div|span|br)(?=[\s/>])/i.test(tag) && !tag.startsWith('<!--')) visible = true;
+      return '';
+    }
+  );
+  return visible;
+}
+
 export function mergeRenderedNodeSeekReply(rendered: Reply, embedded?: Reply): Reply {
   if (!embedded) {
     return rendered;
   }
+  const body = nodeSeekReplyHasBody(rendered) ? rendered : embedded;
   return {
     ...embedded,
-    ...rendered,
+    ...renderedFields(rendered),
     author: rendered.author || embedded.author,
-    contentHtml: rendered.contentHtml || embedded.contentHtml,
+    contentHtml: body.contentHtml,
+    preparedContent: body.preparedContent,
     createdAt: rendered.createdAt || embedded.createdAt,
     commentId: rendered.commentId ?? embedded.commentId,
     upvoteCount: rendered.upvoteCount ?? embedded.upvoteCount,
@@ -927,7 +997,7 @@ export function mergeRenderedNodeSeekTopic(rendered: TopicDetail, embedded?: Top
   const replyHasMore = useRenderedCursor || Boolean(embedded.replyHasMore);
   return {
     ...embedded,
-    ...rendered,
+    ...renderedFields(rendered),
     title: rendered.title || embedded.title,
     author: rendered.author || embedded.author,
     contentHtml: rendered.contentHtml || embedded.contentHtml,
@@ -988,18 +1058,14 @@ function renderedNodeSeekAll(
   return element ? elements.all(selector, element) : [];
 }
 
-function renderedNodeSeekText(element: HTMLElement | null | undefined, elements: NodeSeekElementIndex) {
-  return elements.text(element);
-}
-
 function renderedNodeSeekAuthor(element: HTMLElement | null | undefined, elements: NodeSeekElementIndex) {
   if (!element) {
     return '';
   }
   return (
-    renderedNodeSeekText(renderedNodeSeekFirst(element, '.author-name', elements), elements) ||
-    renderedNodeSeekText(renderedNodeSeekFirst(element, '.comment-author', elements), elements) ||
-    renderedNodeSeekText(renderedNodeSeekFirst(element, '.reply-author', elements), elements) ||
+    elements.text(renderedNodeSeekFirst(element, '.author-name', elements)) ||
+    elements.text(renderedNodeSeekFirst(element, '.comment-author', elements)) ||
+    elements.text(renderedNodeSeekFirst(element, '.reply-author', elements)) ||
     elements.author(element) ||
     ''
   );
@@ -1016,9 +1082,7 @@ function renderedNodeSeekFloor(
   element: ReturnType<ReturnType<typeof parseHtml>['querySelectorAll']>[number],
   elements: NodeSeekElementIndex
 ) {
-  const linkFloor = parsePositiveInteger(
-    renderedNodeSeekText(renderedNodeSeekFirst(element, '.floor-link', elements), elements)
-  );
+  const linkFloor = parsePositiveInteger(elements.text(renderedNodeSeekFirst(element, '.floor-link', elements)));
   if (linkFloor) {
     return linkFloor;
   }
@@ -1044,10 +1108,10 @@ function renderedNodeSeekReactionCount(
     return undefined;
   }
   return optionalInteger(
-    renderedNodeSeekText(renderedNodeSeekFirst(item, 'span', elements), elements) ||
+    elements.text(renderedNodeSeekFirst(item, 'span', elements)) ||
       item.getAttribute('data-count') ||
       item.getAttribute('title') ||
-      renderedNodeSeekText(item, elements)
+      elements.text(item)
   );
 }
 
@@ -1074,7 +1138,7 @@ function renderedNodeSeekIsOp(element: HTMLElement | null | undefined, elements:
   return (
     Boolean(
       renderedNodeSeekFirst(element, '.is-poster, .poster-badge', elements) ||
-      renderedNodeSeekText(renderedNodeSeekFirst(element, '.role-tag', elements), elements).trim() === '楼主'
+      elements.text(renderedNodeSeekFirst(element, '.role-tag', elements)).trim() === '楼主'
     ) || undefined
   );
 }
@@ -1089,7 +1153,7 @@ function renderedNodeSeekRoleLabel(element: HTMLElement | null | undefined, elem
           .split(/\s+/)
           .some((className) => className === 'is-poster' || className === 'poster-badge')
     )
-    .map((badge) => renderedNodeSeekText(badge, elements))
+    .map((badge) => elements.text(badge))
     .filter((label) => label && label !== '楼主');
   return labels.join(' · ') || undefined;
 }

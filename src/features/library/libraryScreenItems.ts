@@ -1,5 +1,4 @@
 import { type FollowedUserRecord, type TopicRecord, userKey } from '@/domain/reader/readerData';
-import type { LibraryTab } from '@/domain/forum/feed';
 import { groupLibraryRecordsByTime } from './model/libraryFilters';
 
 export type LibraryListItem =
@@ -12,22 +11,21 @@ function libraryRecordKey(record: TopicRecord) {
   return `${record.topic.source}:${record.topic.id}`;
 }
 
-export function createLibraryListItems(records: TopicRecord[]) {
-  return groupLibraryRecordsByTime(records).flatMap((section, index) => [
-    { type: 'section' as const, key: `section:${section.label}`, label: section.label, first: index === 0 },
-    ...section.records.map((record, recordIndex) => ({
-      type: 'record' as const,
-      key: libraryRecordKey(record),
-      record,
-      first: index === 0 && recordIndex === 0
-    }))
-  ]);
+export function createLibraryListItems(records: TopicRecord[], now = new Date()): LibraryListItem[] {
+  const items: LibraryListItem[] = [];
+  for (const section of groupLibraryRecordsByTime(records, now)) {
+    items.push({ type: 'section', key: `section:${section.label}`, label: section.label, first: items.length === 0 });
+    for (const record of section.records) {
+      items.push({ type: 'record', key: libraryRecordKey(record), record, first: items.length === 1 });
+    }
+  }
+  return items;
 }
 
-export function libraryDataItemKey(item: LibraryDataItem, libraryTab: LibraryTab) {
-  return libraryTab === 'users' ? userKey((item as FollowedUserRecord).user) : (item as LibraryListItem).key;
+export function libraryDataItemKey(item: LibraryDataItem) {
+  return 'user' in item ? userKey(item.user) : item.key;
 }
 
-export function libraryDataItemType(item: LibraryDataItem, libraryTab: LibraryTab) {
-  return libraryTab === 'users' ? 'user' : (item as LibraryListItem).type;
+export function libraryDataItemType(item: LibraryDataItem) {
+  return 'user' in item ? 'user' : item.type;
 }

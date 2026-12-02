@@ -1,6 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import { emptyLinuxDoPoll, parseLinuxDoPoll, serializeLinuxDoPoll } from './linuxDoPoll';
 
+it('round-trips list markers and a multiword name while validating only the active poll fields', () => {
+  const parsed = parseLinuxDoPoll('[poll name="summer poll"]\n- A\n+ B\n[/poll]')!;
+  expect(parsed.options).toEqual(['A', 'B']);
+  const markdown = serializeLinuxDoPoll({ ...parsed, min: -1, max: -1, step: 0 });
+  expect(parseLinuxDoPoll(markdown)).toMatchObject({ name: 'summer poll', options: ['A', 'B'] });
+  expect(() => serializeLinuxDoPoll({ ...parsed, type: 'multiple', min: 3, max: 1 })).toThrow('最大值');
+  expect(() => serializeLinuxDoPoll({ ...parsed, type: 'number', step: 0 })).toThrow('步长');
+  expect(serializeLinuxDoPoll({ ...parsed, type: 'number', options: ['A', 'A'] })).not.toContain('* A');
+});
+
 describe('LinuxDo poll codec', () => {
   it('respects the account permission and server option limit', () => {
     const poll = emptyLinuxDoPoll();

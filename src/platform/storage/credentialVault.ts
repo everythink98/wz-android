@@ -1,3 +1,4 @@
+import { requireNativeModule } from 'expo';
 import * as SecureStore from 'expo-secure-store';
 import type { CredentialSite } from '@/domain/session/sessionContracts';
 import { sessionSources } from '@/domain/forum/sourceCatalog';
@@ -342,11 +343,8 @@ async function readForFill(site: CredentialSite): Promise<SavedCredential | null
 async function remove(site: CredentialSite): Promise<void> {
   const storedSummary = await getStoredSummary(site);
   const summary = summaryFromStored(site, storedSummary);
-  if (summary.hasCredential && summary.protection === 'biometric') {
-    await SecureStore.getItemAsync(
-      valueStorageKey(site, storedSummary?.slot ?? 'legacy'),
-      secureOptions(summary.protection, '删除保存的登录信息')
-    );
+  if (summary.hasCredential) {
+    await requireNativeModule<{ authorize(): Promise<void> }>('CredentialDeletion').authorize();
   }
   const summaryKey = storageKey(site, 'summary');
   const activeSlot = summary.hasCredential ? (storedSummary?.slot ?? 'legacy') : null;

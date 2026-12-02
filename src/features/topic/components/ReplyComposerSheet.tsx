@@ -1,13 +1,4 @@
-import {
-  useCallback,
-  useEffect,
-  useImperativeHandle,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  type Ref
-} from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type Ref } from 'react';
 import * as Clipboard from 'expo-clipboard';
 import { ScrollView, Text, ToastAndroid, View } from 'react-native';
 import { AppButton } from '@/ui/controls/ButtonControls';
@@ -18,6 +9,8 @@ import { type ReaderTheme } from '@/ui/theme/tokens';
 import type { Source } from '@/domain/forum/models';
 import { YaohuoReplyComposer } from '@/ui/composer/YaohuoReplyComposer';
 import { ComposerBottomSheet } from '@/ui/sheets/ComposerBottomSheet';
+import type { ComposerDismissal } from '@/ui/sheets/composerDismissal';
+import { useComposerDismissal } from '@/ui/sheets/useComposerDismissal';
 import { StructuredReplyComposer, type StructuredReplyComposerHandle } from '@/ui/composer/StructuredReplyComposer';
 import type {
   ComposerIntent,
@@ -28,11 +21,11 @@ import type {
 } from '@/domain/forum/structuredComposer';
 import type { LinuxDoTemplate } from '@/sources/linuxdo/templates';
 import type { LinuxDoPollCapabilities } from '@/domain/forum/linuxDoPoll';
-import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 
 export function ReplyComposerSheet({
   actionBusy,
   closeRequestRef,
+  dismissal,
   uploadingImage = false,
   discourseEmojiUrls = {},
   editRecoveryRef,
@@ -62,6 +55,7 @@ export function ReplyComposerSheet({
 }: {
   actionBusy: boolean;
   closeRequestRef?: Ref<() => void>;
+  dismissal?: ComposerDismissal;
   uploadingImage?: boolean;
   discourseEmojiUrls?: DiscourseEmojiUrlMap;
   editRecoveryRef?: Ref<() => Promise<string>>;
@@ -91,15 +85,17 @@ export function ReplyComposerSheet({
 }) {
   const structured = source === 'linuxdo' || source === 'nodeseek';
   const structuredRef = useRef<StructuredReplyComposerHandle>(null);
-  const pendingClose = useRef<{ intent: ReplyComposerIntent; backRequested: boolean } | null>(null);
-  useLayoutEffect(() => {
-    if (!routeActive || (visible && pendingClose.current?.intent !== intent)) pendingClose.current = null;
-  }, [intent, routeActive, visible]);
-  useLayoutEffect(
-    () => () => {
-      pendingClose.current = null;
-    },
-    []
+  const { close, backDuringClose, closing, error, closeWithConfirmedDraft, onPendingBodyChange } = useComposerDismissal(
+    {
+      owner: dismissal,
+      document: intent,
+      editor: structuredRef,
+      visible,
+      routeActive,
+      closeRequestRef,
+      onClose: () => onReplyComposerOpenChange(false),
+      onBackAfterClose
+    }
   );
   const lastVisibleWasEditRef = useRef(intent.kind === 'edit');
   const [presentation, setPresentation] = useState<ComposerPresentation>('sheet');
@@ -147,58 +143,15 @@ export function ReplyComposerSheet({
     [onReplySnapshot, recoveryContent, visible]
   );
   useEffect(() => {
-    if (routeActive || !visible || !structuredRef.current) return;
-    void structuredRef.current.requestSnapshot().catch(() => undefined);
-  }, [routeActive, visible]);
+    if (routeActive || !visible || closing) return;
+    void structuredRef.current?.requestSnapshot().catch(() => undefined);
+  }, [closing, routeActive, visible]);
   const handleOpenChange = useCallback(
     (open: boolean) => {
-      if (open) {
-        pendingClose.current = null;
-        onReplyComposerOpenChange(true);
-        return;
-      }
-      if (pendingClose.current) return;
-      const request = { intent, backRequested: false };
-      pendingClose.current = request;
-      if (!structuredRef.current) {
-        onReplyComposerOpenChange(false);
-        return;
-      }
-      void structuredRef.current
-        .requestSnapshot()
-        .catch(() => undefined)
-        .finally(() => {
-          if (pendingClose.current === request) onReplyComposerOpenChange(false);
-        });
+      if (open) onReplyComposerOpenChange(true);
+      else close();
     },
-    [intent, onReplyComposerOpenChange]
-  );
-  const returnAfterClose = useLatestCallback(() => {
-    if (visible || !routeActive || !pendingClose.current?.backRequested) return;
-    pendingClose.current = null;
-    onBackAfterClose?.();
-  });
-  useEffect(() => {
-    // The navigation guard can accept Back once this route has committed the saved draft and closed reply state.
-    if (!visible) returnAfterClose();
-  }, [returnAfterClose, visible]);
-  const requestBackDuringClose = useLatestCallback(() => {
-    const request = pendingClose.current;
-    if (!request || !routeActive || !onBackAfterClose) return false;
-    request.backRequested = true;
-    returnAfterClose();
-    return true;
-  });
-  const handleClosed = useCallback(() => {
-    returnAfterClose();
-    pendingClose.current = null;
-  }, [returnAfterClose]);
-  useImperativeHandle(
-    closeRequestRef,
-    () => () => {
-      if (!requestBackDuringClose()) handleOpenChange(false);
-    },
-    [handleOpenChange, requestBackDuringClose]
+    [close, onReplyComposerOpenChange]
   );
   return (
     <ComposerBottomSheet
@@ -207,12 +160,12 @@ export function ReplyComposerSheet({
       containerStyle={styles.replyComposerBottomSheetContainer}
       contentStyle={styles.replyComposerBottomSheetContent}
       dark={theme.dark}
+      dismissing={closing}
       fixedContent={structured && recoveryContent === null}
       presentation={presentation}
       releaseAfterClose
       visible={visible}
-      onBackDuringClose={onBackAfterClose ? requestBackDuringClose : undefined}
-      onClosed={handleClosed}
+      onBackDuringClose={onBackAfterClose ? backDuringClose : undefined}
       onOpenChange={handleOpenChange}
       onPresentationChange={setPresentation}
     >
@@ -244,6 +197,7 @@ export function ReplyComposerSheet({
             closeLabel={closeLabel}
             content={replyContent}
             discourseEmojiUrls={discourseEmojiUrls}
+            error={error}
             editRecoveryRef={structuredIntent.kind === 'edit-reply' ? editRecoveryRef : undefined}
             focusSignal={focusSignal}
             intent={structuredIntent}
@@ -252,12 +206,14 @@ export function ReplyComposerSheet({
             presentation={presentation}
             submitLabel={submitLabel}
             title={title}
-            visible={visible && routeActive}
+            visible={visible && routeActive && !closing}
             onLoadLinuxDoPollCapabilities={onLoadLinuxDoPollCapabilities}
             onResolveLinuxDoUpload={onResolveLinuxDoUpload}
             onLoadLinuxDoTemplates={onLoadLinuxDoTemplates}
             onOpenChange={handleOpenChange}
+            onCloseWithConfirmedDraft={closeWithConfirmedDraft}
             onPresentationChange={setPresentation}
+            onPendingBodyChange={onPendingBodyChange}
             onSnapshot={handleSnapshot}
             onSubmit={onSubmitReply}
             onUploadImage={onUploadReplyImage}

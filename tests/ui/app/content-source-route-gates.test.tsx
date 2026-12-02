@@ -29,7 +29,6 @@ import { UserRouteRuntimeProvider, type UserRouteRuntimeValue } from '@/features
 import { useUserController } from '@/features/user/useUserController';
 import { ForumSessionEpochProvider } from '@/platform/media/mediaSessionEpoch';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
-import { manageContentSourcesAction } from '@/ui/navigation/appRouteActions';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import { createTheme } from '@/ui/theme/tokens';
 import { act, fireEvent, render, waitFor } from '../render';
@@ -96,6 +95,7 @@ jest.mock('@/features/more/components/MoreUtilityPanels', () => ({
     );
     return ReactModule.createElement(ContentSourcesPanel, {
       expanded: contentSourcesExpanded,
+      reorderable: runtime.backup.readerStatus === 'ready',
       preferences: runtime.settings.value.contentSources,
       onExpandedChange: onContentSourcesExpandedChange,
       onChange: runtime.settings.update
@@ -136,7 +136,10 @@ const notification: ForumNotification = {
   target: { type: 'information' }
 };
 
-const expectedManageContentSourcesAction = manageContentSourcesAction();
+const expectedManageContentSourcesAction = StackActions.popTo('MainTabs', {
+  screen: 'more',
+  params: { intent: 'manage-content-sources' }
+});
 
 beforeEach(() => {
   jest.clearAllMocks();
@@ -183,9 +186,6 @@ describe('disabled content source route gates', () => {
     expect(useTopicController).not.toHaveBeenCalled();
 
     await fireEvent.press(view.getByLabelText('管理内容源'));
-    expect(expectedManageContentSourcesAction).toEqual(
-      StackActions.popTo('MainTabs', { screen: 'more', params: { intent: 'manage-content-sources' } })
-    );
     expect(dispatch).toHaveBeenCalledWith(expectedManageContentSourcesAction);
     await fireEvent.press(view.getByLabelText('返回'));
     expect(dispatch).toHaveBeenLastCalledWith(CommonActions.goBack());
@@ -246,11 +246,17 @@ describe('disabled content source route gates', () => {
   const moreCenter = {
     openCredits: jest.fn(),
     openLinuxDoCredit: jest.fn(),
+    linuxDoCredit: {
+      open: jest.fn(async () => undefined),
+      connectSilently: jest.fn(async () => undefined),
+      busy: false
+    },
+    linuxDoLevel: { refresh: jest.fn(), profile: null, error: '', busy: false },
     command: jest.fn<MoreRouteRuntimeValue['account']['center']['command']>(),
     nodeImageKey: {
       authorize: jest.fn(),
       clear: jest.fn(),
-      save: jest.fn(),
+      save: jest.fn(async () => false),
       authorized: false,
       saved: false,
       busy: false
@@ -258,7 +264,7 @@ describe('disabled content source route gates', () => {
     nodeSeek: { checkIn: jest.fn(), observeBoard: jest.fn(), state: { kind: 'idle' }, busy: false }
   } satisfies Pick<
     MoreRouteRuntimeValue['account']['center'],
-    'openCredits' | 'openLinuxDoCredit' | 'command' | 'nodeImageKey' | 'nodeSeek'
+    'openCredits' | 'openLinuxDoCredit' | 'linuxDoCredit' | 'linuxDoLevel' | 'command' | 'nodeImageKey' | 'nodeSeek'
   >;
 
   it('expands only for the management intent and then preserves local panel state', async () => {

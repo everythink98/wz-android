@@ -1,3 +1,4 @@
+import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { act, renderHook, waitFor } from '@testing-library/react-native';
 import { Linking } from 'react-native';
@@ -58,10 +59,7 @@ describe('app deep-link navigation', () => {
   });
 
   it('records an initial URL failure without the rejected URL or message', async () => {
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const recordedEvents = captureDiagnosticEvents();
     mockGetInitialURL.mockRejectedValue(new Error('https://secret.invalid/private'));
     mockAddEventListener.mockReturnValue({ remove: jest.fn() });
     const hook = await renderHook(() =>
@@ -74,11 +72,11 @@ describe('app deep-link navigation', () => {
       )
     );
     await waitFor(() =>
-      expect(lines.map((line) => JSON.parse(line))).toContainEqual(
+      expect(recordedEvents).toContainEqual(
         expect.objectContaining({ operation: 'deep-link', outcome: 'failure', phase: 'finish' })
       )
     );
-    expect(lines.join('')).not.toContain('secret.invalid');
+    expect(JSON.stringify(recordedEvents)).not.toContain('secret.invalid');
     await act(async () => hook.unmount());
   });
   beforeEach(() => {
@@ -210,7 +208,7 @@ describe('app deep-link navigation', () => {
       } finally {
         await act(async () => {
           resolveInitial(null);
-          hook.unmount();
+          await hook.unmount();
         });
       }
     }
@@ -266,7 +264,7 @@ describe('app deep-link navigation', () => {
     } finally {
       await act(async () => {
         initial.resolve(null);
-        hook.unmount();
+        await hook.unmount();
       });
     }
   });

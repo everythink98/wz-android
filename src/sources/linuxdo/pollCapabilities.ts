@@ -2,6 +2,12 @@ import type { LinuxDoPollCapabilities } from '@/domain/forum/linuxDoPoll';
 import type { Fetcher } from '@/platform/network/request';
 import { runLinuxDoAction } from './actionClient';
 
+function trustLevel(value: unknown) {
+  if (typeof value !== 'number' && !(typeof value === 'string' && /^\d+$/.test(value.trim()))) return undefined;
+  const level = Number(value);
+  return Number.isSafeInteger(level) && level >= 0 ? level : undefined;
+}
+
 export function normalizeLinuxDoPollCapabilities(siteValue: unknown, sessionValue: unknown): LinuxDoPollCapabilities {
   const site = siteValue && typeof siteValue === 'object' ? (siteValue as Record<string, unknown>) : {};
   const rows = Array.isArray(site.groups) ? site.groups : [];
@@ -27,20 +33,21 @@ export function normalizeLinuxDoPollCapabilities(siteValue: unknown, sessionValu
   const settings =
     site.site_settings && typeof site.site_settings === 'object' ? (site.site_settings as Record<string, unknown>) : {};
   const maximum = Number(settings.poll_maximum_options);
-  const minimumTrust = Number(settings.poll_minimum_trust_level_to_create);
+  const minimumTrust = trustLevel(settings.poll_minimum_trust_level_to_create);
+  const currentTrust = trustLevel(currentUser.trust_level);
   return {
     groups,
     canUseStaffResults: staff,
     ...(Number.isSafeInteger(maximum) && maximum > 0 ? { maxOptions: maximum } : {}),
     ...(typeof settings.poll_default_public === 'boolean' ? { defaultPublic: settings.poll_default_public } : {}),
-    ...(Number.isSafeInteger(minimumTrust) && minimumTrust >= 0 ? { minTrust: minimumTrust } : {}),
+    ...(minimumTrust !== undefined ? { minTrust: minimumTrust } : {}),
     ...(typeof currentUser.can_create_poll === 'boolean'
       ? { canCreate: settings.poll_enabled !== false && currentUser.can_create_poll }
       : typeof settings.poll_enabled === 'boolean'
         ? {
             canCreate:
               settings.poll_enabled &&
-              (staff || (Number.isFinite(minimumTrust) && Number(currentUser.trust_level) >= minimumTrust))
+              (staff || (minimumTrust !== undefined && currentTrust !== undefined && currentTrust >= minimumTrust))
           }
         : {})
   };

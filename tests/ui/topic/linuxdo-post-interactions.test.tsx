@@ -28,11 +28,15 @@ import { createTopicStyles } from '@/features/topic/styles';
 import { resolveReaderStyleSettings, createTheme } from '@/ui/theme/tokens';
 
 const mockBoostKeyboard = { height: { value: 0 }, state: { value: 4 } };
+jest.mock('react-native-keyboard-controller', () => ({
+  ...require('../keyboardControllerMock').default,
+  useAnimatedKeyboard: () => mockBoostKeyboard
+}));
 jest.mock('react-native-reanimated', () => ({
   ...jest.requireActual<typeof import('react-native-reanimated')>('react-native-reanimated'),
   __esModule: true,
   default: jest.requireActual<typeof import('react-native-reanimated')>('react-native-reanimated').default,
-  useAnimatedKeyboard: () => mockBoostKeyboard,
+
   withTiming: (target: number, _config: unknown, callback?: (finished: boolean) => void) => {
     callback?.(true);
     return target;
@@ -529,6 +533,19 @@ describe('LinuxDo native post interactions', () => {
       await view.unmount();
     }
   );
+  it('closes a reaction picker when the selected reply leaves the list', async () => {
+    const view = await render(<Harness />, { wrapper: QueryTestWrapper });
+    await fireEvent(view.getByLabelText('评论点赞'), 'longPress', { nativeEvent: { pageX: 120, pageY: 350 } });
+    await waitFor(() => expect(view.getByLabelText('反应 bili_057')).toBeTruthy());
+    await act(async () => {
+      appQueryClient.setQueryData(queryKey, { ...opening, replies: [] });
+    });
+    await waitFor(() => expect(view.queryByLabelText('反应 bili_057')).toBeNull());
+    await act(async () => {
+      appQueryClient.setQueryData(queryKey, opening);
+    });
+    expect(view.queryByLabelText('反应 bili_057')).toBeNull();
+  });
   it.each(['主帖点赞', '评论点赞'])('keeps a short press of %s free of vibration', async (label) => {
     const view = await render(<Harness />, { wrapper: QueryTestWrapper });
     await fireEvent.press(view.getByLabelText(label));
@@ -680,9 +697,9 @@ describe('LinuxDo native post interactions', () => {
 
   it.each(['reaction picker', 'boost composer'])('offers a CF verification action from the %s', async (mode) => {
     const showLinuxDoVerification = jest.fn();
-    const readConfig = jest.fn(async () => {
-      throw new LinuxDoCloudflareError();
-    });
+    const readConfig = jest
+      .fn(async () => testLinuxDoInteractionConfig)
+      .mockRejectedValueOnce(new LinuxDoCloudflareError());
     const view = await render(
       <Harness readInteractionConfig={readConfig} showLinuxDoVerification={showLinuxDoVerification} />,
       { wrapper: QueryTestWrapper }
@@ -703,7 +720,9 @@ describe('LinuxDo native post interactions', () => {
     if (mode === 'boost composer') {
       expect(view.queryByLabelText('加电内容')).toBeNull();
       await fireEvent.press(within(view.getByTestId('opening-actions')).getByLabelText('添加加电'));
+      await waitFor(() => expect(view.getByLabelText('发送加电')).toBeEnabled());
       expect(view.getByLabelText('加电内容')).toHaveProp('value', '保留加电草稿');
+      expect(readConfig).toHaveBeenCalledTimes(2);
     } else expect(view.queryByText('选择表情反应')).toBeNull();
     expect(fetcher).not.toHaveBeenCalled();
   });

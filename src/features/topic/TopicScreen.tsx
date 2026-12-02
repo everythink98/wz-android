@@ -10,7 +10,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 
 import { sourceLabel } from '@/domain/forum/presentation';
 import { topicWithAuthorFallback } from '@/domain/forum/userNavigation';
-import { isDiscourseSource, type DiscourseSource } from '@/domain/forum/sourceCatalog';
+import { isDiscourseSource, sourceSupportsTopicAction, type DiscourseSource } from '@/domain/forum/sourceCatalog';
 import type {
   ReplyLocationTarget,
   TopicLocationTarget,
@@ -22,7 +22,6 @@ import type {
 import type { ForumImagePreviewDescriptor } from '@/domain/forum/forumContentMedia';
 import type { SiteSessionViewModels } from '@/domain/session/siteSessionState';
 import { authNoticeForSourceError } from '@/domain/session/siteSessionPrompts';
-import { replyImageUploadSupported } from '@/sources/imageUpload';
 import type { DiscourseEmojiUrlMap } from '@/sources/discourse/reactions';
 import { retryEmojiCatalog } from '@/sources/discourse/retryEmojiCatalog';
 import { forumQueryKeys } from '@/platform/query/serverState';
@@ -133,7 +132,8 @@ export const TopicScreen = memo(function TopicScreen({
   const replyLocationRef = useRef<((target: ReplyLocationTarget) => void) | null>(null);
   const [commentSearchFocused, setCommentSearchFocused] = useState(false);
   const replyComposerIntent = state.replyComposerIntent;
-  const replyComposerOpen = replyComposerIntent.kind !== 'closed' || state.replyEditRecovery != null;
+  const replyComposerOpen =
+    !state.replyComposerClosing && (replyComposerIntent.kind !== 'closed' || state.replyEditRecovery != null);
   const entryPositionReady = read.readingEntry?.ready !== false && read.readingEntry?.positionReady !== false;
   const showReplyJump = active && entryPositionReady && canJumpToReply && jumpAnchor !== null && !replyComposerOpen;
   const currentFloor = entryPositionReady && viewportFloor?.topicKey === topicKey ? viewportFloor.floor : undefined;
@@ -241,13 +241,6 @@ export const TopicScreen = memo(function TopicScreen({
 
   const canWrite = Boolean(topic && decisionFor({ action: 'reply' }).allowed);
   const showReplyActions = canJumpToReply || canWrite;
-  const canOpenReplyComposer =
-    canWrite ||
-    Boolean(
-      isDiscourseSource(topic?.source) &&
-      replyComposerIntent.kind === 'edit' &&
-      decisionFor({ action: 'edit', objectAllowed: true, targetPresent: true }).allowed
-    );
   const topicReadableError = topicError ? readableTopicError(topicError.message) : '';
   const topicAuthNotice = topicError ? authNoticeForSourceError(topicError) : null;
   const topicErrorActions = topicError ? (
@@ -315,6 +308,12 @@ export const TopicScreen = memo(function TopicScreen({
           />
         </ScreenTopBarActions>
       </ScreenTopBar>
+      {read.continueReplySearch ? (
+        <View style={styles.errorBox}>
+          <Text style={styles.titleOnlyNoticeText}>已查找部分页面，尚未找到指定评论。</Text>
+          <AppButton label="继续查找" onPress={read.continueReplySearch} />
+        </View>
+      ) : null}
       <KeyboardAvoidingView
         testID="topic-keyboard-viewport"
         behavior="height"
@@ -429,6 +428,7 @@ export const TopicScreen = memo(function TopicScreen({
       />
       <ReplyComposerSheet
         key={state.replyComposerScope}
+        dismissal={commands.composer.dismissal}
         editRecoveryRef={commands.composer.editRecoveryRef}
         recoveryContent={state.replyEditRecovery}
         actionBusy={actionBusy}
@@ -445,7 +445,7 @@ export const TopicScreen = memo(function TopicScreen({
         styles={styles}
         theme={theme}
         topicId={item.id}
-        visible={state.replyEditRecovery != null || (canOpenReplyComposer && replyComposerIntent.kind !== 'closed')}
+        visible={state.replyEditRecovery != null || replyComposerIntent.kind !== 'closed'}
         onBackAfterClose={chrome.back}
         onReplyComposerOpenChange={commands.composer.toggle}
         onReplyContentChange={commands.composer.changeContent}
@@ -457,7 +457,7 @@ export const TopicScreen = memo(function TopicScreen({
         onLoadLinuxDoTemplates={item.source === 'linuxdo' ? actions.loadLinuxDoTemplates : undefined}
         onUseLinuxDoTemplate={item.source === 'linuxdo' ? actions.useLinuxDoTemplate : undefined}
         onUploadReplyImage={
-          replyImageUploadSupported(topic?.source)
+          sourceSupportsTopicAction(topic?.source, 'upload')
             ? topic?.source === 'linuxdo' || topic?.source === 'nodeseek'
               ? actions.uploadReplyImageMarkup
               : actions.uploadReplyImage

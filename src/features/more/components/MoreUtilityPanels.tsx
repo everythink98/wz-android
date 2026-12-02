@@ -92,6 +92,7 @@ export function MoreUtilityPanels({
       <View style={styles.settingsSection}>
         <ContentSourcesPanel
           expanded={contentSourcesExpanded}
+          reorderable={readerStatus === 'ready'}
           preferences={runtime.settings.value.contentSources}
           onChange={updateSettings}
           onExpandedChange={onContentSourcesExpandedChange}

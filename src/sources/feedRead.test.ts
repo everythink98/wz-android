@@ -1,3 +1,4 @@
+import { captureDiagnosticEvents } from '../../tests/helpers/diagnosticEvents';
 import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('expo-secure-store', () => ({
@@ -1204,10 +1205,7 @@ describe('feed read', () => {
 
   it('bounds hanging feed sources without delaying completed posts and keeps the shorter catalog budget', async () => {
     vi.useFakeTimers();
-    const diagnosticEvents: Record<string, unknown>[] = [];
-    setDiagnosticWriter((line) => {
-      diagnosticEvents.push(JSON.parse(line) as Record<string, unknown>);
-    });
+    const diagnosticEvents = captureDiagnosticEvents();
     const diagnosticTrace = beginDiagnosticTrace('feed', 'load', { source: 'all' });
     const hangingAborts = vi.fn();
     const fetcher = vi.fn((input: string, init?: RequestInit) => {
@@ -1318,10 +1316,7 @@ describe('feed read', () => {
 
   it('propagates parent cancellation instead of publishing a partial aggregate', async () => {
     const controller = new AbortController();
-    const diagnosticEvents: Record<string, unknown>[] = [];
-    setDiagnosticWriter((line) => {
-      diagnosticEvents.push(JSON.parse(line) as Record<string, unknown>);
-    });
+    const diagnosticEvents = captureDiagnosticEvents();
     const diagnosticTrace = beginDiagnosticTrace('feed', 'load', { source: 'all' });
     const fetcher = vi.fn((input: string, init?: RequestInit) => {
       if (input === 'https://www.v2ex.com/?tab=all') {

@@ -1,3 +1,4 @@
+import { captureDiagnosticEvents } from '../../tests/helpers/diagnosticEvents';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { notificationSources, sourceCatalog, type NotificationSource } from '@/domain/forum/sourceCatalog';
@@ -66,10 +67,12 @@ vi.mock('@/sources/notificationBackgroundAccess', () => ({ probeBackgroundNotifi
 vi.mock('@/platform/notifications/notificationSystem', () => ({
   NOTIFICATION_BACKGROUND_TASK: 'wz-message-notifications',
   dismissSourceNotification: mocks.dismissBroad,
-  dismissSourceNotificationExact: mocks.dismissExact,
-  notificationPermissionGranted: vi.fn(async () => true),
-  presentSourceNotification: mocks.presentDigest,
-  reconcileSourceNotificationSlots: mocks.reconcile
+  notificationWorkerSystem: {
+    dismissDigest: mocks.dismissExact,
+    permissionGranted: vi.fn(async () => true),
+    presentDigest: mocks.presentDigest,
+    reconcileDigests: mocks.reconcile
+  }
 }));
 vi.mock('@/platform/notifications/notificationWorker', () => ({
   runNotificationBackgroundWorker: mocks.runWorker
@@ -176,17 +179,14 @@ describe('notification background task content-source allowlist', () => {
 
   it('records task-entry failure before the worker starts', async () => {
     mocks.loadReaderSettings.mockRejectedValueOnce(new Error('storage PRIVATE_SETTINGS'));
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const recordedEvents = captureDiagnosticEvents();
     try {
       await expect(mocks.task?.()).rejects.toThrow('PRIVATE_SETTINGS');
     } finally {
       setDiagnosticWriter(null);
     }
     expect(mocks.runWorker).not.toHaveBeenCalled();
-    expect(lines.map((line) => JSON.parse(line))).toContainEqual(
+    expect(recordedEvents).toContainEqual(
       expect.objectContaining({
         operation: 'notification-background-task',
         phase: 'finish',
@@ -194,7 +194,7 @@ describe('notification background task content-source allowlist', () => {
         reason: 'storage_error'
       })
     );
-    expect(lines.join('')).not.toContain('PRIVATE_SETTINGS');
+    expect(JSON.stringify(recordedEvents)).not.toContain('PRIVATE_SETTINGS');
   });
   it('loads preferences for each invocation and rechecks them through the worker current-source gate', async () => {
     mocks.loadReaderSettings
@@ -214,7 +214,7 @@ describe('notification background task content-source allowlist', () => {
     await expect(mocks.task?.()).resolves.toBe('success');
     const firstDependencies = mocks.runWorker.mock.calls[0]![0];
     expect(firstDependencies.sources).toEqual(['nodeseek', 'yaohuo']);
-    await firstDependencies.system.dismissDigest('nodeseek', 'wz-message-nodeseek-nodeseek%3A7-a');
+    await firstDependencies.system.dismissDigest('wz-message-nodeseek-nodeseek%3A7-a');
     expect(mocks.dismissExact).toHaveBeenCalledWith('wz-message-nodeseek-nodeseek%3A7-a');
     expect(mocks.dismissBroad).not.toHaveBeenCalled();
     await firstDependencies.system.reconcileDigests('nodeseek', 'nodeseek:7', 'wz-message-nodeseek-nodeseek%3A7-a');

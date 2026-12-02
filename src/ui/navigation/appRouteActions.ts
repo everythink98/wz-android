@@ -1,3 +1,5 @@
+import { useMemo } from 'react';
+import type { Topic } from '@/domain/forum/models';
 import {
   CommonActions,
   StackActions,
@@ -30,9 +32,20 @@ export function goBackFromFocusedRoute(navigation: FocusedRouteNavigation) {
   dispatchFocusedRoute(navigation, CommonActions.goBack());
 }
 
-export function manageContentSourcesAction() {
-  return StackActions.popTo('MainTabs', {
-    screen: 'more',
-    params: { intent: 'manage-content-sources' as const }
-  });
+export function openContentSourceSettings(navigation: FocusedRouteNavigation) {
+  dispatchFocusedRoute(
+    navigation,
+    StackActions.popTo('MainTabs', { screen: 'more', params: { intent: 'manage-content-sources' } })
+  );
+}
+
+export function useTopicListNavigation(navigation: FocusedRouteNavigation) {
+  return useMemo(
+    () => ({
+      openTopic: (topic: Topic) =>
+        dispatchTopicRoute(() => dispatchFocusedRoute(navigation, StackActions.push('Topic', { topic }))),
+      manageContentSources: () => openContentSourceSettings(navigation)
+    }),
+    [navigation]
+  );
 }

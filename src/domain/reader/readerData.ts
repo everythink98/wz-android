@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { parseForumUserLink } from '@/domain/forum/links';
-import { accessRequirementFromText } from '@/domain/forum/accessRequirements';
+import { accessRequirementFromPlainText } from '@/domain/forum/accessRequirements';
 import { sourceCatalog, sourceValues } from '@/domain/forum/sourceCatalog';
 import type {
   AccessRequirement,
@@ -248,7 +248,7 @@ function accessRequirementSummary(value?: AccessRequirement, topic?: Topic) {
   if (isOldNodeSeekInsideInference) {
     return undefined;
   }
-  const detected = detail ? accessRequirementFromText(detail) : undefined;
+  const detected = detail ? accessRequirementFromPlainText(detail) : undefined;
   if (detected?.type === 'level') {
     return detected;
   }
@@ -263,6 +263,7 @@ export function topicSummary(topic: Topic): Topic {
   const accessRequirement = accessRequirementSummary(topic.accessRequirement, topic);
   return {
     source: topic.source,
+    ...(topic.isSummaryPlaceholder === true ? { isSummaryPlaceholder: true } : {}),
     id: cleanString(topic.id),
     title: cleanString(topic.title),
     author: cleanString(topic.author),

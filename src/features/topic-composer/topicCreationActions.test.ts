@@ -36,6 +36,7 @@ describe('创建主题附件边界', () => {
   it('按当前账号能力、扩展名和服务端大小限制校验，保留可重试文件', () => {
     expect(() => validateTopicAttachment(file(), { ...linuxdo, canUploadAttachments: false })).toThrow('账号不能上传');
     expect(() => validateTopicAttachment(file({ name: 'script.exe' }), linuxdo)).toThrow('文件类型');
+    expect(() => validateTopicAttachment(file({ name: 'pdf' }), linuxdo)).toThrow('文件类型');
     expect(() => validateTopicAttachment(file({ size: 4 * 1024 * 1024 + 1 }), linuxdo)).toThrow('4.0 MiB');
     expect(() => validateTopicAttachment(file({ size: 4 * 1024 * 1024 }), linuxdo)).not.toThrow();
   });

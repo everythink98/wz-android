@@ -22,7 +22,6 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -43,13 +42,6 @@ import org.robolectric.util.ReflectionHelpers
 class ApkInstallerSignerTest {
   @Before fun setUp() {
     ReactNativeFeatureFlagsForTests.setUp()
-  }
-
-  @Test
-  fun acceptsOnlyOneCurrentSigner() {
-    assertEquals("current", singleCurrentApkSigner(arrayOf("current"), arrayOf("old", "current")))
-    assertNull(singleCurrentApkSigner(emptyArray<String>(), arrayOf("old")))
-    assertNull(singleCurrentApkSigner(arrayOf("current", "other"), arrayOf("old")))
   }
 
   @Test fun inspectionDoesNotHoldTheNativeCallQueueWhileReadingThePackage() {
@@ -112,6 +104,8 @@ class ApkInstallerSignerTest {
       rejected(invalid, "apk_invalid")
       registerPackage(invalid, emptyArray())
       rejected(invalid, "apk_signature_missing")
+      registerPackage(invalid, arrayOf(Signature(byteArrayOf(1)), Signature(byteArrayOf(2))))
+      rejected(invalid, "apk_signature_missing")
       val unreadable = File(directory, "directory.apk").apply { mkdir() }
       registerPackage(unreadable)
       rejected(unreadable, "apk_inspect_failed")
@@ -141,7 +135,10 @@ class ApkInstallerSignerTest {
 
   private fun registerPackage(file: File, signatures: Array<Signature> = arrayOf(Signature(byteArrayOf(1, 2, 3)))) {
     val signing = ReflectionHelpers.callConstructor(SigningInfo::class.java)
-    Shadow.extract<ShadowSigningInfo>(signing).setSignatures(signatures)
+    Shadow.extract<ShadowSigningInfo>(signing).apply {
+      setSignatures(signatures)
+      setPastSigningCertificates(arrayOf(Signature(byteArrayOf(7, 8, 9)), *signatures))
+    }
     val info = PackageInfo().apply {
       packageName = "com.wz.reader.fixture"
       versionName = "2.0.0"

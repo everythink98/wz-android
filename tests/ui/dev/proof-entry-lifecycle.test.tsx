@@ -27,6 +27,7 @@ const files = [
   'dev/reader-storage-proof/index.tsx'
 ];
 const originalFetch = globalThis.fetch;
+jest.mock('../../../dev/reader-storage-proof/bindings', () => ({ assertProofStorageBindings: jest.fn() }));
 
 jest.mock('expo-dev-client', () => ({}));
 jest.mock('expo-video', () => ({ createVideoPlayer: jest.fn(), VideoView: () => null }));
@@ -52,7 +53,7 @@ jest.mock('expo-sqlite', () => ({
     throw new Error('No database IO is admitted by these entry observers');
   }
 }));
-jest.mock('@/app/AppRoot', () => ({ AppRoot: () => null }));
+jest.mock('@/app/AppComposition', () => ({ AppComposition: () => null }));
 jest.mock('expo-file-system', () => {
   const uri = (parts: (string | { uri: string })[]) =>
     parts.map((part) => (typeof part === 'string' ? part : part.uri)).join('/');
@@ -186,9 +187,10 @@ it.each(['resolve', 'reject'] as const)(
   'retires a pending acceptance ownership check before it can %s',
   async (outcome) => {
     const ownership = Promise.withResolvers<string>();
-    jest.spyOn(AsyncStorage, 'getItem').mockReturnValueOnce(ownership.promise);
+    const readOwner = jest.spyOn(AsyncStorage, 'getItem').mockReturnValueOnce(ownership.promise);
     const transport = globalThis.fetch;
     const view = await render(<AcceptanceProof mode="boundaries" token={'d'.repeat(32)} />);
+    expect(readOwner).toHaveBeenCalledWith('reader-storage-proof-owner');
     await view.unmount();
     await act(async () => {
       if (outcome === 'resolve') ownership.resolve('isolated');
@@ -258,11 +260,20 @@ it('keeps a newer media link selected when the initial URL arrives late', async 
       await initial.promise;
     });
     expect(proxy).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      pending.reject(new Error('Proxy unavailable'));
+      await pending.promise.catch(() => undefined);
+    });
+    expect(JSON.parse(mockFiles.get('cache/media-pressure-proof.json')!)).toMatchObject({
+      token: 'freshmedia',
+      phase: 'failed',
+      error: 'Proxy unavailable'
+    });
   } finally {
     await view.unmount();
     await act(async () => {
       pending.resolve({ ok: true });
-      await pending.promise;
+      await pending.promise.catch(() => undefined);
     });
   }
 });
@@ -274,7 +285,7 @@ it.each(['before-commit', 'cleanup-failure'])(
     const originalRemove = AsyncStorage.removeMany;
     jest.spyOn(AsyncStorage, 'getItem').mockResolvedValue('isolated');
     const load = jest.spyOn(readerStore, 'loadReaderState').mockRejectedValue(new Error('injected reader failure'));
-    jest.spyOn(Linking, 'getInitialURL').mockResolvedValue(`wzreaderproof://${mode}/ordinary/${'f'.repeat(32)}`);
+    jest.spyOn(Linking, 'getInitialURL').mockResolvedValue(`wzreaderproofv2://${mode}/ordinary/${'f'.repeat(32)}`);
     const App = entry('ProofApp');
     try {
       const view = await render(<App />);

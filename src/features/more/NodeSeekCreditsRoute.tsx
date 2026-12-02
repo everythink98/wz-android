@@ -56,17 +56,5 @@ export function NodeSeekCreditsRoute({
         onAction={() => goBackFromFocusedRoute(navigation)}
       />
     );
-  return (
-    <NodeSeekCreditsScreen
-      currency={controller.currency}
-      summary={controller.summary}
-      error={controller.error}
-      busy={controller.busy}
-      refreshing={controller.refreshing}
-      loaded={controller.loaded}
-      hasMore={controller.hasMore}
-      loadMore={controller.loadMore}
-      refresh={controller.refresh}
-    />
-  );
+  return <NodeSeekCreditsScreen {...controller} />;
 }

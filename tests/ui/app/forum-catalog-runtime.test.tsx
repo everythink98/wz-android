@@ -37,8 +37,9 @@ describe('forum catalog runtime', () => {
         });
       })
     } as unknown as ReadGateway;
+    const onSettled = jest.fn();
     const hook = await renderHook(
-      () => useForumCatalogRuntime({ active: true, enabledFeedSources: ['v2ex'], readGateway }),
+      () => useForumCatalogRuntime({ active: true, enabledFeedSources: ['v2ex'], onSettled, readGateway }),
       { wrapper: QueryTestWrapper }
     );
     try {
@@ -46,12 +47,12 @@ describe('forum catalog runtime', () => {
         await jest.advanceTimersByTimeAsync(7_400);
       });
       expect(requestSignal?.aborted).toBe(false);
-      expect(hook.result.current.settled).toBe(false);
+      expect(onSettled).toHaveBeenLastCalledWith(false);
       await act(async () => {
         await jest.advanceTimersByTimeAsync(4_001);
       });
       expect(hook.result.current.categories).toEqual([{ source: 'v2ex', id: 'tech', name: '技术' }]);
-      expect(hook.result.current.settled).toBe(true);
+      expect(onSettled).toHaveBeenLastCalledWith(true);
     } finally {
       await act(async () => hook.unmount());
       jest.useRealTimers();
@@ -68,24 +69,26 @@ describe('forum catalog runtime', () => {
       getCategories
     } as unknown as ReadGateway;
     let deferSecondary = true;
+    const onSettled = jest.fn();
     const hook = await renderHook(
       () =>
         useForumCatalogRuntime({
           active: true,
           deferSecondary,
           enabledFeedSources: sourceValues,
+          onSettled,
           readGateway
         }),
       { wrapper: QueryTestWrapper }
     );
     await waitFor(() => expect(hook.result.current.categories).toHaveLength(2));
     expect(getCategories.mock.calls.map(([request]) => request.source).sort()).toEqual(['linuxdo', 'yaohuo']);
-    expect(hook.result.current.settled).toBe(false);
+    expect(onSettled).toHaveBeenLastCalledWith(false);
     deferSecondary = false;
     await act(async () => hook.rerender({}));
     await waitFor(() => expect(hook.result.current.categories).toHaveLength(4));
     expect(getCategories).toHaveBeenCalledTimes(4);
-    expect(hook.result.current.settled).toBe(true);
+    expect(onSettled).toHaveBeenLastCalledWith(true);
   });
 
   it('owns shared categories on Search and cancels them after leaving both readers', async () => {
@@ -114,10 +117,7 @@ describe('forum catalog runtime', () => {
     expect(signals.every((signal) => !signal.aborted)).toBe(true);
 
     active = false;
-    await act(async () => {
-      hook.rerender({});
-      await Promise.resolve();
-    });
+    await hook.rerender({});
 
     await waitFor(() => expect(signals.every((signal) => signal.aborted)).toBe(true));
   });
@@ -148,10 +148,7 @@ describe('forum catalog runtime', () => {
     expect(requests.map(({ source }) => source).sort()).toEqual(['nodeseek', 'v2ex']);
 
     enabledFeedSources = ['v2ex'];
-    await act(async () => {
-      hook.rerender({});
-      await Promise.resolve();
-    });
+    await hook.rerender({});
 
     await waitFor(() => expect(requests.find(({ source }) => source === 'nodeseek')?.signal.aborted).toBe(true));
     expect(requests.find(({ source }) => source === 'v2ex')?.signal.aborted).toBe(false);
@@ -197,10 +194,7 @@ describe('forum catalog runtime', () => {
     await waitFor(() => expect(readGateway.getCategories).toHaveBeenCalledTimes(2));
 
     enabledFeedSources = ['nodeseek', 'v2ex'];
-    await act(async () => {
-      hook.rerender({});
-      await Promise.resolve();
-    });
+    await hook.rerender({});
 
     expect(readGateway.getCategories).toHaveBeenCalledTimes(2);
   });

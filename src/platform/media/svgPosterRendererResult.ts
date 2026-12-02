@@ -1,3 +1,7 @@
+export const MAX_SVG_DOCUMENT_BYTES = 1024 * 1024;
+export const MAX_AVATAR_SVG_BYTES = 64 * 1024;
+export const SVG_POSTER_TIMEOUT_MS = 30_000;
+
 export type SvgPosterRenderResult = Readonly<{
   documentHeight: number;
   documentWidth: number;

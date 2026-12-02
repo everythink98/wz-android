@@ -4,6 +4,12 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { installDeviceApk, readIsolatedDeviceApk } from './device-apk-install.mjs';
+import { readProofAvd, selectConnectedProofDevice } from './isolated-proof-avd.mjs';
+import {
+  androidInstrumentationCases,
+  selectedAndroidInstrumentationCases,
+  verifyAndroidInstrumentation
+} from './native-test-plan.mjs';
 
 const usage =
   'Usage: node scripts/run-network-image-instrumented-tests.mjs [--platform-exports | --platform-export-ui | --platform-file-faults | --topic-share | --svg-only | --hardware-pressure | --registry-settlement]';
@@ -13,7 +19,6 @@ if (process.argv.length === 3 && process.argv[2] === '--help') {
 }
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const android = path.join(root, 'android');
-const expectedAvd = 'WZ_ImageRuntime_Test_API35';
 const svgOnly = process.argv.includes('--svg-only');
 const hardwarePressure = process.argv.includes('--hardware-pressure');
 const platformExportUi = process.argv.includes('--platform-export-ui');
@@ -40,19 +45,57 @@ if (
     )
 )
   throw new Error(usage);
-const connected = execFileSync('adb', ['devices'], { encoding: 'utf8' })
-  .split(/\r?\n/u)
-  .map((line) => line.trim().split(/\s+/u))
-  .filter(([serial, state]) => /^emulator-\d+$/u.test(serial) && state === 'device')
-  .map(([serial]) => serial);
-const matches = connected.filter((serial) =>
-  execFileSync('adb', ['-s', serial, 'emu', 'avd', 'name'], { encoding: 'utf8' })
-    .split(/\r?\n/u)
-    .some((line) => line.trim() === expectedAvd)
+const runAdb = (...args) => execFileSync('adb', args, { encoding: 'utf8' });
+const { serial, avd } = selectConnectedProofDevice(
+  runAdb('devices'),
+  (candidate) => readProofAvd((...args) => runAdb('-s', candidate, ...args)),
+  'WZ_ImageRuntime_Test_API35',
+  process.env.ANDROID_SERIAL
 );
-if (matches.length !== 1) throw new Error(`Expected exactly one connected ${expectedAvd}; found ${matches.length}.`);
-const [serial] = matches;
-const adb = (...args) => execFileSync('adb', ['-s', serial, ...args], { encoding: 'utf8' });
+const adb = (...args) => runAdb('-s', serial, ...args);
+if (adb('shell', 'getprop', 'ro.build.version.sdk').trim() !== '35')
+  throw new Error(`Expected Android API 35 on ${avd}`);
+const sourceCases = androidInstrumentationCases(
+  path.join(
+    root,
+    registrySettlement
+      ? 'tests/native/reanimated-settlement/androidTest'
+      : 'modules/forum-platform/android/src/hostTest/java'
+  )
+);
+const cookieClass = 'com.wz.reader.ManagedCookieResponsesInstrumentedTest';
+const cookieStages = [
+  ['cookieProofStage', 'write', 'persistRenewalBeforeProcessExit'],
+  ['cookieProofStage', 'read', 'restartedProcessAuthenticatesWithPersistedRenewal'],
+  ...['complete', 'error', 'cancel'].flatMap((mode) => [
+    ['webViewCookieMode', mode, 'observeWebViewTerminalCookieBeforeProcessExit'],
+    ['webViewCookieMode', mode, 'observeWebViewTerminalCookieAfterProcessRestart']
+  ])
+];
+
+function runInstrumentation(classes, args, timeout) {
+  const expected = selectedAndroidInstrumentationCases(sourceCases, classes);
+  const output = execFileSync(
+    'adb',
+    [
+      '-s',
+      serial,
+      'shell',
+      'am',
+      'instrument',
+      '-w',
+      '-r',
+      ...args,
+      '-e',
+      'class',
+      classes,
+      'com.wz.reader.test/androidx.test.runner.AndroidJUnitRunner'
+    ],
+    { encoding: 'utf8', timeout }
+  );
+  process.stdout.write(output);
+  verifyAndroidInstrumentation(output, expected);
+}
 const packages = [
   { pkg: 'com.wz.reader', apk: path.join(android, 'app/build/outputs/apk/release/app-release.apk') },
   {
@@ -174,7 +217,7 @@ ${
   )
     throw new Error('Proof build identity override was not applied');
   console.log(
-    `IMAGE_PROOF_APK buildId=${proofBuildId} sha256=${createHash('sha256').update(readFileSync(builtApk)).digest('hex')} mode=${registrySettlement ? 'registry-settlement' : topicShare ? 'topic-share' : hardwarePressure ? 'hardware-pressure' : platformFileFaults ? 'platform-file-faults' : platformExports ? 'platform-exports' : svgOnly ? 'svg' : 'network-svg'} avd=${expectedAvd}`
+    `IMAGE_PROOF_APK buildId=${proofBuildId} sha256=${createHash('sha256').update(readFileSync(builtApk)).digest('hex')} mode=${registrySettlement ? 'registry-settlement' : topicShare ? 'topic-share' : hardwarePressure ? 'hardware-pressure' : platformFileFaults ? 'platform-file-faults' : platformExports ? 'platform-exports' : svgOnly ? 'svg' : 'network-svg'} avd=${avd}`
   );
   for (const artifact of packages) {
     installDeviceApk({ adb, ...artifact, allowNew: true });
@@ -220,7 +263,16 @@ ${
             ].join(',')
           : svgOnly
             ? 'com.wz.reader.SvgRendererInstrumentedTest'
-            : 'com.wz.reader.NetworkImageRuntimeInstrumentedTest,com.wz.reader.ManagedCookieResponsesInstrumentedTest,com.wz.reader.SvgRendererInstrumentedTest';
+            : [
+                'com.wz.reader.NetworkImageRuntimeInstrumentedTest',
+                'com.wz.reader.PreviewRegionRenderingInstrumentedTest',
+                ...sourceCases.filter(
+                  (id) =>
+                    id.startsWith(`${cookieClass}#`) &&
+                    !cookieStages.some(([, , method]) => id === `${cookieClass}#${method}`)
+                ),
+                'com.wz.reader.SvgRendererInstrumentedTest'
+              ].join(',');
   const batches = [
     registrySettlement
       ? 'com.wz.reader.AnimatedPropsRegistryInstrumentedTest#actualRegistrySettlesEvictsAndRefreshesInvalidatedProps'
@@ -234,138 +286,29 @@ ${
   for (const classes of batches) {
     if (platformExports || hardwarePressure)
       execFileSync('adb', ['-s', serial, 'shell', 'am', 'force-stop', 'com.wz.reader']);
-    const result = execFileSync(
-      'adb',
-      [
-        '-s',
-        serial,
-        'shell',
-        'am',
-        'instrument',
-        '-w',
-        '-r',
-        '-e',
-        'proofBuildId',
-        proofBuildId,
-        '-e',
-        'class',
-        classes,
-        'com.wz.reader.test/androidx.test.runner.AndroidJUnitRunner'
-      ],
-      { encoding: 'utf8', timeout: platformProof || hardwarePressure || topicShare ? 300_000 : 180_000 }
+    runInstrumentation(
+      classes,
+      ['-e', 'proofBuildId', proofBuildId],
+      platformProof || hardwarePressure || topicShare ? 300_000 : 180_000
     );
-    process.stdout.write(result);
-    if (!(hardwarePressure ? /OK \(1 test\)/u : /OK \([1-9]\d* tests?\)/u).test(result))
-      throw new Error('Image instrumentation did not pass a nonzero test count.');
-    if (platformFileFaults || topicShare || registrySettlement) {
-      const executed = new Set();
-      let completed = 0;
-      const finalCodes = Array.from(result.matchAll(/^INSTRUMENTATION_CODE: (-?\d+)[ \t\r]*$/gmu), (m) => m[1]);
-      let registryFailure =
-        registrySettlement &&
-        (finalCodes.length !== 1 || finalCodes[0] !== '-1' || /^INSTRUMENTATION_FAILED:/mu.test(result));
-      for (const status of result.matchAll(/([\s\S]*?)^INSTRUMENTATION_STATUS_CODE: (-?\d+)[ \t\r]*$/gmu)) {
-        if (status[2] !== '0') {
-          if (registrySettlement && status[2] !== '1') registryFailure = true;
-          continue;
-        }
-        completed += 1;
-        const className = /^INSTRUMENTATION_STATUS: class=(.+)$/mu.exec(status[1])?.[1].trim();
-        const method = /^INSTRUMENTATION_STATUS: test=(.+)$/mu.exec(status[1])?.[1].trim();
-        if (className && method) executed.add(`${className}#${method}`);
-      }
-      const requested = classes.split(',');
-      if (
-        requested.some((method) => !executed.has(method)) ||
-        Number(/OK \((\d+) tests?\)/u.exec(result)?.[1]) !== requested.length ||
-        (registrySettlement && (completed !== 1 || executed.size !== 1 || registryFailure))
-      )
-        throw new Error('Requested instrumentation did not complete every requested method.');
-    }
   }
   if (!platformProof && !svgOnly && !hardwarePressure && !topicShare && !registrySettlement) {
-    for (const [stage, method] of [
-      ['write', 'persistRenewalBeforeProcessExit'],
-      ['read', 'restartedProcessAuthenticatesWithPersistedRenewal']
-    ]) {
-      // This synthetic origin and process interruption belong exclusively to the isolated AVD.
-      execFileSync('adb', ['-s', serial, 'shell', 'am', 'force-stop', 'com.wz.reader']);
-      const proof = execFileSync(
-        'adb',
-        [
-          '-s',
-          serial,
-          'shell',
-          'am',
-          'instrument',
-          '-w',
-          '-r',
-          '-e',
-          'cookieProofStage',
-          stage,
-          '-e',
-          'class',
-          `com.wz.reader.ManagedCookieResponsesInstrumentedTest#${method}`,
-          'com.wz.reader.test/androidx.test.runner.AndroidJUnitRunner'
-        ],
-        { encoding: 'utf8', timeout: 60_000 }
-      );
-      process.stdout.write(proof);
-      if (!/OK \(1 test\)/u.test(proof)) throw new Error(`Cookie restart proof ${stage} failed.`);
-    }
     const webViewFailures = [];
-    for (const mode of ['complete', 'error', 'cancel']) {
-      for (const method of [
-        'observeWebViewTerminalCookieBeforeProcessExit',
-        'observeWebViewTerminalCookieAfterProcessRestart'
-      ]) {
-        execFileSync('adb', ['-s', serial, 'shell', 'am', 'force-stop', 'com.wz.reader']);
-        const proof = execFileSync(
-          'adb',
-          [
-            '-s',
-            serial,
-            'shell',
-            'am',
-            'instrument',
-            '-w',
-            '-r',
-            '-e',
-            'webViewCookieMode',
-            mode,
-            '-e',
-            'class',
-            `com.wz.reader.ManagedCookieResponsesInstrumentedTest#${method}`,
-            'com.wz.reader.test/androidx.test.runner.AndroidJUnitRunner'
-          ],
-          { encoding: 'utf8', timeout: 60_000 }
-        );
-        process.stdout.write(proof);
-        if (!/OK \(1 test\)/u.test(proof)) webViewFailures.push(`${mode}: ${method}`);
+    for (const [argument, value, method] of cookieStages) {
+      // These stages must run in separate processes against the same synthetic origin.
+      execFileSync('adb', ['-s', serial, 'shell', 'am', 'force-stop', 'com.wz.reader']);
+      try {
+        runInstrumentation(`${cookieClass}#${method}`, ['-e', argument, value], 60_000);
+      } catch (error) {
+        if (argument !== 'webViewCookieMode') throw error;
+        webViewFailures.push(new Error(`${value}: ${method}`, { cause: error }));
       }
     }
-    if (webViewFailures.length) throw new Error(`WebView cookie restart proof failed: ${webViewFailures.join(', ')}.`);
+    if (webViewFailures.length)
+      throw new AggregateError(webViewFailures, 'WebView cookie restart instrumentation failed');
     // Isolate real decode pressure from the identity owner's late-registered decoder and cached Glide LoadPaths.
     execFileSync('adb', ['-s', serial, 'shell', 'am', 'force-stop', 'com.wz.reader']);
-    const pressure = execFileSync(
-      'adb',
-      [
-        '-s',
-        serial,
-        'shell',
-        'am',
-        'instrument',
-        '-w',
-        '-r',
-        '-e',
-        'class',
-        'com.wz.reader.NetworkImagePressureInstrumentedTest',
-        'com.wz.reader.test/androidx.test.runner.AndroidJUnitRunner'
-      ],
-      { encoding: 'utf8', timeout: 180_000 }
-    );
-    process.stdout.write(pressure);
-    if (!/OK \(1 test\)/u.test(pressure)) throw new Error('Large-image pressure instrumentation failed.');
+    runInstrumentation('com.wz.reader.NetworkImagePressureInstrumentedTest', [], 180_000);
   }
 } catch (error) {
   businessFailure = { kind: 'failed', error };

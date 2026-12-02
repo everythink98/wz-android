@@ -28,18 +28,7 @@ jest.mock('lucide-react-native', () => {
 });
 
 jest.mock('expo-image', () => ({ Image: () => null }));
-jest.mock('@/ui/avatar/Avatar', () => {
-  const ReactModule = require('react') as typeof React;
-  const { Text: NativeText } = require('react-native') as typeof import('react-native');
-  return {
-    Avatar: ({ contentSource }: { contentSource?: string }) =>
-      ReactModule.createElement(
-        NativeText,
-        { accessibilityLabel: `avatar source ${contentSource || 'missing'}` },
-        '头像'
-      )
-  };
-});
+jest.mock('@/ui/avatar/Avatar', () => require('../avatarSourceFixture'));
 
 const readerData = createEmptyReaderData();
 const theme = createTheme(readerData.settings);

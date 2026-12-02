@@ -1,6 +1,6 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
-import { withRequestBeforeSend } from '@/platform/network/request';
+import { type Fetcher, withRequestBeforeSend } from '@/platform/network/request';
 import { prepareUploadImage } from '@/platform/media/prepareUploadImage';
 
 const nativeImage = vi.hoisted(() => ({
@@ -43,12 +43,7 @@ beforeEach(() => {
   nativeImage.render.mockResolvedValue({ saveAsync: nativeImage.save, release: nativeImage.releaseImage });
 });
 import { buildNodeSeekReplyRequest } from '@/sources/nodeseek/actionRequest';
-import {
-  appendReplyImageMarkup,
-  normalizeReplyImageAsset,
-  replyImageMarkupForSource,
-  replyImageUploadSupported
-} from '@/sources/imageUpload';
+import { appendReplyImageMarkup, normalizeReplyImageAsset, replyImageMarkupForSource } from '@/sources/imageUpload';
 import {
   nodeImageApiKeyFromResponse,
   isNodeImageApiKeyExpiredError,
@@ -59,6 +54,20 @@ import {
 } from '@/sources/nodeimage/upload';
 import { uploadYaohuoReplyImage, yaohuoImageUrlFromUploadResponse } from '@/sources/yaohuo/imageUpload';
 
+function imageUploadFetcher(expected: { uri: string; name: string; type: string }, response: Response) {
+  const append = vi.spyOn(FormData.prototype, 'append');
+  onTestFinished(() => append.mockRestore());
+  return vi.fn<Fetcher>(async (_url, init) => {
+    const body = init?.body;
+    if (!(body instanceof FormData)) throw new Error('Expected a multipart request body');
+    expect(body.getAll('image')).toHaveLength(1);
+    // Node stringifies RN file descriptors. Read the original values appended to the body actually sent.
+    const parts = append.mock.calls.filter((_, index) => append.mock.contexts[index] === body);
+    expect(parts).toEqual([['image', expected]]);
+    return response;
+  });
+}
+
 describe('reply image upload helpers', () => {
   const localImage = { uri: 'file:///cache/wechat.jpg', name: 'wechat.jpg', mimeType: 'image/jpeg' };
   const uploaded = () => new Response(JSON.stringify({ url: 'https://img.example/photo.webp' }));
@@ -66,23 +75,21 @@ describe('reply image upload helpers', () => {
   it.each([
     ['GIF89a123456', 'gif'],
     ['RIFF1234WEBP', 'webp']
-  ])('preserves actual %s bytes even when the picker names them JPEG', async (header, extension) => {
-    nativeImage.bytes = Uint8Array.from(header, (char) => char.charCodeAt(0));
-    const append = vi.spyOn(FormData.prototype, 'append');
-    try {
-      await uploadNodeSeekReplyImage({ apiKey: 'key', file: localImage, fetcher: async () => uploaded() });
-      expect(append).toHaveBeenCalledWith('image', {
-        uri: localImage.uri,
-        name: `wechat.${extension}`,
-        type: `image/${extension}`
-      });
+  ])(
+    'uploads the original %s file with its detected type even when the picker names it JPEG',
+    async (header, extension) => {
+      nativeImage.bytes = Uint8Array.from(header, (char) => char.charCodeAt(0));
+      const fetcher = imageUploadFetcher(
+        { uri: localImage.uri, name: `wechat.${extension}`, type: `image/${extension}` },
+        uploaded()
+      );
+      await uploadNodeSeekReplyImage({ apiKey: 'key', file: localImage, fetcher });
+      expect(fetcher).toHaveBeenCalledTimes(1);
       expect(nativeImage.render).not.toHaveBeenCalled();
       expect(nativeImage.delete).not.toHaveBeenCalled();
       expect(nativeImage.close).toHaveBeenCalledTimes(1);
-    } finally {
-      append.mockRestore();
     }
-  });
+  );
 
   it.each(['input-limit', 'output-limit', 'empty-output', 'decode-failure', 'save-failure'])(
     'rejects %s before any network upload and releases owned resources',
@@ -204,33 +211,18 @@ describe('reply image upload helpers', () => {
   });
 
   it('uploads a quality-100 WebP copy and releases it after server rejection', async () => {
-    const append = vi.spyOn(FormData.prototype, 'append');
-    try {
-      await expect(
-        uploadNodeSeekReplyImage({
-          apiKey: 'test-key',
-          file: { uri: 'file:///cache/wechat.jpg', name: 'wechat.jpg', mimeType: 'image/jpeg' },
-          fetcher: async () => new Response(JSON.stringify({ message: '文件类型验证失败' }), { status: 400 })
-        })
-      ).rejects.toSatisfy((error: unknown) => normalizeDiagnosticReason(error) === 'upload_rejected');
-      expect(nativeImage.save).toHaveBeenCalledWith({ format: 'webp', compress: 1 });
-      expect(append).toHaveBeenCalledWith('image', {
-        uri: 'file:///cache/converted.webp',
-        name: 'wechat.webp',
-        type: 'image/webp'
-      });
-      expect(nativeImage.delete).toHaveBeenCalledExactlyOnceWith('file:///cache/converted.webp');
-      expect(nativeImage.releaseContext).toHaveBeenCalledTimes(1);
-      expect(nativeImage.releaseImage).toHaveBeenCalledTimes(1);
-    } finally {
-      append.mockRestore();
-    }
-  });
-
-  it('supports image uploads only where an upload path is known', () => {
-    expect(replyImageUploadSupported('linuxdo')).toBe(true);
-    expect(replyImageUploadSupported('yaohuo')).toBe(true);
-    expect(replyImageUploadSupported('nodeseek')).toBe(true);
+    const fetcher = imageUploadFetcher(
+      { uri: 'file:///cache/converted.webp', name: 'wechat.webp', type: 'image/webp' },
+      new Response(JSON.stringify({ message: '文件类型验证失败' }), { status: 400 })
+    );
+    await expect(uploadNodeSeekReplyImage({ apiKey: 'test-key', file: localImage, fetcher })).rejects.toSatisfy(
+      (error: unknown) => normalizeDiagnosticReason(error) === 'upload_rejected'
+    );
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(nativeImage.save).toHaveBeenCalledWith({ format: 'webp', compress: 1 });
+    expect(nativeImage.delete).toHaveBeenCalledExactlyOnceWith('file:///cache/converted.webp');
+    expect(nativeImage.releaseContext).toHaveBeenCalledTimes(1);
+    expect(nativeImage.releaseImage).toHaveBeenCalledTimes(1);
   });
 
   it('normalizes selected image files before upload', () => {
@@ -335,42 +327,17 @@ describe('reply image upload helpers', () => {
   });
 
   it('uploads Yaohuo reply images once through the original editor default using multipart', async () => {
-    const fetcher = vi.fn(async (input: string, init?: RequestInit) => {
-      expect(input).toBe('https://aapi.helioho.st/upload.php');
-      expect(init?.method).toBe('POST');
-      expect(init?.body).toBeInstanceOf(FormData);
-      expect(init?.headers).toEqual({ Origin: 'https://www.yaohuo.me' });
-      return new Response(
-        JSON.stringify({
-          code: 200,
-          data: { url: 'https://cdn.example.com/uploaded.png' }
-        }),
-        { status: 200 }
-      );
-    });
-
-    const append = vi.spyOn(FormData.prototype, 'append');
-    try {
-      await expect(
-        uploadYaohuoReplyImage({
-          file: {
-            uri: 'file:///cache/photo.png',
-            name: '测试图片.png',
-            mimeType: 'image/png'
-          },
-          fetcher
-        })
-      ).resolves.toBe('https://cdn.example.com/uploaded.png');
-      expect(append).toHaveBeenCalledExactlyOnceWith('image', {
-        uri: 'file:///cache/photo.png',
-        name: '测试图片.png',
-        type: 'image/png'
-      });
-      expect(fetcher).toHaveBeenCalledTimes(1);
-      expect(nativeImage.render).not.toHaveBeenCalled();
-    } finally {
-      append.mockRestore();
-    }
+    const file = { uri: 'file:///cache/photo.png', name: '测试图片.png', mimeType: 'image/png' };
+    const fetcher = imageUploadFetcher(
+      { uri: file.uri, name: file.name, type: file.mimeType },
+      Response.json({ code: 200, data: { url: 'https://cdn.example.com/uploaded.png' } })
+    );
+    await expect(uploadYaohuoReplyImage({ file, fetcher })).resolves.toBe('https://cdn.example.com/uploaded.png');
+    expect(fetcher).toHaveBeenCalledExactlyOnceWith(
+      'https://aapi.helioho.st/upload.php',
+      expect.objectContaining({ method: 'POST', headers: { Origin: 'https://www.yaohuo.me' } })
+    );
+    expect(nativeImage.render).not.toHaveBeenCalled();
   });
 
   it.each([200, 502])(
@@ -420,6 +387,20 @@ describe('reply image upload helpers', () => {
     expect(nodeImageUploadErrorMessage(null, 500)).toBe('NodeImage 上传失败：HTTP 500');
   });
 
+  it('returns the business rejection when a 200 upload also contains an image URL', async () => {
+    const fetcher = vi.fn(async () =>
+      Response.json({ success: false, message: '超过本次上传额度', url: 'https://images.example.test/picture.png' })
+    );
+    await expect(
+      uploadNodeSeekReplyImage({
+        apiKey: 'fixture',
+        file: { uri: 'file:///cache/photo.png', name: 'photo.png', mimeType: 'image/png' },
+        fetcher
+      })
+    ).rejects.toMatchObject({ message: '超过本次上传额度', reason: 'upload_rejected' });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
   it('reads NodeImage API key responses', () => {
     expect(nodeImageApiKeyFromResponse({ api_key: ' secret ' })).toBe('secret');
     expect(nodeImageApiKeyFromResponse({ data: { apiKey: 'next-secret' } })).toBe('next-secret');
@@ -427,19 +408,10 @@ describe('reply image upload helpers', () => {
   });
 
   it('uploads NodeSeek reply images through NodeImage with an API key', async () => {
-    const fetcher = async (input: string, init?: RequestInit) => {
-      expect(input).toBe('https://api.nodeimage.com/api/upload');
-      expect(init?.method).toBe('POST');
-      expect((init?.headers as Record<string, string>)['X-API-Key']).toBe('secret');
-      expect(init?.body).toBeInstanceOf(FormData);
-      return new Response(
-        JSON.stringify({
-          success: true,
-          links: { direct: 'https://cdn.nodeimage.com/i/a.png' }
-        }),
-        { status: 200 }
-      );
-    };
+    const fetcher = imageUploadFetcher(
+      { uri: 'file:///cache/converted.webp', name: 'photo.webp', type: 'image/webp' },
+      Response.json({ success: true, links: { direct: 'https://cdn.nodeimage.com/i/a.png' } })
+    );
 
     await expect(
       uploadNodeSeekReplyImage({
@@ -452,6 +424,10 @@ describe('reply image upload helpers', () => {
         fetcher
       })
     ).resolves.toBe('https://cdn.nodeimage.com/i/a.png');
+    expect(fetcher).toHaveBeenCalledExactlyOnceWith(
+      'https://api.nodeimage.com/api/upload',
+      expect.objectContaining({ method: 'POST', headers: expect.objectContaining({ 'X-API-Key': 'secret' }) })
+    );
   });
 
   it('rejects NodeSeek image uploads without a NodeImage API key', async () => {

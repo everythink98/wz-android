@@ -19,13 +19,13 @@ import {
 } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import Animated, {
-  KeyboardState,
   useAnimatedReaction,
   useAnimatedStyle,
   useSharedValue,
   runOnJS,
   type SharedValue
 } from 'react-native-reanimated';
+import { KeyboardState } from 'react-native-keyboard-controller';
 import {
   Check,
   Circle,
@@ -74,7 +74,7 @@ import {
 import { useStartupPageLayout } from '@/ui/navigation/startupPageLayout';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { useKeyboardHandoff } from '@/ui/hooks/useKeyboardHandoff';
-import { useComposerKeyboardAdmission } from '@/ui/hooks/useComposerKeyboardAdmission';
+import { useComposerKeyboardAdmission, visibleComposerKeyboardHeight } from '@/ui/hooks/useComposerKeyboardAdmission';
 import type { useTopicComposerController } from './useTopicComposerController';
 import { TopicSelectionPanel } from './TopicSelectionPanel';
 import { useTopicTagSearch } from './useTopicTagSearch';
@@ -394,21 +394,6 @@ const IMAGE_EXTENSIONS = new Set([
 ]);
 type Controller = ReturnType<typeof useTopicComposerController>;
 
-function visibleTopicKeyboardHeight(
-  keyboard: KeyboardSource | null,
-  foreground: SharedValue<boolean>,
-  retainedWhileBackground: SharedValue<boolean>,
-  ignoreOldKeyboard: SharedValue<boolean>,
-  resumedKeyboardHeight: SharedValue<number>
-) {
-  'worklet';
-  const animatedHeight = keyboard?.height.value ?? 0;
-  if (!foreground.value) return retainedWhileBackground.value ? animatedHeight : 0;
-  return ignoreOldKeyboard.value && keyboard?.state.value !== KeyboardState.OPENING
-    ? resumedKeyboardHeight.value
-    : animatedHeight;
-}
-
 function TopicComposerKeyboardObserver({
   bottomInset,
   publish,
@@ -471,6 +456,7 @@ export function TopicComposerScreen({
   const [titleMetadataExpanded, setTitleMetadataExpanded] = useState(false);
   const [keyboardShown, setKeyboardShown] = useState(false);
   const [editorPanelOpen, setEditorPanelOpen] = useState(false);
+  const [pendingBodyDraft, setPendingBodyDraft] = useState<string | null>(null);
   const [editorFocusPending, setEditorFocusPending] = useState(false);
   const returnToEditor = useCallback(() => {
     setTitleMetadataExpanded(false);
@@ -492,38 +478,12 @@ export function TopicComposerScreen({
   // The Modal has its own window. Its native completion owns IME readiness;
   // reuse the handoff's UI-frame check without subscribing the Activity again.
   const modalPickerReady = useSharedValue(true);
-  const {
-    foreground,
-    retainedWhileBackground,
-    ignoreOldKeyboard,
-    resumedKeyboardHeight,
-    focusedWindowEpoch,
-    onImeInsets
-  } = useComposerKeyboardAdmission();
-  useAnimatedReaction(
-    () =>
-      keyboard && {
-        epoch: focusedWindowEpoch.value,
-        foreground: foreground.value,
-        state: keyboard.state.value,
-        height: keyboard.height.value
-      },
-    (frame, previous) => {
-      if (!ignoreOldKeyboard.value || !frame?.foreground || !previous?.foreground || frame.epoch === null) return;
-      const moving = frame.state === KeyboardState.OPENING || frame.state === KeyboardState.CLOSING;
-      if (!moving || (frame.state === previous.state && frame.height === previous.height)) return;
-      // A first opening frame can arrive together with the returning window focus.
-      const startsOpening =
-        frame.state === KeyboardState.OPENING &&
-        (previous.state === KeyboardState.CLOSED || previous.state === KeyboardState.UNKNOWN) &&
-        previous.height === 0;
-      if (frame.epoch === previous.epoch || startsOpening) ignoreOldKeyboard.set(false);
-    }
-  );
+  const { foreground, retainedWhileBackground, ignoreOldKeyboard, resumedKeyboardHeight, onImeInsets } =
+    useComposerKeyboardAdmission(keyboard);
   // Each mapper must capture the shared inputs itself to receive native IME frames.
   useAnimatedReaction(
     () =>
-      visibleTopicKeyboardHeight(
+      visibleComposerKeyboardHeight(
         keyboard,
         foreground,
         retainedWhileBackground,
@@ -535,7 +495,7 @@ export function TopicComposerScreen({
     }
   );
   const keyboardStyle = useAnimatedStyle(() => {
-    const height = visibleTopicKeyboardHeight(
+    const height = visibleComposerKeyboardHeight(
       keyboard,
       foreground,
       retainedWhileBackground,
@@ -600,8 +560,8 @@ export function TopicComposerScreen({
   const freshTagResult = tagSearch.rulesCurrent ? tagSearch.result : undefined;
   const allowed = (field: keyof NonNullable<typeof c.editContext>['permissions']) =>
     !c.editing || (!c.replacementDocument && c.editContext?.permissions[field] === true);
-  const titleEditable = !c.busy && allowed('title');
-  const bodyReadOnly = c.busy || preview || !allowed('body');
+  const titleEditable = !c.busy && !c.traveling && allowed('title');
+  const bodyReadOnly = c.busy || c.traveling || preview || !allowed('body');
   useEffect(() => {
     if (titleEditing || !active || panel !== null || bodyReadOnly || editorObscured) setEditorFocusPending(false);
   }, [active, bodyReadOnly, editorFocusPending, editorObscured, panel, titleEditing]);
@@ -700,6 +660,7 @@ export function TopicComposerScreen({
       if (!currentPanelAccess(request)) return;
       if (next === 'attachments' || next === 'images') setPreview(false);
       if (next === 'categories') setCategoryQuery('');
+      if (next === 'tags' && !tagSearch.rulesCurrent) tagSearch.retry();
       if (panelFlow.opened(request)) publishPanels();
     } catch (cause) {
       if (currentPanelAccess(request))
@@ -753,7 +714,14 @@ export function TopicComposerScreen({
     else if (c.errors.body || (draft?.source === 'nodeseek' && c.errors.poll)) {
       setPreview(false);
       setBodyFocusSignal((value) => value + 1);
-    } else if (c.errors.rank || c.errors.reward || c.errors.gift || c.errors.poll || c.errors.resources)
+    } else if (
+      c.errors.rank ||
+      c.errors.reward ||
+      c.errors.additionalReward ||
+      c.errors.gift ||
+      c.errors.poll ||
+      c.errors.resources
+    )
       presentPanel('options');
   }, [attachmentErrorPanel, c.errors, draft?.source, editorObscured, presentPanel, routeFocus]);
   const insertAndClose = async (markup: string) => {
@@ -821,7 +789,7 @@ export function TopicComposerScreen({
   );
   const submitDisabled =
     !draft ||
-    (c.editing && !c.hasChanges) ||
+    (c.editing && !c.hasChanges && !(allowed('body') && pendingBodyDraft === draft.id)) ||
     !context ||
     !editorEnabled ||
     c.busy ||
@@ -1228,12 +1196,13 @@ export function TopicComposerScreen({
                           presentation="embedded"
                           dismissPanels={titleEditing || panel !== null}
                           faceMode="inline"
-                          actionBusy={c.busy || !allowed('body')}
+                          actionBusy={c.busy || c.traveling || !allowed('body')}
                           focusSignal={bodyFocusSignal}
                           content={draft.body}
                           inputAccessibilityLabel="帖子正文"
                           placeholder="写下正文…"
                           onContentChange={(body) => c.change((value) => ({ ...value, body }))}
+                          pendingImageRef={c.yaohuoImagePending}
                           onUploadImage={() => c.pickAttachments('image', true)}
                           awaitKeyboardSettled={awaitKeyboardSettled}
                           onPanelChange={changeEditorPanel}
@@ -1249,7 +1218,7 @@ export function TopicComposerScreen({
                           onTogglePreview={togglePreview}
                           onPanelChange={changeEditorPanel}
                           onReturnToEditor={returnToEditor}
-                          actionBusy={c.busy}
+                          actionBusy={c.busy || c.traveling}
                           visible={active && panel === null}
                           content={c.replacementDocument?.draft.body ?? draft.body}
                           initialMode={c.replacementDocument?.draft.mode ?? draft.mode}
@@ -1274,7 +1243,9 @@ export function TopicComposerScreen({
                           }
                           discourseEmojiUrls={c.emojiUrls}
                           onSnapshot={(snapshot) => c.acceptSnapshot(snapshot, draft.id)}
-                          onUploadImage={() => c.pickAttachments('image', true)}
+                          onPendingBodyChange={(pending) => setPendingBodyDraft(pending ? draft.id : null)}
+                          pickerRoute={routeFocus}
+                          onUploadImage={(onPickerOpening) => c.pickAttachments('image', true, onPickerOpening)}
                           awaitKeyboardSettled={awaitKeyboardSettled}
                           onLoadLinuxDoPollCapabilities={async () => {
                             if (context?.source !== 'linuxdo') throw new Error('请先加载发帖设置');

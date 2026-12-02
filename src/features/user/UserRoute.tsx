@@ -126,8 +126,7 @@ function EnabledUserRoute({ navigation, route, runtime }: UserRouteProps & { run
       loadingMoreReplies={controller.userLoadingMoreReplies}
       loadingMoreTopics={controller.userLoadingMoreTopics}
       onBack={() => goBackFromFocusedRoute(navigation)}
-      onLoadMoreReplies={controller.loadMoreUserReplies}
-      onLoadMoreTopics={controller.loadMoreUserTopics}
+      onLoadMoreActivity={controller.loadMoreActivity}
       onOpenOriginal={openExternalUrl}
       onOpenTopic={openTopic}
       onPrivateMessage={canMessage ? openPrivateMessage : undefined}

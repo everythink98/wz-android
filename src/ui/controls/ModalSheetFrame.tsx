@@ -178,7 +178,7 @@ export function ModalSheetFrame({
         style={[
           styles.sheet,
           { paddingBottom: Math.max(18, safeAreaInsets?.bottom ?? 0) },
-          bottomInset ? { marginBottom: bottomInset } : null
+          bottomInset ? { marginBottom: bottomInset, flexShrink: 1 } : null
         ]}
       >
         <NavigationGlass variant="surface" />

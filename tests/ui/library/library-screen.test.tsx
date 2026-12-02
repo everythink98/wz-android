@@ -12,6 +12,7 @@ import type { Source } from '@/domain/forum/sourceCatalog';
 import { PillRail } from '@/ui/controls/SelectionControls';
 import { renderHook } from '@testing-library/react-native';
 import { useRecyclerViewController } from '@shopify/flash-list/dist/recyclerview/hooks/useRecyclerViewController';
+import { createNativeScrollAnchor } from '../shared/nativeScrollAnchor';
 import { RecyclerViewManager } from '@shopify/flash-list/dist/recyclerview/RecyclerViewManager';
 import type { LibraryListItem } from '@/features/library/libraryScreenItems';
 
@@ -98,7 +99,11 @@ jest.mock('@shopify/flash-list', () => {
           ? ReactModule.createElement(
               NativeView,
               { testID: `${testID}-native-anchor` },
-              ReactModule.createElement(ScrollAnchor, { horizontal: false, scrollAnchorRef: anchorRef })
+              ReactModule.createElement(ScrollAnchor, {
+                horizontal: false,
+                scrollAnchorRef: anchorRef,
+                onCommit: () => undefined
+              })
             )
           : null,
         ListHeaderComponent,
@@ -300,6 +305,25 @@ beforeEach(() => {
 });
 
 describe('Library presentation', () => {
+  it('regroups unchanged records when the visible page crosses local midnight', async () => {
+    jest.useFakeTimers();
+    try {
+      const now = new Date(2026, 11, 2, 23, 59, 59);
+      jest.setSystemTime(now);
+      const saved = [{ ...records[0], savedAt: now.toISOString() }];
+      const view = await render(<LibraryHarness favoriteRecords={saved} />);
+      expect(view.getByText('今天')).toBeTruthy();
+      await act(async () => {
+        jest.advanceTimersByTime(1100);
+      });
+      expect(view.getByText('本周')).toBeTruthy();
+      expect(view.queryByText('今天')).toBeNull();
+      await view.unmount();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('starts below the native header without reapplying status-bar or card side padding', async () => {
     const view = await render(<LibraryHarness />);
     expect(view.getByTestId('library-favorites-ready').props.contentContainerStyle).toEqual(
@@ -862,6 +886,9 @@ describe('Library presentation', () => {
       };
       await fireEvent.press(view.getByRole('button', { name: historyRecords[1].topic.title }));
       expect(onOpenTopic).toHaveBeenCalledWith(historyRecords[1].topic);
+      const nativeAnchor = createNativeScrollAnchor((delta) => {
+        nativeScrollDelta += delta;
+      });
       const hook = await renderHook(() =>
         useRecyclerViewController(
           manager as unknown as Parameters<typeof useRecyclerViewController>[0],
@@ -873,15 +900,10 @@ describe('Library presentation', () => {
               }
             }
           } as unknown as Parameters<typeof useRecyclerViewController>[2],
-          {
-            current: {
-              scrollBy: (delta: number) => {
-                nativeScrollDelta += delta;
-              }
-            }
-          }
+          nativeAnchor.ref
         )
       );
+      nativeAnchor.connect(hook.result.current);
       hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
       hook.result.current.applyOffsetCorrection();
       const revisited = { ...historyRecords[1], savedAt: today.toISOString() };

@@ -124,6 +124,14 @@ internal class BackupExportOwner {
 
   @Synchronized fun ensureAlive() { check(state != State.Destroyed) { "备份保存已中止。" } }
 
+  @Synchronized fun isPicking(operation: Operation): Boolean = (state as? State.Picking)?.operation === operation
+
+  @Synchronized fun cancelPicker() {
+    val picking = state as? State.Picking ?: return
+    state = State.Idle
+    picking.operation.result.complete(BackupDocumentResult.Canceled)
+  }
+
   @Synchronized fun finish(operation: Operation) {
     if (currentOperation() === operation) state = State.Idle
   }
@@ -159,6 +167,9 @@ class BackupExportModule : Module() {
     OnActivityResult { _, (requestCode, resultCode, intent) ->
       owner.complete(requestCode, contract.parseResult("", resultCode, intent))
     }
+    OnActivityDestroys {
+      if (appContext.currentActivity?.isFinishing == true) owner.cancelPicker()
+    }
     OnDestroy { owner.destroy() }
     AsyncFunction("saveBackupDocument") Coroutine { fileName: String, json: String ->
       val operation = owner.begin()
@@ -166,7 +177,9 @@ class BackupExportModule : Module() {
         // JSON stays with the invocation, never in an Activity Intent or saved Bundle.
         withContext(Dispatchers.Main) {
           owner.ensureAlive()
+          if (!owner.isPicking(operation)) return@withContext
           val activity = requireNotNull(appContext.currentActivity) { "当前页面不可用。" }
+          check(!activity.isFinishing && !activity.isDestroyed) { "当前页面已关闭。" }
           activity.startActivityForResult(contract.createIntent(activity, fileName), operation.requestCode)
         }
         // Decode without throwing on the Activity callback; reject in this invocation.

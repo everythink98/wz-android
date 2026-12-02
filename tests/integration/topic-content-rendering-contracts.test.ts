@@ -36,24 +36,26 @@ describe('topic content rendering contracts', () => {
     ['reply', 'after text']
   ] as const)('keeps a %s lightbox %s without adding an empty paragraph', (role, position) => {
     const prefix = position === 'after text' ? '<p>before</p>' : '';
+    const expectedParagraphs = position === 'after text' ? ['before'] : [];
     const prepare = (html: string) => prepareLinuxDoContent(html, [], { role, topicId: '42' }).preparedContent;
     const paragraphs = (html: string) =>
       parseForumContentHtml(html)
         .querySelectorAll('p')
         .map((node) => node.innerHTML);
 
-    for (const { lightbox, imageCount } of [
+    for (const { lightbox, previewImages } of [
       {
         lightbox:
           '<div class="lightbox-wrapper"><a class="lightbox" href="https://img.example/original.jpg">' +
           '<img src="https://img.example/display.jpg" alt="photo" width="640" height="360"></a></div>',
-        imageCount: 1
+        previewImages: [
+          { source: 'https://img.example/display.jpg', lightboxOriginal: 'https://img.example/original.jpg' }
+        ]
       },
-      { lightbox: '<div class="lightbox-wrapper"></div>', imageCount: 0 }
+      { lightbox: '<div class="lightbox-wrapper"></div>', previewImages: [] }
     ]) {
-      const expected = prepare(`${prefix}${lightbox}`);
-      for (const opener of ['<p>', '<P \t\n> \t\n\f\r ']) {
-        const actual = prepare(`${prefix}${opener}${lightbox}</p>`);
+      for (const markup of [lightbox, `<p>${lightbox}</p>`, `<P \t\n> \t\n\f\r ${lightbox}</p>`]) {
+        const actual = prepare(`${prefix}${markup}`);
         const plan = requirePreparedForumContent(actual, actual.contentHtml, {
           role,
           source: 'linuxdo',
@@ -61,12 +63,10 @@ describe('topic content rendering contracts', () => {
         });
         const renderedHtml = plan.rows.flatMap((row) => ('html' in row ? [row.html] : [])).join('');
 
-        expect(plan.previewImages).toEqual(expected.contentPlan.previewImages);
-        expect(parseForumContentHtml(renderedHtml).querySelectorAll('img')).toHaveLength(imageCount);
-        expect({ prepared: paragraphs(actual.contentHtml), rendered: paragraphs(renderedHtml) }).toEqual({
-          prepared: paragraphs(expected.contentHtml),
-          rendered: paragraphs(expected.contentHtml)
-        });
+        expect(plan.previewImages).toMatchObject(previewImages);
+        expect(parseForumContentHtml(renderedHtml).querySelectorAll('img')).toHaveLength(previewImages.length);
+        expect(paragraphs(actual.contentHtml)).toEqual(expectedParagraphs);
+        expect(paragraphs(renderedHtml)).toEqual(expectedParagraphs);
       }
     }
   });

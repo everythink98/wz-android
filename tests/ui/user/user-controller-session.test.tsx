@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
+import { describe, expect, it, jest } from '@jest/globals';
 import { act, renderHook as renderNativeHook, waitFor } from '@testing-library/react-native';
 import { QueryObserver } from '@tanstack/react-query';
 import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
@@ -68,10 +68,12 @@ function renderUserController({
 }) {
   // Session fixtures provide all lanes together. Adapt only this fixture to the split read boundary;
   // independent source failures are exercised through the real gateway in user-activity-reads.test.tsx.
-  let currentProfile: UserProfile | undefined;
+  const firstPages = new Map<string, UserProfile>();
+  const firstPageKey = (profile: Pick<UserProfile, 'source' | 'id'>, context: Parameters<UserFixtureRead>[1]) =>
+    JSON.stringify([profile.source, profile.id, context?.plan?.cacheScope]);
   const getUserDetails: ReadGateway['getUserDetails'] = async (request, context) => {
     const value = await getUserProfile(request, context);
-    currentProfile = value;
+    if (!request.signal?.aborted) firstPages.set(firstPageKey(value, context), value);
     const { topics, replies, hasMoreTopics, hasMoreReplies, nextTopicsCursor, nextRepliesCursor, ...details } = value;
     return copySourceDiagnosticSummary(details, value);
   };
@@ -81,7 +83,7 @@ function renderUserController({
           { ...request, id: request.profile.id, username: request.profile.username, cursorType: 'topics' },
           context
         )
-      : currentProfile;
+      : firstPages.get(firstPageKey(request.profile, context));
     if (!value) throw new Error('Missing profile fixture');
     return { topics: value.topics, hasMoreTopics: value.hasMoreTopics, nextTopicsCursor: value.nextTopicsCursor };
   };
@@ -91,7 +93,7 @@ function renderUserController({
           { ...request, id: request.profile.id, username: request.profile.username, cursorType: 'replies' },
           context
         )
-      : currentProfile;
+      : firstPages.get(firstPageKey(request.profile, context));
     if (!value) throw new Error('Missing profile fixture');
     return { replies: value.replies, hasMoreReplies: value.hasMoreReplies, nextRepliesCursor: value.nextRepliesCursor };
   };
@@ -123,13 +125,6 @@ function renderUserController({
 }
 
 describe('user query controller', () => {
-  beforeEach(() => appQueryClient.clear());
-  afterEach(async () => {
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
-  });
-
   it.each([
     { source: 'v2ex', id: 'alice', remount: false },
     { source: 'nodeseek', id: '123', remount: false },
@@ -261,7 +256,8 @@ describe('user query controller', () => {
       getUserProfile,
       onRetryIdentityStatus
     });
-    await waitFor(() => expect(getUserProfile).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(hook.result.current.userError?.message).toBe('登录状态核对失败，请重试'));
+    expect(hook.result.current.userBusy).toBe(false);
 
     await act(async () => {
       await expect(hook.result.current.refreshUser()).resolves.toBe('stale');
@@ -269,6 +265,11 @@ describe('user query controller', () => {
 
     expect(onRetryIdentityStatus).toHaveBeenCalledTimes(1);
     expect(onRetryIdentityStatus).toHaveBeenCalledWith('yaohuo');
+    expect(getUserProfile).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      await hook.result.current.retryUserProfile();
+    });
+    expect(onRetryIdentityStatus).toHaveBeenCalledTimes(2);
     expect(getUserProfile).toHaveBeenCalledTimes(1);
   });
 
@@ -440,6 +441,7 @@ describe('user query controller', () => {
   it('waits for a cached Yaohuo profile retry before reporting its result', async () => {
     const profile: UserProfile = { ...user, source: 'yaohuo', id: '7', url: 'https://www.yaohuo.me/space-7.html' };
     const retry = Promise.withResolvers<UserProfile>();
+    const updated = { ...profile, displayName: '重试返回的昵称' };
     const getUserProfile = jest
       .fn<UserFixtureRead>()
       .mockResolvedValueOnce(profile)
@@ -460,14 +462,19 @@ describe('user query controller', () => {
     await waitFor(() => expect(getUserProfile).toHaveBeenCalledTimes(3));
     try {
       requestedUser = { ...profile, displayName: '更新后的昵称' };
-      await act(async () => hook.rerender(undefined));
+      await hook.rerender(undefined);
+      await waitFor(() => expect(hook.result.current.userBusy).toBe(true));
+      expect(hook.result.current.userProfile?.displayName).toBe(profile.displayName);
       expect(showYaohuoLogin).toHaveBeenCalledTimes(1);
     } finally {
       await act(async () => {
-        retry.resolve(profile);
+        retry.resolve(updated);
         await pending;
       });
     }
+    await waitFor(() => expect(hook.result.current.userProfile?.displayName).toBe(updated.displayName));
+    expect(hook.result.current.userBusy).toBe(false);
+    expect(hook.result.current.userError).toBeNull();
   });
 
   it('deduplicates concurrent Yaohuo activity failures and rearms each explicit lane retry', async () => {
@@ -494,7 +501,7 @@ describe('user query controller', () => {
     let reads: Promise<unknown>[] = [];
     try {
       await act(async () => {
-        reads = [hook.result.current.loadMoreUserTopics(), hook.result.current.loadMoreUserReplies()];
+        reads = [hook.result.current.loadMoreActivity('topics'), hook.result.current.loadMoreActivity('replies')];
       });
       await waitFor(() => expect(getUserProfile).toHaveBeenCalledTimes(3));
       await act(async () => {
@@ -538,17 +545,13 @@ describe('user query controller', () => {
     await expect(hook.result.current.refreshUser()).resolves.toBe('stale');
 
     active = true;
-    await act(async () => {
-      hook.rerender(undefined);
-    });
+    await hook.rerender(undefined);
     await waitFor(() => expect(getUserProfile).toHaveBeenCalledTimes(1));
 
     active = false;
-    await act(async () => {
-      hook.rerender(undefined);
-    });
+    await hook.rerender(undefined);
     await waitFor(() => expect(signal?.aborted).toBe(true));
-    await expect(hook.result.current.loadMoreUserTopics()).resolves.toBe('stale');
+    await expect(hook.result.current.loadMoreActivity('topics')).resolves.toBe('stale');
 
     pending.resolve(user);
   });
@@ -559,7 +562,11 @@ describe('user query controller', () => {
       let active = true;
       let selected = user;
       let epochs = initialForumSessionEpochs;
-      const getUserProfile = jest.fn<UserFixtureRead>(async ({ id }) => ({ ...selected, id }));
+      const replacement = Promise.withResolvers<UserProfile>();
+      const getUserProfile = jest
+        .fn<UserFixtureRead>()
+        .mockResolvedValueOnce(user)
+        .mockReturnValue(replacement.promise);
       const hook = await renderUserController({
         getActive: () => active,
         getSessionEpochs: () => epochs,
@@ -576,19 +583,27 @@ describe('user query controller', () => {
         if (change === 'epoch') epochs = { ...initialForumSessionEpochs, nodeseek: 1 };
         await hook.rerender(undefined);
       }
-      const expectedCalls = change === 'user' || change === 'epoch' ? 2 : 1;
+      const hasReplacement = change === 'user' || change === 'epoch';
+      const expectedCalls = hasReplacement ? 2 : 1;
       await waitFor(() => expect(getUserProfile).toHaveBeenCalledTimes(expectedCalls));
 
       await act(async () => {
         await queuedRetry();
       });
       expect(getUserProfile).toHaveBeenCalledTimes(expectedCalls);
+      if (hasReplacement) {
+        await act(async () => replacement.resolve({ ...selected, displayName: '新会话资料' }));
+        await waitFor(() =>
+          expect(hook.result.current.userProfile).toMatchObject({ id: selected.id, displayName: '新会话资料' })
+        );
+        expect(hook.result.current.userBusy).toBe(false);
+      }
     }
   );
 
-  it.each(['loadMoreUserTopics', 'loadMoreUserReplies'] as const)(
-    'does not paginate when a queued %s reaches an inactive route',
-    async (loadMore) => {
+  it.each(['topics', 'replies'] as const)(
+    'does not paginate when a queued %s request reaches an inactive route',
+    async (tab) => {
       let active = true;
       const getUserProfile = jest.fn<UserFixtureRead>().mockResolvedValue({
         ...user,
@@ -603,12 +618,12 @@ describe('user query controller', () => {
         expect(hook.result.current.userProfile?.nextTopicsCursor).toBe('topics-2');
         expect(hook.result.current.userProfile?.nextRepliesCursor).toBe('replies-2');
       });
-      const queuedPage = hook.result.current[loadMore];
+      const queuedPage = hook.result.current.loadMoreActivity;
       active = false;
       await hook.rerender(undefined);
 
       await act(async () => {
-        await expect(queuedPage()).resolves.toBe('stale');
+        await expect(queuedPage(tab)).resolves.toBe('stale');
       });
       expect(getUserProfile).toHaveBeenCalledTimes(1);
     }
@@ -632,10 +647,11 @@ describe('user query controller', () => {
     await previous.rerender(undefined);
     let paging!: Promise<unknown>;
     await act(async () => {
-      paging = visible.result.current.loadMoreUserTopics();
+      paging = visible.result.current.loadMoreActivity('topics');
     });
     try {
       await waitFor(() => expect(pageSignal).toBeDefined());
+      await waitFor(() => expect(visible.result.current.userLoadingMoreTopics).toBe(true));
       await act(async () => {
         await expect(queuedRefresh()).resolves.toBe('stale');
       });
@@ -646,6 +662,8 @@ describe('user query controller', () => {
         await paging;
       });
     }
+    await waitFor(() => expect(visible.result.current.userProfile?.hasMoreTopics).toBe(false));
+    expect(visible.result.current.userLoadingMoreTopics).toBe(false);
   });
 
   it.each([
@@ -738,14 +756,19 @@ describe('user query controller', () => {
     };
     const resolution = Promise.withResolvers<UserReference>();
     const resolveNodeSeekUser = jest.fn<ReadGateway['resolveNodeSeekUser']>(async () => resolution.promise);
-    const getUserProfile = jest.fn<UserFixtureRead>(async ({ cursorType }) => ({
+    const profile = {
       ...user,
       id: '8052',
       username: 'xy',
       url: 'https://www.nodeseek.com/space/8052',
-      hasMoreTopics: !cursorType,
-      nextTopicsCursor: cursorType ? null : 'topics-2'
-    }));
+      hasMoreTopics: true,
+      nextTopicsCursor: 'topics-2'
+    };
+    const getUserProfile = jest
+      .fn<UserFixtureRead>()
+      .mockResolvedValueOnce(profile)
+      .mockResolvedValueOnce({ ...profile, hasMoreTopics: false, nextTopicsCursor: null })
+      .mockResolvedValueOnce({ ...profile, bio: '刷新返回的用户简介' });
     const hook = await renderUserController({ getUser: () => reference, getUserProfile, resolveNodeSeekUser });
     await waitFor(() => expect(resolveNodeSeekUser).toHaveBeenCalledTimes(1));
     expect(getUserProfile).not.toHaveBeenCalled();
@@ -768,16 +791,26 @@ describe('user query controller', () => {
         expect.anything()
       )
     );
-    await waitFor(() => expect(hook.result.current.userProfile).toMatchObject({ id: '8052', username: 'xy' }));
+    await waitFor(() =>
+      expect(hook.result.current.userProfile).toMatchObject({
+        id: '8052',
+        username: 'xy',
+        nextTopicsCursor: 'topics-2'
+      })
+    );
 
     await act(async () => {
-      await hook.result.current.loadMoreUserTopics();
+      await hook.result.current.loadMoreActivity('topics');
     });
+    await waitFor(() => expect(hook.result.current.userProfile?.nextTopicsCursor).toBeNull());
     expect(getUserProfile.mock.calls.map(([request]) => request.id)).toEqual(['8052', '8052']);
 
     await act(async () => {
       await hook.result.current.refreshUser();
     });
+    await waitFor(() =>
+      expect(hook.result.current.userProfile).toMatchObject({ bio: '刷新返回的用户简介', nextTopicsCursor: 'topics-2' })
+    );
     expect(resolveNodeSeekUser).toHaveBeenCalledTimes(1);
     expect(getUserProfile).toHaveBeenCalledTimes(3);
   });
@@ -963,7 +996,7 @@ describe('user query controller', () => {
           reason: 'cloudflare'
         })
       )
-      .mockResolvedValueOnce({ ...user, id: '1414', username: '男朋友' });
+      .mockResolvedValueOnce({ ...user, id: '1414', username: '男朋友', bio: '验证后返回的用户简介' });
     const resolveNodeSeekUser = jest.fn<ReadGateway['resolveNodeSeekUser']>();
     const showNodeSeekVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
     const hook = await renderUserController({
@@ -989,7 +1022,16 @@ describe('user query controller', () => {
     await act(async () => {
       await expect(recovery?.resume()).resolves.toBe('completed');
     });
-    await waitFor(() => expect(hook.result.current.userProfile).toMatchObject({ id: '1414', username: '男朋友' }));
+    await waitFor(() =>
+      expect(hook.result.current.userProfile).toMatchObject({
+        id: '1414',
+        username: '男朋友',
+        bio: '验证后返回的用户简介',
+        topics: [],
+        replies: []
+      })
+    );
+    expect(hook.result.current.userError).toBeNull();
     expect(resolveNodeSeekUser).not.toHaveBeenCalled();
     expect(getUserProfile).toHaveBeenCalledTimes(2);
   });
@@ -1023,7 +1065,7 @@ describe('user query controller', () => {
     });
     await waitFor(() => expect(hook.result.current.userProfile?.id).toBe('1414'));
     await act(async () => {
-      await hook.result.current.loadMoreUserTopics();
+      await hook.result.current.loadMoreActivity('topics');
     });
     await waitFor(() => expect(showNodeSeekVerification).toHaveBeenCalledTimes(1));
     const recovery = showNodeSeekVerification.mock.calls[0]?.[1];
@@ -1032,6 +1074,9 @@ describe('user query controller', () => {
     await act(async () => {
       await expect(recovery?.resume()).resolves.toBe('completed');
     });
+    await waitFor(() => expect(hook.result.current.userProfile?.hasMoreTopics).toBe(false));
+    expect(hook.result.current.userTopicsError).toBeNull();
+    expect(hook.result.current.userTopicsBusy).toBe(false);
     expect(getUserProfile).toHaveBeenCalledTimes(3);
   });
 
@@ -1050,11 +1095,16 @@ describe('user query controller', () => {
         url: 'https://www.nodeseek.com/member?t=xy'
       }),
       getUserProfile: jest.fn<UserFixtureRead>(),
+      getIdentityTrust: () => 'none',
       resolveNodeSeekUser,
       showNodeSeekVerification
     });
     await waitFor(() => expect(hook.result.current.userError?.kind).toBe('login-required'));
     expect(showNodeSeekVerification).not.toHaveBeenCalled();
+    await act(async () => {
+      await hook.result.current.retryUserProfile();
+    });
+    expect(showNodeSeekVerification).toHaveBeenCalledWith(expect.stringContaining('登录'));
   });
 
   it('settles blocked resolution, then re-resolves after trust and epoch changes', async () => {
@@ -1080,11 +1130,11 @@ describe('user query controller', () => {
         url: 'https://www.nodeseek.com/space/8052'
       };
     });
-    const getUserProfile = jest.fn<UserFixtureRead>(async () => ({
-      ...user,
-      id: '8052',
-      username: 'xy'
-    }));
+    const profile = { ...user, id: '8052', username: 'xy' };
+    const getUserProfile = jest
+      .fn<UserFixtureRead>()
+      .mockResolvedValueOnce({ ...profile, bio: '恢复身份后的资料' })
+      .mockResolvedValueOnce({ ...profile, bio: '新会话资料' });
     const hook = await renderUserController({
       getIdentityBarriers: () => identityBarriers,
       getSessionEpochs: () => sessionEpochs,
@@ -1097,18 +1147,16 @@ describe('user query controller', () => {
     expect(getUserProfile).not.toHaveBeenCalled();
 
     identityBarriers = [];
-    await act(async () => {
-      hook.rerender(undefined);
-    });
-    await waitFor(() => expect(getUserProfile).toHaveBeenCalledTimes(1));
+    await hook.rerender(undefined);
+    await waitFor(() => expect(hook.result.current.userProfile?.bio).toBe('恢复身份后的资料'));
+    expect(getUserProfile).toHaveBeenCalledTimes(1);
     expect(resolveNodeSeekUser).toHaveBeenCalledTimes(2);
 
     sessionEpochs = { ...sessionEpochs, nodeseek: sessionEpochs.nodeseek + 1 };
-    await act(async () => {
-      hook.rerender(undefined);
-    });
-    await waitFor(() => expect(resolveNodeSeekUser).toHaveBeenCalledTimes(3));
-    await waitFor(() => expect(getUserProfile).toHaveBeenCalledTimes(2));
+    await hook.rerender(undefined);
+    await waitFor(() => expect(hook.result.current.userProfile?.bio).toBe('新会话资料'));
+    expect(resolveNodeSeekUser).toHaveBeenCalledTimes(3);
+    expect(getUserProfile).toHaveBeenCalledTimes(2);
   });
 
   it('cancels an old username resolution when the selected user changes', async () => {
@@ -1150,7 +1198,7 @@ describe('user query controller', () => {
         username: 'new-user',
         url: 'https://www.nodeseek.com/member?t=new-user'
       };
-      hook.rerender(undefined);
+      await hook.rerender(undefined);
     });
     await waitFor(() => expect(hook.result.current.userProfile?.id).toBe('22'));
     expect(oldSignal?.aborted).toBe(true);
@@ -1196,29 +1244,34 @@ describe('user query controller', () => {
 
   it('isolates cached authenticated profile from a pending public read', async () => {
     let identityBarriers: SessionSource[] = [];
-    const getUserProfile = jest.fn<UserFixtureRead>(async () => user);
+    const authenticated = { ...user, bio: '仅登录可见的简介' };
+    const publicProfile = { ...user, bio: '公开简介' };
+    const refreshed = { ...user, bio: '刷新后的公开简介' };
+    const publicRead = Promise.withResolvers<UserProfile>();
+    const getUserProfile = jest
+      .fn<UserFixtureRead>()
+      .mockResolvedValueOnce(authenticated)
+      .mockReturnValueOnce(publicRead.promise)
+      .mockResolvedValueOnce(refreshed);
     const hook = await renderUserController({
       getIdentityBarriers: () => identityBarriers,
       getUserProfile
     });
-    await waitFor(() =>
-      expect(hook.result.current.userProfile).toMatchObject({
-        source: user.source,
-        id: user.id,
-        username: user.username,
-        displayName: user.displayName
-      })
-    );
+    await waitFor(() => expect(hook.result.current.userProfile?.bio).toBe(authenticated.bio));
 
     identityBarriers = ['nodeseek'];
-    await act(async () => {
-      hook.rerender(undefined);
-      await Promise.resolve();
-    });
+    await hook.rerender(undefined);
     await waitFor(() => expect(getUserProfile).toHaveBeenCalledTimes(2));
+    try {
+      expect(hook.result.current.userBusy).toBe(true);
+      expect(hook.result.current.userProfile).toBeNull();
+    } finally {
+      await act(async () => publicRead.resolve(publicProfile));
+    }
+    await waitFor(() => expect(hook.result.current.userProfile?.bio).toBe(publicProfile.bio));
     await act(async () => {
       await hook.result.current.refreshUser();
-      await hook.result.current.loadMoreUserTopics();
+      await hook.result.current.loadMoreActivity('topics');
     });
 
     expect(getUserProfile).toHaveBeenCalledTimes(3);
@@ -1232,7 +1285,8 @@ describe('user query controller', () => {
         source: user.source,
         id: user.id,
         username: user.username,
-        displayName: user.displayName
+        displayName: user.displayName,
+        bio: refreshed.bio
       })
     );
   });
@@ -1292,7 +1346,7 @@ describe('user query controller', () => {
       const initialReplies = hook.result.current.userProfile?.replies;
       let requests: Promise<unknown>[] = [];
       await act(async () => {
-        requests = [hook.result.current.loadMoreUserTopics(), hook.result.current.loadMoreUserReplies()];
+        requests = [hook.result.current.loadMoreActivity('topics'), hook.result.current.loadMoreActivity('replies')];
       });
       await waitFor(() => expect(getUserProfile).toHaveBeenCalledTimes(3));
       await act(async () => {
@@ -1367,7 +1421,7 @@ describe('user query controller', () => {
         let paging: Promise<unknown> | undefined;
         let refreshing: Promise<unknown> | undefined;
         await act(async () => {
-          paging = hook.result.current.loadMoreUserTopics();
+          paging = hook.result.current.loadMoreActivity('topics');
         });
         await waitFor(() => expect(getUserProfile).toHaveBeenCalledTimes(2));
         await act(async () => {
@@ -1418,8 +1472,8 @@ describe('user query controller', () => {
       const hook = await renderUserController({ getUserProfile });
       await waitFor(() => expect(hook.result.current.userProfile?.topics).toHaveLength(1));
       await act(async () => {
-        await hook.result.current.loadMoreUserTopics();
-        await hook.result.current.loadMoreUserReplies();
+        await hook.result.current.loadMoreActivity('topics');
+        await hook.result.current.loadMoreActivity('replies');
       });
       await waitFor(() => {
         expect(hook.result.current.userProfile?.topics).toHaveLength(2);
@@ -1455,8 +1509,8 @@ describe('user query controller', () => {
             nextRepliesCursor: null
           });
       await act(async () => {
-        await hook.result.current.loadMoreUserTopics();
-        await hook.result.current.loadMoreUserReplies();
+        await hook.result.current.loadMoreActivity('topics');
+        await hook.result.current.loadMoreActivity('replies');
       });
       if (hasMore) {
         expect(getUserProfile.mock.calls.slice(4).map(([request]) => [request.cursorType, request.cursor])).toEqual([
@@ -1506,7 +1560,12 @@ describe('user query controller', () => {
             signal = request.signal;
             return pending.promise;
           })
-          .mockResolvedValue({ ...firstPage, displayName: '新的页面身份' });
+          .mockImplementation(async ({ id, username }) => ({
+            ...firstPage,
+            id: id ?? firstPage.id,
+            username: username ?? firstPage.username,
+            displayName: '新的页面身份'
+          }));
         const hook = await renderUserController({
           getUserProfile,
           getActive: () => active,
@@ -1515,7 +1574,7 @@ describe('user query controller', () => {
         });
         await waitFor(() => expect(hook.result.current.userProfile?.topics).toHaveLength(1));
         await act(async () => {
-          await hook.result.current.loadMoreUserTopics();
+          await hook.result.current.loadMoreActivity('topics');
         });
         await waitFor(() => expect(hook.result.current.userProfile?.topics).toHaveLength(2));
         if (change === 'cancel-after-error') {
@@ -1550,7 +1609,7 @@ describe('user query controller', () => {
             resetForumSourceQueries('nodeseek', appQueryClient);
             epochs = { ...epochs, nodeseek: epochs.nodeseek + 1 };
           }
-          hook.rerender(undefined);
+          await hook.rerender(undefined);
         });
         await waitFor(() => expect(signal?.aborted).toBe(true));
         await act(async () => {
@@ -1560,7 +1619,14 @@ describe('user query controller', () => {
         if (change === 'epoch') expect(appQueryClient.getQueryData(laneKey)).toBeUndefined();
         else expect(appQueryClient.getQueryData(laneKey)).toBe(loaded);
         if (change === 'user' || change === 'epoch') {
-          await waitFor(() => expect(hook.result.current.userProfile?.displayName).toBe('新的页面身份'));
+          await waitFor(() =>
+            expect(hook.result.current.userProfile).toMatchObject({
+              id: selectedUser.id,
+              displayName: '新的页面身份',
+              topics: [firstTopic],
+              replies: [firstReply]
+            })
+          );
         } else {
           expect(hook.result.current.userProfile?.topics).toHaveLength(2);
         }
@@ -1584,7 +1650,7 @@ describe('user query controller', () => {
       try {
         await waitFor(() => expect(hook.result.current.userProfile?.topics).toHaveLength(1));
         await act(async () => {
-          await hook.result.current.loadMoreUserTopics();
+          await hook.result.current.loadMoreActivity('topics');
         });
         await waitFor(() => expect(hook.result.current.userProfile?.topics).toHaveLength(2));
         let refreshing!: Promise<unknown>;
@@ -1627,7 +1693,7 @@ describe('user query controller', () => {
         const hook = await renderUserController({ getUserProfile });
         await waitFor(() => expect(hook.result.current.userProfile?.topics).toHaveLength(1));
         await act(async () => {
-          await hook.result.current.loadMoreUserTopics();
+          await hook.result.current.loadMoreActivity('topics');
         });
         await waitFor(() => expect(hook.result.current.userProfile?.topics).toHaveLength(2));
         const before = appQueryClient
@@ -1710,7 +1776,7 @@ describe('user query controller', () => {
     const hook = await renderUserController({ getUserProfile });
     await waitFor(() => expect(hook.result.current.userProfile?.nextTopicsCursor).toBe('topics-2'));
     await act(async () => {
-      await hook.result.current.loadMoreUserTopics();
+      await hook.result.current.loadMoreActivity('topics');
     });
     await waitFor(() =>
       expect(hook.result.current.userProfile?.topics?.map(({ id }) => id)).toEqual(['topic-1', 'topic-2'])
@@ -1783,7 +1849,7 @@ describe('user query controller', () => {
     await act(async () => {
       resetForumSourceQueries('nodeseek', appQueryClient);
       sessionEpochs = { ...sessionEpochs, nodeseek: sessionEpochs.nodeseek + 1 };
-      hook.rerender(undefined);
+      await hook.rerender(undefined);
     });
     expect(hook.result.current.userProfile).toBeNull();
     expect(hook.result.current.selectedUser).toEqual({
@@ -1800,7 +1866,9 @@ describe('user query controller', () => {
       replacement.resolve({ ...user, displayName: 'New session' });
       await replacement.promise;
     });
-    await waitFor(() => expect(hook.result.current.userProfile?.displayName).toBe('New session'));
+    await waitFor(() =>
+      expect(hook.result.current.userProfile).toMatchObject({ displayName: 'New session', topics: [], replies: [] })
+    );
   });
 
   it('seeds the visible cursor before verification retries the exact failed page', async () => {
@@ -1836,7 +1904,7 @@ describe('user query controller', () => {
     });
     await waitFor(() => expect(hook.result.current.userProfile?.nextTopicsCursor).toBe('topics-2'));
     await act(async () => {
-      await hook.result.current.loadMoreUserTopics();
+      await hook.result.current.loadMoreActivity('topics');
     });
     await waitFor(() => expect(showLinuxDoVerification).toHaveBeenCalledTimes(1), { timeout: 3000 });
     const recovery = showLinuxDoVerification.mock.calls[0]?.[1] as ReadRecovery;
@@ -1863,7 +1931,7 @@ describe('user query controller', () => {
       .mockRejectedValueOnce(new LinuxDoCloudflareError())
       .mockRejectedValueOnce(new Error('恢复后网络失败'));
     const showLinuxDoVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
-    await renderUserController({
+    const hook = await renderUserController({
       getUser: () => linuxUser,
       getUserProfile,
       showLinuxDoVerification
@@ -1878,6 +1946,7 @@ describe('user query controller', () => {
     await act(async () => {
       await expect(recovery?.resume()).resolves.toBe('failed');
     });
+    await waitFor(() => expect(hook.result.current.userError?.message).toBe('恢复后网络失败'));
     expect(showLinuxDoVerification).toHaveBeenCalledTimes(1);
     expect(getUserProfile).toHaveBeenCalledTimes(3);
   });

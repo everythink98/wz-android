@@ -122,7 +122,7 @@ export function NodeSeekCreditsScreen({
             <Text style={styles.meta}>支出 {summary.today.complete ? summary.today.expense : '—'}</Text>
           </View>
           {!summary.consistent ? <Text style={styles.meta}>流水有更新，请刷新后统计</Text> : null}
-          {!summary.ordered && hasMore && summary.today.complete ? <Text style={styles.meta}>记录待补齐</Text> : null}
+          {summary.consistent && !summary.ordered && hasMore ? <Text style={styles.meta}>记录待补齐</Text> : null}
           {error ? (
             <View style={styles.row}>
               <Text style={styles.error}>{errorMessage(error)}</Text>

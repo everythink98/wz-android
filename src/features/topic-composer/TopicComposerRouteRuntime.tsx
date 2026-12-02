@@ -1,4 +1,4 @@
-import { createContext, useContext, type ReactNode } from 'react';
+import { createRouteRuntime } from '@/ui/navigation/createRouteRuntime';
 import type { Source } from '@/domain/forum/sourceCatalog';
 import type { TopicCreationSource } from '@/domain/forum/topicComposer';
 import type { SiteSessionViewModels } from '@/domain/session/siteSessionState';
@@ -34,18 +34,5 @@ export type TopicComposerRouteRuntimeValue = {
   notify: (message: string) => void;
 };
 
-const Context = createContext<TopicComposerRouteRuntimeValue | null>(null);
-export function TopicComposerRouteRuntimeProvider({
-  children,
-  value
-}: {
-  children: ReactNode;
-  value: TopicComposerRouteRuntimeValue;
-}) {
-  return <Context.Provider value={value}>{children}</Context.Provider>;
-}
-export function useTopicComposerRouteRuntime() {
-  const value = useContext(Context);
-  if (!value) throw new Error('TopicComposerRouteRuntimeProvider is required');
-  return value;
-}
+export const { Provider: TopicComposerRouteRuntimeProvider, useRuntime: useTopicComposerRouteRuntime } =
+  createRouteRuntime<TopicComposerRouteRuntimeValue>('TopicComposerRouteRuntimeProvider');

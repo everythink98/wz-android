@@ -47,3 +47,21 @@ index f6d97ee..4569c7b 100644
  
      @Transaction
      @Insert(onConflict = OnConflictStrategy.REPLACE)
+@@ -120,9 +148,15 @@ internal abstract class StorageDb : RoomDatabase() {
+         }
+ 
+         private fun buildDatabase(context: Context): StorageDb {
++            @Suppress("DEPRECATION")
++            val metadata = context.packageManager.getApplicationInfo(
++                context.packageName, android.content.pm.PackageManager.GET_META_DATA
++            ).metaData
++            val privateProof = metadata?.getBoolean("com.wz.reader.PRIVATE_STORAGE_PROOF") == true
+             val oldDbFile = context.getDatabasePath("RKStorage")
+-            val db = Room.databaseBuilder(context, StorageDb::class.java, DATABASE_NAME)
+-            if (oldDbFile.exists()) {
++            val databaseName = if (privateProof) "WzReaderStorageProofV2" else DATABASE_NAME
++            val db = Room.databaseBuilder(context, StorageDb::class.java, databaseName)
++            if (!privateProof && oldDbFile.exists()) {
+                 // migrate data from old database, if it exists
+                 db.createFromFile(oldDbFile).addMigrations(MIGRATION_TO_NEXT)
+             }

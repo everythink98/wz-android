@@ -277,16 +277,9 @@ jest.mock('@/platform/network/managedCookies', () => ({
   setLinuxDoCookieResponseBarrier: jest.fn(async () => undefined)
 }));
 
-jest.mock('@/platform/notifications/notificationSystem', () => ({
-  dismissSourceNotification: jest.fn(async () => undefined),
-  dismissSourceNotificationExact: jest.fn(async () => undefined),
-  notificationPermissionGranted: jest.fn(async () => false),
-  openNotificationSystemSettings: jest.fn(async () => undefined),
-  presentSourceNotification: jest.fn(async (_source: string, _digest: unknown, identifier: string) => identifier),
-  reconcileSourceNotificationSlots: jest.fn(async () => undefined),
-  requestNotificationPermission: jest.fn(async () => false),
-  syncNotificationBackgroundRegistration: jest.fn(async () => false)
-}));
+jest.mock('@/platform/notifications/notificationSystem', () =>
+  jest.requireActual<typeof import('../notificationSystemMock')>('../notificationSystemMock').mockNotificationSystem()
+);
 
 jest.mock('expo-notifications', () => ({
   addNotificationResponseReceivedListener: jest.fn(() => ({ remove: jest.fn() })),

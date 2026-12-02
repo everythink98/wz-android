@@ -6,7 +6,7 @@ export type DiscourseInteractionPatch = Partial<
 >;
 
 export function discourseReactionPreview(
-  post: Pick<Reply, 'currentUserReaction' | 'reactionSummary' | 'liked'>,
+  post: Pick<Reply, 'currentUserReaction' | 'reactionSummary' | 'liked' | 'likeCount'>,
   reactionId: string,
   reactionForLike: string
 ): DiscourseInteractionPatch {
@@ -14,11 +14,18 @@ export function discourseReactionPreview(
     post.currentUserReaction?.id ?? (post.currentUserReaction === undefined && post.liked ? reactionForLike : null);
   const nextId = previousId === reactionId ? null : reactionId;
   const counts = new Map((post.reactionSummary || []).map(({ id, count }) => [id, count]));
+  if (!counts.size && post.likeCount && post.likeCount > 0) counts.set(reactionForLike, post.likeCount);
   if (previousId) counts.set(previousId, Math.max(0, (counts.get(previousId) || 0) - 1));
   if (nextId) counts.set(nextId, (counts.get(nextId) || 0) + 1);
   return {
     currentUserReaction: nextId ? { id: nextId, canUndo: true } : null,
     reactionSummary: [...counts].flatMap(([id, count]) => (count > 0 ? [{ id, count }] : [])),
+    ...(typeof post.likeCount === 'number' && {
+      likeCount: Math.max(
+        0,
+        post.likeCount + Number(nextId === reactionForLike) - Number(previousId === reactionForLike)
+      )
+    }),
     liked: nextId === reactionForLike
   };
 }

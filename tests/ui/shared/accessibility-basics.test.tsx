@@ -1,5 +1,5 @@
 import { describe, expect, it, jest } from '@jest/globals';
-import { fireEvent, render } from '../render';
+import { fireEvent, render, within } from '../render';
 import { StyleSheet } from 'react-native';
 import { RefreshCw } from 'lucide-react-native';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
@@ -60,13 +60,13 @@ describe('shared accessibility basics', () => {
     const onAction = jest.fn();
     const view = await render(<RecoverableEmptyState message="暂时没有内容" actionLabel="重试" onAction={onAction} />);
 
-    const state = view.getByTestId('recoverable-empty-state');
-    expect(StyleSheet.flatten(state.props.style)).toMatchObject({
-      alignItems: 'center',
-      gap: 12,
-      paddingHorizontal: 16
-    });
-    await fireEvent.press(view.getByRole('button', { name: '重试' }));
+    const state = within(view.getByTestId('recoverable-empty-state'));
+    expect(state.getByText('暂时没有内容')).toBeVisible();
+    const retry = state.getByRole('button');
+    expect(retry).toBeVisible();
+    expect(retry).toHaveAccessibleName('重试');
+    expect(onAction).not.toHaveBeenCalled();
+    await fireEvent.press(retry);
     expect(onAction).toHaveBeenCalledTimes(1);
   });
 

@@ -1,3 +1,5 @@
+import { maskMarkdownCode } from './markdownCode';
+
 export type ComposerSite = 'linuxdo' | 'nodeseek';
 export type ComposerMode = 'rich' | 'source';
 export type ComposerPresentation = 'sheet' | 'fullscreen';
@@ -100,6 +102,10 @@ function cleanPollText(value: unknown) {
     .trim();
 }
 
+export function generateNodeSeekPendingPollId() {
+  return `poll_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export function nodeSeekPendingPollToken(localId: string) {
   const clean = cleanLocalId(localId);
   if (!clean) throw new Error('本地投票 id 不正确');
@@ -116,10 +122,11 @@ export function nodeSeekPendingPollTokenRanges(markdown: string) {
   const ranges: { from: number; to: number; localId: string }[] = [];
   let cursor = 0;
   while (cursor < markdown.length) {
-    const from = markdown.indexOf(NODESEEK_PENDING_POLL_PREFIX, cursor);
-    if (from < 0) break;
-    const end = markdown.indexOf(NODESEEK_PENDING_POLL_SUFFIX, from + NODESEEK_PENDING_POLL_PREFIX.length);
+    const first = markdown.indexOf(NODESEEK_PENDING_POLL_PREFIX, cursor);
+    if (first < 0) break;
+    const end = markdown.indexOf(NODESEEK_PENDING_POLL_SUFFIX, first + NODESEEK_PENDING_POLL_PREFIX.length);
     if (end < 0) break;
+    const from = markdown.lastIndexOf(NODESEEK_PENDING_POLL_PREFIX, end);
     const to = end + NODESEEK_PENDING_POLL_SUFFIX.length;
     const localId = nodeSeekPendingPollIdFromToken(markdown.slice(from, to));
     if (localId) ranges.push({ from, to, localId });
@@ -142,6 +149,17 @@ export function nodeSeekRemotePollMarkerRanges(markdown: string) {
     cursor = Math.max(to, from + prefix.length);
   }
   return ranges;
+}
+
+export function composerMarkdownIsEmpty(markdown: string) {
+  const text = markdown.trimStart();
+  if (!text.startsWith(NODESEEK_PENDING_POLL_PREFIX)) return !text.length;
+  let cursor = 0;
+  for (const { from, to } of nodeSeekPendingPollTokenRanges(text)) {
+    if (text.slice(cursor, from).trim()) return false;
+    cursor = to;
+  }
+  return !text.slice(cursor).trim();
 }
 
 export function validatePendingNodeSeekPoll(value: Omit<PendingNodeSeekPoll, 'fingerprint'> | PendingNodeSeekPoll) {
@@ -265,11 +283,17 @@ export function nodeSeekStardustMarkerRanges(markdown: string) {
 }
 
 export function firstNodeSeekStardustIssue(markdown: string, memberId: string | undefined) {
-  for (const { receive } of nodeSeekStardustMarkerRanges(markdown)) {
-    if (!receive) continue;
-    if (!normalizeNodeSeekStardustRefId(receive.refId)) return 'Ref ID 必须为大于等于 100 的安全整数';
-    if (receive.receiverMemberId !== memberId) return '收款卡片属于其他账号，请替换为当前账号或移除';
-  }
+  const issueFor = (text: string) => {
+    for (const { receive } of nodeSeekStardustMarkerRanges(text)) {
+      if (!receive) continue;
+      if (!normalizeNodeSeekStardustRefId(receive.refId)) return 'Ref ID 必须为大于等于 100 的安全整数';
+      if (receive.receiverMemberId !== memberId) return '收款卡片属于其他账号，请替换为当前账号或移除';
+    }
+  };
+  const issue = issueFor(markdown);
+  if (!issue) return;
+  const active = maskMarkdownCode(markdown);
+  return active === markdown ? issue : issueFor(active);
 }
 
 export function replacePendingNodeSeekPollToken(markdown: string, localId: string, remoteId: string) {

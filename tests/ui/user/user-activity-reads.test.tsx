@@ -32,6 +32,7 @@ function setup(
   let handoff: Handoff = 'settled';
   const responseFor = createUserActivityResponse(source, empty);
   const urls: string[] = [];
+  const notify = jest.fn<(message: string) => void>();
   const showNodeSeekVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
   const fetcher = async (url: string) => {
     urls.push(url);
@@ -55,6 +56,7 @@ function setup(
   });
   return {
     gateway,
+    notify,
     urls,
     showNodeSeekVerification,
     setHandoff: (next: Handoff) => {
@@ -68,7 +70,7 @@ function setup(
         () =>
           useUserController({
             active: true,
-            notify: jest.fn(),
+            notify,
             readerData: createEmptyReaderData(),
             readGateway: gateway,
             showLinuxDoVerification: jest.fn(() => undefined),
@@ -166,7 +168,7 @@ describe('NodeSeek profile error recovery', () => {
         if (target === 'topic page') {
           await waitFor(() => expect(hook.result.current.userProfile?.nextTopicsCursor).toBe('2'));
           await act(async () => {
-            await hook.result.current.loadMoreUserTopics();
+            await hook.result.current.loadMoreActivity('topics');
           });
         }
         await waitFor(() => expect(fixture.showNodeSeekVerification).toHaveBeenCalledTimes(1));
@@ -193,6 +195,22 @@ describe('NodeSeek profile error recovery', () => {
     }
   );
 
+  it('reports both failed activity lanes with one notification for an explicit refresh', async () => {
+    let fail = false;
+    const fixture = setup('nodeseek', false, (url) =>
+      fail && ['topics', 'replies'].includes(laneFor(url)) ? new Response('', { status: 503 }) : undefined
+    );
+    const hook = await fixture.mount();
+    await waitFor(() => expect(hook.result.current.userProfile?.topics).toHaveLength(1));
+    fail = true;
+    await act(async () => {
+      await hook.result.current.refreshUser();
+    });
+    await waitFor(() => expect(hook.result.current.userTopicsError).toBeTruthy());
+    expect(hook.result.current.userRepliesError).toBeTruthy();
+    expect(fixture.notify).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps the whole profile and both activity cursors until a refresh succeeds', async () => {
     let refreshing = false;
     const repliesResponse = Promise.withResolvers<Response>();
@@ -214,8 +232,8 @@ describe('NodeSeek profile error recovery', () => {
     try {
       await waitFor(() => expect(hook.result.current.userProfile?.replies).toHaveLength(1));
       await act(async () => {
-        await hook.result.current.loadMoreUserTopics();
-        await hook.result.current.loadMoreUserReplies();
+        await hook.result.current.loadMoreActivity('topics');
+        await hook.result.current.loadMoreActivity('replies');
       });
       await waitFor(() => {
         expect(hook.result.current.userProfile?.topics).toHaveLength(2);
@@ -276,9 +294,7 @@ describe('NodeSeek profile error recovery', () => {
       try {
         await waitFor(() => expect(hook.result.current.userProfile?.[lane]).toHaveLength(1));
         await act(async () => {
-          await (lane === 'topics'
-            ? hook.result.current.loadMoreUserTopics()
-            : hook.result.current.loadMoreUserReplies());
+          await hook.result.current.loadMoreActivity(lane);
         });
         await waitFor(() => expect(hook.result.current.userProfile?.[lane]).toHaveLength(2));
         failing = true;
@@ -326,7 +342,6 @@ describe('NodeSeek profile error recovery', () => {
     const runtime: UserRouteRuntimeValue = {
       enabledSources: ['nodeseek'],
       account: {
-        linuxDoVerificationVisible: false,
         readGateway: fixture.gateway,
         reconcileAccountStatus: async () => undefined,
         requestNodeSeekVerification: jest.fn(),
@@ -334,7 +349,6 @@ describe('NodeSeek profile error recovery', () => {
         showLinuxDoVerification: jest.fn(() => undefined),
         showYaohuoLogin: jest.fn()
       },
-      appActive: true,
       nodeSeekMessaging: { identityKey: 'nodeseek:123', available: true },
       notify: jest.fn(),
       topicStateIndex: createTopicListItemStateIndex(data),
@@ -490,8 +504,7 @@ describe('Yaohuo user activity pagination', () => {
           ? { hasMore: profile?.hasMoreTopics, cursor: profile?.nextTopicsCursor }
           : { hasMore: profile?.hasMoreReplies, cursor: profile?.nextRepliesCursor };
       };
-      const loadMore = () =>
-        lane === 'topics' ? hook.result.current.loadMoreUserTopics() : hook.result.current.loadMoreUserReplies();
+      const loadMore = () => hook.result.current.loadMoreActivity(lane);
       try {
         await waitFor(() => expect(activity()).toHaveLength(initialCount));
         await act(async () => {
@@ -553,8 +566,7 @@ describe('Yaohuo user activity pagination', () => {
       lane === 'topics'
         ? hook.result.current.userProfile?.hasMoreTopics
         : hook.result.current.userProfile?.hasMoreReplies;
-    const loadMore = () =>
-      lane === 'topics' ? hook.result.current.loadMoreUserTopics() : hook.result.current.loadMoreUserReplies();
+    const loadMore = () => hook.result.current.loadMoreActivity(lane);
     try {
       await waitFor(() => expect(activity()).toHaveLength(initialCount));
       expect(hasMore()).toBe(true);

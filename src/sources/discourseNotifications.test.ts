@@ -534,12 +534,13 @@ describe('Discourse notifications', () => {
   });
 
   it.each([
-    { participants: [{ user_id: 7 }, { user_id: 9 }], lastPoster: 'Alice', expectedId: 'bob' },
-    { participants: [{ user_id: 7 }, { user_id: 9 }, { user_id: 10 }], lastPoster: 'bob', expectedId: undefined },
-    { participants: [{ user_id: 7 }, { user_id: 9 }, { user_id: 99 }], lastPoster: 'bob', expectedId: undefined }
+    { scenario: 'one known peer', peerIds: [9], lastPoster: 'Alice', expectedId: 'bob' },
+    { scenario: 'two known peers', peerIds: [9, 10], lastPoster: 'bob', expectedId: undefined },
+    { scenario: 'an unresolved peer', peerIds: [9, 99], lastPoster: 'bob', expectedId: undefined }
   ])(
-    'uses only a unique known non-self participant as a private-topic contact',
-    async ({ participants, lastPoster, expectedId }) => {
+    'retains the private conversation and identifies its contact only when certain ($scenario)',
+    async ({ peerIds, lastPoster, expectedId }) => {
+      const participants = [7, ...peerIds].map((id) => ({ user_id: id }));
       const page = await linuxDoNotificationAdapter.listPage({
         categoryId: 'messages',
         identityKey: 'linuxdo:7',
@@ -557,8 +558,16 @@ describe('Discourse notifications', () => {
             ]
           })
       });
-      expect(page.items[0]?.actor.id).toBe(expectedId);
-      if (expectedId) expect(page.items[0]?.actor.name).toBe('Bob');
+      expect(page.quality).toBe('complete');
+      expect(page.items).toMatchObject([
+        {
+          id: 'private-topic:201',
+          kind: 'private-message',
+          actor: { name: expectedId ? 'Bob' : '私信会话' },
+          target: { type: 'private-conversation', conversationId: '201' }
+        }
+      ]);
+      expect(page.items[0]!.actor.id).toBe(expectedId);
     }
   );
 
@@ -817,6 +826,29 @@ describe('Discourse notifications', () => {
   });
 
   it.each([
+    [{}, false],
+    [{ success: true }, true]
+  ] as const)('uses the actual private notification receipt %j', async (receipt, confirmed) => {
+    const fetcher = vi.fn(async (url: string, _init?: RequestInit) => {
+      const path = new URL(url).pathname;
+      if (path === '/notifications')
+        return jsonResponse({
+          notifications: [{ id: 8315, notification_type: 6, read: false, topic_id: 201, data: { topic_title: '私信' } }]
+        });
+      return jsonResponse(path === '/session/csrf' ? { csrf: 'test' } : receipt);
+    });
+    const access = { fetcher, identityKey: 'linuxdo:alice', userId: 'alice' };
+    const [item] = (await linuxDoNotificationAdapter.listPage(access)).items;
+    expect(item?.target.type).toBe('private-conversation');
+    await expect(
+      linuxDoNotificationAdapter.markRead(item!, { notification: item!, title: item!.title }, access)
+    ).resolves.toMatchObject({ confirmed });
+    expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'PUT').map(([, init]) => init?.body)).toEqual([
+      'id=8315'
+    ]);
+  });
+
+  it.each([
     [{ success: true }, true],
     [{ success: 'OK' }, true],
     [{ success: false, errors: ['could not save'] }, false],
@@ -1061,6 +1093,81 @@ describe('Discourse notifications', () => {
     expect(ownActorDetail.notification.actor.id).toBeUndefined();
   });
 
+  it.each(['deleted', 'action', 'empty-action-markup', 'poll', 'math', 'blank'] as const)(
+    'handles a %s conversation row without losing required content',
+    async (kind) => {
+      const second = {
+        id: 101,
+        post_number: 2,
+        username: 'system',
+        cooked:
+          kind === 'poll'
+            ? '<div class="poll" data-poll-name="day"></div>'
+            : kind === 'math'
+              ? '<div class="math">x + 1</div>'
+              : kind === 'empty-action-markup'
+                ? '<p><br></p>'
+                : '',
+        ...(kind === 'poll'
+          ? {
+              polls: [
+                {
+                  name: 'day',
+                  title: 'Pick the day',
+                  options: [
+                    { id: 'a', html: 'Friday' },
+                    { id: 'b', html: 'Sunday' }
+                  ]
+                }
+              ]
+            }
+          : {}),
+        ...(kind === 'deleted'
+          ? { user_deleted: true }
+          : kind === 'action' || kind === 'empty-action-markup'
+            ? { post_type: 3, action_code: 'closed.enabled' }
+            : {})
+      };
+      const access = {
+        userId: 'alice',
+        username: 'alice',
+        identityKey: 'linuxdo:alice',
+        fetcher: async () =>
+          jsonResponse({
+            id: 201,
+            title: '私信',
+            archetype: 'private_message',
+            created_at: '2026-08-03T10:00:00Z',
+            posts_count: 2,
+            post_stream: {
+              stream: [100, 101],
+              posts: [{ id: 100, post_number: 1, username: 'bob', cooked: '<p>你好</p>' }, second]
+            }
+          })
+      };
+      const item = {
+        source: 'linuxdo' as const,
+        id: 'private-topic:201',
+        kind: 'private-message' as const,
+        actor: { name: 'Bob' },
+        title: '私信',
+        createdAt: null,
+        unread: false,
+        target: { type: 'private-conversation' as const, conversationId: '201' }
+      };
+      const detail = linuxDoNotificationAdapter.loadDetail(item, access);
+      if (kind === 'blank') await expect(detail).rejects.toThrow('私信历史内容不完整');
+      else {
+        const messages = (await detail).messages;
+        expect(messages).toHaveLength(kind === 'deleted' ? 1 : 2);
+        expect(messages?.[0]?.contentHtml).toContain('你好');
+        if (kind === 'poll') expect(messages?.[1]?.contentHtml).toMatch(/Pick the day[\s\S]*Friday[\s\S]*Sunday/);
+        else if (kind === 'math') expect(messages?.[1]?.contentHtml).toContain('x + 1');
+        else if (kind !== 'deleted') expect(messages?.[1]?.contentText).toBe('关闭了会话');
+      }
+    }
+  );
+
   it('replies to a linux.do private topic with the original Markdown post request', async () => {
     const fetcher = vi.fn(async (input: string, _init?: RequestInit) =>
       new URL(input).pathname === '/session/csrf'
@@ -1079,7 +1186,7 @@ describe('Discourse notifications', () => {
     };
 
     await expect(
-      linuxDoNotificationAdapter.replyToConversation(item, '  **收到**  ', {
+      linuxDoNotificationAdapter.replyToConversation(item, '    **收到**  \n', {
         fetcher,
         identityKey: 'linuxdo:7',
         userId: '7',
@@ -1088,6 +1195,16 @@ describe('Discourse notifications', () => {
     ).resolves.toEqual({ confirmed: true });
 
     const [, init] = fetcher.mock.calls.find(([url]) => new URL(url).pathname === '/posts.json') || [];
-    expect(init).toMatchObject({ method: 'POST', body: 'topic_id=201&raw=**%E6%94%B6%E5%88%B0**' });
+    expect(init).toMatchObject({ method: 'POST', body: 'topic_id=201&raw=++++**%E6%94%B6%E5%88%B0**++%0A' });
+    const calls = fetcher.mock.calls.length;
+    await expect(
+      linuxDoNotificationAdapter.replyToConversation(item, '\t\n', {
+        fetcher,
+        identityKey: 'linuxdo:7',
+        userId: '7',
+        username: 'alice'
+      })
+    ).rejects.toThrow('请输入回复内容');
+    expect(fetcher).toHaveBeenCalledTimes(calls);
   });
 });

@@ -1,5 +1,6 @@
 import { resolveLinuxDoUpload } from '@/sources/linuxdo/uploadUrls';
 import type { SourceErrorInfo } from '@/domain/forum/models';
+import type { NodeSeekNotificationSearchIncomplete } from '@/domain/forum/replySearchContinuation';
 import { nextPageCursor } from '@/domain/forum/pagination';
 import type { DiscoursePostPolicy } from '@/domain/forum/discoursePolicy';
 import { setLinuxDoPolicyAcceptance } from '@/sources/linuxdo/policy';
@@ -44,6 +45,7 @@ import {
 } from '@/sources/linuxdo/templates';
 import {
   rejectUnauthorizedResponse,
+  withAbortableTimeout,
   withFetchGuard,
   withRequestBeforeSend,
   type Fetcher,
@@ -189,9 +191,12 @@ export function createNotificationGateway({
           if (sourceErrorFromUnknown(source, error).reason !== 'http-401') throw error;
           assertCurrent();
           accountRecheck ??= Promise.resolve(requestAccountRecheck?.(source, requestEpoch, trace.traceId));
-          if (/^(GET|HEAD)$/i.test(init?.method ?? 'GET') && (await accountRecheck)) {
-            assertCurrent();
-            return authenticatedTransport(input, init);
+          if (/^(GET|HEAD)$/i.test(init?.method ?? 'GET')) {
+            const confirmed = await withAbortableTimeout(accountRecheck, { signal: init?.signal ?? signal });
+            if (confirmed) {
+              assertCurrent();
+              return authenticatedTransport(input, init);
+            }
           }
           throw error;
         }
@@ -362,13 +367,19 @@ export function createNotificationGateway({
 
     async readUnreadSnapshot(
       source: NotificationSource,
-      options: { expectedIdentityKey?: string; expectedSessionEpoch?: number; signal?: AbortSignal } = {}
+      options: {
+        expectedIdentityKey?: string;
+        expectedSessionEpoch?: number;
+        includeDeliveryRows?: boolean;
+        signal?: AbortSignal;
+      } = {}
     ) {
       return runWithAccess(
         source,
         'notification-unread',
         options,
-        (access, adapter) => adapter.readUnreadSnapshot(access),
+        (access, adapter) =>
+          adapter.readUnreadSnapshot({ ...access, includeDeliveryRows: options.includeDeliveryRows }),
         (snapshot) => ({ count: snapshot.total })
       );
     },
@@ -377,13 +388,14 @@ export function createNotificationGateway({
       item: ForumNotification,
       expectedIdentityKey: string,
       signal?: AbortSignal,
-      parentTrace?: DiagnosticTrace
+      parentTrace?: DiagnosticTrace,
+      nodeSeekScan?: NodeSeekNotificationSearchIncomplete
     ): Promise<NotificationDetail> {
       return runWithAccess(
         item.source,
         'notification-detail',
         { signal, expectedIdentityKey },
-        (access, adapter) => adapter.loadDetail(item, access),
+        (access, adapter) => adapter.loadDetail(item, nodeSeekScan ? { ...access, nodeSeekScan } : access),
         (detail) => ({
           hasContent: Boolean(detail.contentHtml || detail.contentText || detail.messages?.length),
           itemCount: detail.messages?.length || 0,

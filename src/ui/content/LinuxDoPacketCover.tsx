@@ -1,28 +1,90 @@
-import { createContext, useContext, useEffect, useMemo, useRef } from 'react';
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useImperativeHandle,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  type Ref
+} from 'react';
 import { StyleSheet, Text, View, type ViewStyle } from 'react-native';
 import { WebView } from 'react-native-webview';
-import { packetCoverDocument } from '@/platform/media/linuxDoPacketDocument';
+import {
+  MAX_PACKET_PNG_CHARACTERS,
+  packetCoverDocument,
+  type DisplayedPacketCover
+} from '@/platform/media/linuxDoPacketDocument';
 import { LINUX_DO_PACKET_ORIGIN } from '@/domain/forum/linuxDoPacket';
+import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 
 export const LinuxDoPacketViewer = createContext({ active: true, username: '', revision: 0, scope: '' });
 
 export function LinuxDoPacketCover({
   cover,
   dimensions,
+  exportRef,
   settle
 }: {
   cover: string;
   dimensions: ViewStyle;
+  exportRef?: Ref<DisplayedPacketCover>;
   settle: (outcome: 'displayed' | 'error') => void;
 }) {
   const viewer = useContext(LinuxDoPacketViewer);
   const source = useMemo(() => packetCoverDocument(cover, viewer.username), [cover, viewer.username]);
   const webview = useRef<WebView>(null);
+  const documentScope = JSON.stringify([cover, viewer.active, viewer.revision, viewer.scope, viewer.username]);
+  const currentScope = useCommittedRef(documentScope);
+  const sequence = useRef(0);
+  const pending = useRef<{ command: string; finish: (result?: string) => void } | null>(null);
+  useLayoutEffect(() => () => pending.current?.finish(), [documentScope]);
+  useImperativeHandle(exportRef, () => {
+    return {
+      cover,
+      readPng: (signal: AbortSignal) =>
+        new Promise<string>((resolve, reject) => {
+          const failed = () => new Error('当前红包封面无法保存，请重新打开图片后重试。');
+          const documentView = webview.current;
+          if (!documentView || documentScope !== currentScope.current || signal.aborted || pending.current) {
+            reject(failed());
+            return;
+          }
+          const command = `packet-save-${++sequence.current}`;
+          const finish = (data?: string) => {
+            if (pending.current?.command !== command) return;
+            pending.current = null;
+            clearTimeout(timeout);
+            signal.removeEventListener('abort', cancel);
+            if (
+              data &&
+              data.length <= MAX_PACKET_PNG_CHARACTERS &&
+              data.startsWith('data:image/png;base64,iVBORw0KGgo')
+            )
+              resolve(data);
+            else reject(failed());
+          };
+          const cancel = () => finish();
+          const timeout = setTimeout(cancel, 5_000);
+          pending.current = { command, finish };
+          signal.addEventListener('abort', cancel, { once: true });
+          try {
+            documentView.postMessage(command);
+          } catch {
+            cancel();
+          }
+        })
+    };
+  }, [cover, currentScope, documentScope]);
   const revision = useRef(viewer.revision);
   useEffect(() => {
     if (revision.current !== viewer.revision) webview.current?.postMessage('refresh');
     revision.current = viewer.revision;
   }, [viewer.revision]);
+  const failCover = () => {
+    pending.current?.finish();
+    settle('error');
+  };
   return (
     <View testID="topic-image-frame" pointerEvents="none" style={dimensions}>
       {viewer.active ? (
@@ -47,10 +109,22 @@ export function LinuxDoPacketCover({
           javaScriptCanOpenWindowsAutomatically={false}
           scrollEnabled={false}
           onMessage={({ nativeEvent }) => {
-            if (nativeEvent.data === 'displayed' || nativeEvent.data === 'error') settle(nativeEvent.data);
+            if (nativeEvent.data === 'error') failCover();
+            else if (nativeEvent.data === 'displayed') settle('displayed');
+            else {
+              const request = pending.current;
+              const prefix = request && request.command + ':';
+              if (request && prefix && nativeEvent.data.startsWith(prefix)) {
+                request.finish(
+                  nativeEvent.data.length <= prefix.length + MAX_PACKET_PNG_CHARACTERS
+                    ? nativeEvent.data.slice(prefix.length)
+                    : undefined
+                );
+              }
+            }
           }}
-          onError={() => settle('error')}
-          onRenderProcessGone={() => settle('error')}
+          onError={failCover}
+          onRenderProcessGone={failCover}
           renderError={() => <Text>红包封面加载失败</Text>}
         />
       ) : null}

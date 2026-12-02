@@ -17,7 +17,7 @@ import {
   withDiagnosticFetcher
 } from '@/platform/diagnostics/diagnostics';
 import { diagnosticRef, type DiagnosticFields, type DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
-import { LINUXDO_BASE_URL, linuxDoRequestError } from './protocol';
+import { assertLinuxDoCurrentSession, LINUXDO_BASE_URL, linuxDoRequestError } from './protocol';
 
 const LINUXDO_ACTION_HEADERS = {
   Accept: 'application/json,text/plain,*/*',
@@ -32,6 +32,7 @@ function linuxDoLoginRequiredError() {
   Object.assign(error, {
     source: 'linuxdo',
     status: 401,
+    serverRejected: true,
     loginRequired: true
   });
   return error;
@@ -46,7 +47,14 @@ function linuxDoActionError(data: Record<string, unknown> | unknown[], response:
   }
   const error = linuxDoRequestError(message, status, payload);
   const explicitlyRejected = [408, 409].includes(status) && 'success' in payload && payload.success === false;
-  Object.assign(error, { serverRejected: isDefinitiveHttpRejection(status) || explicitlyRejected });
+  const editConflict =
+    status === 409 &&
+    typeof payload.error_type === 'string' &&
+    /^(?:post_)?edit(?:ing)?_conflict$/.test(payload.error_type);
+  Object.assign(error, {
+    serverRejected: isDefinitiveHttpRejection(status) || explicitlyRejected || editConflict,
+    ...(editConflict ? { editConflict: true } : {})
+  });
   if (status === 429) {
     Object.assign(error, { safeToRetry: true, retryAfterMs: responseRetryAfterMs(response.headers) ?? 0 });
   }
@@ -55,7 +63,8 @@ function linuxDoActionError(data: Record<string, unknown> | unknown[], response:
 
 async function readJsonResponse(
   response: Response,
-  diagnostics?: { trace: DiagnosticTrace; fields: DiagnosticFields }
+  diagnostics?: { trace: DiagnosticTrace; fields: DiagnosticFields },
+  currentSession = false
 ) {
   const text = await response.text();
   if (diagnostics) {
@@ -76,17 +85,16 @@ async function readJsonResponse(
       });
     throw Object.assign(new LinuxDoCloudflareError(response), cloudflareChallengeDiagnostics(response, text));
   }
-  if (!text) {
-    return {};
-  }
+  let data: unknown;
   try {
-    return JSON.parse(text) as Record<string, unknown>;
+    data = JSON.parse(text);
   } catch {
-    if (!response.ok) {
-      return {};
-    }
-    throw new Error('linux.do 返回内容格式不正确');
+    // Logout markers and HTTP errors can arrive without a JSON body.
   }
+  if (currentSession) assertLinuxDoCurrentSession(response, text, data);
+  if (Array.isArray(data) || isRecord(data)) return data;
+  if (!text || !response.ok) return {};
+  throw new Error('linux.do 返回内容格式不正确');
 }
 
 export async function getLinuxDoCsrfToken({
@@ -119,8 +127,8 @@ export async function getLinuxDoCsrfToken({
   if (!response.ok) {
     throw linuxDoActionError(data, response);
   }
-  const token = typeof data.csrf === 'string' ? data.csrf : typeof data.csrf_token === 'string' ? data.csrf_token : '';
-  if (!token) {
+  const token = isRecord(data) ? (typeof data.csrf === 'string' ? data.csrf : data.csrf_token) : undefined;
+  if (typeof token !== 'string' || !token.trim()) {
     throw new Error('linux.do CSRF 信息不完整');
   }
   return token;
@@ -240,7 +248,11 @@ export async function runLinuxDoAction({
     ),
     { fetcher: requestFetcher, signal, timeoutMs }
   );
-  const data = await readJsonResponse(response, responseDiagnostics);
+  const data = await readJsonResponse(
+    response,
+    responseDiagnostics,
+    request.method === 'GET' && request.path === '/session/current.json'
+  );
   if (!response.ok) {
     throw linuxDoActionError(data, response);
   }

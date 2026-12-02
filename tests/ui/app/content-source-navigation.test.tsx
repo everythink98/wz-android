@@ -228,7 +228,7 @@ function mockMoreScreen({
           onAuthorizeApiKey={jest.fn()}
           onClearApiKey={jest.fn()}
           onRecoveryThresholdChange={jest.fn()}
-          onSaveApiKey={jest.fn()}
+          onSaveApiKey={jest.fn(async () => false)}
         />
       ) : null}
     </>
@@ -326,10 +326,21 @@ const moreRuntime = {
       openLinuxDoCredit: () => {
         openLinuxDoCreditRoute({ identityKey: 'linuxdo:7', userId: '7', username: 'alice' });
       },
+      linuxDoCredit: {
+        open: jest.fn(async () => undefined),
+        connectSilently: jest.fn(async () => undefined),
+        busy: false
+      } satisfies MoreRouteRuntimeValue['account']['center']['linuxDoCredit'],
+      linuxDoLevel: {
+        refresh: jest.fn(),
+        profile: null,
+        error: '',
+        busy: false
+      } satisfies MoreRouteRuntimeValue['account']['center']['linuxDoLevel'],
       nodeImageKey: {
         authorize: jest.fn(),
         clear: jest.fn(),
-        save: jest.fn(),
+        save: jest.fn(async () => false),
         authorized: false,
         saved: false,
         busy: false

@@ -1,6 +1,5 @@
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 
 export const ROOT_MODULES = ['app', 'domain', 'features', 'platform', 'sources', 'ui'];
@@ -80,6 +79,7 @@ const ACCOUNT_RUNTIME_CENTER_CAPABILITIES = new Set([
   'linuxDoCredit'
 ]);
 const ACCOUNT_RUNTIME_HOST_CAPABILITIES = new Set([
+  'beginLinuxDoPacketAuthorization',
   'closePanels',
   'closeTopmostSurface',
   'element',
@@ -284,30 +284,39 @@ function globalWebViewStateIssues(sourceFile, relativeFile) {
 }
 
 function globalWebViewPluginIssues(projectRoot) {
-  const nativeRoots = ['plugins', 'modules'].map((name) => path.join(projectRoot, name)).filter(existsSync);
+  const nativeRoots = ['plugins', 'modules', 'patches'].map((name) => path.join(projectRoot, name)).filter(existsSync);
   const forbidden = [
     /\bremoveAllCookies\s*\(/g,
     /\bremoveSessionCookies\s*\(/g,
     /\bdeleteAllData\s*\(/g,
     /\.clearCache\s*\(\s*true\s*\)/g
   ];
-  const pluginFiles = (directory) =>
+  const pluginFiles = (directory, extension) =>
     readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
       const entryPath = path.join(directory, entry.name);
       if (entry.isDirectory())
-        return ['build', 'node_modules', '.gradle'].includes(entry.name) ? [] : pluginFiles(entryPath);
-      return entry.isFile() && /\.(js|kt)$/.test(entry.name) ? [entryPath] : [];
+        return ['build', 'node_modules', '.gradle'].includes(entry.name) ? [] : pluginFiles(entryPath, extension);
+      return entry.isFile() && extension.test(entry.name) ? [entryPath] : [];
     });
-  return nativeRoots.flatMap(pluginFiles).flatMap((pluginPath) => {
-    const sourceText = readFileSync(pluginPath, 'utf8');
-    const pluginFile = path.relative(projectRoot, pluginPath).replaceAll('\\', '/');
-    return forbidden.flatMap((pattern) =>
-      [...sourceText.matchAll(pattern)].map(() => ({
-        code: 'global-webview-state-owner',
-        message: `${pluginFile} 不得调用进程级 WebView 清理能力`
-      }))
-    );
-  });
+  return nativeRoots
+    .flatMap((root) => pluginFiles(root, path.basename(root) === 'patches' ? /\.patch$/ : /\.(js|kt|java)$/))
+    .flatMap((pluginPath) => {
+      const contents = readFileSync(pluginPath, 'utf8');
+      const sourceText = pluginPath.endsWith('.patch')
+        ? contents
+            .split(/\r?\n/)
+            .filter((line) => line.startsWith('+') && !line.startsWith('+++ '))
+            .map((line) => line.slice(1))
+            .join('\n')
+        : contents;
+      const pluginFile = path.relative(projectRoot, pluginPath).replaceAll('\\', '/');
+      return forbidden.flatMap((pattern) =>
+        [...sourceText.matchAll(pattern)].map(() => ({
+          code: 'global-webview-state-owner',
+          message: `${pluginFile} 不得调用进程级 WebView 清理能力`
+        }))
+      );
+    });
 }
 
 function importedRawStateHooks(sourceFile) {
@@ -583,12 +592,6 @@ function internalModulePath(fromFile, specifier) {
 
 function compositionIssue(fromFile, specifier) {
   if (!isInternalSpecifier(specifier)) return null;
-  if (fromFile === 'app/AppRoot.tsx' && specifier !== './AppComposition') {
-    return {
-      code: 'app-root-import',
-      message: `${fromFile} 只能直接依赖 AppComposition：${specifier}`
-    };
-  }
   if (fromFile === 'app/AppComposition.tsx' && !APP_COMPOSITION_ALLOWED_INTERNAL_IMPORTS.has(specifier)) {
     return {
       code: 'app-composition-import',
@@ -739,6 +742,24 @@ export function findDependencyCycles(graph) {
 export function analyzeArchitecture(srcDir) {
   const resolvedSrcDir = path.resolve(srcDir);
   const issues = [];
+  const bootstrap = path.resolve(resolvedSrcDir, '..', 'App.tsx');
+  if (existsSync(bootstrap)) {
+    const source = ts.createSourceFile(bootstrap, readFileSync(bootstrap, 'utf8'), ts.ScriptTarget.Latest, true);
+    for (const hook of importedRawStateHooks(source)) {
+      issues.push({ code: 'app-root-state-hook', message: `App.tsx 不得持有 React 业务状态 hook：${hook}` });
+    }
+    for (const specifier of importedModuleSpecifiers(source)) {
+      if (
+        isInternalSpecifier(specifier) &&
+        !['@/app/AppComposition', '@/platform/query/serverState'].includes(specifier)
+      ) {
+        issues.push({
+          code: 'app-root-import',
+          message: `App.tsx 只能直接装配 AppComposition 与 Query 客户端：${specifier}`
+        });
+      }
+    }
+  }
   const entries = existsSync(resolvedSrcDir) ? readdirSync(resolvedSrcDir, { withFileTypes: true }) : [];
   const rootDirectories = new Set(entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name));
 
@@ -767,11 +788,6 @@ export function analyzeArchitecture(srcDir) {
     }
     if (FORBIDDEN_LEGACY_MODULE_NAMES.has(moduleName(fromFile))) {
       issues.push({ code: 'legacy-path', message: `禁止恢复旧模块：${fromFile}` });
-    }
-    if (fromFile === 'app/AppRoot.tsx') {
-      for (const hook of importedRawStateHooks(sourceFile)) {
-        issues.push({ code: 'app-root-state-hook', message: `${fromFile} 不得持有 React 业务状态 hook：${hook}` });
-      }
     }
     if (fromFile === 'app/useAppRuntime.ts' || fromFile === 'app/useAppRuntime.tsx') {
       for (const hook of importedRawStateHooks(sourceFile)) {
@@ -816,8 +832,7 @@ export function analyzeArchitecture(srcDir) {
   return { files: files.map((file) => relativePath(resolvedSrcDir, file)), graph, issues };
 }
 
-const invokedPath = process.argv[1] ? path.resolve(process.argv[1]) : '';
-if (invokedPath === fileURLToPath(import.meta.url)) {
+if (import.meta.main) {
   const result = analyzeArchitecture(path.join(process.cwd(), 'src'));
   if (result.issues.length > 0) {
     for (const issue of result.issues) console.error(`[${issue.code}] ${issue.message}`);

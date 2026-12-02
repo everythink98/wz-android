@@ -1,9 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import { HTMLElement, TextNode } from 'node-html-parser';
 import { withHtmlWorkBudget } from '../../../tests/helpers/htmlWorkBudget';
+
 import {
   createForumTextIndex,
-  decodeHtml,
+  decodeHtmlAttribute,
   decodeHtmlEntities,
   elementText,
   escapeHtmlAttribute,
@@ -25,6 +26,17 @@ import {
   type ForumTextSegment
 } from './html';
 import { compileForumContent } from './topicContentSplit';
+
+it('reads source pages with mixed-case block closers while keeping textarea text and original source ranges', () => {
+  const input = '<NOSCRIPT>等待</noscript ><PRE>代码</pre ><TEXTAREA><B>源码</B> &amp;lt;</textarea ><P>正文</p >';
+  const root = parseHtml(input);
+  expect(root.querySelector('noscript')?.rawText).toBe('等待');
+  expect(root.querySelector('pre')?.rawText).toBe('代码');
+  expect(root.querySelector('textarea')?.rawText).toBe('<B>源码</B> &amp;lt;');
+  const paragraph = root.querySelector('p');
+  expect(paragraph?.text).toBe('正文');
+  expect(input.slice(...paragraph!.range)).toBe('<P>正文</p >');
+});
 
 function materializeText(segments: ForumTextSegment[]) {
   return segments.map((segment) => segment.tape.text.slice(segment.start, segment.end)).join('');
@@ -152,9 +164,9 @@ describe('scoped HTML queries', () => {
     expect(textContentFromHtml('<img alt="&notanentity; &ampfoo; &semi;">', { includeImageAlt: true })).toBe(
       '&notanentity; &ampfoo; ;'
     );
-    expect(decodeHtml('https://example.com/?a=1&copy=2&reg=3')).toBe('https://example.com/?a=1&copy=2&reg=3');
-    expect(decodeHtml('How to type &amp;copy; and &hearts; in HTML')).toBe('How to type &copy; and ♥ in HTML');
-    expect(decodeHtml('&hearts; &amp;hearts; &constructor; &notanentity; &semi;')).toBe(
+    expect(decodeHtmlAttribute('https://example.com/?a=1&copy=2&reg=3')).toBe('https://example.com/?a=1&copy=2&reg=3');
+    expect(decodeHtmlAttribute('How to type &amp;copy; and &hearts; in HTML')).toBe('How to type &copy; and ♥ in HTML');
+    expect(decodeHtmlAttribute('&hearts; &amp;hearts; &constructor; &notanentity; &semi;')).toBe(
       '♥ &hearts; &constructor; &notanentity; ;'
     );
     expect(decodeHtmlEntities('&hearts; &amp;hearts; &constructor; &unknownref; &semi;')).toBe(
@@ -246,9 +258,9 @@ describe('scoped HTML queries', () => {
     expect(decodeHtmlEntities('&#128; &#0; &#x1F600 &Lt; &Gt; &copy &amp;copy; &unknownref;')).toBe(
       '€ \uFFFD 😀 ≪ ≫ © &copy; &unknownref;'
     );
-    expect(decodeHtml('&#128; &#0; &#x1F600 &Lt; &Gt; &amp;copy; &unknownref; https://example.com/?a=1&copy=2')).toBe(
-      '€ \uFFFD 😀 ≪ ≫ &copy; &unknownref; https://example.com/?a=1&copy=2'
-    );
+    expect(
+      decodeHtmlAttribute('&#128; &#0; &#x1F600 &Lt; &Gt; &amp;copy; &unknownref; https://example.com/?a=1&copy=2')
+    ).toBe('€ \uFFFD 😀 ≪ ≫ &copy; &unknownref; https://example.com/?a=1&copy=2');
   });
 
   it('keeps complete unknown names in HTML summaries', () => {
@@ -268,7 +280,7 @@ describe('scoped HTML queries', () => {
   });
 
   it.each([parseHtml, parseForumContentHtml])(
-    'retains literal replacement text when parsing produces no children',
+    '%o retains literal replacement text when parsing produces no children',
     (parse) => {
       for (const replacement of ['<!-- only comment -->', '</p>']) {
         const root = parse('<section><p>old</p><p>keep</p></section>');
@@ -579,7 +591,7 @@ describe('forum text indexing', () => {
 });
 
 describe('topic timestamp ordering', () => {
-  it.each([sortTopicsByTime, sortTopicsByCreatedAt])('sorts known dates across undated entries', (sort) => {
+  it.each([sortTopicsByTime, sortTopicsByCreatedAt])('%o sorts known dates across undated entries', (sort) => {
     const topics = [
       { id: 'older', createdAt: '2020-01-01' },
       { id: 'unknown', createdAt: '' },
@@ -593,27 +605,30 @@ describe('topic timestamp ordering', () => {
     expect(toIsoString(1_700_000_000)).toBe('2023-11-14T22:13:20.000Z');
   });
 
-  it.each([sortTopicsByTime, sortTopicsByCreatedAt])('parses each timestamp once and preserves stable ties', (sort) => {
-    const items = Array.from({ length: 100 }, (_, index) => ({
-      id: index,
-      createdAt: `2026-08-${String(((index * 7) % 28) + 1).padStart(2, '0')}T00:00:00Z`
-    }));
-    const parse = vi.spyOn(Date, 'parse');
-    try {
-      const sorted = sort(items);
-      expect(parse).toHaveBeenCalledTimes(items.length);
-      expect(sorted.slice(0, 3).map((item) => item.id)).toEqual([3, 7, 11]);
-      expect(items[0].id).toBe(0);
-      expect(
-        sort([
-          { id: 1, createdAt: '' },
-          { id: 2, createdAt: 'invalid' }
-        ]).map((item) => item.id)
-      ).toEqual([1, 2]);
-    } finally {
-      parse.mockRestore();
+  it.each([sortTopicsByTime, sortTopicsByCreatedAt])(
+    '%o parses each timestamp once and preserves stable ties',
+    (sort) => {
+      const items = Array.from({ length: 100 }, (_, index) => ({
+        id: index,
+        createdAt: `2026-08-${String(((index * 7) % 28) + 1).padStart(2, '0')}T00:00:00Z`
+      }));
+      const parse = vi.spyOn(Date, 'parse');
+      try {
+        const sorted = sort(items);
+        expect(parse).toHaveBeenCalledTimes(items.length);
+        expect(sorted.slice(0, 3).map((item) => item.id)).toEqual([3, 7, 11]);
+        expect(items[0].id).toBe(0);
+        expect(
+          sort([
+            { id: 1, createdAt: '' },
+            { id: 2, createdAt: 'invalid' }
+          ]).map((item) => item.id)
+        ).toEqual([1, 2]);
+      } finally {
+        parse.mockRestore();
+      }
     }
-  });
+  );
 });
 
 describe('HTML escaping', () => {

@@ -1,5 +1,17 @@
 /* The caller supplies validated integer action markers and process IDs. */
 WITH markers(round, marker, pid) AS (VALUES {markers}),
+reader_process AS (
+  SELECT p.upid, p.pid FROM process p
+  WHERE p.pid IN (SELECT pid FROM markers) AND (
+    p.name='com.wz.reader' OR (
+      /* A newly forked instrumentation process can still have the zygote name in process_stats. */
+      p.name IN ('zygote', 'zygote64')
+      AND EXISTS (SELECT 1 FROM process app WHERE app.name='com.wz.reader' AND app.uid=p.uid)
+      AND EXISTS (SELECT 1 FROM actual_frame_timeline_slice frame WHERE frame.upid=p.upid
+        AND frame.layer_name GLOB 'TX - com.wz.reader/com.wz.reader.MainActivity#[0-9]*')
+    )
+  )
+),
 input AS (
   SELECT m.*, COUNT(s.id) AS inputs, MIN(s.ts) AS back_ns
   FROM markers m LEFT JOIN slice s
@@ -25,8 +37,8 @@ probe AS (
 transition_events AS (
   SELECT t.tid AS pid, s.ts, s.name
   FROM slice s JOIN thread_track tr ON tr.id=s.track_id JOIN thread t USING (utid)
-  JOIN process p USING (upid)
-  WHERE p.name='com.wz.reader' AND t.tid=p.pid AND s.name IN (
+  JOIN reader_process p USING (upid)
+  WHERE t.tid=p.pid AND s.name IN (
     'WZ.TopicPopStart', 'WZ.TopicPopEnd', 'WZ.TopicPopClear',
     'FabricEventEmitter.receiveEvent(''topTransitionProgress'')',
     'FabricEventEmitter.receiveEvent(''topFinishTransitioning'')',
@@ -49,8 +61,8 @@ transition AS (
 ),
 app AS (
   SELECT a.*, p.pid
-  FROM actual_frame_timeline_slice a JOIN process p USING (upid)
-  WHERE p.name='com.wz.reader' AND a.layer_name GLOB '*MainActivity*'
+  FROM actual_frame_timeline_slice a JOIN reader_process p USING (upid)
+  WHERE a.layer_name GLOB '*MainActivity*'
 ),
 display AS (
   SELECT a.display_frame_token, COUNT(*) AS matches, MIN(a.ts + a.dur) AS shown,

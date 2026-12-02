@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   claimNodeImageConnectAttempt,
-  closeNodeImageAuthOpening,
+  cancelNodeImageAuthOpening,
   createNodeImageAuthNonce,
   nextNodeImageAuthPhase,
   nodeImageAuthBridgeEvidenceMatchesPhase,
@@ -109,7 +109,7 @@ describe('NodeImage authorization flow', () => {
       expect(isCurrent()).toBe(true);
       return old.promise;
     });
-    closeNodeImageAuthOpening(slot, () => undefined);
+    cancelNodeImageAuthOpening(slot);
     const replacement = runNodeImageAuthSingleFlight(slot, () => current.promise);
     old.resolve(null);
     await oldOpening;
@@ -123,19 +123,17 @@ describe('NodeImage authorization flow', () => {
     const slot: { current: NodeImageAuthOpeningState } = { current: { phase: 'idle' } };
     const nonce = Promise.withResolvers<string>();
     const open = vi.fn(async () => 'unexpected-key');
-    const finish = vi.fn(async () => undefined);
     const opening = runNodeImageAuthOpening(slot, {
       createNonce: () => nonce.promise,
       onError: vi.fn(),
       open
     });
 
-    closeNodeImageAuthOpening(slot, finish);
+    cancelNodeImageAuthOpening(slot);
     nonce.resolve('00112233445566778899aabbccddeeff');
 
     await expect(opening).resolves.toBeNull();
     expect(open).not.toHaveBeenCalled();
-    expect(finish).toHaveBeenCalledTimes(1);
     expect(slot.current.phase).toBe('idle');
   });
 
@@ -154,7 +152,7 @@ describe('NodeImage authorization flow', () => {
       'https://www.nodeseek.com:443/connect?target=NodeImage'
     ],
     ['nodeimage-verify', 'https://www.nodeimage.com', 'https://www.nodeimage.com/']
-  ] as const)('accepts source-origin and exact document evidence for phase %s', (phase, sourceUrl, documentUrl) => {
+  ] as const)('accepts phase %s with source %s and document %s', (phase, sourceUrl, documentUrl) => {
     expect(nodeImageAuthBridgeEvidenceMatchesPhase(phase, sourceUrl, documentUrl)).toBe(true);
   });
 
@@ -278,6 +276,7 @@ describe('NodeImage authorization flow', () => {
     const message = {
       data: JSON.stringify({
         api_key: 'session-key',
+        nodeSeekUserId: '42',
         documentUrl: 'https://www.nodeimage.com/',
         nonce: flow.nonce,
         type: 'nodeimage-session-key'
@@ -345,6 +344,71 @@ describe('NodeImage authorization flow', () => {
     expect(flow.state.phase).toBe('terminal');
   });
 
+  it.each([undefined, '99'])(
+    'requires consent to reconnect an unconfirmed existing session (%s)',
+    async (nodeSeekUserId) => {
+      const flow = createFlow();
+      const consent = Promise.withResolvers<boolean>();
+      const effects = {
+        complete: vi.fn(),
+        connectTarget: null,
+        fail: vi.fn(),
+        mark: vi.fn(),
+        mountCurrentPhase: vi.fn(),
+        requestReconnect: vi.fn(() => consent.promise)
+      };
+      const runtime = { identityKey: 'nodeseek:42', identityTrust: 'confirmed', sessionEpoch: 3 };
+      const message = {
+        sourceUrl: 'https://www.nodeimage.com',
+        data: JSON.stringify({
+          type: 'nodeimage-session-key',
+          documentUrl: 'https://www.nodeimage.com/',
+          nonce: flow.nonce,
+          apiKey: 'fixture-session-key',
+          nodeSeekUserId
+        })
+      };
+      const first = processNodeImageAuthMessage(flow, message, runtime, 7, effects);
+      await processNodeImageAuthMessage(flow, message, runtime, 7, effects);
+      expect(effects.complete).not.toHaveBeenCalled();
+      expect(effects.mountCurrentPhase).not.toHaveBeenCalled();
+      expect(effects.requestReconnect).toHaveBeenCalledTimes(1);
+      consent.resolve(nodeSeekUserId === undefined);
+      await first;
+      expect(effects.mountCurrentPhase).toHaveBeenCalledTimes(nodeSeekUserId === undefined ? 1 : 0);
+      expect(effects.complete).not.toHaveBeenCalled();
+    }
+  );
+
+  it('requires a provider owner before admitting a completed Connect key', async () => {
+    const flow = createFlow();
+    flow.state = { phase: 'nodeimage-verify', payload: { data: 'sample', sign: 'sample', wtf: 'sample' } };
+    const effects = {
+      complete: vi.fn(async () => undefined),
+      connectTarget: null,
+      fail: vi.fn(),
+      mark: vi.fn(),
+      mountCurrentPhase: vi.fn()
+    };
+    await processNodeImageAuthMessage(
+      flow,
+      {
+        sourceUrl: 'https://www.nodeimage.com',
+        data: JSON.stringify({
+          type: 'nodeimage-api-key',
+          documentUrl: 'https://www.nodeimage.com/',
+          nonce: flow.nonce,
+          apiKey: 'sample'
+        })
+      },
+      { identityKey: 'nodeseek:42', identityTrust: 'confirmed', sessionEpoch: 3 },
+      7,
+      effects
+    );
+    expect(effects.complete).not.toHaveBeenCalled();
+    expect(effects.fail).toHaveBeenCalledTimes(1);
+  });
+
   it('drives one Connect through verify, then ignores every late result', async () => {
     const flow = createFlow();
     const connectTarget = { postMessage: vi.fn() };
@@ -392,7 +456,7 @@ describe('NodeImage authorization flow', () => {
       phase: 'nodeimage-verify',
       payload: { data: 'auth-data', sign: 'auth-sign', wtf: 'auth-wtf' }
     });
-    await send('nodeimage-api-key', { apiKey: 'verified-key' });
+    await send('nodeimage-api-key', { apiKey: 'verified-key', nodeSeekUserId: '42' });
     await send('nodeimage-api-key', { apiKey: 'late-key' });
 
     expect(connectTarget.postMessage).toHaveBeenCalledTimes(1);

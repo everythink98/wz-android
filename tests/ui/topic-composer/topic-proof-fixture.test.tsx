@@ -7,17 +7,20 @@ import type { NavigationContainerRefWithCurrent } from '@react-navigation/native
 import { sqliteParameters as mockSqliteParameters } from '../../helpers/sqliteParameters';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import * as DraftStore from '@/platform/persistence/topicDrafts';
-import * as RuntimeContext from '@/features/topic-composer/TopicComposerRouteRuntime';
+import {
+  useTopicComposerRouteRuntime,
+  type TopicComposerRouteRuntimeValue
+} from '@/features/topic-composer/TopicComposerRouteRuntime';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import { ReaderStyleProvider } from '@/ui/theme/ReaderStyleProvider';
 import { resolveReaderStyleSettings, createTheme } from '@/ui/theme/tokens';
 import { createTopicProofTransport, topicProofBody, topicProofTitle } from '../../helpers/topicCreationTransport';
 import { TopicCreationFixture, type TopicProofObservation } from '../topicCreationFixture';
 import { QueryTestWrapper } from '../QueryTestWrapper';
+import { writtenProofFiles } from '../topicProofFileSystem';
 import { act, waitFor } from '../render';
 
 const mockDatabases = new Map<string, DatabaseSync>();
-const mockFiles = new Set<string>();
 let mockDraftReadGate: { started: () => void; resume: Promise<void> } | undefined;
 let mockCapturedNavigation: NavigationContainerRefWithCurrent<RootStackParamList> | undefined;
 
@@ -43,31 +46,10 @@ jest.mock('expo-sqlite', () => ({
     };
   }
 }));
-jest.mock('expo-file-system', () => {
-  class File {
-    uri: string;
-    constructor(...parts: string[]) {
-      this.uri = parts.join('/');
-    }
-    get exists() {
-      return mockFiles.has(this.uri);
-    }
-    write() {
-      mockFiles.add(this.uri);
-    }
-  }
-  class Directory extends File {
-    get exists() {
-      return [...mockFiles].some((uri) => uri.startsWith(`${this.uri}/`));
-    }
-  }
-  return { Directory, File, Paths: { cache: 'file:///synthetic-cache', document: 'file:///synthetic-documents' } };
-});
+jest.mock('expo-file-system', () => require('../topicProofFileSystem').topicProofFileSystem);
 jest.mock('react-native-reanimated', () => ({
   ...jest.requireActual<typeof import('react-native-reanimated')>('react-native-reanimated'),
   __esModule: true,
-  useAnimatedKeyboard: () =>
-    jest.requireActual<typeof import('react')>('react').useRef({ height: { value: 0 }, state: { value: 0 } }).current,
   useAnimatedReaction: () => {}
 }));
 jest.mock('@react-navigation/native', () => {
@@ -90,7 +72,7 @@ beforeEach(async () => {
   jest.restoreAllMocks();
   jest.clearAllMocks();
   await AsyncStorage.clear();
-  mockFiles.clear();
+  writtenProofFiles.clear();
   mockDraftReadGate = undefined;
   mockCapturedNavigation = undefined;
 });
@@ -135,7 +117,7 @@ describe('topic proof seed ownership', () => {
       expect(setups).toBe(strict ? 2 : 1);
       await entered.promise;
       await act(() => release.resolve());
-      await waitFor(() => expect(mockFiles.has(marker(token))).toBe(true));
+      await waitFor(() => expect(writtenProofFiles.has(marker(token))).toBe(true));
       await waitFor(() => expect(observations.some((value) => value.ready || value.error)).toBe(true));
       const ids = saved.mock.calls.filter(([draft]) => draft.source === 'nodeseek').map(([draft]) => draft.id);
       expect({ ids: new Set(ids).size, ready: observations.at(-1)?.ready, error: observations.at(-1)?.error }).toEqual({
@@ -180,8 +162,8 @@ describe('topic proof seed ownership', () => {
       await entered.promise;
       await act(() => renderToken('00f15003'));
       await act(() => release.resolve());
-      await waitFor(() => expect(mockFiles.has(marker('00f15003'))).toBe(true));
-      expect(mockFiles.has(marker('00f15002'))).toBe(true);
+      await waitFor(() => expect(writtenProofFiles.has(marker('00f15003'))).toBe(true));
+      expect(writtenProofFiles.has(marker('00f15002'))).toBe(true);
       await waitFor(() => expect(observations.at(-1)?.ready).toBe(true));
       for (const token of ['00f15002', '00f15003'])
         for (const site of sites)
@@ -202,12 +184,14 @@ async function mountNavigationProbe(index: number, strict = false) {
   const observe = (value: TopicProofObservation) => {
     observations.push(value);
   };
-  let runtime: RuntimeContext.TopicComposerRouteRuntimeValue | undefined;
-  const actualProvider = RuntimeContext.TopicComposerRouteRuntimeProvider;
-  const provider = jest.spyOn(RuntimeContext, 'TopicComposerRouteRuntimeProvider').mockImplementation((props) => {
-    runtime = props.value;
-    return actualProvider(props);
-  });
+  let runtime: TopicComposerRouteRuntimeValue | undefined;
+  function RuntimeProbe() {
+    const value = useTopicComposerRouteRuntime();
+    useLayoutEffect(() => {
+      runtime = value;
+    }, [value]);
+    return null;
+  }
   const transport = createTopicProofTransport('success');
   const actualFetch = transport.fetcher;
   let confirmed: Response | undefined;
@@ -226,7 +210,9 @@ async function mountNavigationProbe(index: number, strict = false) {
           kind="inactive-receipt"
           observe={observe}
           onNotice={() => {}}
-        />
+        >
+          <RuntimeProbe />
+        </TopicCreationFixture>
       </QueryTestWrapper>
     </ReaderStyleProvider>
   );
@@ -277,7 +263,6 @@ async function mountNavigationProbe(index: number, strict = false) {
     subscriptions,
     transport,
     confirmed: () => confirmed,
-    provider,
     listen,
     isStateCallback: () => inStateListener
   };
@@ -318,7 +303,6 @@ describe('confirmed topic proof navigation wait', () => {
         await act(() => view.root.unmount());
         for (const release of view.subscriptions) release();
         view.listen.mockRestore();
-        view.provider.mockRestore();
         jest.clearAllTimers();
         jest.useRealTimers();
       }
@@ -399,7 +383,6 @@ describe('confirmed topic proof navigation wait', () => {
       for (const release of view.subscriptions) release();
       navigate?.mockRestore();
       view.listen.mockRestore();
-      view.provider.mockRestore();
       schedule.mockRestore();
       clear.mockRestore();
       jest.clearAllTimers();

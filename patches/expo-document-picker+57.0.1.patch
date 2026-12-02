@@ -1,8 +1,8 @@
 diff --git a/node_modules/expo-document-picker/android/src/main/java/expo/modules/documentpicker/DocumentPickerModule.kt b/node_modules/expo-document-picker/android/src/main/java/expo/modules/documentpicker/DocumentPickerModule.kt
-index 6c2bff05..cde5b541 100644
+index 6c2bff0..3655271 100644
 --- a/node_modules/expo-document-picker/android/src/main/java/expo/modules/documentpicker/DocumentPickerModule.kt
 +++ b/node_modules/expo-document-picker/android/src/main/java/expo/modules/documentpicker/DocumentPickerModule.kt
-@@ -4,135 +4,235 @@ import android.app.Activity
+@@ -4,135 +4,266 @@ import android.app.Activity
  import android.content.Context
  import android.content.Intent
  import android.net.Uri
@@ -27,14 +27,34 @@ index 6c2bff05..cde5b541 100644
  import java.io.File
  import java.io.FileNotFoundException
  import java.io.FileOutputStream
+-
+-private const val OPEN_DOCUMENT_CODE = 4137
 +import java.io.IOException
 +import java.io.InputStream
 +import java.io.OutputStream
++import java.util.BitSet
 +import java.util.Locale
  
- private const val OPEN_DOCUMENT_CODE = 4137
- 
  class DocumentPickerModule : Module() {
++  private companion object {
++    // The sharing and backup modules own 0x4000 and above.
++    const val FIRST_CODE = 0x2000
++    const val END_CODE = 0x4000
++    val outstandingCodes = BitSet(END_CODE - FIRST_CODE)
++    var nextSlot = 0
++
++    @Synchronized fun reserveCode(): Int {
++      val count = END_CODE - FIRST_CODE
++      var slot = outstandingCodes.nextClearBit(nextSlot)
++      if (slot >= count) slot = outstandingCodes.nextClearBit(0)
++      check(slot < count) { "Too many outstanding document picker requests." }
++      outstandingCodes.set(slot)
++      nextSlot = (slot + 1) % count
++      return FIRST_CODE + slot
++    }
++
++    @Synchronized fun releaseCode(code: Int) { outstandingCodes.clear(code - FIRST_CODE) }
++  }
    private val context: Context
      get() = appContext.reactContext ?: throw Exceptions.ReactContextLost()
 -  private var pendingPromise: Promise? = null
@@ -43,7 +63,7 @@ index 6c2bff05..cde5b541 100644
 +  private sealed interface PickerState {
 +    data object Idle : PickerState
 +    data object Destroyed : PickerState
-+    data class Selecting(val promise: Promise, val options: DocumentPickerOptions) : PickerState
++    data class Selecting(val promise: Promise, val options: DocumentPickerOptions, val code: Int) : PickerState
 +    data class Copying(val request: Selecting, val job: Job) : PickerState
 +  }
 +  private var state: PickerState = PickerState.Idle
@@ -84,8 +104,6 @@ index 6c2bff05..cde5b541 100644
 +            require(limits.alternate == null || limits.alternate.maxBytes in 1L until Long.MAX_VALUE)
 +          }
 +        }
-+        val request = PickerState.Selecting(promise, options)
-+        state = request
 +        val action = if (options.copyToCacheDirectory && options.type == listOf("image/*")) {
 +          Intent.ACTION_GET_CONTENT
          } else {
@@ -102,9 +120,14 @@ index 6c2bff05..cde5b541 100644
 +            options.type[0]
 +          }
 +        }
++        val activity = appContext.throwingActivity
++        check(!activity.isFinishing && !activity.isDestroyed) { "The document picker host has stopped." }
++        val request = PickerState.Selecting(promise, options, reserveCode())
++        state = request
 +        try {
-+          appContext.throwingActivity.startActivityForResult(intent, OPEN_DOCUMENT_CODE)
++          activity.startActivityForResult(intent, request.code)
 +        } catch (e: Exception) {
++          releaseCode(request.code)
 +          if (state === request) state = PickerState.Idle
 +          throw e
          }
@@ -118,10 +141,12 @@ index 6c2bff05..cde5b541 100644
 -        return@OnActivityResult
 -      }
 +      synchronized(requestLock) {
-+        if (requestCode != OPEN_DOCUMENT_CODE) {
++        if (requestCode !in FIRST_CODE until END_CODE) {
 +          return@OnActivityResult
 +        }
++        releaseCode(requestCode)
 +        val request = state as? PickerState.Selecting ?: return@OnActivityResult
++        if (request.code != requestCode) return@OnActivityResult
 +        val promise = request.promise
  
 -      val promise = pendingPromise!!
@@ -168,8 +193,15 @@ index 6c2bff05..cde5b541 100644
 -          DocumentPickerResult(canceled = true)
 -        )
        }
--
++    }
+ 
 -      pendingPromise = null
++    OnActivityDestroys {
++      // A replacement Activity can deliver the result to the same AppContext.
++      if (appContext.currentActivity?.isFinishing == true) synchronized(requestLock) {
++        val request = state as? PickerState.Selecting ?: return@synchronized
++        finish(request.promise) { request.promise.resolve(DocumentPickerResult(canceled = true)) }
++      }
      }
 -  }
  
@@ -266,12 +298,6 @@ index 6c2bff05..cde5b541 100644
  
 -  private fun readDocumentDetails(uri: Uri): DocumentInfo {
 -    val originalDocumentDetails = DocumentDetailsReader(context).read(uri)
--
--    val details = if (!copyToCacheDirectory) {
--      originalDocumentDetails
--    } else {
--      val copyPath = copyDocumentToCacheDirectory(uri, originalDocumentDetails.name)
--      originalDocumentDetails.copy(uri = copyPath)
 +  private fun copyDocument(
 +    document: DocumentInfo,
 +    context: Context,
@@ -283,10 +309,15 @@ index 6c2bff05..cde5b541 100644
 +    val alternate = limits?.alternate
 +    val limit = if (alternate != null &&
 +      (document.mimeType?.lowercase(Locale.ROOT)?.let(alternate.mimeTypes::contains) == true ||
-+        document.name.substringAfterLast('.').lowercase(Locale.ROOT) in alternate.extensions)
++        (document.name.lastIndexOf('.') > 0 && extension.lowercase(Locale.ROOT) in alternate.extensions))
 +    ) alternate.maxBytes else limits?.maxBytes
 +    if (limit != null && document.size?.let { it > limit } == true) return document
-+
+ 
+-    val details = if (!copyToCacheDirectory) {
+-      originalDocumentDetails
+-    } else {
+-      val copyPath = copyDocumentToCacheDirectory(uri, originalDocumentDetails.name)
+-      originalDocumentDetails.copy(uri = copyPath)
 +    val file = File(FileUtilities.generateOutputPath(context.cacheDir, "DocumentPicker", extension))
 +    if (!file.createNewFile()) throw IOException("Unable to create a picker cache file.")
 +    copies.add(file)

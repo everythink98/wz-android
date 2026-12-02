@@ -1,0 +1,88 @@
+import {
+  useEffect,
+  useImperativeHandle,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type Ref
+} from 'react';
+import type { StructuredReplyComposerHandle } from '@/ui/composer/StructuredReplyComposer';
+import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
+import { composerIsClosing, createComposerDismissal, type ComposerDismissal } from './composerDismissal';
+
+export type ComposerCloseRequest = (afterClose?: () => void) => void;
+
+export function useComposerDismissal({
+  owner,
+  document,
+  editor,
+  visible,
+  routeActive,
+  closeRequestRef,
+  onClose,
+  onBackAfterClose
+}: {
+  owner?: ComposerDismissal;
+  document: string | object;
+  editor: { current: StructuredReplyComposerHandle | null };
+  visible: boolean;
+  routeActive: boolean;
+  closeRequestRef?: Ref<ComposerCloseRequest>;
+  onClose: () => void;
+  onBackAfterClose?: () => void;
+}) {
+  const [dismissal] = useState(() => owner ?? createComposerDismissal());
+  const phase = useSyncExternalStore(dismissal.subscribe, dismissal.snapshot);
+  const previous = useRef({ document, visible });
+  useLayoutEffect(() => {
+    const before = previous.current;
+    previous.current = { document, visible };
+    if (
+      (visible && (!before.visible || before.document !== document)) ||
+      (!visible && dismissal.snapshot().kind === 'saving')
+    )
+      dismissal.reset();
+    if (!routeActive) dismissal.leaveRoute();
+  }, [dismissal, document, routeActive, visible]);
+  useLayoutEffect(() => () => dismissal.reset(), [dismissal]);
+  useEffect(() => {
+    // Route removal is safe only after the caller has committed the draft and released its guard.
+    if (!visible) dismissal.committedClosed();
+  }, [dismissal, visible]);
+  const close = useLatestCallback((afterClose?: () => void) => {
+    if (!visible) {
+      if (afterClose && !dismissal.back(afterClose)) afterClose();
+      return;
+    }
+    dismissal.close(editor.current?.requestCloseSnapshot, onClose);
+    if (afterClose) dismissal.back(afterClose);
+  });
+  const backDuringClose = useLatestCallback(() =>
+    Boolean(routeActive && onBackAfterClose && dismissal.back(onBackAfterClose))
+  );
+  useImperativeHandle(
+    closeRequestRef,
+    () => (afterClose?: () => void) => {
+      if (afterClose || !backDuringClose()) close(afterClose);
+    },
+    [backDuringClose, close]
+  );
+  const closeWithConfirmedDraft =
+    phase.kind === 'failed' && visible && routeActive
+      ? () => {
+          if (dismissal.snapshot() === phase) dismissal.close(undefined, onClose, true);
+        }
+      : undefined;
+  const onPendingBodyChange = useLatestCallback((pending: boolean) => {
+    if (pending) dismissal.edited();
+  });
+  return {
+    close,
+    backDuringClose,
+    onPendingBodyChange,
+    closing: composerIsClosing(phase),
+    error: phase.kind === 'failed' ? phase.message : undefined,
+    closeWithConfirmedDraft
+  };
+}

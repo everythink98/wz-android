@@ -3,6 +3,9 @@ import {
   applyTopicCategory,
   emptyTopicDraft,
   draftFromTopicEdit,
+  hasLinuxDoTopicMetadataConflict,
+  topicEditChanges,
+  yaohuoFileSizeLimit,
   validateTopicEdit,
   validateTopicDraft,
   type TopicCreationContext,
@@ -54,6 +57,44 @@ function yaohuoDraft(): Extract<TopicDraft, { source: 'yaohuo' }> {
 }
 
 describe('topic draft validation and category changes', () => {
+  it('compares tag identities across optional ids in edits and conflict checks', () => {
+    const context: TopicEditContext = {
+      source: 'linuxdo',
+      identityKey: 'user:1',
+      topicId: '123',
+      postId: 456,
+      original: { title: '原帖标题', body: '原始正文', categoryId: '4', tags: [{ name: '技术' }] },
+      permissions: { title: true, body: true, categoryId: true, tags: true, rank: false, additionalReward: false },
+      rules: ld
+    };
+    const draft = draftFromTopicEdit(context);
+    if (draft.source !== 'linuxdo') throw new Error('expected LinuxDo');
+    const tags = [{ id: 13, name: '技术' }];
+    expect(topicEditChanges({ ...draft, tags })).toEqual({});
+    const edit = { ...draft, categoryId: '5' };
+    expect(hasLinuxDoTopicMetadataConflict(edit, { ...context, original: { ...context.original, tags } })).toBe(false);
+    expect(
+      hasLinuxDoTopicMetadataConflict(edit, {
+        ...context,
+        original: { ...context.original, tags: [{ name: '生活' }] }
+      })
+    ).toBe(true);
+  });
+
+  it('combines a category voting default with site voting availability', () => {
+    const draft = emptyTopicDraft('linuxdo', 'user:1');
+    const rules = { ...ld, categories: [{ id: '7', name: '技术', defaultPostVoting: true }] };
+    expect(applyTopicCategory(draft, '7', { ...rules, postVotingEnabled: false })).toMatchObject({ postVoting: false });
+    expect(applyTopicCategory(draft, '7', rules)).toMatchObject({ postVoting: true });
+  });
+
+  it('uses an actual file extension or image MIME for the Yaohuo image limit', () => {
+    const file = { name: 'png', mimeType: 'application/octet-stream' };
+    expect(yaohuoFileSizeLimit(file)).toBe(1024 * 1024);
+    expect(yaohuoFileSizeLimit({ ...file, name: '图.PNG' })).toBe(10 * 1024 * 1024);
+    expect(yaohuoFileSizeLimit({ ...file, mimeType: 'image/png' })).toBe(10 * 1024 * 1024);
+  });
+
   it('revalidates unchanged tags when moving an existing topic to a restricted category', () => {
     const context: TopicEditContext = {
       source: 'linuxdo',

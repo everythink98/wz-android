@@ -1,6 +1,6 @@
+import { captureDiagnosticEvents } from '../../../tests/helpers/diagnosticEvents';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
-import type { DiagnosticEvent } from '@/platform/diagnostics/diagnosticPolicy';
 import { createDefaultWebViewUserAgentReader } from './androidWebViewUserAgentValue';
 
 afterEach(() => setDiagnosticWriter(null));
@@ -19,10 +19,7 @@ describe('Android WebView user agent', () => {
   });
 
   it('records one provider attempt for concurrent callers and keeps cached reads quiet', async () => {
-    const events: DiagnosticEvent[] = [];
-    setDiagnosticWriter((line) => {
-      events.push(JSON.parse(line));
-    });
+    const events = captureDiagnosticEvents();
     const provider = Promise.withResolvers<string>();
     const nativeRead = vi.fn(() => provider.promise);
     const read = createDefaultWebViewUserAgentReader(nativeRead);
@@ -55,8 +52,7 @@ describe('Android WebView user agent', () => {
     const nativeRead = vi.fn(async () => 'PRIVATE_DEVICE_USER_AGENT');
     const read = createDefaultWebViewUserAgentReader(nativeRead);
     let cachedRead: Promise<string> | undefined;
-    setDiagnosticWriter((line) => {
-      const event: DiagnosticEvent = JSON.parse(line);
+    setDiagnosticWriter((event) => {
       if (event.phase === 'finish' && event.outcome === 'success') cachedRead = read();
     });
 
@@ -79,8 +75,7 @@ describe('Android WebView user agent', () => {
     const read = createDefaultWebViewUserAgentReader(nativeRead);
     let nested: Promise<string> | undefined;
     let reentered = false;
-    setDiagnosticWriter((line) => {
-      const event: DiagnosticEvent = JSON.parse(line);
+    setDiagnosticWriter((event) => {
       if (event.operation === 'read-user-agent' && event.phase === 'intent' && !reentered) {
         reentered = true;
         nested = read();
@@ -110,10 +105,7 @@ describe('Android WebView user agent', () => {
   });
 
   it('closes a failed provider attempt and records a fresh retry without the native error text', async () => {
-    const events: DiagnosticEvent[] = [];
-    setDiagnosticWriter((line) => {
-      events.push(JSON.parse(line));
-    });
+    const events = captureDiagnosticEvents();
     const nativeRead = vi
       .fn<() => Promise<unknown>>()
       .mockRejectedValueOnce(new Error('PRIVATE_DEVICE_PROVIDER_ERROR'))

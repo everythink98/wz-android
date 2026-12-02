@@ -422,7 +422,7 @@ select:focus-visible {
   padding: 2px 6px;
   border: 1px solid var(--line);
   border-radius: 6px;
-  background: var(--surface2);
+  background: var(--surface-2);
   box-decoration-break: clone;
   -webkit-box-decoration-break: clone;
   overflow-wrap: anywhere;

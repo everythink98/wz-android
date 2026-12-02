@@ -6,7 +6,7 @@ import { useForumCatalogRuntime } from '@/app/useForumCatalogRuntime';
 import { createEmptyReaderData, topicKey } from '@/domain/reader/readerData';
 import { canonicalEnabledSourcesKey, projectContentSourcePreferences } from '@/domain/reader/contentSourcePreferences';
 import { annotateSourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
-import { createDiscourseReadingRuntime } from '@/platform/query/discourseReadingRuntime';
+import { createDiscourseReadingRuntime, discourseReadingQueryKey } from '@/platform/query/discourseReadingRuntime';
 import { readingResumeAnchor } from '@/domain/forum/discourseReading';
 import { createReadGateway, type ReadGateway } from '@/sources/readGateway';
 import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
@@ -659,7 +659,7 @@ describe('Feed controller sessions', () => {
     await act(async () => {
       authenticated = true;
       sessionEpochs = { ...sessionEpochs, yaohuo: sessionEpochs.yaohuo + 1 };
-      hook.rerender({});
+      await hook.rerender({});
     });
     await waitFor(() => expect(identities()).toEqual(expect.arrayContaining(['linuxdo:1', 'yaohuo:2'])));
     expect(identities()).toHaveLength(2);
@@ -669,7 +669,7 @@ describe('Feed controller sessions', () => {
     await act(async () => {
       authenticated = false;
       sessionEpochs = { ...sessionEpochs, yaohuo: sessionEpochs.yaohuo + 1 };
-      hook.rerender({});
+      await hook.rerender({});
     });
     await waitFor(() => expect(hook.result.current.feedBusy).toBe(false));
     await waitFor(() => expect(identities()).toEqual(['linuxdo:1']));
@@ -697,8 +697,7 @@ describe('Feed controller sessions', () => {
           showYaohuoLogin: jest.fn(),
           readGateway: {
             getCategories: jest.fn(async () => ({ items: [], errors: {} })),
-            getFeed,
-            hasYaohuoCredential: jest.fn(async () => false)
+            getFeed
           } as unknown as ReadGateway
         })
       );
@@ -764,8 +763,7 @@ describe('Feed controller sessions', () => {
         showYaohuoLogin: jest.fn(),
         readGateway: {
           getCategories: jest.fn(async () => ({ items: [], errors: {} })),
-          getFeed,
-          hasYaohuoCredential: jest.fn(async () => false)
+          getFeed
         } as unknown as ReadGateway
       })
     );
@@ -811,8 +809,7 @@ describe('Feed controller sessions', () => {
         showYaohuoLogin: jest.fn(),
         readGateway: {
           getCategories: jest.fn(async () => ({ items: [], errors: {} })),
-          getFeed,
-          hasYaohuoCredential: jest.fn(async () => false)
+          getFeed
         } as unknown as ReadGateway
       })
     );
@@ -902,8 +899,7 @@ describe('Feed controller sessions', () => {
     );
     const readGateway = {
       getCategories: jest.fn(async () => ({ items: [], errors: {} })),
-      getFeed,
-      hasYaohuoCredential: jest.fn(async () => false)
+      getFeed
     } as unknown as ReadGateway;
     let readerData = readerDataWithEnabledSources(['v2ex', 'nodeseek']);
     const hook = await renderHook(() =>
@@ -924,10 +920,7 @@ describe('Feed controller sessions', () => {
     expect(requests[0].context?.plan).toMatchObject({ sites: [{ source: 'v2ex' }, { source: 'nodeseek' }] });
 
     readerData = readerDataWithEnabledSources(['v2ex']);
-    await act(async () => {
-      hook.rerender({});
-      await Promise.resolve();
-    });
+    await hook.rerender({});
 
     await waitFor(() => expect(requests).toHaveLength(2));
     expect(requests[0].signal.aborted).toBe(true);
@@ -947,8 +940,7 @@ describe('Feed controller sessions', () => {
     const getFeed = jest.fn(async () => ({ items: [topic], errors: {}, hasMore: false, nextPage: null }));
     const readGateway = {
       getCategories: jest.fn(async () => ({ items: [], errors: {} })),
-      getFeed,
-      hasYaohuoCredential: jest.fn(async () => false)
+      getFeed
     } as unknown as ReadGateway;
     let readerData = readerDataWithEnabledSources(['v2ex', 'nodeseek']);
     const hook = await renderHook(() =>
@@ -967,10 +959,7 @@ describe('Feed controller sessions', () => {
 
     await waitFor(() => expect(hook.result.current.activeFeedState.items).toEqual([topic]));
     readerData = readerDataWithEnabledSources([]);
-    await act(async () => {
-      hook.rerender({});
-      await Promise.resolve();
-    });
+    await hook.rerender({});
 
     expect(getFeed).toHaveBeenCalledTimes(1);
     expect(hook.result.current.activeFeedState.items).toEqual([]);
@@ -997,8 +986,7 @@ describe('Feed controller sessions', () => {
     }));
     const readGateway = {
       getCategories: jest.fn(async () => ({ items: [], errors: {} })),
-      getFeed,
-      hasYaohuoCredential: jest.fn(async () => false)
+      getFeed
     } as unknown as ReadGateway;
     const notify = jest.fn();
     const cancelQueries = jest.spyOn(appQueryClient, 'cancelQueries');
@@ -1027,10 +1015,7 @@ describe('Feed controller sessions', () => {
     const cancelCountBeforeReorder = cancelQueries.mock.calls.length;
     const removeCountBeforeReorder = removeQueries.mock.calls.length;
     readerData = readerDataWithEnabledSources(['nodeseek', 'v2ex']);
-    await act(async () => {
-      hook.rerender({});
-      await Promise.resolve();
-    });
+    await hook.rerender({});
 
     expect(hook.result.current.feedSource).toBe('v2ex');
     expect(hook.result.current.categoryFilter).toBe('qna');
@@ -1039,10 +1024,7 @@ describe('Feed controller sessions', () => {
     expect(removeQueries).toHaveBeenCalledTimes(removeCountBeforeReorder);
 
     readerData = readerDataWithEnabledSources([]);
-    await act(async () => {
-      hook.rerender({});
-      await Promise.resolve();
-    });
+    await hook.rerender({});
 
     expect(hook.result.current.feedSource).toBe('all');
     expect(hook.result.current.categoryFilter).toBe('');
@@ -1090,8 +1072,7 @@ describe('Feed controller sessions', () => {
     });
     const readGateway = {
       getCategories: jest.fn(async () => ({ items: [], errors: {} })),
-      getFeed,
-      hasYaohuoCredential: jest.fn(async () => false)
+      getFeed
     } as unknown as ReadGateway;
     const notify = jest.fn();
     const hook = await renderHook(() =>
@@ -1182,8 +1163,7 @@ describe('Feed controller sessions', () => {
         errors: partialErrors,
         hasMore: false,
         nextPage: null
-      })),
-      hasYaohuoCredential: jest.fn(async () => false)
+      }))
     } as unknown as ReadGateway;
     const notify = jest.fn();
     let active = true;
@@ -1245,8 +1225,7 @@ describe('Feed controller sessions', () => {
       const notify = jest.fn();
       const readGateway = {
         getCategories: jest.fn(async () => ({ items: [], errors: {} })),
-        getFeed,
-        hasYaohuoCredential: jest.fn(async () => false)
+        getFeed
       } as unknown as ReadGateway;
       let sessionEpochs = initialForumSessionEpochs;
       let active = true;
@@ -1267,17 +1246,11 @@ describe('Feed controller sessions', () => {
       await waitFor(() => expect(getFeed).toHaveBeenCalledTimes(1));
 
       active = false;
-      await act(async () => {
-        hook.rerender({});
-        await Promise.resolve();
-      });
+      await hook.rerender({});
       await waitFor(() => expect(feedSignals[0]?.aborted).toBe(true));
 
       if (session === 'changed') sessionEpochs = { ...initialForumSessionEpochs, linuxdo: 1 };
-      await act(async () => {
-        hook.rerender({});
-        await Promise.resolve();
-      });
+      await hook.rerender({});
       await act(async () => {
         pendingFeed.resolve({
           items: [],
@@ -1342,8 +1315,7 @@ describe('Feed controller sessions', () => {
     });
     const readGateway = {
       getCategories,
-      getFeed,
-      hasYaohuoCredential: jest.fn(async () => false)
+      getFeed
     } as unknown as ReadGateway;
     let linuxDoVerificationActive = false;
     const hook = await renderHook(() =>
@@ -1365,19 +1337,13 @@ describe('Feed controller sessions', () => {
     });
 
     linuxDoVerificationActive = true;
-    await act(async () => {
-      hook.rerender({});
-      await Promise.resolve();
-    });
+    await hook.rerender({});
     await waitFor(() => expect(categorySignals[0]?.aborted).toBe(true));
     expect(feedSignals[0]?.aborted).toBe(false);
     expect(getCategories).toHaveBeenCalledTimes(4);
 
     linuxDoVerificationActive = false;
-    await act(async () => {
-      hook.rerender({});
-      await Promise.resolve();
-    });
+    await hook.rerender({});
     await waitFor(() => expect(getCategories).toHaveBeenCalledTimes(5));
     expect(getFeed).toHaveBeenCalledTimes(1);
 
@@ -1470,8 +1436,7 @@ describe('Feed controller sessions', () => {
     );
     const readGateway = {
       getCategories: jest.fn(async () => ({ items: [], errors: {} })),
-      getFeed,
-      hasYaohuoCredential: jest.fn(async () => false)
+      getFeed
     } as unknown as ReadGateway;
     let identityBarriers: SessionSource[] = [];
     let sessionEpochs: ForumSessionEpochs = initialForumSessionEpochs;
@@ -1502,10 +1467,7 @@ describe('Feed controller sessions', () => {
 
     identityBarriers = [...sessionSources];
     sessionEpochs = { ...sessionEpochs, nodeseek: sessionEpochs.nodeseek + 1 };
-    await act(async () => {
-      hook.rerender({});
-      await Promise.resolve();
-    });
+    await hook.rerender({});
 
     let loadOutcome: Awaited<ReturnType<typeof hook.result.current.loadFeed>> | undefined;
     await act(async () => {
@@ -1565,8 +1527,7 @@ describe('Feed controller sessions', () => {
     const showLinuxDoVerification = jest.fn<void, [message?: string, recovery?: ReadRecovery]>();
     const readGateway = {
       getCategories: jest.fn(async () => ({ items: [], errors: {} })),
-      getFeed,
-      hasYaohuoCredential: jest.fn(async () => false)
+      getFeed
     } as unknown as ReadGateway;
     let identityBarriers: SessionSource[] = [];
     const hook = await renderHook(() =>
@@ -1604,10 +1565,7 @@ describe('Feed controller sessions', () => {
     expect(getFeed.mock.calls.filter(([request]) => request.source === 'linuxdo')).toHaveLength(2);
 
     identityBarriers = ['linuxdo'];
-    await act(async () => {
-      hook.rerender({});
-      await Promise.resolve();
-    });
+    await hook.rerender({});
 
     let recoveryOutcome: Awaited<ReturnType<ReadRecovery['resume']>> | undefined;
     await act(async () => {
@@ -1636,8 +1594,7 @@ describe('Feed controller sessions', () => {
     );
     const readGateway = {
       getCategories,
-      getFeed,
-      hasYaohuoCredential: jest.fn(async () => false)
+      getFeed
     } as unknown as ReadGateway;
     let catalogActive = true;
     const hook = await renderHook(() =>
@@ -1659,10 +1616,7 @@ describe('Feed controller sessions', () => {
     expect(categorySignals.every((signal) => !signal.aborted)).toBe(true);
 
     catalogActive = false;
-    await act(async () => {
-      hook.rerender({});
-      await Promise.resolve();
-    });
+    await hook.rerender({});
     await waitFor(() => expect(categorySignals.every((signal) => signal.aborted)).toBe(true));
     expect(getFeed).not.toHaveBeenCalled();
   });
@@ -1681,8 +1635,7 @@ describe('Feed controller sessions', () => {
     const showNodeSeekVerification = jest.fn<void, [message?: string]>();
     const readGateway = {
       getCategories,
-      getFeed: jest.fn(async () => ({ items: [], errors: {}, hasMore: false, nextPage: null })),
-      hasYaohuoCredential: jest.fn(async () => false)
+      getFeed: jest.fn(async () => ({ items: [], errors: {}, hasMore: false, nextPage: null }))
     } as unknown as ReadGateway;
     let active = true;
     const hook = await renderHook(() =>
@@ -1704,10 +1657,7 @@ describe('Feed controller sessions', () => {
     showNodeSeekVerification.mockClear();
 
     active = false;
-    await act(async () => {
-      hook.rerender({});
-      await Promise.resolve();
-    });
+    await hook.rerender({});
     await act(async () => {
       sharedCategories.reject(new Error('共享分类读取失败'));
       await sharedCategories.promise.catch(() => undefined);
@@ -1749,8 +1699,7 @@ describe('Feed controller sessions', () => {
             items: source === 'yaohuo' ? [category] : [],
             errors: {}
           })),
-          getFeed,
-          hasYaohuoCredential: jest.fn(async () => false)
+          getFeed
         } as unknown as ReadGateway
       })
     );
@@ -1760,19 +1709,13 @@ describe('Feed controller sessions', () => {
 
     const readsBeforeOpen = getFeed.mock.calls.length;
     identityBarriers = ['yaohuo'];
-    await act(async () => {
-      hook.rerender({});
-      await Promise.resolve();
-    });
+    await hook.rerender({});
     await waitFor(() => expect(getFeed.mock.calls.length).toBeGreaterThan(readsBeforeOpen));
     expect(showYaohuoLogin).toHaveBeenCalledTimes(1);
 
     const readsBeforeClose = getFeed.mock.calls.length;
     identityBarriers = [];
-    await act(async () => {
-      hook.rerender({});
-      await Promise.resolve();
-    });
+    await hook.rerender({});
     await waitFor(() => expect(getFeed.mock.calls.length).toBeGreaterThan(readsBeforeClose));
     await waitFor(() =>
       expect(
@@ -1825,8 +1768,7 @@ describe('Feed controller sessions', () => {
     );
     const readGateway = {
       getCategories,
-      getFeed,
-      hasYaohuoCredential: jest.fn(async () => false)
+      getFeed
     } as unknown as ReadGateway;
     const readerData = createEmptyReaderData();
     const notify = jest.fn();
@@ -1894,8 +1836,7 @@ describe('Feed controller sessions', () => {
           hasMore: false,
           nextPage: null
         };
-      }),
-      hasYaohuoCredential: jest.fn(async () => false)
+      })
     } as unknown as ReadGateway;
     const notify = jest.fn();
     const readerData = createEmptyReaderData();
@@ -1924,7 +1865,7 @@ describe('Feed controller sessions', () => {
     await act(async () => {
       resetForumSourceQueries('nodeseek', appQueryClient);
       sessionEpochs = { ...sessionEpochs, nodeseek: sessionEpochs.nodeseek + 1 };
-      hook.rerender({});
+      await hook.rerender({});
     });
 
     await waitFor(() => expect(hook.result.current.activeFeedState.items).toEqual([newTopic]));
@@ -1956,8 +1897,7 @@ describe('Feed controller sessions', () => {
     }>();
     const readGateway = {
       getCategories: jest.fn(async () => ({ items: [], errors: {} })),
-      getFeed: jest.fn(async () => safeRead.promise),
-      hasYaohuoCredential: jest.fn(async () => false)
+      getFeed: jest.fn(async () => safeRead.promise)
     } as unknown as ReadGateway;
     appQueryClient.clear();
     appQueryClient.setQueryData(
@@ -2082,8 +2022,7 @@ describe('Feed controller sessions', () => {
     appQueryClient.setQueryData(categoryV2exKey, cachedFeed([cachedLatestTopic]));
     const readGateway = {
       getCategories: jest.fn(async () => ({ items: [], errors: {} })),
-      getFeed,
-      hasYaohuoCredential: jest.fn(async () => false)
+      getFeed
     } as unknown as ReadGateway;
     const hook = await renderNativeHook(
       () =>
@@ -2160,8 +2099,7 @@ describe('Feed controller sessions', () => {
     );
     const readGateway = {
       getCategories: jest.fn(async () => ({ items: [], errors: {} })),
-      getFeed: jest.fn(async () => ({ items: [], errors: {}, hasMore: false, nextPage: null })),
-      hasYaohuoCredential: jest.fn(async () => false)
+      getFeed: jest.fn(async () => ({ items: [], errors: {}, hasMore: false, nextPage: null }))
     } as unknown as ReadGateway;
     const hook = await renderNativeHook(
       () =>
@@ -2265,8 +2203,7 @@ describe('Feed controller sessions', () => {
     );
     const readGateway = {
       getCategories: jest.fn(async () => ({ items: [], errors: {} })),
-      getFeed,
-      hasYaohuoCredential: jest.fn(async () => false)
+      getFeed
     } as unknown as ReadGateway;
     const hook = await renderNativeHook(
       () =>
@@ -2346,8 +2283,7 @@ describe('Feed controller sessions', () => {
     );
     const readGateway = {
       getCategories: jest.fn(async () => ({ items: [], errors: {} })),
-      getFeed,
-      hasYaohuoCredential: jest.fn(async () => false)
+      getFeed
     } as unknown as ReadGateway;
     appQueryClient.clear();
     appQueryClient.setQueryData(
@@ -2454,8 +2390,7 @@ describe('Feed controller sessions', () => {
     const showNodeSeekVerification = jest.fn();
     const readGateway = {
       getCategories: jest.fn(async () => ({ items: [], errors: {} })),
-      getFeed: jest.fn(async () => ({ items: [], errors: {}, hasMore: false, nextPage: null })),
-      hasYaohuoCredential: jest.fn(async () => false)
+      getFeed: jest.fn(async () => ({ items: [], errors: {}, hasMore: false, nextPage: null }))
     } as unknown as ReadGateway;
     const hook = await renderNativeHook(
       () =>
@@ -2518,8 +2453,7 @@ describe('Feed controller sessions', () => {
           return safeRead.promise;
         }
         return nextRead.promise;
-      }),
-      hasYaohuoCredential: jest.fn(async () => false)
+      })
     } as unknown as ReadGateway;
     let identityBarriers: SessionSource[] = ['nodeseek', 'linuxdo'];
     const hook = await renderHook(() =>
@@ -2539,10 +2473,7 @@ describe('Feed controller sessions', () => {
     await waitFor(() => expect(readGateway.getFeed).toHaveBeenCalledTimes(1));
 
     identityBarriers = ['linuxdo'];
-    await act(async () => {
-      hook.rerender({});
-      await Promise.resolve();
-    });
+    await hook.rerender({});
 
     expect(firstAbort).toHaveBeenCalledTimes(1);
     expect(readGateway.getFeed).toHaveBeenCalledTimes(2);
@@ -2611,8 +2542,7 @@ describe('Feed controller sessions', () => {
         return feedReadCount === 1
           ? { items: [safeTopic], errors: {}, hasMore: false as const, nextPage: null }
           : fullRead.promise;
-      }),
-      hasYaohuoCredential: jest.fn(async () => false)
+      })
     } as unknown as ReadGateway;
     appQueryClient.clear();
     appQueryClient.setQueryData(
@@ -2671,10 +2601,7 @@ describe('Feed controller sessions', () => {
 
     identityBarriers = [];
     sessionEpochs = { ...sessionEpochs, nodeseek: sessionEpochs.nodeseek + 1 };
-    await act(async () => {
-      hook.rerender({});
-      await Promise.resolve();
-    });
+    await hook.rerender({});
 
     await waitFor(() => expect(readGateway.getFeed).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(readGateway.getCategories).toHaveBeenCalledTimes(5));
@@ -2733,8 +2660,7 @@ describe('Feed controller sessions', () => {
           return readCount === 1
             ? { items: retainedTopics, errors: {}, hasMore: true as const, nextPage: 2 }
             : fullRead.promise;
-        }),
-        hasYaohuoCredential: jest.fn(async () => false)
+        })
       } as unknown as ReadGateway;
       let identityBarriers: SessionSource[] = ['nodeseek'];
       const renderedKeys: string[][] = [];
@@ -2757,10 +2683,7 @@ describe('Feed controller sessions', () => {
 
       await waitFor(() => expect(hook.result.current.activeFeedState.items).toEqual(retainedTopics));
       identityBarriers = [];
-      await act(async () => {
-        hook.rerender({});
-        await Promise.resolve();
-      });
+      await hook.rerender({});
       await waitFor(() => expect(readGateway.getFeed).toHaveBeenCalledTimes(2));
 
       expect(hook.result.current.activeFeedState.items).toEqual(retainedTopics);
@@ -2806,8 +2729,7 @@ describe('Feed controller sessions', () => {
       getFeed: jest.fn(async () => {
         readCount += 1;
         return readCount === 1 ? { items: [], errors: {}, hasMore: false as const, nextPage: null } : fullRead.promise;
-      }),
-      hasYaohuoCredential: jest.fn(async () => false)
+      })
     } as unknown as ReadGateway;
     let identityBarriers: SessionSource[] = ['nodeseek'];
     const hook = await renderHook(() =>
@@ -2827,10 +2749,7 @@ describe('Feed controller sessions', () => {
 
     await waitFor(() => expect(hook.result.current.feedBusy).toBe(false));
     identityBarriers = [];
-    await act(async () => {
-      hook.rerender({});
-      await Promise.resolve();
-    });
+    await hook.rerender({});
     await waitFor(() => expect(readGateway.getFeed).toHaveBeenCalledTimes(2));
     expect(hook.result.current.feedBusy).toBe(true);
 
@@ -2865,8 +2784,7 @@ describe('Feed controller sessions', () => {
           return nodeSeekReads === 2 ? fullRead.promise : changedEpochRead.promise;
         }
       ),
-      getFeed: jest.fn(async () => ({ items: [], errors: {}, hasMore: false, nextPage: null })),
-      hasYaohuoCredential: jest.fn(async () => false)
+      getFeed: jest.fn(async () => ({ items: [], errors: {}, hasMore: false, nextPage: null }))
     } as unknown as ReadGateway;
     let identityBarriers: SessionSource[] = ['nodeseek'];
     let sessionEpochs = initialForumSessionEpochs;
@@ -2891,10 +2809,7 @@ describe('Feed controller sessions', () => {
 
     await waitFor(() => expect(hook.result.current.categories).toEqual([unchangedCategory, safeCategory]));
     identityBarriers = [];
-    await act(async () => {
-      hook.rerender({});
-      await Promise.resolve();
-    });
+    await hook.rerender({});
     await waitFor(() => expect(readGateway.getCategories).toHaveBeenCalledTimes(5));
     expect(hook.result.current.categories).toEqual([unchangedCategory, safeCategory]);
 
@@ -2907,10 +2822,7 @@ describe('Feed controller sessions', () => {
     );
 
     identityBarriers = ['nodeseek', 'linuxdo'];
-    await act(async () => {
-      hook.rerender({});
-      await Promise.resolve();
-    });
+    await hook.rerender({});
     await waitFor(() => expect(readGateway.getCategories).toHaveBeenCalledTimes(6));
     expect(hook.result.current.categories).toEqual([safeCategory]);
 
@@ -2918,7 +2830,7 @@ describe('Feed controller sessions', () => {
     identityBarriers = ['linuxdo'];
     await act(async () => {
       resetForumSourceQueries('nodeseek', appQueryClient);
-      hook.rerender({});
+      await hook.rerender({});
       await Promise.resolve();
     });
     await waitFor(() => expect(readGateway.getCategories).toHaveBeenCalledTimes(7));
@@ -2930,7 +2842,7 @@ describe('Feed controller sessions', () => {
       changedEpochRead.resolve({ items: [], errors: {} });
       await changedEpochRead.promise;
       await new Promise((resolve) => setTimeout(resolve, 0));
-      hook.rerender({});
+      await hook.rerender({});
       await Promise.resolve();
     });
     expect(hook.result.current.categories).toEqual([safeCategory]);
@@ -2956,8 +2868,7 @@ describe('Feed controller sessions', () => {
     });
     const readGateway = {
       getCategories,
-      getFeed: jest.fn(async () => ({ items: [], errors: {}, hasMore: false, nextPage: null })),
-      hasYaohuoCredential: jest.fn(async () => false)
+      getFeed: jest.fn(async () => ({ items: [], errors: {}, hasMore: false, nextPage: null }))
     } as unknown as ReadGateway;
     const hook = await renderHook(() =>
       useFeedRuntime({
@@ -2983,7 +2894,7 @@ describe('Feed controller sessions', () => {
     sessionEpochs = { ...sessionEpochs, nodeseek: sessionEpochs.nodeseek + 1 };
     await act(async () => {
       resetForumSourceQueries('nodeseek', appQueryClient);
-      hook.rerender({});
+      await hook.rerender({});
       await Promise.resolve();
     });
     await waitFor(() => expect(getCategories).toHaveBeenCalledTimes(5));
@@ -2995,7 +2906,7 @@ describe('Feed controller sessions', () => {
       changedEpochRead.resolve({ items: [], errors: {} });
       await changedEpochRead.promise;
       await new Promise((resolve) => setTimeout(resolve, 0));
-      hook.rerender({});
+      await hook.rerender({});
       await Promise.resolve();
     });
     expect(hook.result.current.categories).toEqual([unchangedCategory, safeCategory]);
@@ -3052,8 +2963,7 @@ describe('Feed controller sessions', () => {
           return { items: [oldTopic], errors: {}, hasMore: false, nextPage: null };
         }
         return readCount === 2 ? dirtyRead.promise : newEpochRead.promise;
-      }),
-      hasYaohuoCredential: jest.fn(async () => false)
+      })
     } as unknown as ReadGateway;
     let identityBarriers: SessionSource[] = [];
     let sessionEpochs = initialForumSessionEpochs;
@@ -3078,10 +2988,7 @@ describe('Feed controller sessions', () => {
     await waitFor(() => expect(hook.result.current.activeFeedState.items).toEqual([oldTopic]));
 
     identityBarriers = ['nodeseek'];
-    await act(async () => {
-      hook.rerender({});
-      await Promise.resolve();
-    });
+    await hook.rerender({});
     await waitFor(() => expect(readGateway.getFeed).toHaveBeenCalledTimes(2));
     expect(hook.result.current.activeFeedState.items).toEqual([]);
 
@@ -3107,7 +3014,7 @@ describe('Feed controller sessions', () => {
       resetForumSourceQueries('nodeseek', appQueryClient);
       sessionEpochs = { ...sessionEpochs, nodeseek: sessionEpochs.nodeseek + 1 };
       identityBarriers = [];
-      hook.rerender({});
+      await hook.rerender({});
       await Promise.resolve();
     });
 
@@ -3197,8 +3104,7 @@ describe('Feed controller sessions', () => {
     });
     const readGateway = {
       getCategories: jest.fn(async () => ({ items: [], errors: {} })),
-      getFeed,
-      hasYaohuoCredential: jest.fn(async () => false)
+      getFeed
     } as unknown as ReadGateway;
     const notify = jest.fn();
     let settleCanceledRefreshInLayout = false;
@@ -3244,7 +3150,7 @@ describe('Feed controller sessions', () => {
     const changedEpochCallStart = getFeed.mock.calls.length;
     await act(async () => {
       resetForumSourceQueries('nodeseek', appQueryClient);
-      hook.rerender({});
+      await hook.rerender({});
       await Promise.resolve();
     });
     await waitFor(() => expect(getFeed.mock.calls.length).toBeGreaterThan(changedEpochCallStart));
@@ -3263,7 +3169,7 @@ describe('Feed controller sessions', () => {
     await waitFor(() => expect(hook.result.current.activeFeedState.hasMore).toBe(true));
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
-      hook.rerender({});
+      await hook.rerender({});
       await Promise.resolve();
     });
     expect(hook.result.current.activeFeedState.items).toEqual([firstSafeTopic]);
@@ -3285,10 +3191,7 @@ describe('Feed controller sessions', () => {
     expect(hook.result.current.activeFeedState.refreshing).toBe(false);
     expect(notify).not.toHaveBeenCalled();
     active = true;
-    await act(async () => {
-      hook.rerender({});
-      await Promise.resolve();
-    });
+    await hook.rerender({});
     expect(hook.result.current.activeFeedState.items).toEqual([firstSafeTopic]);
 
     await act(async () => {
@@ -3398,8 +3301,7 @@ describe('Feed controller sessions', () => {
     });
     const readGateway = {
       getCategories: jest.fn(async () => ({ items: [], errors: {} })),
-      getFeed,
-      hasYaohuoCredential: jest.fn(async () => false)
+      getFeed
     } as unknown as ReadGateway;
     const hook = await renderHook(() =>
       useFeedRuntime({
@@ -3434,10 +3336,7 @@ describe('Feed controller sessions', () => {
 
     phase = 'barrier';
     identityBarriers = ['nodeseek', 'linuxdo'];
-    await act(async () => {
-      hook.rerender({});
-      await Promise.resolve();
-    });
+    await hook.rerender({});
     await waitFor(() => expect(readGateway.getFeed).toHaveBeenCalledTimes(3));
     await act(async () => {
       barrierRead.resolve({ items: [safeTopic], errors: {}, hasMore: false, nextPage: null });
@@ -3451,7 +3350,7 @@ describe('Feed controller sessions', () => {
     const changedEpochCallStart = getFeed.mock.calls.length;
     await act(async () => {
       resetForumSourceQueries('nodeseek', appQueryClient);
-      hook.rerender({});
+      await hook.rerender({});
       await Promise.resolve();
     });
     await waitFor(() => expect(getFeed.mock.calls.length).toBeGreaterThan(changedEpochCallStart));
@@ -3571,8 +3470,7 @@ describe('Feed controller sessions', () => {
         return page === 1
           ? { items: firstPage, errors: {}, hasMore: true, nextPage: 2 }
           : { items: [secondPageSafeTopic, secondPageTopic], errors: {}, hasMore: false, nextPage: null };
-      }),
-      hasYaohuoCredential: jest.fn(async () => false)
+      })
     } as unknown as ReadGateway;
     const hook = await renderHook(() =>
       useFeedRuntime({
@@ -3599,10 +3497,7 @@ describe('Feed controller sessions', () => {
     });
     await waitFor(() => expect(hook.result.current.activeFeedState.items.map(topicKey)).toEqual(loadedKeys));
     identityBarriers = ['nodeseek'];
-    await act(async () => {
-      hook.rerender({});
-      await Promise.resolve();
-    });
+    await hook.rerender({});
     await waitFor(() => expect(readGateway.getFeed).toHaveBeenCalledTimes(3));
     expect(hook.result.current.activeFeedState.items.map(topicKey)).toEqual(
       [firstPage[1], secondPageSafeTopic].map(topicKey)
@@ -3619,10 +3514,7 @@ describe('Feed controller sessions', () => {
 
     identityBarriers = [];
     sessionEpochs = { ...sessionEpochs, nodeseek: sessionEpochs.nodeseek + 1 };
-    await act(async () => {
-      hook.rerender({});
-      await Promise.resolve();
-    });
+    await hook.rerender({});
     await waitFor(() => expect(readGateway.getFeed).toHaveBeenCalledTimes(4));
     expect(hook.result.current.activeFeedState.items.map(topicKey)).toEqual([topicKey(firstPage[1])]);
 
@@ -3668,8 +3560,7 @@ describe('Feed controller sessions', () => {
     );
     const readGateway = {
       getCategories: jest.fn(async () => ({ items: [], errors: {} })),
-      getFeed,
-      hasYaohuoCredential: jest.fn(async () => false)
+      getFeed
     } as unknown as ReadGateway;
     const hook = await renderHook(() =>
       useFeedRuntime({
@@ -3745,8 +3636,7 @@ describe('Feed controller sessions', () => {
               nextPage: null
             }
           : { items: [secondTopic], errors: {}, hasMore: false, nextPage: null };
-      }),
-      hasYaohuoCredential: jest.fn(async () => false)
+      })
     } as unknown as ReadGateway;
     const readerData = createEmptyReaderData();
     const notify = jest.fn();
@@ -3817,8 +3707,7 @@ describe('Feed controller sessions', () => {
           };
         }
         throw new Error('恢复后网络失败');
-      }),
-      hasYaohuoCredential: jest.fn(async () => false)
+      })
     } as unknown as ReadGateway;
     const showLinuxDoVerification = jest.fn();
     const hook = await renderHook(() =>
@@ -3901,8 +3790,7 @@ describe('Feed controller sessions', () => {
         showYaohuoLogin: jest.fn(),
         readGateway: {
           getCategories: jest.fn(async () => ({ items: [], errors: {} })),
-          getFeed,
-          hasYaohuoCredential: jest.fn(async () => false)
+          getFeed
         } as unknown as ReadGateway
       })
     );
@@ -3971,8 +3859,7 @@ describe('Feed controller sessions', () => {
     });
     const readGateway = {
       getCategories: jest.fn(async () => ({ items: [], errors: {} })),
-      getFeed,
-      hasYaohuoCredential: jest.fn(async () => false)
+      getFeed
     } as unknown as ReadGateway;
     const showLinuxDoVerification = jest.fn();
     const hook = await renderHook(() =>
@@ -4062,8 +3949,7 @@ describe('Feed controller sessions', () => {
           return page === 1
             ? { items: firstPage, errors: {}, hasMore: true, nextPage: 2 }
             : { items: [nextPageTopic], errors: {}, hasMore: false, nextPage: null };
-        }),
-        hasYaohuoCredential: jest.fn(async () => false)
+        })
       } as unknown as ReadGateway;
       const hook = await renderHook(() =>
         useFeedRuntime({
@@ -4106,8 +3992,7 @@ describe('Feed controller sessions', () => {
           ? { items: [], errors: {} }
           : { items: [], errors: { v2ex: { kind: 'ordinary' as const, message: '分类读取失败' } } }
       ),
-      getFeed: jest.fn(async () => ({ items: [], errors: {}, hasMore: false, nextPage: null })),
-      hasYaohuoCredential: jest.fn(async () => false)
+      getFeed: jest.fn(async () => ({ items: [], errors: {}, hasMore: false, nextPage: null }))
     } as unknown as ReadGateway;
     const notify = jest.fn();
     const readerData = createEmptyReaderData();
@@ -4175,8 +4060,7 @@ describe('Feed controller sessions', () => {
               hasMore: false,
               nextPage: null
             };
-      }),
-      hasYaohuoCredential: jest.fn(async () => false)
+      })
     } as unknown as ReadGateway;
     const notify = jest.fn();
     const readerData = createEmptyReaderData();
@@ -4252,8 +4136,7 @@ describe('Feed controller sessions', () => {
           page === 1
             ? { items: [firstTopic], errors: {}, hasMore: true, nextPage: 2, nextCursor: 'page-2' }
             : secondPage
-        ),
-        hasYaohuoCredential: jest.fn(async () => false)
+        )
       } as unknown as ReadGateway;
       const readerData = createEmptyReaderData();
       const notify = jest.fn();
@@ -4396,11 +4279,18 @@ describe('Feed controller sessions', () => {
   it('updates feed read-status filter and continue-reading position after stale unseen backfill and topicUpdates floor regression', async () => {
     const enabledSources: Source[] = ['linuxdo'];
     const readerData = readerDataWithEnabledSources(enabledSources);
+    let scope: string | null = 'alice';
+    let sessionEpochs = { ...initialForumSessionEpochs, linuxdo: 1 };
     const reading = createDiscourseReadingRuntime({
       queryClient: appQueryClient,
-      scope: () => 'alice',
+      scope: () => scope,
       send: async () => undefined
     });
+    const observers = (account: string) =>
+      appQueryClient
+        .getQueryCache()
+        .find({ queryKey: discourseReadingQueryKey(account), exact: true })
+        ?.getObserversCount() ?? 0;
     const makeRow = (id: number, extra: Record<string, unknown> = {}) => ({
       id,
       slug: `topic-${id}`,
@@ -4430,7 +4320,7 @@ describe('Feed controller sessions', () => {
         return Response.json({
           topic_list: {
             topics: [
-              makeRow(1, { last_read_post_number: 7, highest_post_number: 12 }),
+              makeRow(1, scope === 'alice' ? { last_read_post_number: 7 } : { unseen: true }),
               makeRow(2, { unseen: true, highest_post_number: 12 }),
               ...Array.from({ length: 28 }, (_, index) => makeRow(index + 3, { unseen: true, highest_post_number: 12 }))
             ],
@@ -4459,11 +4349,11 @@ describe('Feed controller sessions', () => {
       readSessionRuntimeSnapshot: (source) => ({
         source,
         sourceEnabled: true,
-        authenticated: true,
+        authenticated: Boolean(scope),
         authSurfaceOpen: false,
-        identityKey: 'alice',
-        identityTrust: 'confirmed',
-        sessionEpoch: 1
+        identityKey: scope ?? `${source}:anonymous`,
+        identityTrust: scope ? 'confirmed' : 'none',
+        sessionEpoch: sessionEpochs[source]
       })
     });
     const hook = await renderHook(() =>
@@ -4472,6 +4362,7 @@ describe('Feed controller sessions', () => {
         enabledSources,
         enabledSourcesKey: canonicalEnabledSourcesKey(readerData.settings.contentSources),
         catalogCategories: [],
+        sessionEpochs,
         linuxDoVerificationActive: false,
         notify: jest.fn(),
         readerData,
@@ -4486,11 +4377,17 @@ describe('Feed controller sessions', () => {
       await waitFor(() => expect(hook.result.current.activeFeedState.items).toHaveLength(30));
       expect(batchRequests).toEqual([]);
       expect(readingResumeAnchor(reading.state()['1'])).toEqual({ floor: 8 });
+      expect(observers('alice')).toBe(0);
+
+      await act(() => hook.result.current.setReadingFilter('favorite'));
+      expect(observers('alice')).toBe(0);
 
       await act(() => hook.result.current.setReadingFilter('read'));
+      expect(observers('alice')).toBe(1);
       expect(hook.result.current.shownFeedItems.map((item) => item.id)).toEqual(['1']);
 
       await act(() => hook.result.current.setReadingFilter('all'));
+      expect(observers('alice')).toBe(0);
       await act(async () => {
         await hook.result.current.loadFeed();
       });
@@ -4506,7 +4403,24 @@ describe('Feed controller sessions', () => {
       expect(hook.result.current.shownFeedItems.map((item) => item.id)).toEqual(['1', '2']);
 
       await act(() => hook.result.current.setReadingFilter('unread'));
+      expect(observers('alice')).toBe(1);
       expect(hook.result.current.shownFeedItems.map((item) => item.id)).not.toContain('2');
+      await act(() => hook.result.current.changeFeedSource('linuxdo'));
+      expect(observers('alice')).toBe(0);
+      await act(() => hook.result.current.changeFeedSource('all'));
+      expect(observers('alice')).toBe(1);
+      await waitFor(() => expect(hook.result.current.activeFeedState.items).toHaveLength(30));
+
+      scope = 'bob';
+      sessionEpochs = { ...sessionEpochs, linuxdo: 2 };
+      await hook.rerender(undefined);
+      expect(observers('alice')).toBe(0);
+      expect(observers('bob')).toBe(1);
+      await waitFor(() => expect(hook.result.current.shownFeedItems.map((item) => item.id)).toContain('1'));
+      scope = null;
+      sessionEpochs = { ...sessionEpochs, linuxdo: 3 };
+      await hook.rerender(undefined);
+      expect(observers('bob')).toBe(0);
     } finally {
       await hook.unmount();
       reading.dispose();

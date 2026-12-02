@@ -228,9 +228,7 @@ type AppButtonProps = {
   onPress: () => void;
 };
 
-export function AppButton(props: AppButtonProps) {
-  return <TextButton {...props} />;
-}
+export const AppButton: (props: AppButtonProps) => ReturnType<typeof TextButton> = TextButton;
 
 function TextButton({
   accessibilityHint,

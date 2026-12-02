@@ -1,6 +1,7 @@
 import { describe, expect, it, jest } from '@jest/globals';
 import { renderHook } from '@testing-library/react-native';
 import { act, fireEvent, render, waitFor, within } from '../render';
+import { finishReplyLongPress } from './replyCopyGesture';
 import React, { type ComponentProps } from 'react';
 import { createRoot } from 'test-renderer';
 import { Platform, Pressable, StyleSheet, Text, ToastAndroid } from 'react-native';
@@ -10,10 +11,11 @@ import { useHtmlRenderingController } from '@/features/topic/rendering/useHtmlRe
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { ReplyComposerSheet } from '@/features/topic/components/ReplyComposerSheet';
 import { ReplyItem } from '@/features/topic/components/ReplyItem';
+import { prepareLinuxDoContent } from '@/sources/linuxdo/parser';
 import * as TopicSelection from '@/features/topic/selection/TopicSelectionSurface';
 import { TopicBodyQuoteCard } from '@/features/topic/components/TopicBodyQuoteCard';
 import { TopicContentBlock } from '@/features/topic/components/TopicContentBlock';
-import { TopicPolls } from '@/features/topic/components/TopicPolls';
+import { TopicPolls, pollSelectionBaseline } from '@/features/topic/components/TopicPolls';
 import { NodeSeekStardustCard } from '@/features/topic/components/NodeSeekStardustCard';
 import { createStardustPayments } from '@/features/topic/actions/stardustPayments';
 import type { TopicActionsController } from '@/features/topic/actions/useTopicActionsController';
@@ -74,16 +76,6 @@ jest.mock('react-native-safe-area-context', () => ({
   ...jest.requireActual<typeof import('react-native-safe-area-context')>('react-native-safe-area-context'),
   useSafeAreaInsets: () => ({ bottom: 24, left: 0, right: 0, top: 0 })
 }));
-
-jest.mock('react-native-gesture-handler', () => {
-  return {
-    GestureStateManager: { activate: jest.fn(), fail: jest.fn() },
-    GestureDetector: ({ children }: { children: React.ReactNode }) => children,
-    ScrollView: require('react-native').ScrollView,
-    useNativeGesture: (config: Record<string, unknown> = {}) => ({ config }),
-    usePanGesture: (config: Record<string, unknown> = {}) => ({ config })
-  };
-});
 
 jest.mock('expo-video', () => ({
   VideoView: () => null,
@@ -420,51 +412,91 @@ function VirtualizedTerminalReplyRows({ props }: { props: ComponentProps<typeof 
 
 function stardustActions(
   loadNodeSeekStardustStatus: TopicActionsController['loadNodeSeekStardustStatus'],
-  payNodeSeekStardust: TopicActionsController['payNodeSeekStardust'] = async () => 'canceled'
+  payNodeSeekStardust: TopicActionsController['payNodeSeekStardust'] = async () => 'canceled',
+  loadNodeSeekStardustPaymentPage: TopicActionsController['loadNodeSeekStardustPaymentPage'] = async () => ({
+    records: [],
+    continuation: { kind: 'end' }
+  })
 ) {
   return {
     actionBusy: false,
     decisionFor: () => ({ allowed: true, reason: 'allowed' }),
     loadNodeSeekStardustStatus,
+    loadNodeSeekStardustPaymentPage,
     payNodeSeekStardust,
     stardustPayments: createStardustPayments(),
-    stardustPayer: 'nodeseek:7'
+    stardustPayer: 'nodeseek:7',
+    stardustReadScope: 'nodeseek:7:topic'
   } as unknown as TopicActionsController;
 }
 
 describe('Topic real child components', () => {
-  it.each(['vertical', 'horizontal', 'returned', 'second-pointer', 'cancelled', 'released'])(
-    'does not copy a reply after a reading gesture (%s)',
-    async (gesture) => {
-      const copy = jest.mocked(Clipboard.setStringAsync);
-      copy.mockClear();
-      const view = await render(<ReplyItem {...replyProps({ bodyContent: compiledRichText('<p>正文内容</p>') })} />);
-      const content = view.getByTestId('html-source');
-      const touch = (pageX: number, pageY: number, count = 1) => ({
-        nativeEvent: { pageX, pageY, touches: Array.from({ length: count }, () => ({ pageX, pageY })) }
-      });
-      await fireEvent(content, 'touchStart', touch(100, 100));
-      if (gesture === 'cancelled') await fireEvent(content, 'touchCancel');
-      else if (gesture === 'released') await fireEvent(content, 'touchEnd');
-      else if (gesture === 'second-pointer') await fireEvent(content, 'touchStart', touch(100, 100, 2));
-      else {
-        await fireEvent(
-          content,
-          'touchMove',
-          touch(gesture === 'horizontal' ? 106 : 100, gesture === 'horizontal' ? 100 : 106)
-        );
-        if (gesture === 'returned') await fireEvent(content, 'touchMove', touch(100, 100));
-      }
-      await fireEvent(content, 'longPress');
-      expect(copy).not.toHaveBeenCalled();
+  it.each(['card', 'list'] as const)('copies two excerpts in source order from the %s', async (mode) => {
+    const aside = (text: string) =>
+      `<aside class="quote" data-topic="42" data-post="1"><blockquote>${text}</blockquote></aside>`;
+    const body = prepareLinuxDoContent(
+      `<p>First paragraph</p>${aside('First excerpt')}<p>Second paragraph</p>${aside('Last excerpt')}`,
+      [],
+      { role: 'reply', topicId: '42' }
+    );
+    const reply = {
+      ...replyProps().reply,
+      contentHtml: body.preparedContent.contentHtml,
+      preparedContent: body.preparedContent,
+      quotedPosts: body.quotedPosts
+    };
+    const original = prepareReplyContent(
+      { author: 'owner', floor: 1, createdAt: '', contentHtml: '<p>Full original</p>' },
+      'linuxdo',
+      'quoted-reply',
+      '42'
+    );
+    const props = replyProps({
+      reply,
+      source: 'linuxdo',
+      topicId: '42',
+      expandedQuotes: { 'reply:comment:22:linuxdo:42:1:occurrence-1': true },
+      repliesByFloor: new Map([[1, original]])
+    });
+    const view = await render(mode === 'card' ? <ReplyItem {...props} /> : <VirtualizedReplyRows props={props} />);
+    const copy = jest.mocked(Clipboard.setStringAsync);
+    copy.mockClear();
+    const bodyRow = view.getByText('First paragraph');
+    await fireEvent(bodyRow, 'pressIn');
+    await finishReplyLongPress(bodyRow);
+    expect(copy).toHaveBeenCalledWith('First paragraph\nFirst excerpt\nSecond paragraph\nFull original');
+  });
 
-      await fireEvent(content, 'touchStart', touch(100, 100));
-      await fireEvent(content, 'touchMove', touch(102, 101));
-      await fireEvent(content, 'longPress');
-      expect(copy).toHaveBeenCalledTimes(1);
-      expect(copy).toHaveBeenCalledWith('正文内容');
-    }
-  );
+  it('copies only while the reply owns a recognized long press', async () => {
+    const copy = jest.mocked(Clipboard.setStringAsync);
+    copy.mockClear();
+    const view = await render(<ReplyItem {...replyProps({ bodyContent: compiledRichText('<p>正文内容</p>') })} />);
+    const content = view.getByTestId('html-source');
+    await fireEvent(content, 'pressIn');
+    await finishReplyLongPress(content, false);
+    await fireEvent(content, 'pressOut');
+    await finishReplyLongPress(content);
+    expect(copy).not.toHaveBeenCalled();
+    await fireEvent(content, 'pressIn');
+    await finishReplyLongPress(content);
+    expect(copy).toHaveBeenCalledTimes(1);
+    expect(copy).toHaveBeenCalledWith('正文内容');
+  });
+
+  it('completes a held copy on the same reply after its rendered content updates', async () => {
+    const copy = jest.mocked(Clipboard.setStringAsync);
+    copy.mockClear();
+    const reply = { ...replyProps().reply, quotedPosts: [], replyTarget: undefined };
+    const tree = (body: string) => (
+      <ReplyItem {...replyProps({ reply: { ...reply, contentHtml: body }, bodyContent: compiledRichText(body) })} />
+    );
+    const view = await render(tree('<p>原正文</p>'));
+    await fireEvent(view.getByTestId('html-source'), 'pressIn');
+    await view.rerender(tree('<p>当前正文</p>'));
+    await finishReplyLongPress(view.getByTestId('html-source'));
+    expect(copy).toHaveBeenCalledTimes(1);
+    expect(copy).toHaveBeenCalledWith('当前正文');
+  });
 
   it('cancels long-press copying while dragging virtualized replies and expanded quotes', async () => {
     const copy = jest.mocked(Clipboard.setStringAsync);
@@ -473,25 +505,26 @@ describe('Topic real child components', () => {
       reply: { ...replyProps().reply, contentHtml: '<p>正文内容</p><pre>分段代码</pre>' },
       expandedQuotes: { 'reply:comment:22:nodeseek:topic-1:1': true },
       loadedQuotedReplies: {
-        'nodeseek:topic-1:1': {
-          author: 'quoted-user',
-          contentHtml: '<p>被引用内容</p>',
-          createdAt: '2026-07-14T00:00:00.000Z',
-          floor: 1
-        }
+        'nodeseek:topic-1:1': prepareReplyContent(
+          {
+            author: 'quoted-user',
+            contentHtml: '<p>被引用内容</p>',
+            createdAt: '2026-07-14T00:00:00.000Z',
+            floor: 1
+          },
+          'nodeseek'
+        )
       }
     });
     const view = await render(<VirtualizedReplyRows props={props} />);
-    const touch = (pageY: number) => ({ nativeEvent: { pageX: 100, pageY, touches: [{ pageX: 100, pageY }] } });
     for (const text of ['正文内容', '分段代码', '被引用内容']) {
       const content = view.getByText(text);
       copy.mockClear();
-      await fireEvent(content, 'touchStart', touch(100));
-      await fireEvent(content, 'touchMove', touch(106));
-      await fireEvent(content, 'longPress');
+      await fireEvent(content, 'pressIn');
+      await finishReplyLongPress(content, false);
       expect(copy).not.toHaveBeenCalled();
-      await fireEvent(content, 'touchStart', touch(100));
-      await fireEvent(content, 'longPress');
+      await fireEvent(content, 'pressIn');
+      await finishReplyLongPress(content);
       expect(copy).toHaveBeenCalledWith('被引用内容\n正文内容\n分段代码');
     }
   });
@@ -509,20 +542,19 @@ describe('Topic real child components', () => {
       }
     });
     const nextReply = { ...props.reply, commentId: 23, floor: 3, contentHtml: '<p>rebound reply body</p>' };
-    const touch = { nativeEvent: { pageX: 100, pageY: 100, touches: [{ pageX: 100, pageY: 100 }] } };
     const view = await render(<ReplyItem {...props} />);
     try {
-      await fireEvent(view.getByTestId('html-source'), 'touchStart', touch);
+      await fireEvent(view.getByTestId('html-source'), 'pressIn');
       await view.rerender(
         <ReplyItem {...props} bodyContent={compiledRichText(nextReply.contentHtml)} reply={nextReply} replyFloor={3} />
       );
       expect(view.queryByText('original reply body')).toBeNull();
       expect(view.getByText('rebound reply body')).toBeTruthy();
-      await fireEvent(view.getByTestId('html-source'), 'longPress');
+      await finishReplyLongPress(view.getByTestId('html-source'));
       expect(copy).not.toHaveBeenCalled();
 
-      await fireEvent(view.getByTestId('html-source'), 'touchStart', touch);
-      await fireEvent(view.getByTestId('html-source'), 'longPress');
+      await fireEvent(view.getByTestId('html-source'), 'pressIn');
+      await finishReplyLongPress(view.getByTestId('html-source'));
       expect(copy).toHaveBeenCalledTimes(1);
       expect(copy).toHaveBeenCalledWith('rebound reply body');
     } finally {
@@ -549,10 +581,8 @@ describe('Topic real child components', () => {
         />
       );
 
-      await fireEvent(view.getByTestId('html-source'), 'touchStart', {
-        nativeEvent: { pageX: 100, pageY: 100, touches: [{ pageX: 100, pageY: 100 }] }
-      });
-      await fireEvent(view.getByTestId('html-source'), 'longPress');
+      await fireEvent(view.getByTestId('html-source'), 'pressIn');
+      await finishReplyLongPress(view.getByTestId('html-source'));
 
       await waitFor(() =>
         expect(copy).toHaveBeenCalledWith('Reply <r> &lt;r&gt; &#32; &amp;nbsp;\nreply &lt;r&gt;\n&amp;#32;')
@@ -572,8 +602,20 @@ describe('Topic real child components', () => {
       description: '测试收款',
       oneTime: false
     };
-    const firstLoader = jest.fn(async () => ({ participantCount: 0, totalAmount: 0, paid: false, closed: false }));
-    const secondLoader = jest.fn(async () => ({ participantCount: 1, totalAmount: 3, paid: false, closed: false }));
+    const firstLoader = jest.fn(async () => ({
+      participantCount: 0,
+      paymentCount: 0,
+      totalAmount: 0,
+      paid: false,
+      closed: false
+    }));
+    const secondLoader = jest.fn(async () => ({
+      participantCount: 1,
+      paymentCount: 1,
+      totalAmount: 3,
+      paid: false,
+      closed: false
+    }));
     const view = await render(<NodeSeekStardustCard actions={stardustActions(firstLoader)} receive={receive} />);
 
     await waitFor(() => expect(firstLoader).toHaveBeenCalledTimes(1));
@@ -585,7 +627,230 @@ describe('Topic real child components', () => {
     expect(firstLoader).toHaveBeenCalledTimes(1);
 
     await view.rerender(<NodeSeekStardustCard actions={stardustActions(secondLoader)} receive={{ ...receive }} />);
+    expect(secondLoader).not.toHaveBeenCalled();
+    await view.rerender(
+      <NodeSeekStardustCard
+        actions={{ ...stardustActions(secondLoader), stardustPayer: 'nodeseek:8' }}
+        receive={receive}
+      />
+    );
     await waitFor(() => expect(secondLoader).toHaveBeenCalledTimes(1));
+  });
+
+  it('identifies partial Stardust totals and aborts the old card read on rebind and unmount', async () => {
+    const receive = { receiverMemberId: '42', amount: 3, refId: 100, description: '', oneTime: false };
+    const signals: (AbortSignal | undefined)[] = [];
+    const load = jest.fn(async (_receive: typeof receive, signal?: AbortSignal) => {
+      signals.push(signal);
+      if (signals.length > 1) return new Promise<never>(() => {});
+      return {
+        participantCount: null,
+        paymentCount: 2,
+        totalAmount: 7,
+        paid: false,
+        closed: false,
+        partial: true as const
+      };
+    });
+    const actions = stardustActions(load);
+    const view = await render(<NodeSeekStardustCard actions={actions} receive={receive} />);
+    expect(await view.findByText('部分记录 · 2 笔付款 · 合计 7 Stardust')).toBeTruthy();
+    await view.rerender(<NodeSeekStardustCard actions={actions} receive={{ ...receive, refId: 101 }} />);
+    await view.rerender(<NodeSeekStardustCard actions={actions} receive={{ ...receive, refId: 102 }} />);
+    expect(signals[1]?.aborted).toBe(true);
+    expect(signals[2]?.aborted).toBe(false);
+    await view.unmount();
+    expect(signals[2]?.aborted).toBe(true);
+  });
+
+  it.each([
+    { participantCount: 1, partial: undefined, summary: '1 人已付 · 2 笔付款 · 累计 8 Stardust' },
+    { participantCount: null, partial: undefined, summary: '2 笔付款 · 累计 8 Stardust' },
+    { participantCount: null, partial: true as const, summary: '部分记录 · 2 笔付款 · 合计 8 Stardust' }
+  ])('shows only the proved payer and payment counts: $summary', async ({ participantCount, partial, summary }) => {
+    const receive = { receiverMemberId: '42', amount: 3, refId: 100, description: '', oneTime: false };
+    const actions = stardustActions(async () => ({
+      participantCount,
+      paymentCount: 2,
+      paid: true,
+      totalAmount: 8,
+      closed: false,
+      partial
+    }));
+    const view = await render(<NodeSeekStardustCard actions={actions} receive={receive} />);
+    expect(await view.findByText(summary)).toBeTruthy();
+    expect(view.getByText('当前账号已付款')).toBeTruthy();
+    expect(view.getByLabelText('支付 3 Stardust')).not.toBeDisabled();
+  });
+
+  it('opens payment records on demand without starting a payment', async () => {
+    const receive = { receiverMemberId: '42', amount: 3, refId: 100, description: '测试收款', oneTime: false };
+    const pay = jest.fn(async () => 'canceled' as const);
+    const load = jest.fn(async () => ({
+      participantCount: 0,
+      paymentCount: 0,
+      totalAmount: 0,
+      paid: false,
+      closed: false
+    }));
+    const view = await render(<NodeSeekStardustCard actions={stardustActions(load, pay)} receive={receive} />);
+    try {
+      expect(await view.findByText('0 人已付 · 0 笔付款 · 累计 0 Stardust')).toBeTruthy();
+      await fireEvent.press(view.getByRole('button', { name: '付款记录' }));
+      expect(await view.findByLabelText('关闭付款记录')).toBeTruthy();
+      expect(pay).not.toHaveBeenCalled();
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it('requests at most one cursor per drag and allows the failed page to be retried', async () => {
+    const receive = { receiverMemberId: '42', amount: 3, refId: 100, description: '', oneTime: false };
+    const firstPage = {
+      records: [{ id: 91, payerId: 7, amount: 3, createdAt: '' }],
+      continuation: { kind: 'next', beforeId: 91 } as const
+    };
+    const firstContinuation =
+      Promise.withResolvers<Awaited<ReturnType<TopicActionsController['loadNodeSeekStardustPaymentPage']>>>();
+    const loadPage = jest
+      .fn<TopicActionsController['loadNodeSeekStardustPaymentPage']>()
+      .mockReturnValueOnce(firstContinuation.promise)
+      .mockResolvedValueOnce({
+        records: [firstPage.records[0], { id: 90, payerId: 7, amount: 6, createdAt: '' }],
+        continuation: { kind: 'end' }
+      });
+    const loadStatus = async () => ({
+      participantCount: 1,
+      paymentCount: 1,
+      totalAmount: 3,
+      paid: false,
+      closed: false,
+      partial: true as const,
+      firstPage
+    });
+    const pay = jest.fn(async () => 'canceled' as const);
+    const view = await render(
+      <NodeSeekStardustCard actions={stardustActions(loadStatus, pay, loadPage)} receive={receive} />
+    );
+    try {
+      await view.findByText('部分记录 · 1 人已付 · 1 笔付款 · 合计 3 Stardust');
+      await fireEvent.press(view.getByRole('button', { name: '付款记录' }));
+      const list = () => view.getByTestId('stardust-payment-records');
+      expect(within(list()).getByText('付款人 #7')).toBeTruthy();
+      const scrollEvent = (y: number) => ({
+        nativeEvent: {
+          contentOffset: { x: 0, y },
+          contentSize: { width: 300, height: 900 },
+          layoutMeasurement: { width: 300, height: 500 },
+          zoomScale: 1
+        }
+      });
+      await fireEvent.scroll(list(), scrollEvent(390));
+      expect(loadPage).not.toHaveBeenCalled();
+      await fireEvent(list(), 'scrollBeginDrag', scrollEvent(300));
+      await fireEvent.scroll(list(), scrollEvent(389));
+      await fireEvent.scroll(list(), scrollEvent(390));
+      expect(loadPage).toHaveBeenCalledTimes(1);
+      expect(loadPage).toHaveBeenLastCalledWith(receive, 91, expect.any(AbortSignal));
+      await act(async () => firstContinuation.reject(new Error('temporary failure')));
+      expect(within(list()).getByText('付款人 #7')).toBeTruthy();
+      await fireEvent.press(view.getByRole('button', { name: '重试' }));
+      expect(loadPage).toHaveBeenCalledTimes(2);
+      expect(loadPage).toHaveBeenLastCalledWith(receive, 91, expect.any(AbortSignal));
+      expect(await view.findByText('1 人已付 · 2 笔付款 · 累计 9 Stardust')).toBeTruthy();
+      expect(view.queryByRole('button', { name: '加载更多' })).toBeNull();
+      expect(pay).not.toHaveBeenCalled();
+    } finally {
+      firstContinuation.resolve(firstPage);
+      await view.unmount();
+    }
+  });
+
+  it('lets short lists continue by button and cancels the previous card when its account switches', async () => {
+    const receive = { receiverMemberId: '42', amount: 3, refId: 100, description: '', oneTime: false };
+    const firstPage = {
+      records: [{ id: 12, payerId: 7, amount: 3, createdAt: '' }],
+      continuation: { kind: 'next', beforeId: 12 } as const
+    };
+    const pending =
+      Promise.withResolvers<Awaited<ReturnType<TopicActionsController['loadNodeSeekStardustPaymentPage']>>>();
+    const loadPage = jest
+      .fn<TopicActionsController['loadNodeSeekStardustPaymentPage']>()
+      .mockReturnValue(pending.promise);
+    const loadStatus = async () => ({
+      participantCount: 1,
+      paymentCount: 1,
+      totalAmount: 3,
+      paid: false,
+      closed: false,
+      partial: true as const,
+      firstPage
+    });
+    const actions = stardustActions(loadStatus, undefined, loadPage);
+    const view = await render(<NodeSeekStardustCard actions={actions} receive={receive} />);
+    try {
+      await fireEvent.press(await view.findByRole('button', { name: '付款记录' }));
+      await fireEvent.press(await view.findByRole('button', { name: '加载更多' }));
+      expect(loadPage.mock.calls[0]?.[1]).toBe(12);
+      const signal = loadPage.mock.calls[0]?.[2];
+      expect(signal?.aborted).toBe(false);
+      await view.rerender(
+        <NodeSeekStardustCard actions={{ ...actions, stardustReadScope: 'nodeseek:8:topic' }} receive={receive} />
+      );
+      expect(signal?.aborted).toBe(true);
+      await act(async () =>
+        pending.resolve({
+          records: [{ id: 11, payerId: 600, amount: 2, createdAt: '' }],
+          continuation: { kind: 'end' }
+        })
+      );
+      expect(view.queryByText('付款人 #600')).toBeNull();
+      expect(view.queryByLabelText('关闭付款记录')).toBeNull();
+    } finally {
+      pending.resolve(firstPage);
+      await view.unmount();
+    }
+  });
+
+  it('refreshes from the first cursor and preserves already visible payment records when refreshing fails', async () => {
+    const receive = { receiverMemberId: '42', amount: 3, refId: 100, description: '', oneTime: false };
+    const firstPage = {
+      records: [{ id: 40, payerId: 17, amount: 3, createdAt: '' }],
+      continuation: { kind: 'next', beforeId: 40 } as const
+    };
+    const load = async () => ({
+      participantCount: 1,
+      paymentCount: 1,
+      totalAmount: 3,
+      partial: true as const,
+      paid: false,
+      closed: false,
+      firstPage
+    });
+    const page = jest
+      .fn<TopicActionsController['loadNodeSeekStardustPaymentPage']>()
+      .mockRejectedValueOnce(new Error('temporary first page failure'))
+      .mockResolvedValueOnce({
+        records: [{ id: 41, payerId: 18, amount: 9, createdAt: '' }],
+        continuation: { kind: 'end' }
+      });
+    const view = await render(
+      <NodeSeekStardustCard actions={stardustActions(load, undefined, page)} receive={receive} />
+    );
+    try {
+      await fireEvent.press(await view.findByRole('button', { name: '付款记录' }));
+      expect(await view.findByText('付款人 #17')).toBeTruthy();
+      await fireEvent(view.getByTestId('stardust-payment-records'), 'refresh');
+      expect(page).toHaveBeenCalledWith(receive, undefined, expect.any(AbortSignal));
+      expect(await view.findByText('付款人 #17')).toBeTruthy();
+      await fireEvent.press(await view.findByRole('button', { name: '重试' }));
+      expect(await view.findByText('付款人 #18')).toBeTruthy();
+      expect(view.queryByText('付款人 #17')).toBeNull();
+      expect(page).toHaveBeenCalledTimes(2);
+      expect(page).toHaveBeenLastCalledWith(receive, undefined, expect.any(AbortSignal));
+    } finally {
+      await view.unmount();
+    }
   });
 
   it('keeps optional status failures silent while payment stays available', async () => {
@@ -622,7 +887,13 @@ describe('Topic real child components', () => {
       oneTime: false
     };
     const pay = jest.fn(async () => 'canceled' as const);
-    const paidStatus = jest.fn(async () => ({ participantCount: 1, totalAmount: 3, paid: true, closed: false }));
+    const paidStatus = jest.fn(async () => ({
+      participantCount: 1,
+      paymentCount: 1,
+      totalAmount: 3,
+      paid: true,
+      closed: false
+    }));
     const view = await render(<NodeSeekStardustCard actions={stardustActions(paidStatus, pay)} receive={repeatable} />);
 
     await waitFor(() => expect(view.getByText('当前账号已付款')).toBeTruthy());
@@ -631,7 +902,13 @@ describe('Topic real child components', () => {
     expect(pay).toHaveBeenCalledTimes(1);
 
     const closed = { ...repeatable, oneTime: true };
-    const closedStatus = jest.fn(async () => ({ participantCount: 1, totalAmount: 3, paid: true, closed: true }));
+    const closedStatus = jest.fn(async () => ({
+      participantCount: 1,
+      paymentCount: 1,
+      totalAmount: 3,
+      paid: true,
+      closed: true
+    }));
     await view.rerender(<NodeSeekStardustCard actions={stardustActions(closedStatus, pay)} receive={closed} />);
     await waitFor(() => expect(view.getByLabelText('已关闭').props.accessibilityState.disabled).toBe(true));
 
@@ -652,20 +929,22 @@ describe('Topic real child components', () => {
     const pending = Promise.withResolvers<Awaited<ReturnType<TopicActionsController['loadNodeSeekStardustStatus']>>>();
     const load = jest
       .fn<TopicActionsController['loadNodeSeekStardustStatus']>()
-      .mockResolvedValueOnce({ participantCount: 0, totalAmount: 0, paid: false, closed: false })
+      .mockResolvedValueOnce({ participantCount: 0, paymentCount: 0, totalAmount: 0, paid: false, closed: false })
       .mockReturnValueOnce(pending.promise)
       .mockRejectedValue(new Error('查询次数达到上限'));
     const pay = jest.fn(async () => 'unknown' as const);
     const view = await render(<NodeSeekStardustCard actions={stardustActions(load, pay)} receive={receive} />);
 
-    await waitFor(() => expect(view.getByText('0 人已付 · 累计 0 Stardust')).toBeTruthy());
+    await waitFor(() => expect(view.getByText('0 人已付 · 0 笔付款 · 累计 0 Stardust')).toBeTruthy());
     await fireEvent.press(view.getByLabelText('支付 3 Stardust'));
     await waitFor(() => expect(view.getByText('付款结果未知，请先在原站确认，切勿直接重复付款。')).toBeTruthy());
     await fireEvent.press(view.getByRole('button', { name: '刷新状态' }));
     await fireEvent.press(view.getByRole('button', { name: '刷新状态' }));
     expect(load).toHaveBeenCalledTimes(2);
     expect(view.getByLabelText('刷新状态').props.accessibilityState.busy).toBe(true);
-    await act(() => pending.resolve({ participantCount: 1, totalAmount: 3, paid: false, closed: true }));
+    await act(() =>
+      pending.resolve({ participantCount: 1, paymentCount: 1, totalAmount: 3, paid: false, closed: true })
+    );
     await waitFor(() => expect(view.getByText('该收款已关闭')).toBeTruthy());
     await fireEvent.press(view.getByRole('button', { name: '刷新状态' }));
     expect(load).toHaveBeenCalledTimes(3);
@@ -695,6 +974,7 @@ describe('Topic real child components', () => {
       const payment = Promise.withResolvers<Awaited<ReturnType<TopicActionsController['payNodeSeekStardust']>>>();
       const load = jest.fn<TopicActionsController['loadNodeSeekStardustStatus']>(async (receive) => ({
         participantCount: receive.refId === nextReceive.refId ? 2 : 0,
+        paymentCount: receive.refId === nextReceive.refId ? 2 : 0,
         totalAmount: receive.refId === nextReceive.refId ? 14 : 0,
         paid: false,
         closed: false
@@ -703,13 +983,13 @@ describe('Topic real child components', () => {
       const actions = stardustActions(load, pay);
       const view = await render(<NodeSeekStardustCard actions={actions} receive={firstReceive} />);
       try {
-        await waitFor(() => expect(view.getByText('0 人已付 · 累计 0 Stardust')).toBeTruthy());
+        await waitFor(() => expect(view.getByText('0 人已付 · 0 笔付款 · 累计 0 Stardust')).toBeTruthy());
         await fireEvent.press(view.getByLabelText('支付 3 Stardust'));
         expect(pay).toHaveBeenCalledTimes(1);
         expect(pay).toHaveBeenCalledWith(firstReceive);
         await view.rerender(<NodeSeekStardustCard actions={actions} receive={nextReceive} />);
-        await waitFor(() => expect(view.getByText('2 人已付 · 累计 14 Stardust')).toBeTruthy());
-        expect(load).toHaveBeenNthCalledWith(2, nextReceive);
+        await waitFor(() => expect(view.getByText('2 人已付 · 2 笔付款 · 累计 14 Stardust')).toBeTruthy());
+        expect(load).toHaveBeenNthCalledWith(2, nextReceive, expect.objectContaining({ aborted: false }));
         const availableBeforeOldPaymentSettles =
           view.queryByLabelText('支付 7 Stardust')?.props.accessibilityState.disabled === false;
 
@@ -720,7 +1000,7 @@ describe('Topic real child components', () => {
         expect(view.queryByText('付款结果未知，请先在原站确认，切勿直接重复付款。')).toBeNull();
         expect(view.queryByLabelText('结果待确认')).toBeNull();
         expect(view.queryByLabelText('已关闭')).toBeNull();
-        expect(view.getByText('2 人已付 · 累计 14 Stardust')).toBeTruthy();
+        expect(view.getByText('2 人已付 · 2 笔付款 · 累计 14 Stardust')).toBeTruthy();
         expect(view.getByLabelText('支付 7 Stardust').props.accessibilityState.disabled).toBe(false);
         expect(load).toHaveBeenCalledTimes(2);
         expect(availableBeforeOldPaymentSettles).toBe(true);
@@ -739,7 +1019,7 @@ describe('Topic real child components', () => {
       const payment = Promise.withResolvers<'unknown'>();
       const pay = jest.fn(() => payment.promise);
       const actions = stardustActions(
-        async () => ({ participantCount: 0, totalAmount: 0, paid: false, closed: false }),
+        async () => ({ participantCount: 0, paymentCount: 0, totalAmount: 0, paid: false, closed: false }),
         pay
       );
       const tree = (card: typeof receive) => <NodeSeekStardustCard actions={actions} receive={card} />;
@@ -761,7 +1041,7 @@ describe('Topic real child components', () => {
   it('shares the unknown payment guard for equivalent receiver IDs', async () => {
     const receive = { receiverMemberId: '42', amount: 3, refId: 100, description: 'test', oneTime: false };
     const actions = stardustActions(
-      async () => ({ participantCount: 0, totalAmount: 0, paid: false, closed: false }),
+      async () => ({ participantCount: 0, paymentCount: 0, totalAmount: 0, paid: false, closed: false }),
       async () => 'unknown'
     );
     const view = await render(
@@ -777,7 +1057,7 @@ describe('Topic real child components', () => {
   it('isolates unknown payment guards between payer accounts', async () => {
     const receive = { receiverMemberId: '42', amount: 3, refId: 100, description: 'test', oneTime: false };
     const actions = stardustActions(
-      async () => ({ participantCount: 0, totalAmount: 0, paid: false, closed: false }),
+      async () => ({ participantCount: 0, paymentCount: 0, totalAmount: 0, paid: false, closed: false }),
       async () => 'unknown'
     );
     const tree = (stardustPayer: string) => (
@@ -815,7 +1095,7 @@ describe('Topic real child components', () => {
       const load = jest.fn<TopicActionsController['loadNodeSeekStardustStatus']>(async (receive) =>
         receive.refId === nextReceive.refId
           ? nextStatus.promise
-          : { participantCount: 1, totalAmount: 3, paid: false, closed: false }
+          : { participantCount: 1, paymentCount: 1, totalAmount: 3, paid: false, closed: false }
       );
       const actions = stardustActions(load, () => payment.promise);
       const commits: { available: boolean; oldStatus: boolean; oldNotice: boolean; closed: boolean; busy: boolean }[] =
@@ -828,7 +1108,7 @@ describe('Topic real child components', () => {
       );
       const view = await render(card(firstReceive));
       try {
-        await waitFor(() => expect(view.getByText('1 人已付 · 累计 3 Stardust')).toBeTruthy());
+        await waitFor(() => expect(view.getByText('1 人已付 · 1 笔付款 · 累计 3 Stardust')).toBeTruthy());
         await fireEvent.press(view.getByLabelText('支付 3 Stardust'));
         if (outcome !== 'pending') {
           await act(async () => payment.resolve(outcome));
@@ -840,7 +1120,7 @@ describe('Topic real child components', () => {
           if (!view.queryByText('new receive')) return;
           commits.push({
             available: view.queryByLabelText('支付 7 Stardust')?.props.accessibilityState.disabled === false,
-            oldStatus: Boolean(view.queryByText('1 人已付 · 累计 3 Stardust')),
+            oldStatus: Boolean(view.queryByText('1 人已付 · 1 笔付款 · 累计 3 Stardust')),
             oldNotice: Boolean(view.queryByText('付款结果未知，请先在原站确认，切勿直接重复付款。')),
             closed: Boolean(view.queryByLabelText('已关闭')),
             busy: Boolean(view.queryByLabelText('正在确认…'))
@@ -855,7 +1135,7 @@ describe('Topic real child components', () => {
         await view.unmount();
         await act(async () => {
           payment.resolve('canceled');
-          nextStatus.resolve({ participantCount: 0, totalAmount: 0, paid: false, closed: false });
+          nextStatus.resolve({ participantCount: 0, paymentCount: 0, totalAmount: 0, paid: false, closed: false });
         });
       }
     }
@@ -910,20 +1190,20 @@ describe('Topic real child components', () => {
       expect(within(root.container).getByText('new receive')).toBeTruthy();
       expect(load).toHaveBeenCalledTimes(1);
 
-      firstStatus.resolve({ participantCount: 1, totalAmount: 3, paid: true, closed: true });
+      firstStatus.resolve({ participantCount: 1, paymentCount: 1, totalAmount: 3, paid: true, closed: true });
       await firstStatus.promise;
       await Promise.resolve();
       await Promise.resolve();
       expect(load).toHaveBeenCalledTimes(1);
       scheduler.unstable_flushAllWithoutAsserting();
-      expect(load).toHaveBeenNthCalledWith(2, nextReceive);
+      expect(load).toHaveBeenNthCalledWith(2, nextReceive, expect.objectContaining({ aborted: false }));
       expect(commits.length).toBeGreaterThan(0);
       expect(commits.every((commit) => !commit.oldClosed && commit.available)).toBe(true);
 
       await act(async () => {
-        nextStatus.resolve({ participantCount: 2, totalAmount: 14, paid: false, closed: false });
+        nextStatus.resolve({ participantCount: 2, paymentCount: 2, totalAmount: 14, paid: false, closed: false });
       });
-      expect(within(root.container).getByText('2 人已付 · 累计 14 Stardust')).toBeTruthy();
+      expect(within(root.container).getByText('2 人已付 · 2 笔付款 · 累计 14 Stardust')).toBeTruthy();
     } finally {
       await act(async () => root.unmount());
       globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment;
@@ -940,22 +1220,28 @@ describe('Topic real child components', () => {
     };
     const load = jest
       .fn<TopicActionsController['loadNodeSeekStardustStatus']>()
-      .mockResolvedValueOnce({ participantCount: 0, totalAmount: 0, paid: false, closed: false })
+      .mockResolvedValueOnce({ participantCount: 0, paymentCount: 0, totalAmount: 0, paid: false, closed: false })
       .mockRejectedValueOnce(new Error('每天最多进行500次星辰记录查询'));
     const pay = jest.fn(async () => 'submitted' as const);
     const view = await render(<NodeSeekStardustCard actions={stardustActions(load, pay)} receive={receive} />);
 
-    await waitFor(() => expect(view.getByText('0 人已付 · 累计 0 Stardust')).toBeTruthy());
+    await waitFor(() => expect(view.getByText('0 人已付 · 0 笔付款 · 累计 0 Stardust')).toBeTruthy());
     await fireEvent.press(view.getByLabelText('支付 3 Stardust'));
     await waitFor(() => expect(load).toHaveBeenCalledTimes(2));
     await act(async () => Promise.resolve());
     expect(view.queryByText('每天最多进行500次星辰记录查询')).toBeNull();
-    expect(view.getByText('0 人已付 · 累计 0 Stardust')).toBeTruthy();
+    expect(view.getByText('0 人已付 · 0 笔付款 · 累计 0 Stardust')).toBeTruthy();
     expect(view.queryByText(/结果未知/)).toBeNull();
     expect(view.getByLabelText('支付 3 Stardust').props.accessibilityState.disabled).toBe(false);
     expect(load).toHaveBeenCalledTimes(2);
 
-    const staleLoad = jest.fn(async () => ({ participantCount: 0, totalAmount: 0, paid: false, closed: false }));
+    const staleLoad = jest.fn(async () => ({
+      participantCount: 0,
+      paymentCount: 0,
+      totalAmount: 0,
+      paid: false,
+      closed: false
+    }));
     await view.rerender(
       <NodeSeekStardustCard actions={stardustActions(staleLoad, pay)} receive={{ ...receive, oneTime: true }} />
     );
@@ -974,7 +1260,7 @@ describe('Topic real child components', () => {
         {...pollProps({
           onTogglePollSelection,
           onVotePoll,
-          pollSelections: { 'topic-poll-1': ['a'] }
+          pollSelections: { 'topic-poll-1': { baseline: pollSelectionBaseline(multiplePoll), choices: ['a'] } }
         })}
       />
     );
@@ -988,7 +1274,7 @@ describe('Topic real child components', () => {
         {...pollProps({
           onTogglePollSelection,
           onVotePoll,
-          pollSelections: { 'topic-poll-1': ['a', 'b'] }
+          pollSelections: { 'topic-poll-1': { baseline: pollSelectionBaseline(multiplePoll), choices: ['a', 'b'] } }
         })}
       />
     );
@@ -997,13 +1283,27 @@ describe('Topic real child components', () => {
     expect(onVotePoll).toHaveBeenCalledWith(multiplePoll, ['a', 'b']);
   });
 
+  it('uses the server choices after a local draft selection is superseded', async () => {
+    const local = { 'topic-poll-1': { baseline: pollSelectionBaseline(multiplePoll), choices: ['a'] } };
+    const view = await render(<TopicPolls {...pollProps({ pollSelections: local })} />);
+    expect(view.getAllByRole('checkbox')[0]).toBeChecked();
+    const received = {
+      ...multiplePoll,
+      options: multiplePoll.options.map((option) => ({ ...option, selected: option.id === 'b' }))
+    };
+    for (const latest of [received, { ...received, closed: true }, { ...received, voted: true }]) {
+      await view.rerender(<TopicPolls {...pollProps({ pollSelections: local, polls: [latest] })} />);
+      expect(view.getAllByRole('checkbox')[0]).not.toBeChecked();
+      expect(view.getAllByRole('checkbox')[1]).toBeChecked();
+    }
+  });
   it('keeps authenticated Yaohuo polls selectable and submittable', async () => {
     const onVotePoll = jest.fn();
     const view = await render(
       <TopicPolls
         {...pollProps({
           onVotePoll,
-          pollSelections: { 'topic-poll-1': ['a', 'b'] },
+          pollSelections: { 'topic-poll-1': { baseline: pollSelectionBaseline(multiplePoll), choices: ['a', 'b'] } },
           source: 'yaohuo'
         })}
       />
@@ -1019,7 +1319,10 @@ describe('Topic real child components', () => {
     const onVotePoll = jest.fn();
     const props = pollProps({
       polls: [multiplePoll, otherPoll],
-      pollSelections: { 'topic-poll-1': ['a', 'b'], 'topic-poll-2': ['a', 'b'] },
+      pollSelections: {
+        'topic-poll-1': { baseline: pollSelectionBaseline(multiplePoll), choices: ['a', 'b'] },
+        'topic-poll-2': { baseline: pollSelectionBaseline(multiplePoll), choices: ['a', 'b'] }
+      },
       onVotePoll
     });
     const view = await render(<TopicPolls {...props} />);
@@ -1125,7 +1428,7 @@ describe('Topic real child components', () => {
         {...pollProps({
           decisionFor: () => deniedDecision('identity-unavailable'),
           onVotePoll,
-          pollSelections: { 'topic-poll-1': ['a', 'b'] },
+          pollSelections: { 'topic-poll-1': { baseline: pollSelectionBaseline(multiplePoll), choices: ['a', 'b'] } },
           source: 'nodeseek'
         })}
       />
@@ -1185,15 +1488,15 @@ describe('Topic real child components', () => {
     );
     expect(view.getByText('被引用内容')).toBeTruthy();
     await fireEvent.press(view.getByText('引用 #1'));
-    expect(onLocateReply).toHaveBeenCalledWith({ floor: 1 });
+    expect(onLocateReply.mock.calls).toEqual([[{ floor: 1 }]]);
+    onLocateReply.mockClear();
     const replyTarget = view.getByText('@bob');
     expect(replyTarget.parent?.props.hitSlop).toBe(12);
     await fireEvent.press(replyTarget);
     expect(onOpenUser).toHaveBeenCalledWith(expect.objectContaining({ source: 'nodeseek', username: 'bob' }));
     await fireEvent.press(view.getByText('#1'));
-    expect(onLocateReply).toHaveBeenCalledWith({ floor: 1 });
     await fireEvent.press(view.getByText('#2'));
-    expect(onLocateReply).toHaveBeenCalledWith({ floor: 2 });
+    expect(onLocateReply.mock.calls).toEqual([[{ floor: 1 }], [{ floor: 2 }]]);
 
     await fireEvent.press(view.getByLabelText('回复'));
     await fireEvent.press(view.getByLabelText('点赞'));
@@ -2002,7 +2305,7 @@ describe('Topic real child components', () => {
     ['linuxdo', '<p>topic.mystery</p>', '更新了主题'],
     ['linuxdo', '<p>执行 topic.mystery</p>', '更新了主题']
   ] as ['linuxdo', string, string][])(
-    'gives an unknown %s system action a readable fallback',
+    'renders the unknown %s system action body %j as %s',
     async (source, contentHtml, expectedAction) => {
       const reply: Reply = {
         ...replyProps().reply,
@@ -2136,6 +2439,55 @@ describe('Topic real child components', () => {
     expect(view.queryByLabelText('回复')).toBeNull();
     expect(view.queryByLabelText('编辑回复')).toBeNull();
     expect(view.queryByLabelText('删除回复')).toBeNull();
+  });
+
+  it('shows other NodeSeek interactions after liking a reply in a locked topic', async () => {
+    const reply = { ...replyProps().reply, liked: true };
+    const view = await render(
+      <ReplyItem
+        {...replyProps({
+          source: 'nodeseek',
+          reply,
+          decisionFor: ({ action, interaction }) =>
+            action === 'like'
+              ? interaction === 'like'
+                ? { allowed: false, reason: 'already-complete' }
+                : { allowed: true, reason: 'allowed' }
+              : { allowed: false, reason: 'unsupported' }
+        })}
+      />
+    );
+    expect(view.getByLabelText('反对')).toBeEnabled();
+    expect(view.getByLabelText('已加鸡腿')).toBeDisabled();
+  });
+
+  it('keeps the existing NodeSeek counts visible on a replyable own reply', async () => {
+    const view = await render(
+      <ReplyItem
+        {...replyProps({
+          source: 'nodeseek',
+          decisionFor: ({ action }) =>
+            action === 'reply' ? { allowed: true, reason: 'allowed' } : { allowed: false, reason: 'unsupported' }
+        })}
+      />
+    );
+    expect(view.getByLabelText('回复')).toBeEnabled();
+    expect(view.getByText('鸡腿')).toBeTruthy();
+    expect(view.queryByLabelText('加鸡腿')).toBeNull();
+  });
+
+  it('offers deletion alone for a Yaohuo reply in an ended topic', async () => {
+    const view = await render(
+      <ReplyItem
+        {...replyProps({
+          source: 'yaohuo',
+          decisionFor: ({ action }) =>
+            action === 'delete' ? { allowed: true, reason: 'allowed' } : { allowed: false, reason: 'unsupported' }
+        })}
+      />
+    );
+    expect(view.getByLabelText('删除回复')).toBeEnabled();
+    expect(view.queryByLabelText('回复')).toBeNull();
   });
 
   it('keeps signature, reactions, and available actions independent', async () => {
@@ -2336,9 +2688,13 @@ describe('Topic real child components', () => {
     expect(onOpenExternalUrl).toHaveBeenCalledWith('https://example.com/path');
   });
 
-  it.each(['route', 'ime'] as const)(
-    'saves the last reply snapshot before honoring a %s Back during close',
-    async (back) => {
+  it.each([
+    { back: 'route', ready: true },
+    { back: 'ime', ready: true },
+    { back: 'route', ready: false }
+  ])(
+    'saves the last reply snapshot before honoring $back Back during close (READY received: $ready)',
+    async ({ back, ready }) => {
       const platform = jest.replaceProperty(Platform, 'OS', 'android');
       const closeRequestRef = React.createRef<() => void>();
       const onBackAfterClose = jest.fn();
@@ -2369,9 +2725,15 @@ describe('Topic real child components', () => {
         const webView = view.getByTestId('structured-composer-webview');
         const panel = view.getByTestId('composer-bottom-sheet');
         await fireEvent(webView, 'loadEnd');
-        await fireEvent(webView, 'message', {
-          nativeEvent: { data: JSON.stringify({ type: 'READY', payload: { revision: 0 } }) }
-        });
+        await waitFor(() =>
+          expect(
+            webView.props.postMessageMock.mock.calls.some(([raw]: [string]) => JSON.parse(raw).type === 'INIT')
+          ).toBe(true)
+        );
+        if (ready)
+          await fireEvent(webView, 'message', {
+            nativeEvent: { data: JSON.stringify({ type: 'READY', payload: { revision: 0 } }) }
+          });
         await fireEvent(panel, 'imeBack');
         expect(onReplyComposerOpenChange).not.toHaveBeenCalled();
 
@@ -2387,10 +2749,17 @@ describe('Topic real child components', () => {
         }
         expect(onReplyComposerOpenChange).not.toHaveBeenCalled();
         expect(onBackAfterClose).not.toHaveBeenCalled();
+        expect(view.queryByLabelText('收起回复')).toBeNull();
+        expect(view.getByTestId('composer-bottom-sheet', { includeHiddenElements: true })).toHaveProp(
+          'pointerEvents',
+          'none'
+        );
+        expect(view.getByTestId('structured-composer-webview', { includeHiddenElements: true })).toBe(webView);
         const requests = webView.props.postMessageMock.mock.calls
           .map(([raw]: [string]) => JSON.parse(raw))
           .filter((entry: { type: string }) => entry.type === 'REQUEST_SNAPSHOT');
         expect(requests).toHaveLength(1);
+        expect(requests[0].payload.closeDocumentEpoch).toBe(0);
         const snapshot = {
           revision: 1,
           markdown: '返回前最新正文',

@@ -120,7 +120,7 @@ export function useTopicFloorPositioning({
   canShowReplies: boolean;
   filtersActive: boolean;
   clearFilters: () => void;
-  readingEntry?: Pick<ReturnType<typeof useTopicReadingEntry>, 'anchor' | 'positioned'>;
+  readingEntry?: Pick<ReturnType<typeof useTopicReadingEntry>, 'anchor' | 'positioned' | 'windowReady' | 'failed'>;
   items: readonly TopicListItem[];
   targetIndex: number;
   targetOffset: number;
@@ -208,8 +208,19 @@ export function useTopicFloorPositioning({
     const handled =
       current.phase === 'handled' ? current.commandKey : current.phase === 'idle' ? '' : current.request.commandKey;
     if (handled === commandKey) {
-      confirm();
-      if (position.current.phase !== 'interrupted') return;
+      const pendingRow = current.phase === 'awaiting-viewport' ? current.request.rowKey : undefined;
+      if (pendingRow && !items.some((item) => item.key === pendingRow) && !filtersActive) {
+        if (targetIndex < 0 && !targetIsOpeningPost) {
+          if (readingEntry?.windowReady !== false) {
+            position.current = { phase: 'handled', commandKey };
+            readingEntry?.failed();
+          }
+          return;
+        }
+      } else {
+        confirm();
+        if (position.current.phase !== 'interrupted') return;
+      }
     }
     if (filtersActive) {
       if (targetIsOpeningPost || targetInLoadedReplies) clearFilters();

@@ -27,6 +27,7 @@ import {
   type TopicComposerIntent
 } from '@/domain/forum/topicComposer';
 import { firstNodeSeekStardustIssue, type ComposerSnapshot } from '@/domain/forum/structuredComposer';
+import { ComposerNotReadyError } from '@/ui/composer/composerDocumentLifecycle';
 import { editLinuxDoTopic } from '@/sources/linuxdo/topicEditing';
 import { editNodeSeekTopic } from '@/sources/nodeseek/topicEditing';
 import { editYaohuoTopic } from '@/sources/yaohuo/topicEditing';
@@ -214,6 +215,7 @@ export function useTopicComposerController({
     [captureConfirmationFocus]
   );
   const editorRef = useRef<StructuredReplyComposerHandle>(null);
+  const yaohuoImagePending = useRef<(() => boolean) | null>(null);
   const [source, setSource] = useState<TopicCreationSource | null>(initialSource || null);
   const sourceRef = useCommittedRef(source);
   const [draft, setDraft] = useState<TopicDraft | null>(null);
@@ -275,6 +277,7 @@ export function useTopicComposerController({
   );
   const {
     busy,
+    traveling,
     isIdle: operationIdle,
     isSubmitting: operationSubmitting,
     canChangeDraft,
@@ -353,14 +356,14 @@ export function useTopicComposerController({
     if (mounted.current) setDraft(value);
   }, []);
   const change = useCallback(
-    (update: (current: TopicDraft) => TopicDraft) => {
+    (update: (current: TopicDraft) => TopicDraft): void | false => {
       const current = draftRef.current;
       if (
         !current ||
         !canChangeDraft() ||
         siteSessionIdentityKey(runtimeRef.current.sessions[current.source]) !== current.identityKey
       )
-        return;
+        return false;
       const next = update(current);
       if (next === current) return;
       installDraft({ ...next, revision: current.revision + 1, updatedAt: Date.now() });
@@ -418,10 +421,40 @@ export function useTopicComposerController({
     [hasSavedDraft, installDraft, markDraftEdited, recordSnapshot]
   );
 
-  const flush = useCallback(() => {
-    const editor = draftRef.current?.source === 'yaohuo' ? null : editorRef.current;
-    return flushDraft({ capture: editor ? () => editor.requestSnapshot() : undefined, accept: acceptSnapshot });
-  }, [acceptSnapshot, flushDraft]);
+  const flush = useCallback(
+    (purpose?: 'travel' | 'discard') => {
+      const draft = draftRef.current;
+      const editor = draft?.source === 'yaohuo' ? null : editorRef.current;
+      const capture = editor
+        ? async () => {
+            try {
+              return await editor.requestSnapshot();
+            } catch (cause) {
+              if (!purpose || !(cause instanceof ComposerNotReadyError) || draftRef.current?.id !== draft?.id)
+                throw cause;
+              if (purpose === 'discard') return;
+              // An embedded document can accept input before its READY reaches the native host.
+              try {
+                return await editor.requestCloseSnapshot(new AbortController().signal);
+              } catch (closeError) {
+                if (
+                  draftRef.current?.id !== draft?.id ||
+                  !(await confirmOnCurrentRoute(
+                    '无法确认最新正文',
+                    '继续将使用已确认的本机草稿，编辑器内最后的输入可能尚未保存。',
+                    '使用已确认草稿继续',
+                    '留在编辑器'
+                  ))
+                )
+                  throw closeError;
+              }
+            }
+          }
+        : undefined;
+      return flushDraft({ capture, accept: acceptSnapshot });
+    },
+    [acceptSnapshot, confirmOnCurrentRoute, flushDraft]
+  );
 
   useEffect(() => {
     mounted.current = true;
@@ -624,7 +657,7 @@ export function useTopicComposerController({
     sessionEpoch: source ? runtime.sessionEpochs[source] : 0,
     getDraft: () => draftRef.current,
     waitForPendingUpload: () => getUploadJob(attachmentWork.current)?.promise,
-    flush,
+    flush: () => flush('travel'),
     persist,
     readEditContext,
     captureEditVerification: ({ identityKey, target, sessionEpoch }) => {
@@ -656,9 +689,9 @@ export function useTopicComposerController({
         installAttempt(null);
         return;
       }
-      untouchedEditBaselineRef.current = result.untouchedEditBaseline;
       const previous = draftRef.current;
       if (result.editing && result.bodySource === 'remote' && result.stored && previous?.id === result.draft.id) {
+        untouchedEditBaselineRef.current = result.untouchedEditBaseline;
         void stageRemoteLift({
           previous,
           draft: result.draft,
@@ -666,6 +699,7 @@ export function useTopicComposerController({
           origin: { kind: 'hydration', editing: result.editing }
         });
       } else {
+        untouchedEditBaselineRef.current = result.bodySource === 'local' ? result.untouchedEditBaseline : null;
         cancelRemoteLift();
         restoreDraftPersistence(result.draft, result.stored, result.bodySource);
         installDraft(result.draft);
@@ -1083,6 +1117,8 @@ export function useTopicComposerController({
   const waitForUploads = useCallback(async () => {
     const pending = getUploadJob(attachmentWork.current);
     if (!pending) return true;
+    const ownsFocus = captureConfirmationFocus();
+    if (!ownsFocus()) return false;
     const choice = await new Promise<'wait' | 'cancel' | 'stay'>((resolve) =>
       Alert.alert(
         '上传尚未结束',
@@ -1095,29 +1131,45 @@ export function useTopicComposerController({
         { cancelable: true, onDismiss: () => resolve('stay') }
       )
     );
-    if (choice === 'stay') return false;
-    if (choice === 'cancel') pending.abort.abort();
+    if (choice === 'stay' || !ownsFocus()) return false;
+    if (choice === 'cancel' && getUploadJob(attachmentWork.current) === pending) pending.abort.abort();
     await pending.promise;
-    return true;
+    return ownsFocus();
+  }, [captureConfirmationFocus]);
+  const canLeaveImageTool = useCallback(() => {
+    if (!editorRef.current?.hasPendingImageInsert?.() && !yaohuoImagePending.current?.()) return true;
+    setError('图片正在选择或插入，请在完成后再离开编辑器');
+    return false;
   }, []);
   const switchSource = useCallback(
     async (next: TopicCreationSource) => {
-      if (editTopicId || next === source) return;
+      const ownsFocus = captureConfirmationFocus();
+      if (!ownsFocus() || editTopicId || next === source || !canLeaveImageTool()) return;
       const run = beginOperation('travel');
       if (!run) return;
       try {
         if (!(await waitForUploads())) return;
-        await flush();
-        setSource(next);
+        await flush('travel');
+        if (ownsFocus()) setSource(next);
       } catch (cause) {
         setError(errorMessage(cause));
       } finally {
         releaseOperation(run);
       }
     },
-    [flush, source, waitForUploads, editTopicId, beginOperation, releaseOperation]
+    [
+      canLeaveImageTool,
+      captureConfirmationFocus,
+      flush,
+      source,
+      waitForUploads,
+      editTopicId,
+      beginOperation,
+      releaseOperation
+    ]
   );
   const leave = useCallback(async () => {
+    if (!canLeaveImageTool()) return false;
     const run = beginOperation('travel');
     if (!run) {
       setError('正在保存或发布，请等待结果');
@@ -1125,13 +1177,13 @@ export function useTopicComposerController({
     }
     try {
       if (!(await waitForUploads())) return false;
-      await flush();
+      await flush('travel');
       return true;
     } catch (cause) {
       setError(errorMessage(cause));
       if (cause instanceof TopicDraftConflictError) {
         const conflictedDraft = draftRef.current;
-        const discardLocal = await confirm(
+        const discardLocal = await confirmOnCurrentRoute(
           '其他页面已更新草稿',
           '本页修改尚未保存。返回将放弃本页修改，保留其他页面保存的草稿。',
           '放弃本页修改并返回',
@@ -1143,7 +1195,7 @@ export function useTopicComposerController({
     } finally {
       releaseOperation(run);
     }
-  }, [flush, waitForUploads, beginOperation, releaseOperation]);
+  }, [canLeaveImageTool, confirmOnCurrentRoute, flush, waitForUploads, beginOperation, releaseOperation]);
 
   const applyConfirmedEdit = useCallback(
     async (value: TopicDraft, receipt: TopicSubmissionAttempt) => {
@@ -1239,13 +1291,7 @@ export function useTopicComposerController({
       if (issue) validation.body = issue;
       if (value.source === 'nodeseek' && !validation.body) {
         const memberId = runtimeRef.current.sessions.nodeseek.currentUser?.id;
-        let markerIssue = firstNodeSeekStardustIssue(value.body, memberId);
-        if (markerIssue) {
-          // eslint-disable-next-line @typescript-eslint/no-require-imports -- Only load the parser for a possible blocker on submit.
-          const code = require('@/domain/forum/markdownCode') as typeof import('@/domain/forum/markdownCode');
-          const activeMarkdown = code.maskMarkdownCode(value.body);
-          if (activeMarkdown !== value.body) markerIssue = firstNodeSeekStardustIssue(activeMarkdown, memberId);
-        }
+        const markerIssue = firstNodeSeekStardustIssue(value.body, memberId);
         if (markerIssue) validation.body = markerIssue;
       }
       setErrors(validation);
@@ -1569,7 +1615,7 @@ export function useTopicComposerController({
         siteSessionIdentityKey(runtimeRef.current.sessions[owner.source]) !== owner.identityKey
       )
         throw new Error('站点或账号已变化，请重新确认后重试');
-      const value = await flush();
+      const value = await flush('discard');
       if (!value || !ownsFocus()) return;
       if (
         hasSavedDraft(value.id) &&
@@ -1580,6 +1626,8 @@ export function useTopicComposerController({
       cancelRemoteLift();
       retireDraft(value.id);
       if (draftRef.current?.id === value.id) {
+        setError('');
+        setErrors({});
         if (value.edit) {
           installDraft(null);
           onAccepted();
@@ -1790,7 +1838,7 @@ export function useTopicComposerController({
   );
 
   const pickAttachments = useCallback(
-    async (kind: TopicDraftAttachment['kind'], hostInsert = false) => {
+    async (kind: TopicDraftAttachment['kind'], hostInsert = false, onPickerOpening?: () => void) => {
       if (!context || isPicking(attachmentWork.current) || !operationIdle() || getUploadJob(attachmentWork.current))
         return;
       attachmentWork.current = { kind: 'picking' };
@@ -1817,6 +1865,7 @@ export function useTopicComposerController({
                       : context.maxAttachmentBytes
                     : MAX_REPLY_IMAGE_UPLOAD_BYTES
               };
+        onPickerOpening?.();
         return await withPickedAttachmentCopies(
           { type: kind === 'image' ? 'image/*' : '*/*', multiple: true, ...limits },
           async (selected) => {
@@ -1985,6 +2034,7 @@ export function useTopicComposerController({
     loading,
     contextLoading,
     busy,
+    traveling,
     uploading,
     error,
     contextError: contextFailure.kind === 'none' ? '' : contextFailure.message,
@@ -1995,6 +2045,7 @@ export function useTopicComposerController({
     draftSites,
     emojiUrls,
     editorRef,
+    yaohuoImagePending,
     replacementDocument,
     enabled,
     session,

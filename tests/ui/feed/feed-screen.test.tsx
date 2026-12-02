@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
+import { cleanup } from '@testing-library/react-native';
 import { act, fireEvent, render, within, waitFor } from '../render';
 import React, { useState } from 'react';
 import { Animated, Platform, StyleSheet, View } from 'react-native';
@@ -235,18 +236,7 @@ jest.mock('lucide-react-native', () => {
   };
 });
 
-jest.mock('@/ui/avatar/Avatar', () => {
-  const ReactModule = require('react') as typeof React;
-  const { Text: NativeText } = require('react-native') as typeof import('react-native');
-  return {
-    Avatar: ({ contentSource }: { contentSource?: string }) =>
-      ReactModule.createElement(
-        NativeText,
-        { accessibilityLabel: `avatar source ${contentSource || 'missing'}` },
-        '头像'
-      )
-  };
-});
+jest.mock('@/ui/avatar/Avatar', () => require('../avatarSourceFixture'));
 
 const readerData = createEmptyReaderData();
 const defaultEnabledFeedSources = projectContentSourcePreferences(readerData.settings.contentSources).enabledSources;
@@ -349,6 +339,7 @@ function ControllerFeed({
     categories: controller.feedCategories,
     categoryFilter: controller.categoryFilter,
     feedOutcomeKind: controller.feedOutcomeKind,
+    feedRefreshFailed: controller.feedRefreshFailed,
     feedHasMore: controller.activeFeedState.hasMore,
     feedManualContinuation: controller.activeFeedState.manualContinuation,
     feedPage: controller.activeFeedState.page,
@@ -372,6 +363,9 @@ function ControllerFeed({
 }
 
 describe('feed initial content readiness', () => {
+  // Unmount the real tab bar before RNTL's automatic cleanup yields to its pending list batch.
+  afterEach(cleanup);
+
   it('reports the first painted posts while other aggregate sources are still pending', async () => {
     const onInitialContentReady = jest.fn();
     const phases: StartupPhase[] = [];
@@ -506,8 +500,8 @@ describe('feed initial content readiness', () => {
           ).toBeTruthy()
         );
         expect(view.getByText('重试后的最新主题')).toBeTruthy();
-        expect(view.queryByText(message)).toBeNull();
-        expect(view.queryByRole('button', { name: '重试' })).toBeNull();
+        expect(view.getByText(message)).toBeTruthy();
+        expect(view.getByRole('button', { name: '重试' })).toBeTruthy();
       } finally {
         await view.unmount();
         appQueryClient.clear();
@@ -711,6 +705,8 @@ function FeedSortHarness({ onFilterChange }: { onFilterChange: (filter: SourceFe
 }
 
 describe('Feed loading', () => {
+  afterEach(cleanup);
+
   it('keeps initial loading, topics, refresh feedback, and the list end clear of measured navigation overlays', async () => {
     const view = await render(
       <BottomTabBarHeightContext.Provider value={100}>{renderFeed(true, [])}</BottomTabBarHeightContext.Provider>
@@ -1108,6 +1104,23 @@ describe('Feed loading', () => {
     expect(mockFlashListMountCount).toBe(mountsBeforeSelection + 1);
   });
 
+  it.each(['error', 'auth'] as const)('offers refresh above retained topics after a new feed %s', async (kind) => {
+    const onRefresh = jest.fn();
+    const onLoadMore = jest.fn<() => void>();
+    const view = await render(
+      renderFeed(false, [topic], { feedHasMore: true, feedOutcomeKind: kind, onRefresh, onLoadMore })
+    );
+    expect(view.queryByTestId('feed-end-of-list')).toBeNull();
+    const list = view.getByLabelText('列表，支持下拉刷新');
+    await act(async () => list.props.onScrollBeginDrag());
+    await fireEvent.scroll(list, {
+      nativeEvent: { contentOffset: { y: 900 }, contentSize: { height: 1800 }, layoutMeasurement: { height: 1000 } }
+    });
+    expect(onLoadMore).not.toHaveBeenCalled();
+    await fireEvent.press(view.getByRole('button', { name: '重试' }));
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+  });
+
   it.each(['data', 'empty', 'partial', 'error', 'auth'] as const)(
     'exposes the settled %s outcome for the active source and filter',
     async (kind) => {
@@ -1349,6 +1362,12 @@ describe('Feed loading', () => {
 
   it('hides creation for V2EX and restores it when switching to a supported source', async () => {
     const view = await render(renderFeed(false, [topic]));
+    await view.rerender(renderFeed(false, [], { enabledFeedSources: ['v2ex'] }));
+    expect(view.queryByLabelText('发帖')).toBeNull();
+    await view.rerender(renderFeed(false, [], { enabledFeedSources: [] }));
+    expect(view.queryByLabelText('发帖')).toBeNull();
+    await view.rerender(renderFeed(false, [topic], { enabledFeedSources: ['linuxdo'] }));
+    expect(view.getByLabelText('发帖')).toBeTruthy();
     await fireEvent.scroll(view.getByTestId('feed-outcome-data-all-default'), {
       nativeEvent: { contentOffset: { y: 0 }, contentSize: { height: 3000 }, layoutMeasurement: { height: 1000 } }
     });
@@ -1411,14 +1430,12 @@ describe('Feed loading', () => {
     const view = await render(<FeedSortHarness onFilterChange={onFilterChange} />);
 
     expect(view.getByTestId('mock-feed-first-visible')).toBeTruthy();
-    await act(async () => {
-      fireEvent.scroll(view.getByTestId('feed-outcome-data-nodeseek-postTime'), {
-        nativeEvent: {
-          contentOffset: { y: 1200 },
-          contentSize: { height: 3000 },
-          layoutMeasurement: { height: 1000 }
-        }
-      });
+    await fireEvent.scroll(view.getByTestId('feed-outcome-data-nodeseek-postTime'), {
+      nativeEvent: {
+        contentOffset: { y: 1200 },
+        contentSize: { height: 3000 },
+        layoutMeasurement: { height: 1000 }
+      }
     });
     expect(view.queryByTestId('mock-feed-first-visible')).toBeNull();
     const mountsBeforeFilterChange = mockFlashListMountCount;

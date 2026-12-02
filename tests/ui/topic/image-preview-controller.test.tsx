@@ -66,6 +66,56 @@ function useImagePreviewController({
 describe('Image preview controller', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    mockSaveImageUriToLibrary.mockReset().mockResolvedValue(undefined);
+    mockImageDownload.createDownload.mockReset();
+    mockImageDownload.download.mockReset();
+  });
+  it('saves the displayed packet cover bytes and refuses a missing or different cover', async () => {
+    const cover = new URL('https://hb.lafi.sh/🧧/🍎/🖼.svg').href;
+    const png = 'data:image/png;base64,iVBORw0KGgo=';
+    const readPng = jest.fn(async () => png);
+    const notify = jest.fn();
+    const beforeSave = jest.fn(async () => undefined);
+    const hook = await renderHook(() =>
+      useImagePreviewController({ contentSource: 'linuxdo', contentWidth: 320, notify, beforeSave })
+    );
+    await act(() => hook.result.current.openImagePreview(cover));
+    await act(() => hook.result.current.savePreviewImage());
+    await act(() => hook.result.current.savePreviewImage({ cover: cover + '?different', readPng }));
+    expect(mockSaveImageUriToLibrary).not.toHaveBeenCalled();
+    expect(readPng).not.toHaveBeenCalled();
+    await act(() => hook.result.current.savePreviewImage({ cover, readPng }));
+    expect(readPng).toHaveBeenCalledTimes(1);
+    expect(mockSaveImageUriToLibrary.mock.calls.map(([uri]) => uri)).toEqual([png]);
+    expect(beforeSave).not.toHaveBeenCalled();
+    expect(notify).toHaveBeenLastCalledWith('图片已保存');
+  });
+
+  it('saves embedded data when proxy startup fails but still gates an HTTP image', async () => {
+    const embedded = 'data:image/png;base64,iVBORw0KGgo=';
+    const remote = 'https://images.example/remote.png';
+    const beforeSave = jest.fn(async () => {
+      throw new Error('代理未就绪');
+    });
+    const notify = jest.fn();
+    mockSaveImageUriToLibrary.mockResolvedValue(undefined);
+    const hook = await renderHook(() =>
+      useImagePreviewController({
+        beforeSave,
+        contentSource: null,
+        contentWidth: 360,
+        notify
+      })
+    );
+    await act(() => hook.result.current.openImagePreview(embedded));
+    await act(async () => hook.result.current.savePreviewImage());
+    expect(beforeSave).not.toHaveBeenCalled();
+    expect(mockSaveImageUriToLibrary).toHaveBeenCalledWith(embedded, expect.anything(), expect.anything());
+    await act(() => hook.result.current.openImagePreview(remote));
+    await act(async () => hook.result.current.savePreviewImage());
+    expect(beforeSave).toHaveBeenCalledTimes(1);
+    expect(mockSaveImageUriToLibrary).toHaveBeenCalledTimes(1);
+    expect(notify).toHaveBeenCalledWith('代理未就绪');
   });
 
   it('saves only once when the save button is pressed twice quickly', async () => {
@@ -102,6 +152,18 @@ describe('Image preview controller', () => {
     });
     expect(notify).toHaveBeenCalledTimes(1);
     expect(notify).toHaveBeenCalledWith('图片已保存');
+  });
+
+  it('identifies the PNG format after saving an SVG preview and reports a conversion failure', async () => {
+    const notify = jest.fn();
+    const hook = await renderHook(() =>
+      useImagePreviewController({ contentSource: 'nodeseek', contentWidth: 360, notify })
+    );
+    await act(() => hook.result.current.openImagePreview('https://images.example/original.svg'));
+    mockSaveImageUriToLibrary.mockResolvedValueOnce('svg-as-png').mockRejectedValueOnce(new Error('SVG 转换失败'));
+    await act(() => hook.result.current.savePreviewImage());
+    await act(() => hook.result.current.savePreviewImage());
+    expect(notify.mock.calls).toEqual([['SVG 已保存为 PNG 图片'], ['SVG 转换失败']]);
   });
 
   it('aborts an in-flight save on unmount and does not report success afterwards', async () => {

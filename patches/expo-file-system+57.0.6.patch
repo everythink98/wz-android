@@ -1,5 +1,5 @@
 diff --git a/node_modules/expo-file-system/android/src/main/java/expo/modules/filesystem/FileSystemDownloadTask.kt b/node_modules/expo-file-system/android/src/main/java/expo/modules/filesystem/FileSystemDownloadTask.kt
-index 44dd86d..5406b6d 100644
+index 44dd86d..8a1ebe8 100644
 --- a/node_modules/expo-file-system/android/src/main/java/expo/modules/filesystem/FileSystemDownloadTask.kt
 +++ b/node_modules/expo-file-system/android/src/main/java/expo/modules/filesystem/FileSystemDownloadTask.kt
 @@ -6,6 +6,7 @@ import com.facebook.react.modules.network.OkHttpClientProvider
@@ -152,7 +152,7 @@ index 44dd86d..5406b6d 100644
      request: Request,
      destination: UnifiedFileInterface,
      isResume: Boolean,
-@@ -150,141 +160,66 @@ class FileSystemDownloadTask : SharedObject() {
+@@ -150,141 +160,72 @@ class FileSystemDownloadTask : SharedObject() {
          }
        }
  
@@ -199,19 +199,24 @@ index 44dd86d..5406b6d 100644
 -                safeResumeWithException(DownloadCancelledException())
 -              } else {
 -                safeResumeWithException(UnableToDownloadException(e.message ?: "Download failed"))
--              }
--            } catch (e: Exception) {
--              safeResumeWithException(UnableToDownloadException(e.message ?: "Download failed"))
 +          try {
 +            val written = writeDownloadResponse(response, destination, isResume, offset,
 +              stopped = { transfer.stopRequest != StopRequest.NONE },
 +              progress = { count, total -> emitProgress(transfer, count, total) }
 +            )
-+            if (written != null) {
-+              appendedRange = isResume && offset > 0 && response.code == 206
-+              emitProgress(transfer, written, written)
++            when (transfer.stopRequest) {
++              StopRequest.CANCEL -> safeResumeWithException(DownloadCancelledException())
++              StopRequest.PAUSE -> safeResume(null)
++              StopRequest.NONE -> {
++                if (written != null) {
++                  appendedRange = isResume && offset > 0 && response.code == 206
++                  emitProgress(transfer, written, written)
++                }
++                safeResume(if (written == null) null else destination.uri.toString())
+               }
+-            } catch (e: Exception) {
+-              safeResumeWithException(UnableToDownloadException(e.message ?: "Download failed"))
 +            }
-+            safeResume(if (written == null) null else destination.uri.toString())
 +          } catch (e: Exception) {
 +            when (transfer.stopRequest) {
 +              StopRequest.PAUSE -> safeResume(null)
@@ -334,7 +339,7 @@ index 44dd86d..5406b6d 100644
        emit(
          "progress",
          mapOf(
-@@ -305,18 +240,6 @@ val URI.filename: String
+@@ -305,18 +246,6 @@ val URI.filename: String
      return filename.ifBlank { "download" }
    }
  
@@ -435,10 +440,10 @@ index 0000000..85732b9
 +}
 diff --git a/node_modules/expo-file-system/android/src/test/java/expo/modules/filesystem/DownloadResponseTest.kt b/node_modules/expo-file-system/android/src/test/java/expo/modules/filesystem/DownloadResponseTest.kt
 new file mode 100644
-index 0000000..e767cee
+index 0000000..06d562a
 --- /dev/null
 +++ b/node_modules/expo-file-system/android/src/test/java/expo/modules/filesystem/DownloadResponseTest.kt
-@@ -0,0 +1,261 @@
+@@ -0,0 +1,298 @@
 +package expo.modules.filesystem
 +
 +import android.net.Uri
@@ -451,6 +456,7 @@ index 0000000..e767cee
 +import expo.modules.filesystem.unifiedfile.JavaFile
 +import okhttp3.OkHttpClient
 +import okhttp3.Request
++import okio.buffer
 +import org.junit.Assert.*
 +import org.junit.Test
 +import org.junit.runner.RunWith
@@ -652,6 +658,42 @@ index 0000000..e767cee
 +      } finally {
 +        release.countDown()
 +        worker.join(5000)
++        task.sharedObjectDidRelease()
++        OkHttpClientProvider.setOkHttpClientFactory(null)
++        client.connectionPool.evictAll()
++        client.dispatcher.executorService.shutdown()
++      }
++    }
++  }
++
++  @Test fun cancellationDuringAResponseIsDistinctFromPause() = withPartial { file ->
++    for (pause in listOf(true, false)) {
++      val task = FileSystemDownloadTask()
++      val source = object : okio.ForwardingSource(okio.Buffer().write(payload)) {
++        override fun read(sink: okio.Buffer, byteCount: Long): Long {
++          val count = super.read(sink, byteCount)
++          if (pause) task.pause() else task.cancel()
++          return count
++        }
++      }
++      val body = object : okhttp3.ResponseBody() {
++        private val stream = source.buffer()
++        override fun contentType(): okhttp3.MediaType? = null
++        override fun contentLength() = payload.size.toLong()
++        override fun source() = stream
++      }
++      val client = OkHttpClient.Builder().addInterceptor { chain ->
++        okhttp3.Response.Builder().request(chain.request()).protocol(okhttp3.Protocol.HTTP_1_1)
++          .code(200).message("fixture").body(body).build()
++      }.build()
++      val destination = FileSystemFile(Uri.fromFile(file))
++      FileSystemPath::class.java.getDeclaredField("fileAdapter").apply { isAccessible = true }
++        .set(destination, JavaFile(Uri.fromFile(file)))
++      OkHttpClientProvider.setOkHttpClientFactory { client }
++      try {
++        fun start() = runBlocking { task.start(URI("http://127.0.0.1:9/app.apk"), destination, null) }
++        if (pause) assertNull(start()) else org.junit.Assert.assertThrows(DownloadCancelledException::class.java) { start() }
++      } finally {
 +        task.sharedObjectDidRelease()
 +        OkHttpClientProvider.setOkHttpClientFactory(null)
 +        client.connectionPool.evictAll()

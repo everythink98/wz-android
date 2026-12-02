@@ -1,9 +1,9 @@
+import { resolveNewScratchOutput } from './scratch-output.mjs';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
-import { fileURLToPath } from 'node:url';
 import { proofDeviceForSerial, withProofCheckpoint } from './review-proof-checkpoint.mjs';
 
 export function backgroundProofLimits(values) {
@@ -225,7 +225,7 @@ export function verifyJobHistory(snapshot, jobId, registration, native, done, na
   return { start, stop, events, ...(handoff ? { handoff } : {}) };
 }
 
-async function main() {
+export async function runNotificationBackgroundProof() {
   const { values } = parseArgs({
     options: {
       serial: { type: 'string' },
@@ -255,10 +255,11 @@ Natural observation reads receipts, PID and logs; JobScheduler is dumped only at
   if (!values.serial || !values.output)
     throw new Error('Use --serial and --output with the remediation proof APK installed');
   const limits = backgroundProofLimits(values);
-  const output = path.resolve(values.output);
-  const relative = path.relative(path.resolve('.codex-tmp'), output);
-  if (relative.startsWith('..') || path.isAbsolute(relative) || existsSync(output))
-    throw new Error('Use a new output file under .codex-tmp');
+  const output = resolveNewScratchOutput(
+    path.resolve('.codex-tmp'),
+    values.output,
+    'Use a new output file under .codex-tmp'
+  );
   const device = proofDeviceForSerial(values.serial);
   const { adb, package: pkg } = device;
   const permission = 'android.permission.POST_NOTIFICATIONS';
@@ -391,12 +392,13 @@ Natural observation reads receipts, PID and logs; JobScheduler is dumped only at
       '-a',
       'android.intent.action.VIEW',
       '-d',
-      `wzreviewproof://background/${mode}/${token}`
+      `wzreviewproofv2://background/${mode}/${token}`
     );
     return receipt(token, checkpoint);
   }
   try {
     const outcome = await withProofCheckpoint({
+      privateStorage: true,
       directory: path.resolve('.codex-tmp', 'review-remediation-checkpoints', device.avd),
       device,
       run: async () => {
@@ -603,4 +605,4 @@ Natural observation reads receipts, PID and logs; JobScheduler is dumped only at
     throw error;
   }
 }
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) await main();
+if (import.meta.main) await runNotificationBackgroundProof();

@@ -3,7 +3,8 @@ import { groupLibraryRecordsByTime, libraryCategoryFilterItems } from '@/feature
 import { filterRepliesByQuery } from '@/features/topic/model/replySearch';
 import { highlightHtml, highlightTextParts } from '@/ui/text/highlight';
 import { domNodeCount as htmlDomNodeCount } from '../helpers/domNodeCount';
-import { stripHtml, transformHtmlSegments } from '@/domain/forum/text';
+import { transformHtmlSegments } from '@/domain/forum/htmlSegments';
+import { stripHtml } from '@/domain/forum/text';
 import type { Category, Reply, Topic } from '@/domain/forum/models';
 import type { TopicRecord } from '@/domain/reader/readerData';
 

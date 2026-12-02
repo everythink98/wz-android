@@ -2,6 +2,24 @@ import { describe, expect, it } from 'vitest';
 import { discourseBoostStats, discourseReactionPreview } from './discourseInteractions';
 
 describe('Discourse boost limits', () => {
+  it('preserves likes supplied without a reaction breakdown', () => {
+    const post = { likeCount: 6, liked: false };
+    expect(discourseReactionPreview(post, 'heart', 'heart')).toMatchObject({
+      likeCount: 7,
+      reactionSummary: [{ id: 'heart', count: 7 }]
+    });
+    expect(discourseReactionPreview({ ...post, liked: true }, 'heart', 'heart')).toMatchObject({
+      likeCount: 5,
+      reactionSummary: [{ id: 'heart', count: 5 }]
+    });
+    expect(discourseReactionPreview(post, 'laughing', 'heart')).toMatchObject({
+      likeCount: 6,
+      reactionSummary: [
+        { id: 'heart', count: 6 },
+        { id: 'laughing', count: 1 }
+      ]
+    });
+  });
   it('switches a single current reaction and cancels only the selected reaction', () => {
     const post = { currentUserReaction: { id: 'heart', canUndo: true }, reactionSummary: [{ id: 'heart', count: 2 }] };
     const switched = discourseReactionPreview(post, 'bili_057', 'heart');

@@ -17,12 +17,12 @@ export function ComposerBottomSheet({
   containerStyle,
   contentStyle,
   dark,
+  dismissing = false,
   fixedContent = false,
   presentation = 'sheet',
   releaseAfterClose = false,
   visible,
   onBackDuringClose,
-  onClosed,
   onOpenChange,
   onPresentationChange
 }: {
@@ -33,26 +33,23 @@ export function ComposerBottomSheet({
   containerStyle?: StyleProp<ViewStyle>;
   contentStyle?: StyleProp<ViewStyle>;
   dark: boolean;
+  dismissing?: boolean;
   fixedContent?: boolean;
   presentation?: ComposerPresentation;
   releaseAfterClose?: boolean;
   visible: boolean;
   onBackDuringClose?: () => boolean;
-  onClosed?: () => void;
   onOpenChange: (open: boolean) => void;
   onPresentationChange?: (presentation: ComposerPresentation) => void;
 }) {
   const insets = useSafeAreaInsets();
-  const presented = visible && active;
-  const [hasPresented, setHasPresented] = useState(presented);
-  useEffect(() => {
-    if (presented) setHasPresented(true);
-  }, [presented]);
+  const wantsPresentation = visible && !dismissing;
+  const presented = wantsPresentation && active;
+  const [surface, setSurface] = useState<'unopened' | 'presented' | 'hidden'>(presented ? 'presented' : 'unopened');
   const { height } = useWindowDimensions();
   const committedVisible = useCommittedRef(presented);
-  const wantedOpen = useCommittedRef(visible);
   const [focusSignal, setFocusSignal] = useState(0);
-  const [keyboardActive, setKeyboardActive] = useState(presented);
+  const keyboardActive = presented || surface === 'presented';
   const pickerReady = useSharedValue(false);
   const keyboardHost = useRef<ComposerKeyboardHostHandle>(null);
   const awaitKeyboardSettled = useKeyboardHandoff(pickerReady, presented, keyboardHost);
@@ -61,16 +58,11 @@ export function ComposerBottomSheet({
     initialFocusPending.current = visible;
   }, [visible]);
   useLayoutEffect(() => {
-    if (presented) setKeyboardActive(true);
+    if (presented) setSurface('presented');
   }, [presented]);
   const close = useCallback(() => {
-    // A late animation cannot release a reopened editor's keyboard subscription.
-    if (committedVisible.current) return;
-    setKeyboardActive(false);
-    if (wantedOpen.current) return;
-    if (releaseAfterClose) setHasPresented(false);
-    onClosed?.();
-  }, [committedVisible, onClosed, releaseAfterClose, wantedOpen]);
+    if (!committedVisible.current) setSurface('hidden');
+  }, [committedVisible]);
   const availableContentHeight = Math.max(320, height - insets.top - insets.bottom);
   const fixedSheetContentHeight = Math.min(
     Math.round(availableContentHeight * 0.75),
@@ -113,7 +105,8 @@ export function ComposerBottomSheet({
     return () => back.remove();
   }, [awaitKeyboardSettled, onBackDuringClose, onOpenChange, onPresentationChange, presentation, presented]);
 
-  if (!presented && !hasPresented) return null;
+  // The animation owns its last frame. The caller owns its document until the closing snapshot has settled.
+  if (!keyboardActive && (surface === 'unopened' || (releaseAfterClose && !visible))) return null;
   return (
     <Portal>
       <FixedComposerPanel

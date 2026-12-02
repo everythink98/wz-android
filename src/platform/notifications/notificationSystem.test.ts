@@ -1,3 +1,4 @@
+import { captureDiagnosticEvents } from '../../../tests/helpers/diagnosticEvents';
 import { getPermissionsAsync, requestPermissionsAsync } from 'expo-notifications';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -102,10 +103,7 @@ describe('Android notification system', () => {
     state.globalEnabled = true;
     state.sources.nodeseek = { ...state.sources.nodeseek, intentEnabled: true, identityKey: 'nodeseek:PRIVATE_USER' };
     mocks.register.mockRejectedValueOnce(new Error('PRIVATE_REGISTRATION'));
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const events = captureDiagnosticEvents();
     try {
       await expect(syncNotificationBackgroundRegistration(state, true, ['nodeseek'])).rejects.toThrow(
         'PRIVATE_REGISTRATION'
@@ -114,7 +112,6 @@ describe('Android notification system', () => {
     } finally {
       setDiagnosticWriter(null);
     }
-    const events = lines.map((line) => JSON.parse(line));
     expect(events).toContainEqual(
       expect.objectContaining({ operation: 'notification-registration', phase: 'finish', outcome: 'failure' })
     );
@@ -126,7 +123,7 @@ describe('Android notification system', () => {
         state: 'register'
       })
     );
-    expect(lines.join('')).not.toContain('PRIVATE_');
+    expect(JSON.stringify(events)).not.toContain('PRIVATE_');
   });
   it('registers only with permission, user intent, and a bound account identity', async () => {
     const state = defaultNotificationState();
@@ -229,8 +226,7 @@ describe('Android notification system', () => {
         events.push('unregister');
         mocks.registered = false;
       });
-      setDiagnosticWriter((line) => {
-        const event = JSON.parse(line);
+      setDiagnosticWriter((event) => {
         if (event.operation !== 'notification-registration') return;
         if (event.phase === 'intent') {
           events.push(`intent:${++intents}`);

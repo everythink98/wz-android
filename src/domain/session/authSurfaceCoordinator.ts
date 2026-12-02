@@ -1,6 +1,7 @@
 import type { SessionSite } from './siteSessionState';
 
-export type AuthSurface = 'linuxdo-login' | 'linuxdo-credit' | 'nodeimage-auth' | 'nodeseek-login' | 'yaohuo-login';
+export type AuthSurface =
+  'linuxdo-login' | 'linuxdo-credit' | 'linuxdo-packet' | 'nodeimage-auth' | 'nodeseek-login' | 'yaohuo-login';
 
 export type AuthSurfaceCloseReason =
   | 'authoritative-recovery'
@@ -39,6 +40,7 @@ type AuthSurfaceRegistry = {
 const AUTH_SURFACES: readonly AuthSurface[] = [
   'linuxdo-login',
   'linuxdo-credit',
+  'linuxdo-packet',
   'nodeimage-auth',
   'nodeseek-login',
   'yaohuo-login'
@@ -104,7 +106,7 @@ export function finishAuthSurface(
     shouldReconcile:
       closeReason !== 'authoritative-recovery' &&
       closeReason !== 'source-disabled' &&
-      closeReason !== 'initialization-incomplete'
+      (closeReason !== 'initialization-incomplete' || surface === 'linuxdo-packet')
   };
   // Disabling a source does not confirm any session changes made by its open page.
   if (retainWhileReconciling && closeReason !== 'authoritative-recovery') {

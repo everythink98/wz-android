@@ -1,4 +1,4 @@
-import { createContext, useContext, type ReactNode } from 'react';
+import { createRouteRuntime } from '@/ui/navigation/createRouteRuntime';
 import type { ReaderState, ReaderCommand } from '@/domain/reader/readerRecordState';
 import type { Screen } from '@/ui/navigation/types';
 import type { useAppUpdateRuntime } from '@/platform/update/useAppUpdateRuntime';
@@ -20,6 +20,7 @@ export type MoreRouteRuntimeValue = {
     | 'activeProfile'
     | 'applyError'
     | 'applyStatus'
+    | 'canResetDamagedConfiguration'
     | 'confirmedState'
     | 'effectiveMode'
     | 'deleteProxyProfile'
@@ -40,14 +41,5 @@ export type MoreRouteRuntimeValue = {
   update: ReturnType<typeof useAppUpdateRuntime>;
 };
 
-const MoreRouteRuntimeContext = createContext<MoreRouteRuntimeValue | null>(null);
-
-export function MoreRouteRuntimeProvider({ children, value }: { children: ReactNode; value: MoreRouteRuntimeValue }) {
-  return <MoreRouteRuntimeContext.Provider value={value}>{children}</MoreRouteRuntimeContext.Provider>;
-}
-
-export function useMoreRouteRuntime() {
-  const runtime = useContext(MoreRouteRuntimeContext);
-  if (!runtime) throw new Error('MoreRouteRuntimeProvider is required');
-  return runtime;
-}
+export const { Provider: MoreRouteRuntimeProvider, useRuntime: useMoreRouteRuntime } =
+  createRouteRuntime<MoreRouteRuntimeValue>('MoreRouteRuntimeProvider');

@@ -31,6 +31,7 @@ type ReplyCursor = Extract<ReplyWindowPosition, { kind: 'cursor' }>;
 
 export type ReplyRefreshCommand =
   | { kind: 'manual'; silent?: boolean }
+  | { kind: 'polls'; silent?: boolean }
   | {
       kind: 'created';
       createdTarget?: { floor: number; commentId?: number; pageHint?: number };

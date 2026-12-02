@@ -1,12 +1,8 @@
+import { captureDiagnosticEvents } from '../../../tests/helpers/diagnosticEvents';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { beginDiagnosticTrace, setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
-import type { DiagnosticEvent } from '@/platform/diagnostics/diagnosticPolicy';
 
 afterEach(() => setDiagnosticWriter(null));
-
-vi.mock('@/platform/android/androidWebViewUserAgent', () => ({
-  getDefaultAndroidWebViewUserAgent: vi.fn(async () => 'native-provider-user-agent')
-}));
 
 import { runYaohuoAction } from './actionClient';
 import {
@@ -110,10 +106,7 @@ describe('runYaohuoAction', () => {
     ['another topic', replyForm().replace('value="123"', 'value="456"')],
     ['foreign action', replyForm().replace('/bbs/book_re.aspx', 'https://example.com/bbs/book_re.aspx')]
   ])('does not POST when the current reply form has %s', async (_kind, html) => {
-    const events: DiagnosticEvent[] = [];
-    setDiagnosticWriter((line) => {
-      events.push(JSON.parse(line));
-    });
+    const events = captureDiagnosticEvents();
     const trace = beginDiagnosticTrace('reply', 'submit');
     const fetcher = vi.fn(async (url: string) => htmlResponse(html, 200, url));
     await expect(
@@ -321,10 +314,7 @@ describe('runYaohuoAction', () => {
   });
 
   it('reads a fresh cancellation token and posts the intended favorite record once', async () => {
-    const events: DiagnosticEvent[] = [];
-    setDiagnosticWriter((line) => {
-      events.push(JSON.parse(line));
-    });
+    const events = captureDiagnosticEvents();
     let tokenReads = 0;
     const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
       if (init?.method === 'GET') {
@@ -424,43 +414,56 @@ describe('runYaohuoAction', () => {
     expect(fetcher.mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'POST']);
   });
 
-  it('follows yaohuo reply delete confirmation links before reporting success', async () => {
-    const fetcher = vi.fn(async (url: string) => {
-      if (url.includes('action=go&')) {
-        return htmlResponse(
-          `
+  it('reports an unconfirmed favorite removal for a null JSON receipt', async () => {
+    const fetcher = vi.fn(async (url: string, init?: RequestInit) =>
+      htmlResponse(init?.method === 'GET' ? JSON.stringify({ success: true, token: 'fixture' }) : 'null', 200, url)
+    );
+    await expect(
+      runYaohuoAction({ request: buildYaohuoDeleteFavoriteRequest({ favoriteId: '987' }), fetcher })
+    ).rejects.toThrow('取消收藏结果无法确认');
+  });
+
+  it.each(['/bbs/', ''])(
+    'follows yaohuo reply delete confirmation links with base %j before reporting success',
+    async (base) => {
+      const fetcher = vi.fn(async (url: string) => {
+        if (url.includes('action=go&')) {
+          return htmlResponse(
+            `
           <html>
             <body>
               论坛回复 删除操作 删除自己回帖扣2倍币和经验
-              <a href="/bbs/book_re_del.aspx?action=godel&amp;reid=32656658&amp;id=1560268&amp;siteid=1000&amp;classid=177&amp;lpage=&amp;page=1&amp;ot=&amp;token=fixed-token">确定删除！</a>
+              <a href="${base}book_re_del.aspx?action=godel&amp;reid=32656658&amp;id=1560268&amp;siteid=1000&amp;classid=177&amp;lpage=&amp;page=1&amp;ot=&amp;token=fixed-token">确定删除！</a>
             </body>
           </html>
         `,
-          200,
-          url
-        );
-      }
-      return htmlResponse('<div class="tip">删除成功</div>', 200, url);
-    });
+            200,
+            url
+          );
+        }
+        return htmlResponse('<div class="tip">删除成功</div>', 200, url);
+      });
 
-    const result = await runYaohuoAction({
-      request: buildYaohuoDeleteReplyRequest({
-        deletePath: '/bbs/Book_re_del.aspx?action=go&siteid=1000&classid=177&page=1&reid=32656658&id=1560268'
-      }),
-      fetcher
-    });
+      const result = await runYaohuoAction({
+        request: buildYaohuoDeleteReplyRequest({
+          expectedTopicId: '1560268',
+          deletePath: '/bbs/Book_re_del.aspx?action=go&siteid=1000&classid=177&page=1&reid=32656658&id=1560268'
+        }),
+        fetcher
+      });
 
-    expect(fetcher).toHaveBeenCalledTimes(2);
-    expect(fetcher).toHaveBeenNthCalledWith(
-      2,
-      'https://www.yaohuo.me/bbs/book_re_del.aspx?action=godel&reid=32656658&id=1560268&siteid=1000&classid=177&lpage=&page=1&ot=&token=fixed-token',
-      expect.objectContaining({
-        method: 'GET',
-        body: undefined
-      })
-    );
-    expect(result).toMatchObject({ status: 'confirmed', message: '删除成功' });
-  });
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      expect(fetcher).toHaveBeenNthCalledWith(
+        2,
+        'https://www.yaohuo.me/bbs/book_re_del.aspx?action=godel&reid=32656658&id=1560268&siteid=1000&classid=177&lpage=&page=1&ot=&token=fixed-token',
+        expect.objectContaining({
+          method: 'GET',
+          body: undefined
+        })
+      );
+      expect(result).toMatchObject({ status: 'confirmed', message: '删除成功' });
+    }
+  );
 
   it('marks a reply deletion unknown when its confirmation link is missing', async () => {
     const fetcher = vi.fn(async (url: string) =>
@@ -478,6 +481,7 @@ describe('runYaohuoAction', () => {
 
     const result = await runYaohuoAction({
       request: buildYaohuoDeleteReplyRequest({
+        expectedTopicId: '1560268',
         deletePath: '/bbs/Book_re_del.aspx?action=go&siteid=1000&classid=177&page=1&reid=32656658&id=1560268'
       }),
       fetcher
@@ -510,6 +514,7 @@ describe('runYaohuoAction', () => {
     await expect(
       runYaohuoAction({
         request: buildYaohuoDeleteReplyRequest({
+          expectedTopicId: '123',
           deletePath: '/bbs/book_re_del.aspx?action=go&siteid=1000&classid=177&reid=9&id=123'
         }),
         fetcher
@@ -526,6 +531,7 @@ describe('runYaohuoAction', () => {
     [
       'reply deletion',
       buildYaohuoDeleteReplyRequest({
+        expectedTopicId: '123',
         deletePath: '/bbs/book_re_del.aspx?action=godel&siteid=1000&classid=177&reid=9&id=123'
       })
     ],
@@ -551,6 +557,7 @@ describe('runYaohuoAction', () => {
     [
       'reply deletion',
       buildYaohuoDeleteReplyRequest({
+        expectedTopicId: '123',
         deletePath: '/bbs/book_re_del.aspx?action=godel&siteid=1000&classid=177&reid=9&id=123'
       }),
       '删除成功！ 跳转中...返回',
@@ -753,6 +760,20 @@ describe('runYaohuoAction', () => {
   });
 
   it('rejects short yaohuo failure tips', async () => {
+    const reply = buildYaohuoReplyRequest({ topicId: '123', classId: '177', content: '示例' });
+    await expect(
+      runYaohuoAction({ request: reply, fetcher: replyFetcher('<div class="tip">余额不足</div>') })
+    ).rejects.toMatchObject({ message: '余额不足', serverRejected: true });
+    const deletion = buildYaohuoDeleteReplyRequest({
+      expectedTopicId: '123',
+      deletePath: '/bbs/book_re_del.aspx?action=go&id=123&reid=8&classid=177'
+    });
+    const noConfirmation = vi.fn(async () => htmlResponse('<div class="tip">权限不足</div>'));
+    await expect(runYaohuoAction({ request: deletion, fetcher: noConfirmation })).rejects.toMatchObject({
+      message: '权限不足',
+      serverRejected: true
+    });
+    expect(noConfirmation).toHaveBeenCalledTimes(1);
     const failedReplyFetcher = replyFetcher('<div class="tip">评论失败</div>');
     await expect(
       runYaohuoAction({

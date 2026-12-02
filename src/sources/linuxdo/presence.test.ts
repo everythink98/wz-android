@@ -1,3 +1,4 @@
+import { captureDiagnosticEvents } from '../../../tests/helpers/diagnosticEvents';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AppState } from 'react-native';
 import { recordUserInteraction, userPresent } from '@/platform/network/userPresence';
@@ -67,10 +68,7 @@ describe('LinuxDo presence at dispatch', () => {
   });
 
   it('preserves request data and records only the final header under the existing trace', async () => {
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const recordedEvents = captureDiagnosticEvents();
     recordUserInteraction();
     const dispatch = vi.fn<Fetcher>(async () => new Response(''));
     const trace = beginDiagnosticTrace('source', 'reading-timings', { source: 'linuxdo' });
@@ -86,12 +84,10 @@ describe('LinuxDo presence at dispatch', () => {
     AppState.currentState = 'background';
     await fetcher('https://linux.do/topics/timings', { ...init, headers: new Headers(sent.headers) });
     expect(new Headers(dispatch.mock.calls[1][1]?.headers).has('Discourse-Present')).toBe(false);
-    const fields = lines
-      .map((line) => JSON.parse(line))
-      .filter((event) => typeof event.hasDiscoursePresent === 'boolean');
+    const fields = recordedEvents.filter((event) => typeof event.hasDiscoursePresent === 'boolean');
     expect(fields.map((event) => event.hasDiscoursePresent)).toEqual([true, false]);
     expect(fields.every((event) => event.traceId === trace.traceId && event.requestId)).toBe(true);
-    expect(lines.join('')).not.toContain('lastInteractionAt');
+    expect(JSON.stringify(recordedEvents)).not.toContain('lastInteractionAt');
   });
 
   it.each([

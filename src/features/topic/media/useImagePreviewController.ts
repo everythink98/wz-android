@@ -2,7 +2,9 @@ import { sameMediaSequence } from './mediaSequence';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { PixelRatio } from 'react-native';
 import type { ForumImagePreviewDescriptor } from '@/domain/forum/forumContentMedia';
-import { normalizeImagePreviewUrl } from '@/platform/media/imageRequestSource';
+import { isHttpOrHttpsUrl, normalizeImagePreviewUrl } from '@/platform/media/imageRequestSource';
+import { isLinuxDoPacketCover } from '@/domain/forum/linuxDoPacket';
+import type { DisplayedPacketCover } from '@/platform/media/linuxDoPacketDocument';
 import {
   imagePreviewItemAt,
   imagePreviewListFromCatalog,
@@ -155,60 +157,68 @@ export function useImagePreviewController({
         : current
     );
   }, []);
-  const savePreviewImage = useCallback(async () => {
-    const trace = beginDiagnosticTrace('media', 'save-preview', {
-      itemCount: imagePreview?.items.length || 0
-    });
-    if (!imagePreview?.items.length || currentScope.current !== scope) {
-      markDiagnosticStage(trace, 'guard', { state: 'empty-preview' });
-      finishDiagnosticTrace(trace, 'noop', { reason: 'not_ready' });
-      return;
-    }
-    if (saveRef.current) {
-      markDiagnosticStage(trace, 'guard', { state: 'busy' });
-      finishDiagnosticTrace(trace, 'blocked', { reason: 'busy' });
-      return;
-    }
-    const abortController = new AbortController();
-    saveRef.current = abortController;
-    const assertCurrent = () => {
-      if (
-        abortController.signal.aborted ||
-        currentScope.current !== scope ||
-        previewMediaContextRef.current.sessionIdentity !== previewMediaContext.sessionIdentity
-      ) {
-        throw new Error('图片保存已取消');
+  const savePreviewImage = useCallback(
+    async (displayedCover?: DisplayedPacketCover) => {
+      const trace = beginDiagnosticTrace('media', 'save-preview', {
+        itemCount: imagePreview?.items.length || 0
+      });
+      if (!imagePreview?.items.length || currentScope.current !== scope) {
+        markDiagnosticStage(trace, 'guard', { state: 'empty-preview' });
+        finishDiagnosticTrace(trace, 'noop', { reason: 'not_ready' });
+        return;
       }
-    };
-    try {
-      const item = imagePreviewItemAt(imagePreview, imagePreview.index) || imagePreview.items[0];
-      const uri = item.originalUri;
-      markDiagnosticStage(trace, 'guard', { state: 'network-ready' });
-      await beforeSave?.();
-      assertCurrent();
-      await saveImageUriToLibrary(
-        uri,
-        {
-          mediaContext: previewMediaContext,
-          nodeSeekUserAgent: nodeSeekMediaUserAgent,
-          referrerPolicy: item.referrerPolicy,
-          signal: abortController.signal,
-          assertCurrent
-        },
-        trace
-      );
-      assertCurrent();
-      markDiagnosticStage(trace, 'apply', { state: 'saved' });
-      finishDiagnosticTrace(trace, 'success');
-      notify('图片已保存');
-    } catch (error) {
-      const reason = normalizeDiagnosticReason(error);
-      finishDiagnosticTrace(trace, reason === 'permission_denied' ? 'blocked' : 'failure', { reason });
-      if (!abortController.signal.aborted) notify(errorMessage(error));
-    } finally {
-      if (saveRef.current === abortController) saveRef.current = null;
-    }
-  }, [beforeSave, currentScope, imagePreview, nodeSeekMediaUserAgent, notify, previewMediaContext, scope]);
+      if (saveRef.current) {
+        markDiagnosticStage(trace, 'guard', { state: 'busy' });
+        finishDiagnosticTrace(trace, 'blocked', { reason: 'busy' });
+        return;
+      }
+      const abortController = new AbortController();
+      saveRef.current = abortController;
+      const assertCurrent = () => {
+        if (
+          abortController.signal.aborted ||
+          currentScope.current !== scope ||
+          previewMediaContextRef.current.sessionIdentity !== previewMediaContext.sessionIdentity
+        ) {
+          throw new Error('图片保存已取消');
+        }
+      };
+      try {
+        const item = imagePreviewItemAt(imagePreview, imagePreview.index) || imagePreview.items[0];
+        let uri = item.originalUri;
+        if (previewMediaContext.contentSource === 'linuxdo' && isLinuxDoPacketCover(uri)) {
+          if (displayedCover?.cover !== uri) throw new Error('红包封面尚未就绪，请稍后重试。');
+          uri = await displayedCover.readPng(abortController.signal);
+        } else if (isHttpOrHttpsUrl(uri)) {
+          await beforeSave?.();
+          markDiagnosticStage(trace, 'guard', { state: 'network-ready' });
+        }
+        assertCurrent();
+        const savedFormat = await saveImageUriToLibrary(
+          uri,
+          {
+            mediaContext: previewMediaContext,
+            nodeSeekUserAgent: nodeSeekMediaUserAgent,
+            referrerPolicy: item.referrerPolicy,
+            signal: abortController.signal,
+            assertCurrent
+          },
+          trace
+        );
+        assertCurrent();
+        markDiagnosticStage(trace, 'apply', { state: 'saved' });
+        finishDiagnosticTrace(trace, 'success');
+        notify(savedFormat === 'svg-as-png' ? 'SVG 已保存为 PNG 图片' : '图片已保存');
+      } catch (error) {
+        const reason = normalizeDiagnosticReason(error);
+        finishDiagnosticTrace(trace, reason === 'permission_denied' ? 'blocked' : 'failure', { reason });
+        if (!abortController.signal.aborted) notify(errorMessage(error));
+      } finally {
+        if (saveRef.current === abortController) saveRef.current = null;
+      }
+    },
+    [beforeSave, currentScope, imagePreview, nodeSeekMediaUserAgent, notify, previewMediaContext, scope]
+  );
 
   return {
     closeImagePreview,

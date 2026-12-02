@@ -50,6 +50,8 @@ export interface AccessRequirement {
 export interface Topic {
   source: Source;
   id: string;
+  /** A bare link or access notice supplies an identity without confirmed topic metadata. */
+  isSummaryPlaceholder?: true;
   title: string;
   author: string;
   authorId?: string;
@@ -126,6 +128,7 @@ export interface QuotedPostReference {
 
 export interface QuotedPostMetadata {
   reference: QuotedPostReference;
+  occurrence?: number;
   author?: QuotedAuthorReference;
   preview?: string;
   topicTitle?: string;
@@ -144,8 +147,17 @@ export interface ReplyTarget {
   author?: ReplyTargetAuthor;
 }
 
+export interface NodeSeekReplySearchCursor {
+  topicId: string;
+  commentId: number;
+  nextPage: number;
+  lastPage: number;
+  seedPage: number;
+}
+
 export interface ReplyLocationTarget {
   commentId?: number;
+  nodeSeekScan?: NodeSeekReplySearchCursor;
   floor?: number;
   pageHint?: number;
   expectedAuthorUsername?: string;
@@ -293,6 +305,8 @@ export interface TopicDetail extends Topic {
   preparedContent?: PreparedForumContent;
   mediaReferrer?: MediaReferrerContext;
   replies: Reply[];
+  /** Vote links in this NodeSeek page whose data belongs to the first replies query. */
+  nodeSeekReplyPollIds?: string[];
   replyCompleteness?: ReplyCompleteness;
   currentUser?: UserProfile;
   polls?: TopicPoll[];
@@ -374,6 +388,7 @@ export interface FeedResponse {
 export interface RepliesResponse {
   isPrivateMessage?: boolean;
   reading?: DiscourseTopicReading;
+  nodeSeekPendingPollIds?: string[];
   items: Reply[];
   completeness?: ReplyCompleteness;
   currentPage?: number;

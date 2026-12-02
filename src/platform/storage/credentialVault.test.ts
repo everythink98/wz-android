@@ -1,5 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+const authorizeDeletion = vi.hoisted(() => vi.fn<() => Promise<void>>());
+vi.mock('expo', () => ({
+  requireNativeModule: (name: string) => {
+    if (name !== 'CredentialDeletion') throw new Error('Unexpected native module');
+    return { authorize: authorizeDeletion };
+  }
+}));
+
 vi.mock('expo-secure-store', () => {
   const store = new Map<string, string>();
   return {
@@ -25,6 +33,7 @@ describe('credential vault', () => {
   beforeEach(() => {
     secureStore.__store.clear();
     vi.clearAllMocks();
+    authorizeDeletion.mockReset().mockResolvedValue(undefined);
     vi.mocked(SecureStore.canUseBiometricAuthentication).mockReturnValue(true);
     vi.mocked(SecureStore.getItemAsync).mockImplementation(async (key) => secureStore.__store.get(key) ?? null);
     vi.mocked(SecureStore.setItemAsync).mockImplementation(async (key, value) => {
@@ -157,24 +166,26 @@ describe('credential vault', () => {
     await expect(credentialVault.readForFill('yaohuo')).resolves.toMatchObject({ account: 'alice-2' });
   });
 
-  it('authenticates before deleting a biometric credential and preserves it on cancellation', async () => {
-    await credentialVault.save('nodeseek', { account: 'alice', password: 'secret' });
-    vi.mocked(SecureStore.getItemAsync)
-      .mockImplementationOnce(async (key) => secureStore.__store.get(key) ?? null)
-      .mockRejectedValueOnce(new Error('cancelled'));
+  it.each([true, false])(
+    'checks current device protection before deleting, regardless of saved protection (%s)',
+    async (biometric) => {
+      vi.mocked(SecureStore.canUseBiometricAuthentication).mockReturnValue(biometric);
+      await credentialVault.save('nodeseek', { account: 'alice', password: 'secret', allowUnprotected: true });
+      await credentialVault.save('linuxdo', { account: 'other', password: 'other', allowUnprotected: true });
+      authorizeDeletion.mockRejectedValueOnce(new Error('cancelled'));
 
-    await expect(credentialVault.delete('nodeseek')).rejects.toThrow('cancelled');
-    expect(SecureStore.getItemAsync).toHaveBeenCalledWith(
-      'site-login-credential.nodeseek.value.0',
-      expect.objectContaining({ requireAuthentication: true })
-    );
-    expect(SecureStore.deleteItemAsync).not.toHaveBeenCalled();
-    await expect(credentialVault.getSummary('nodeseek')).resolves.toMatchObject({ state: 'saved' });
-    expect(secureStore.__store.has('site-login-credential.nodeseek.value.0')).toBe(true);
+      await expect(credentialVault.delete('nodeseek')).rejects.toThrow('cancelled');
+      expect(SecureStore.deleteItemAsync).not.toHaveBeenCalled();
+      await expect(credentialVault.getSummary('nodeseek')).resolves.toMatchObject({ state: 'saved' });
+      expect(secureStore.__store.has('site-login-credential.nodeseek.value.0')).toBe(true);
 
-    await credentialVault.delete('nodeseek');
-    await expect(credentialVault.getSummary('nodeseek')).resolves.toMatchObject({ state: 'missing' });
-  });
+      await credentialVault.delete('nodeseek');
+      expect(authorizeDeletion).toHaveBeenCalledTimes(2);
+      expect(vi.mocked(SecureStore.getItemAsync).mock.calls.every(([key]) => key.endsWith('.summary'))).toBe(true);
+      await expect(credentialVault.getSummary('nodeseek')).resolves.toMatchObject({ state: 'missing' });
+      await expect(credentialVault.getSummary('linuxdo')).resolves.toMatchObject({ state: 'saved' });
+    }
+  );
 
   it('fully deletes metadata when a biometric credential is already missing', async () => {
     await credentialVault.save('nodeseek', { account: 'alice', password: 'secret' });
@@ -458,9 +469,7 @@ describe('credential vault', () => {
 
   it('keeps metadata and reports failure when an orphan cannot be deleted', async () => {
     await credentialVault.save('nodeseek', { account: 'alice', password: 'secret' });
-    vi.mocked(SecureStore.getItemAsync)
-      .mockImplementationOnce(async (key) => secureStore.__store.get(key) ?? null)
-      .mockResolvedValueOnce(null);
+    secureStore.__store.set('site-login-credential.nodeseek.value', 'retired value');
     vi.mocked(SecureStore.deleteItemAsync).mockRejectedValueOnce(new Error('delete failed'));
 
     await expect(credentialVault.delete('nodeseek')).rejects.toThrow('delete failed');

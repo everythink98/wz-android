@@ -4,6 +4,7 @@ import { HTMLElement } from 'node-html-parser';
 import { parseHtml } from '@/domain/forum/html';
 import { parseYaohuoListHtml } from './feedParser';
 import { parseYaohuoRepliesDocument, parseYaohuoTopicHtml } from './topicParser';
+import * as actionRequest from './actionRequest';
 import { parseYaohuoUserProfileDocument, parseYaohuoUserRepliesDocument } from './userParser';
 import { sourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import { withHtmlWorkBudget } from '../../../tests/helpers/htmlWorkBudget';
@@ -11,6 +12,22 @@ import { withHtmlWorkBudget } from '../../../tests/helpers/htmlWorkBudget';
 function parseReplies(html: string, options?: Parameters<typeof parseYaohuoRepliesDocument>[1]) {
   return parseYaohuoRepliesDocument(parseHtml(html), options);
 }
+
+it('selects a positive board for the current topic even after a global navigation link', () => {
+  const global = '<a href="/bbs/book_list.aspx?classid=0">首页</a>';
+  const article = '<div class="bbscontent"><a href="/bbs/book_list.aspx?classid=999">示例</a></div>';
+  expect(
+    parseYaohuoTopicHtml(global + article + '<a href="/bbs/book_re.aspx?id=12&amp;classid=213">回复</a>', { id: '12' })
+      .categoryId
+  ).toBe('213');
+  expect(parseYaohuoTopicHtml(global + article, { id: '12' }).categoryId).toBeUndefined();
+  const board = '<a href="/bbs/book_list.aspx?classid=293">当前版块</a>';
+  expect(parseYaohuoTopicHtml(global + article + board, { id: '12' }).categoryId).toBe('293');
+  expect(
+    parseYaohuoTopicHtml(board + '<a href="/bbs/book_view.aspx?id=12&amp;classid=213">主题</a>', { id: '12' })
+      .categoryId
+  ).toBe('213');
+});
 
 function parseUserProfile(html: string, options: Parameters<typeof parseYaohuoUserProfileDocument>[1]) {
   return parseYaohuoUserProfileDocument(parseHtml(html), options);
@@ -21,6 +38,17 @@ function parseUserReplies(html: string, options: Parameters<typeof parseYaohuoUs
 }
 
 describe('yaohuo reply parsing', () => {
+  it('reads the original controls before the bare text of an older reply row', () => {
+    const header = '[2楼]<a class="replyicon" href="/bbs/book_re.aspx?id=123&amp;reply=2">回</a>';
+    const del = '<a href="/bbs/book_re_del.aspx?action=go&amp;id=123&amp;reid=8&amp;classid=177">删</a>';
+    const author = '<a href="/bbs/userinfo.aspx?touserid=7">作者</a>';
+    const parse = (inside: string) =>
+      parseReplies('<div class="line1" data-reid="8">' + header + inside + author + '</div>', {
+        url: 'https://www.yaohuo.me/bbs-123.html'
+      }).items[0];
+    expect(parse(del + '普通回复')).toMatchObject({ canDelete: true, deletePath: expect.stringContaining('reid=8') });
+    expect(parse('普通回复里引用的链接' + del)?.canDelete).toBeUndefined();
+  });
   it('reads topic dates only from listing and opening post metadata', () => {
     const title = '活动截止 2025-09-18 15:00';
     const link = `<a href="/bbs-12.html">${title}</a>`;
@@ -274,6 +302,50 @@ describe('yaohuo reply parsing', () => {
     expect(replies.items[1].deletePath).toBeUndefined();
   });
 
+  it('never takes reply actions from authored text or a quote, even before the real action area', () => {
+    const marker = '<a class="delete-myfloor" href="#example">示例</a>';
+    const body =
+      '<div class="post-content"><span class="retext">' +
+      marker +
+      '<blockquote>' +
+      marker +
+      '</blockquote></span></div>';
+    const admin =
+      '<div class="admin-actions"><a href="/bbs/book_re_del.aspx?action=go&amp;id=123&amp;reid=8&amp;classid=177">删</a></div>';
+    const row = (content: string) =>
+      '<div class="recontent"><div class="forum-container"><div class="forum-post" data-floor="2">' +
+      content +
+      '</div></div></div>';
+    const options = { url: 'https://www.yaohuo.me/bbs-123.html' };
+    const normalize = vi.spyOn(actionRequest, 'normalizeYaohuoReplyDeletePath');
+    try {
+      expect(parseReplies(row(body), options).items[0]).not.toHaveProperty('canDelete');
+      expect(normalize).not.toHaveBeenCalled();
+      expect(parseReplies(row(body + admin), options).items[0]).toMatchObject({
+        canDelete: true,
+        deletePath: '/bbs/book_re_del.aspx?action=go&id=123&reid=8&classid=177'
+      });
+    } finally {
+      normalize.mockRestore();
+    }
+  });
+
+  it.each([
+    ['another topic', '124', '8', '2'],
+    ['another reply id', '123', '9', '2'],
+    ['inconsistent floor metadata', '123', '8', '3']
+  ])('withholds a row action for %s', (_reason, topicId, replyId, replyFloor) => {
+    const reply = parseReplies(
+      `<div class="list-reply" data-floor="2" data-reid="8">
+        <span class="user-remanage"><a href="/bbs/book_re_del.aspx?action=go&amp;id=${topicId}&amp;reid=${replyId}&amp;classid=177">删</a></span>
+        <a class="replyicon" href="/bbs/book_re.aspx?id=123&amp;reply=${replyFloor}">回</a>
+        <span class="retext">普通回复</span></div>`,
+      { url: 'https://www.yaohuo.me/bbs-123.html' }
+    ).items[0];
+    expect(reply).not.toHaveProperty('canDelete');
+    expect(reply).not.toHaveProperty('deletePath');
+  });
+
   it('sorts Yaohuo windows by floor and preserves reply targets', () => {
     const replies = parseReplies(
       `
@@ -469,4 +541,30 @@ describe('yaohuo reply parsing', () => {
     );
     expect(replies[0]).toMatchObject({ author: '火友', excerpt: '回帖正文' });
   });
+});
+it.each([true, false])(
+  'stops at a structural footer or reply boundary in a Yaohuo opening with markers %s',
+  (marked) => {
+    const content =
+      '<div class="bbscontent">' + (marked ? '<!--listS-->主楼<!--listE-->' : '主楼') + '</div><p>紧邻原文</p>';
+    for (const boundary of [
+      '<footer>站点说明</footer>',
+      '<div class="recontent"><p>其他人回复</p></div>',
+      '<section class="other recontent selected"><p>其他人回复</p></section>',
+      '<form><label>表单内容</label></form>'
+    ]) {
+      const detail = parseYaohuoTopicHtml('<title>标题</title>' + content + boundary + '<p>旁注</p>', { id: '42' });
+      expect(detail.contentHtml).toContain('紧邻原文');
+      expect(detail.contentHtml).not.toMatch(/站点说明|其他人回复|表单内容|旁注/);
+    }
+  }
+);
+
+it('does not recover a download link inside another reader’s reply as an opening attachment', () => {
+  const detail = parseYaohuoTopicHtml(
+    '<section><div class="bbscontent">主楼</div></section><div><div class="recontent"><p><a href="/file">他人下载</a></p></div></div><p>下载页脚</p>',
+    { id: '42' }
+  );
+  expect(detail.contentHtml).toContain('主楼');
+  expect(detail.contentHtml).not.toMatch(/他人下载|下载页脚/);
 });

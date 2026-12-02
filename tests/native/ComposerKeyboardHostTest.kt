@@ -205,6 +205,19 @@ class ComposerKeyboardHostTest {
     assertSame(input, host.findFocus())
   }
 
+  @Test fun backHideReleasesControlWhenNoEndpointFrameArrives() {
+    host.setHiddenLayoutHeight(PixelUtil.toDIPFromPixel(600f))
+    up(down())
+    val request = host.ime.requests.single()
+    request.ready()
+    finishAnimation()
+    assertEquals(0, host.ime.ordinaryHides)
+    shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(3))
+    assertEquals("An unreported endpoint must release controlled input", 1, host.ime.ordinaryHides)
+    assertTrue(request.signal.isCanceled)
+    assertFalse(host.dispatchKeyEventPreIme(KeyEvent(9800, 9800, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK, 0)))
+  }
+
   @Test fun panelKeepsImeControlUntilTheZeroInsetLayoutHasBeenSubmitted() {
     ComposerKeyboardHostManager().updateProperties(host, ReactStylesDiffMap(JavaOnlyMap.of(
       "hiddenLayoutHeight", PixelUtil.toDIPFromPixel(600f).toDouble(),

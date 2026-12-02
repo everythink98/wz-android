@@ -27,7 +27,7 @@ export function TabBarIcon({
   return (
     <View style={styles.navIconWrap}>
       <Icon size={24} color={color} strokeWidth={focused ? 2.2 : 1.7} accessible={false} />
-      {showBadge ? <View style={styles.navBadge} /> : null}
+      {showBadge ? <View testID="tab-badge" style={styles.navBadge} /> : null}
     </View>
   );
 }

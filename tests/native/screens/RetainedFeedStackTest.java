@@ -64,6 +64,12 @@ public class RetainedFeedStackTest {
       fixture.push("Topic-first");
       fixture.push("Topic-second");
       assertFalse(fixture.tabs.getFragment().isAdded());
+      fixture.stack.removeScreenAt(2);
+      fixture.stack.performUpdates();
+      fixture.stack.removeScreenAt(1);
+      fixture.stack.performUpdates();
+      assertSame(fixture.tabs, fixture.stack.getTopScreen());
+      assertTrue("The re-added Feed must receive resumed lifecycle events", fixture.tabs.getFragment().isResumed());
     }
   }
 

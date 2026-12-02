@@ -64,10 +64,11 @@ function exValue(value: unknown, label: string) {
   return number;
 }
 
-function widthExValue(value: unknown) {
+function widthExValue(value: unknown, minWidth: string) {
   const width = String(value || '').trim();
   const percentage = width.match(/^(\d+(?:\.\d+)?|\.\d+)%$/);
-  return percentage ? (CONTAINER_WIDTH / EX) * (Number(percentage[1]) / 100) : exValue(width, '宽度');
+  if (!percentage) return exValue(width, '宽度');
+  return minWidth ? exValue(minWidth, '宽度') : (CONTAINER_WIDTH / EX) * (Number(percentage[1]) / 100);
 }
 
 export async function renderMathJaxSvg(source: string, display: boolean): Promise<MathJaxSvgResult> {
@@ -92,7 +93,7 @@ export async function renderMathJaxSvg(source: string, display: boolean): Promis
     heightEx: exValue(adaptor.getAttribute(svg, 'height'), '高度'),
     verticalAlignEx: exValue(adaptor.getStyle(svg, 'vertical-align') || '0ex', '基线'),
     viewBox,
-    widthEx: widthExValue(adaptor.getAttribute(svg, 'width')),
+    widthEx: widthExValue(adaptor.getAttribute(svg, 'width'), adaptor.getStyle(svg, 'min-width') || ''),
     xml: adaptor.serializeXML(svg)
   };
 }

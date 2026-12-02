@@ -86,6 +86,23 @@ async function controller(
 }
 
 describe('NodeSeek chicken-leg ledger', () => {
+  it('marks unordered records pending until the last ledger page is available', async () => {
+    const entries = [entry(1, 1), entry(2, 0)];
+    const hook = await controller(async () => page(1, entries, true));
+    await waitFor(() => expect(hook.result.current.loaded).toBe(true));
+    const view = await render(<NodeSeekCreditsScreen {...hook.result.current} />);
+    expect(view.getByText('记录待补齐')).toBeTruthy();
+    expect(view.getByTestId('credits-today-summary').props.children).toBe('待补齐');
+    await view.rerender(
+      <NodeSeekCreditsScreen
+        {...hook.result.current}
+        hasMore={false}
+        summary={summarizeCredits({ entries, hasMore: false, loaded: true })}
+      />
+    );
+    expect(view.queryByText('记录待补齐')).toBeNull();
+    expect(view.getByTestId('credits-today-summary').props.children).toBe('+2');
+  });
   it.each([true, false])(
     'uses only complete device-local ledger records for today attendance income (complete: %s)',
     async (complete) => {

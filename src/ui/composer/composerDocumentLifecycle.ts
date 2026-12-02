@@ -1,3 +1,9 @@
+export class ComposerNotReadyError extends Error {
+  constructor() {
+    super('编辑器尚未就绪');
+  }
+}
+
 type Initialization =
   { kind: 'unrequested' } | { kind: 'pending' | 'timed-out'; admission: 'new' | 'retained' } | { kind: 'ready' };
 

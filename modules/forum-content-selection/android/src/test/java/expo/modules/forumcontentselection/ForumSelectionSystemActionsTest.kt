@@ -1,5 +1,6 @@
 package expo.modules.forumcontentselection
 
+import android.app.ActivityOptions
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -9,6 +10,41 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
 class ForumSelectionSystemActionsTest {
+  @Suppress("DEPRECATION")
+  @Test
+  fun foregroundClassifierActivityReceivesOnlyTheSenderModeSupportedByThePlatform() {
+    for ((sdk, expectedMode) in listOf(
+      34 to ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED,
+      35 to ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED,
+      36 to ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOW_IF_VISIBLE
+    )) {
+      val sends = mutableListOf<Int?>()
+      assertTrue(dispatchForumClassifierAction(sdk, { true }, { true }) { sends.add(it) })
+      assertEquals("API $sdk", listOf(expectedMode), sends)
+    }
+  }
+
+  @Test
+  fun hiddenClassifierActivitiesAreNotSent() {
+    for (sdk in 34..36) {
+      var sends = 0
+      assertFalse(dispatchForumClassifierAction(sdk, { true }, { false }) { sends++ })
+      assertEquals(0, sends)
+    }
+  }
+
+  @Test
+  fun olderPlatformsAndNonActivityActionsKeepTheirOriginalSend() {
+    val sends = mutableListOf<Int?>()
+    for (sdk in listOf(28, 30, 33)) {
+      assertTrue(dispatchForumClassifierAction(sdk, { error("old SDK") }, { error("unused visibility") }) { sends.add(it) })
+    }
+    for (sdk in 34..36) {
+      assertTrue(dispatchForumClassifierAction(sdk, { false }, { error("non-activity") }) { sends.add(it) })
+    }
+    assertEquals(List<Int?>(6) { null }, sends)
+  }
+
   @Test
   fun rejectedPlatformClipboardWriteAllowsRetry() {
     assertFalse(writeForumClipboard { throw RuntimeException("platform clipboard unavailable") })

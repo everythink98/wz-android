@@ -1,6 +1,5 @@
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 
 const flagPath = '/data/local/tmp/webview-command-line';
@@ -110,7 +109,7 @@ function main() {
   if (result.restartRequired) console.log('配置已变更，com.wz.reader 已停止。请重新打开 App。');
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+if (import.meta.main) {
   try {
     main();
   } catch (error) {

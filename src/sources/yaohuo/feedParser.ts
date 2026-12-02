@@ -205,7 +205,8 @@ export function parseYaohuoListDocument(
   if (!items.length) {
     items.push(...parseCompactListItems(root, classId, limit));
   }
-  const nextPage = nextYaohuoPage(root, page, items.length, limit);
+  const linkedPage = nextYaohuoPage(root, page, items.length, limit);
+  const nextPage = linkedPage && linkedPage > page ? linkedPage : null;
   const result = {
     items: preserveOrder ? items : sortFeedTopicsByTime(items),
     errors: {},
@@ -222,7 +223,7 @@ export function parseYaohuoListDocument(
     droppedCount: Math.max(0, candidateCount - result.items.length),
     isExpectedEmpty: candidateCount === 0 && (page > 1 || explicitEmpty || Boolean(classId)),
     isParseEmpty: candidateCount === 0 && page === 1 && !classId && !explicitEmpty,
-    hasRepeatedCursor: Boolean(nextPage && nextPage === page)
+    hasRepeatedCursor: linkedPage === page
   });
 }
 
@@ -230,7 +231,16 @@ export function parseYaohuoSearchHtml(
   html: string,
   options: { classId?: string; page?: number; limit?: number; url?: string } = {}
 ): SearchResponse {
-  const result = parseYaohuoListHtml(html, { ...options, classId: options.classId || '0', preserveOrder: true });
+  ensureYaohuoHtmlLoggedIn(html, options.url);
+  return parseYaohuoSearchDocument(parseHtml(html), html, options);
+}
+
+export function parseYaohuoSearchDocument(
+  root: ReturnType<typeof parseHtml>,
+  html: string,
+  { classId, limit, page }: { classId?: string; limit?: number; page?: number } = {}
+): SearchResponse {
+  const result = parseYaohuoListDocument(root, html, { classId: classId || '0', limit, page, preserveOrder: true });
   const response = {
     items: result.items,
     errors: result.errors,

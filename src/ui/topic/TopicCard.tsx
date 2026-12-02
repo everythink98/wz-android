@@ -369,7 +369,7 @@ export function TopicCard({
 
 export const MemoizedTopicCard = memo(TopicCard, topicCardPropsAreEqual);
 
-export function TopicListCard({
+export const TopicListCard = memo(function TopicListCard({
   topicStateIndex,
   topic,
   ...props
@@ -377,7 +377,7 @@ export function TopicListCard({
   const selection = useMemo(() => selectTopicListItemState(topicStateIndex, topic), [topicStateIndex, topic]);
   const readerState = useSyncExternalStore(selection.subscribe, selection.getSnapshot, selection.getSnapshot);
   return <MemoizedTopicCard {...props} readerState={readerState} topic={topic} />;
-}
+});
 
 export function TopicListSeparator() {
   const { styles } = useReaderThemeStyles(createStyles);

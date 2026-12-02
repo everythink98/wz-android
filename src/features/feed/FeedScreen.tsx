@@ -61,7 +61,7 @@ import { PopupMenu, PopupMenuItem } from '@/ui/controls/PopupMenu';
 import { TopicListCard, TopicListPlaceholder, TopicListSeparator } from '@/ui/topic/TopicCard';
 import { FEED_LIST_PERFORMANCE_PROPS } from '@/ui/list/performance';
 import { sourceLabel } from '@/domain/forum/presentation';
-import { isFeedFilterSource } from '@/domain/forum/sourceCatalog';
+import { isFeedFilterSource, isTopicCreationSource } from '@/domain/forum/sourceCatalog';
 import { NavigationBackdropTarget, NavigationGlass } from '@/ui/navigation/NavigationGlass';
 import { LoadingCover } from '@/ui/controls/ContentLoadingPlaceholder';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
@@ -81,6 +81,7 @@ export const FeedScreen = memo(function FeedScreen({
   feedManualContinuation,
   feedItems,
   feedOutcomeKind,
+  feedRefreshFailed,
   feedPage,
   feedFilter,
   feedFilters,
@@ -114,6 +115,7 @@ export const FeedScreen = memo(function FeedScreen({
   feedManualContinuation?: boolean;
   feedItems: Topic[];
   feedOutcomeKind?: SourceLoadOutcomeKind;
+  feedRefreshFailed?: boolean;
   feedPage: number;
   feedFilter?: SourceFeedFilter;
   feedFilters: Readonly<FeedFilterState>;
@@ -180,8 +182,12 @@ export const FeedScreen = memo(function FeedScreen({
     [enabledFeedSources]
   );
   const allSourcesDisabled = enabledFeedSources.length === 0;
+  const creationAvailable = enabledFeedSources.some(
+    (source) => isTopicCreationSource(source) && (feedSource === 'all' || feedSource === source)
+  );
   const initialContentPhaseRef = useRef<'awaiting-list' | 'awaiting-terminal' | 'reported'>('awaiting-list');
   const initialContentTerminal = !busy && (allSourcesDisabled || Boolean(feedOutcomeKind));
+  const firstPageReadFailed = feedRefreshFailed || feedOutcomeKind === 'error' || feedOutcomeKind === 'auth';
   const reportInitialContentReady = useCallback(() => {
     if (initialContentPhaseRef.current === 'reported') return;
     initialContentPhaseRef.current = 'reported';
@@ -252,7 +258,14 @@ export const FeedScreen = memo(function FeedScreen({
   const canChangeFeedSelection = useLatestCallback(() => screenActive && isRouteFocused?.() !== false);
   const requestFeedLoadMore = useCallback(
     (source: 'button' | 'scroll' = 'button', offsetY = 0) => {
-      if (!feedHasMore || busy || refreshing || loadingMore || (source === 'scroll' && feedManualContinuation)) {
+      if (
+        !feedHasMore ||
+        firstPageReadFailed ||
+        busy ||
+        refreshing ||
+        loadingMore ||
+        (source === 'scroll' && feedManualContinuation)
+      ) {
         return;
       }
       const request = pageRequests.begin(feedPage + 1, source, offsetY, AUTO_LOAD_SCROLL_STEP);
@@ -263,7 +276,17 @@ export const FeedScreen = memo(function FeedScreen({
         () => settle(true)
       );
     },
-    [busy, feedHasMore, feedManualContinuation, feedPage, loadingMore, onLoadMore, pageRequests, refreshing]
+    [
+      busy,
+      feedHasMore,
+      feedManualContinuation,
+      feedPage,
+      firstPageReadFailed,
+      loadingMore,
+      onLoadMore,
+      pageRequests,
+      refreshing
+    ]
   );
 
   const handleScroll = useLatestCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
@@ -522,7 +545,7 @@ export const FeedScreen = memo(function FeedScreen({
                 </View>
               }
               ListFooterComponent={
-                feedHasMore ? (
+                feedHasMore && !firstPageReadFailed ? (
                   <View style={styles.feedListFooter}>
                     {loadMoreErrorMessage && !loadingMore && !refreshing ? (
                       <Text accessibilityLiveRegion="polite" style={styles.pageErrorText}>
@@ -543,7 +566,13 @@ export const FeedScreen = memo(function FeedScreen({
                     />
                   </View>
                 ) : visibleFeedItems.length > 0 && !busy && !refreshing ? (
-                  feedOutcomeKind ? (
+                  firstPageReadFailed ? (
+                    <RecoverableEmptyState
+                      message={feedOutcomeKind === 'auth' ? '需要登录或验证，请完成后重试。' : '主题读取失败，请重试。'}
+                      actionLabel="重试"
+                      onAction={onRefresh}
+                    />
+                  ) : feedOutcomeKind ? (
                     <Text testID="feed-end-of-list" style={styles.endOfListText}>
                       已经到底了
                     </Text>
@@ -583,6 +612,7 @@ export const FeedScreen = memo(function FeedScreen({
       feedFilter,
       feedHasMore,
       feedOutcomeKind,
+      firstPageReadFailed,
       feedPage,
       feedSource,
       handleScroll,
@@ -784,7 +814,7 @@ export const FeedScreen = memo(function FeedScreen({
           onIndexChange={changeFeedSourceFromPager}
         />
       </FeedRouteFocused.Provider>
-      {onCreateTopic && feedSource !== 'v2ex' ? (
+      {onCreateTopic && creationAvailable ? (
         <Animated.View
           testID="feed-create-topic-action"
           needsOffscreenAlphaCompositing

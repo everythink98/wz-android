@@ -1,4 +1,5 @@
 import {
+  topicAttachmentExtension,
   yaohuoFileSizeLimit,
   type TopicCreationContext,
   type TopicDraftAttachment,
@@ -17,7 +18,7 @@ export function validateTopicAttachment(
   context: TopicCreationContext
 ) {
   if (!Number.isFinite(file.size) || file.size <= 0) throw new Error('文件为空或无法读取');
-  const extension = file.name.split('.').pop()?.toLowerCase() || '';
+  const extension = topicAttachmentExtension(file.name);
   if (file.kind === 'yaohuo-file') {
     if (context.source !== 'yaohuo' || !context.allowedFileExtensions.includes(extension))
       throw new Error('原站不支持此文件类型');

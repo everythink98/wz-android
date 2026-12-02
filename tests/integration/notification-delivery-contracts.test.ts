@@ -31,19 +31,14 @@ import {
   clearNotificationSourceForContentDisable,
   defaultNotificationState,
   loadNotificationState,
-  recordNotificationDelivery,
+  notificationWorkerStore,
   recordNotificationSnapshot,
   resetNotificationSourceIdentity,
   saveNotificationState,
   setGlobalNotificationIntent,
   setSourceNotificationIntent
 } from '@/platform/notifications/notificationStore';
-import {
-  dismissSourceNotificationExact,
-  notificationPermissionGranted,
-  presentSourceNotification,
-  reconcileSourceNotificationSlots
-} from '@/platform/notifications/notificationSystem';
+import { notificationWorkerSystem } from '@/platform/notifications/notificationSystem';
 import {
   runNotificationBackgroundWorker,
   type NotificationWorkerDependencies
@@ -90,11 +85,7 @@ describe('notification delivery settlement', () => {
           probeAccess: async () => ({ identityKey: 'nodeseek:7', userId: '7' }),
           listPage
         },
-        store: {
-          load: loadNotificationState,
-          record: recordNotificationDelivery,
-          clearForContentDisable: clearNotificationSourceForContentDisable
-        },
+        store: notificationWorkerStore,
         system: {
           permissionGranted: async () => true,
           reconcileDigests: async () => undefined,
@@ -258,17 +249,8 @@ describe('notification delivery settlement', () => {
             probeAccess: async () => ({ identityKey, userId: '7' }),
             listPage
           },
-          store: {
-            load: loadNotificationState,
-            record: recordNotificationDelivery,
-            clearForContentDisable: clearNotificationSourceForContentDisable
-          },
-          system: {
-            permissionGranted: notificationPermissionGranted,
-            reconcileDigests: reconcileSourceNotificationSlots,
-            presentDigest: presentSourceNotification,
-            dismissDigest: (_, id) => dismissSourceNotificationExact(id)
-          }
+          store: notificationWorkerStore,
+          system: notificationWorkerSystem
         });
       const oldRound = run(() => {
         entered.resolve();
@@ -339,17 +321,8 @@ describe('notification delivery settlement', () => {
           probeAccess: async () => ({ identityKey, userId: '7' }),
           listPage: async () => ({ quality: 'complete', cursor: null, hasMore: false, items: [item('new')] })
         },
-        store: {
-          load: loadNotificationState,
-          record: recordNotificationDelivery,
-          clearForContentDisable: clearNotificationSourceForContentDisable
-        },
-        system: {
-          permissionGranted: notificationPermissionGranted,
-          reconcileDigests: reconcileSourceNotificationSlots,
-          presentDigest: presentSourceNotification,
-          dismissDigest: (_, id) => dismissSourceNotificationExact(id)
-        }
+        store: notificationWorkerStore,
+        system: notificationWorkerSystem
       });
       try {
         await entered.promise;
@@ -404,17 +377,8 @@ describe('notification delivery settlement', () => {
             hasMore: scanned === 60
           })
         },
-        store: {
-          load: loadNotificationState,
-          record: recordNotificationDelivery,
-          clearForContentDisable: clearNotificationSourceForContentDisable
-        },
-        system: {
-          permissionGranted: notificationPermissionGranted,
-          reconcileDigests: reconcileSourceNotificationSlots,
-          presentDigest: presentSourceNotification,
-          dismissDigest: (_source, identifier) => dismissSourceNotificationExact(identifier)
-        }
+        store: notificationWorkerStore,
+        system: notificationWorkerSystem
       });
       expect(result.status).toBe('success');
       expect((await loadNotificationState()).sources.nodeseek.unreadCount).toBe(total);
@@ -520,17 +484,8 @@ describe('notification delivery settlement', () => {
           hasMore: false
         })
       },
-      store: {
-        load: loadNotificationState,
-        record: recordNotificationDelivery,
-        clearForContentDisable: clearNotificationSourceForContentDisable
-      },
-      system: {
-        permissionGranted: notificationPermissionGranted,
-        reconcileDigests: reconcileSourceNotificationSlots,
-        presentDigest: presentSourceNotification,
-        dismissDigest: (_source, identifier) => dismissSourceNotificationExact(identifier)
-      }
+      store: notificationWorkerStore,
+      system: notificationWorkerSystem
     };
     const first = runNotificationBackgroundWorker(dependencies);
     let second: ReturnType<typeof runNotificationBackgroundWorker> | undefined;

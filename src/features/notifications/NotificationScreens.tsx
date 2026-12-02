@@ -1,6 +1,16 @@
 import { AppSwitch as Switch } from '@/ui/controls/InputControls';
 import { useStartupPageLayout } from '@/ui/navigation/startupPageLayout';
-import { memo, useCallback, useContext, useEffect, useMemo, useRef, useState, type ComponentProps } from 'react';
+import {
+  memo,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentProps,
+  type Ref
+} from 'react';
 import { BottomTabBarHeightContext } from '@react-navigation/bottom-tabs';
 import { Image, PixelRatio, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { Image as ExpoImage } from 'expo-image';
@@ -24,7 +34,7 @@ import type {
   ComposerSubmissionSettlement,
   PendingNodeSeekPoll
 } from '@/domain/forum/structuredComposer';
-import type { NotificationPermissionState } from './useNotificationsRuntime';
+import type { NotificationPermissionState } from './notificationBootstrap';
 import type { NotificationState } from '@/platform/notifications/notificationStore';
 import { recordUserInteraction } from '@/platform/network/userPresence';
 import type { DiscourseEmojiUrlMap } from '@/sources/discourse/reactions';
@@ -34,6 +44,7 @@ import { ContentLoadingPlaceholder, SkeletonBlock } from '@/ui/controls/ContentL
 import { LoadingState } from '@/ui/controls/FeedbackStates';
 import { PillRail } from '@/ui/controls/SelectionControls';
 import { TOPIC_LIST_PERFORMANCE_PROPS } from '@/ui/list/performance';
+import { reportScrollPositionSync } from '@/ui/list/reportScrollPositionSync';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { readerRadii, type ReaderStyleSettings, type ReaderTheme } from '@/ui/theme/tokens';
 import {
@@ -47,6 +58,8 @@ import {
 } from './notificationPresentation';
 import { createNotificationStyles } from './styles';
 import { MessageReplyComposerSheet } from './MessageReplyComposerSheet';
+import { createComposerDismissal } from '@/ui/sheets/composerDismissal';
+import type { ComposerCloseRequest } from '@/ui/sheets/useComposerDismissal';
 import type { LinuxDoTemplate } from '@/sources/linuxdo/templates';
 import type { LinuxDoPollCapabilities } from '@/domain/forum/linuxDoPoll';
 import {
@@ -456,7 +469,12 @@ export const NotificationsScreen = memo(function NotificationsScreen({
       {sourceAvailable ? (
         <View style={styles.controlRow}>
           <View style={styles.unreadControl}>
-            <Text style={styles.controlLabel}>只看未读</Text>
+            <Text
+              testID={unreadOnly ? 'notification-filter-unread' : 'notification-filter-all'}
+              style={styles.controlLabel}
+            >
+              只看未读
+            </Text>
             <Switch
               testID="notification-unread-switch"
               accessibilityLabel="只看未读"
@@ -513,6 +531,7 @@ export const NotificationsScreen = memo(function NotificationsScreen({
         {...TOPIC_LIST_PERFORMANCE_PROPS}
         drawDistance={250}
         maintainVisibleContentPosition={{ disabled: false }}
+        onScrollPositionSync={(sample) => reportScrollPositionSync('notifications', sample)}
         ListHeaderComponent={notices}
         ListEmptyComponent={
           loading && !fetchingMore ? (
@@ -570,7 +589,9 @@ export const NotificationsScreen = memo(function NotificationsScreen({
         }
         refreshControl={<RefreshControl refreshing={refreshing} colors={[theme.primary]} onRefresh={onRefresh} />}
         renderItem={renderNotification}
-        onEndReached={hasMore && !fetchingMore && !loading && !refreshing ? onLoadMore : undefined}
+        onEndReached={
+          hasMore && visibleItems.length > 0 && !fetchingMore && !loading && !refreshing ? onLoadMore : undefined
+        }
         onEndReachedThreshold={0.4}
       />
     </View>
@@ -1013,6 +1034,9 @@ export function NotificationDetailScreen({
   onRetryMark,
   nodeSeekMemberId,
   replyBusy = false,
+  replyCloseRequestRef,
+  pendingReplyTarget,
+  replySessionEpoch,
   replyContent = '',
   replyPendingNodeSeekPolls = [],
   replyError,
@@ -1034,6 +1058,7 @@ export function NotificationDetailScreen({
   onOpenActor,
   onSetPolicyAcceptance,
   onOpenReply = () => undefined,
+  onBackAfterReplyClose,
   onReplyClose = () => undefined,
   onReplyContentChange = () => undefined,
   onReplySnapshot,
@@ -1060,6 +1085,14 @@ export function NotificationDetailScreen({
   onRetryMark?: () => void;
   nodeSeekMemberId?: string;
   replyBusy?: boolean;
+  replyCloseRequestRef?: Ref<ComposerCloseRequest>;
+  pendingReplyTarget?: {
+    id: string;
+    source: ForumNotification['source'];
+    format: 'markdown' | 'plain-text';
+    disabledReason: string;
+  };
+  replySessionEpoch?: number;
   replyContent?: string;
   replyPendingNodeSeekPolls?: PendingNodeSeekPoll[];
   replyError?: string;
@@ -1081,6 +1114,7 @@ export function NotificationDetailScreen({
   onOpenActor?: (user: UserReference) => void;
   onSetPolicyAcceptance?: (accepted: boolean) => void;
   onOpenReply?: () => void;
+  onBackAfterReplyClose?: () => void;
   onReplyClose?: () => void;
   onReplyContentChange?: (content: string) => void;
   onReplySnapshot?: (snapshot: ComposerSnapshot) => void;
@@ -1092,6 +1126,7 @@ export function NotificationDetailScreen({
   onUseLinuxDoTemplate?: (id: string) => Promise<void>;
   onUploadReplyImage?: () => unknown;
 }) {
+  const [replyDismissal] = useState(createComposerDismissal);
   const onPageLayout = useStartupPageLayout();
   const { styles, theme } = useReaderThemeStyles(createNotificationStyles);
   const insets = useSafeAreaInsets();
@@ -1238,10 +1273,45 @@ export function NotificationDetailScreen({
   const dockSafeAreaStyle = { paddingBottom: Math.max(9, insets.bottom + 9) };
   const replyToTopic =
     topicReplyAction || detail?.notification.kind === 'mention' || detail?.notification.kind === 'reply';
+  const composerTarget = detail
+    ? detail.reply && { ...detail.reply, id: detail.notification.id, source: detail.notification.source }
+    : pendingReplyTarget;
+  const composerSheet = composerTarget ? (
+    <MessageReplyComposerSheet
+      key="message-composer"
+      editorEpoch={replySessionEpoch}
+      busy={replyBusy}
+      closeRequestRef={replyCloseRequestRef}
+      content={replyContent}
+      conversationId={composerTarget.id}
+      dismissal={replyDismissal}
+      disabledReason={composerTarget.disabledReason}
+      discourseEmojiUrls={discourseEmojiUrls}
+      error={replyError}
+      format={composerTarget.format}
+      nodeSeekMemberId={nodeSeekMemberId}
+      pendingNodeSeekPolls={replyPendingNodeSeekPolls}
+      routeActive={routeActive}
+      source={composerTarget.source}
+      status={replyStatus}
+      visible={replyVisible}
+      onBackAfterClose={onBackAfterReplyClose}
+      onChangeContent={onReplyContentChange}
+      onClose={onReplyClose}
+      onSnapshot={onReplySnapshot}
+      onSubmit={onSubmitReply}
+      onLoadLinuxDoPollCapabilities={onLoadLinuxDoPollCapabilities}
+      onResolveLinuxDoUpload={onResolveLinuxDoUpload}
+      onLoadLinuxDoTemplates={onLoadLinuxDoTemplates}
+      onUseLinuxDoTemplate={onUseLinuxDoTemplate}
+      onUploadImage={composerTarget.format === 'markdown' ? onUploadReplyImage : undefined}
+    />
+  ) : null;
   if (loading && !detail) {
     return (
       <View style={[styles.screen, styles.centeredState]} onLayout={onPageLayout}>
         <LoadingState text="加载中" />
+        {composerSheet}
       </View>
     );
   }
@@ -1260,6 +1330,7 @@ export function NotificationDetailScreen({
           }
           secondaryAction={canOpenTopic && canRetry ? { label: retryLabel, run: onRetry } : undefined}
         />
+        {composerSheet}
       </View>
     );
   }
@@ -1519,7 +1590,7 @@ export function NotificationDetailScreen({
             accessibilityState={{ disabled: replyBusy || Boolean(detail.reply.disabledReason) }}
             disabled={replyBusy || Boolean(detail.reply.disabledReason)}
             style={[styles.replyLauncher, (replyBusy || Boolean(detail.reply?.disabledReason)) && styles.disabled]}
-            onPress={onOpenReply}
+            onPress={() => replyDismissal.open(true, onOpenReply)}
           >
             <View style={styles.replyLauncherBody}>
               {hasDraft ? <Text style={styles.replyLauncherBadge}>草稿</Text> : null}
@@ -1553,32 +1624,7 @@ export function NotificationDetailScreen({
           ) : null}
         </View>
       ) : null}
-      {detail.reply ? (
-        <MessageReplyComposerSheet
-          busy={replyBusy}
-          content={replyContent}
-          conversationId={item.id}
-          disabledReason={detail.reply.disabledReason}
-          discourseEmojiUrls={discourseEmojiUrls}
-          error={replyError}
-          format={detail.reply.format}
-          nodeSeekMemberId={nodeSeekMemberId}
-          pendingNodeSeekPolls={replyPendingNodeSeekPolls}
-          routeActive={routeActive}
-          source={item.source}
-          status={replyStatus}
-          visible={replyVisible}
-          onChangeContent={onReplyContentChange}
-          onClose={onReplyClose}
-          onSnapshot={onReplySnapshot}
-          onSubmit={onSubmitReply}
-          onLoadLinuxDoPollCapabilities={onLoadLinuxDoPollCapabilities}
-          onResolveLinuxDoUpload={onResolveLinuxDoUpload}
-          onLoadLinuxDoTemplates={onLoadLinuxDoTemplates}
-          onUseLinuxDoTemplate={onUseLinuxDoTemplate}
-          onUploadImage={detail.reply.format === 'markdown' ? onUploadReplyImage : undefined}
-        />
-      ) : null}
+      {composerSheet}
       <ImagePreviewModal
         preview={routeActive && imagePreview?.scope === previewScope ? imagePreview.gallery : null}
         onClose={() => setImagePreview(null)}

@@ -4,6 +4,22 @@ import { normalizeNodeSeekPollPlaceholderNodes, normalizeNodeSeekVoteMarkers } f
 import { withHtmlWorkBudget } from '../../../tests/helpers/htmlWorkBudget';
 
 describe('NodeSeek poll markup', () => {
+  it('preserves neighboring explanations, linked text and compiled media while filling a reply poll', () => {
+    const marker = '<forum-nodeseek-poll id="7"></forum-nodeseek-poll>';
+    for (const neighbor of [
+      '<p>（阅读说明）</p>',
+      '<p>(<a href="/guide">说明</a>)</p>',
+      '<p><forum-video src="https://example.org/v.mp4"></forum-video></p>',
+      '<p><iframe src="https://example.org/embed"></iframe></p>',
+      '<iframe src="https://example.org/embed"></iframe>',
+      '<forum-video src="https://example.org/v.mp4"></forum-video>'
+    ]) {
+      const root = parseForumContentHtml(neighbor + marker);
+      normalizeNodeSeekPollPlaceholderNodes(root, ['7']);
+      expect(root.toString()).toContain(neighbor);
+      expect(root.querySelectorAll('forum-nodeseek-poll')).toHaveLength(1);
+    }
+  });
   it.each(['anchors', 'text leaves'] as const)('normalizes wide marker %s with bounded work', (shape) => {
     const count = 1024;
     const root = parseForumContentHtml(

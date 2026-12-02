@@ -1,3 +1,4 @@
+import { captureDiagnosticEvents } from '../../tests/helpers/diagnosticEvents';
 import { describe, expect, it, vi } from 'vitest';
 
 import type { NotificationAdapter, NotificationAdapterAccess } from './notificationAdapter';
@@ -96,10 +97,7 @@ describe('notification gateway', () => {
     const gateway = createNotificationGateway({
       readAccess: () => ({ identityKey: 'linuxdo:7', userId: '7', fetcher })
     });
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const recordedEvents = captureDiagnosticEvents();
     try {
       await expect(gateway.loadEarlierMessages(historyItem, '4', 'linuxdo:7')).resolves.toMatchObject({
         olderCursor: null,
@@ -109,8 +107,8 @@ describe('notification gateway', () => {
       setDiagnosticWriter(null);
     }
     expect(fetcher).toHaveBeenCalledTimes(2);
-    expect(lines.join('')).not.toMatch(/PRIVATE_|post_ids|bob/);
-    expect(lines.map((line) => JSON.parse(line))).toContainEqual(
+    expect(JSON.stringify(recordedEvents)).not.toMatch(/PRIVATE_|post_ids|bob/);
+    expect(recordedEvents).toContainEqual(
       expect.objectContaining({
         operation: 'notification-history',
         phase: 'finish',
@@ -181,10 +179,7 @@ describe('notification gateway', () => {
     const gateway = createNotificationGateway({
       readAccess: () => ({ identityKey: 'linuxdo:7', userId: '7', fetcher })
     });
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const recordedEvents = captureDiagnosticEvents();
     try {
       await expect(gateway.setPolicyAcceptance(announcement, policy, true, 'linuxdo:7')).resolves.toEqual({
         confirmed: true
@@ -198,8 +193,8 @@ describe('notification gateway', () => {
         ['/policy/accept', 'PUT', 'post_id=777']
       ]
     );
-    expect(lines.join('')).not.toMatch(/PRIVATE_|293017|2604181600/);
-    expect(lines.map((line) => JSON.parse(line))).toContainEqual(
+    expect(JSON.stringify(recordedEvents)).not.toMatch(/PRIVATE_|293017|2604181600/);
+    expect(recordedEvents).toContainEqual(
       expect.objectContaining({
         operation: 'notification-policy',
         phase: 'finish',
@@ -275,7 +270,7 @@ describe('notification gateway', () => {
       source,
       id: 'message:9',
       kind: 'private-message',
-      actor: { name: 'Bob' },
+      actor: { name: 'Bob', id: '9' },
       title: 'Private message',
       createdAt: null,
       unread: false,
@@ -358,7 +353,7 @@ describe('notification gateway', () => {
         source,
         id: 'message:9',
         kind: 'private-message',
-        actor: { name: 'Bob' },
+        actor: { name: 'Bob', id: '9' },
         title: 'Private message',
         createdAt: null,
         unread: true,
@@ -479,16 +474,13 @@ describe('notification gateway', () => {
       readAccess: async () => ({ identityKey: 'nodeseek:user', userId: 'user' }),
       privateAccessAllowed: () => false
     });
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const recordedEvents = captureDiagnosticEvents();
     try {
       await expect(gateway.listPage('nodeseek')).rejects.toMatchObject({ reason: 'private-access-stale' });
     } finally {
       setDiagnosticWriter(null);
     }
-    expect(lines.map((line) => JSON.parse(line))).toContainEqual(
+    expect(recordedEvents).toContainEqual(
       expect.objectContaining({ phase: 'finish', outcome: 'stale', reason: 'stale' })
     );
   });
@@ -519,6 +511,40 @@ describe('notification gateway', () => {
 
     await expect(gateway.listPage('nodeseek')).resolves.toMatchObject({ items: [] });
     expect(onSessionExpired).toHaveBeenCalledTimes(1);
+  });
+
+  it('allows a private read to stop waiting without interrupting the account recheck', async () => {
+    const recheck = Promise.withResolvers<boolean>();
+    const requestAccountRecheck = vi.fn(() => recheck.promise);
+    const fetcher = vi
+      .fn<Fetcher>()
+      .mockResolvedValueOnce(new Response('unauthorized', { status: 401 }))
+      .mockResolvedValue(new Response(null));
+    const linuxdo = adapter('ok');
+    linuxdo.readUnreadSnapshot = async ({ fetcher: transport }) => {
+      await transport?.('https://linux.do/notifications.json');
+      return { total: 0, checkedAt: '2026-08-03T00:00:00Z' };
+    };
+    const gateway = createNotificationGateway({
+      adapters: { linuxdo, nodeseek: adapter('ok'), yaohuo: adapter('ok') },
+      readAccess: () => ({ identityKey: 'linuxdo:7', userId: '7', fetcher }),
+      requestAccountRecheck
+    });
+    const controller = new AbortController();
+    const read = gateway.readUnreadSnapshot('linuxdo', { signal: controller.signal });
+    let canceled = false;
+    void read.catch(() => {
+      canceled = true;
+    });
+    try {
+      await vi.waitFor(() => expect(requestAccountRecheck).toHaveBeenCalledOnce());
+      controller.abort();
+      await vi.waitFor(() => expect(canceled).toBe(true), { timeout: 200 });
+      expect(fetcher).toHaveBeenCalledOnce();
+    } finally {
+      recheck.resolve(true);
+      await read.catch(() => undefined);
+    }
   });
 
   it('ends a body-only LINUX DO verification response without retrying the private read or probing the account', async () => {
@@ -633,7 +659,7 @@ describe('notification gateway', () => {
     [404, '{"errors":["页面不存在"]}'],
     [403, '{"errors":["您无权执行此操作"]}'],
     [403, '<title>Just a moment...</title>']
-  ])('does not expire or reconcile an unrelated HTTP %s response', async (status, body) => {
+  ])('does not expire or reconcile an unrelated HTTP %s response with body %s', async (status, body) => {
     const requestAccountRecheck = vi.fn();
     const onSessionExpired = vi.fn();
     const gateway = createNotificationGateway({
@@ -1157,10 +1183,7 @@ describe('notification gateway', () => {
       unread: false,
       target: { type: 'private-conversation' as const, conversationId: '9' }
     };
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const recordedEvents = captureDiagnosticEvents();
     try {
       await expect(gateway.replyToConversation(item, 'PRIVATE_REPLY_BODY', 'nodeseek:user')).resolves.toEqual({
         confirmed: false,
@@ -1170,8 +1193,8 @@ describe('notification gateway', () => {
       setDiagnosticWriter(null);
     }
 
-    expect(lines.join('')).not.toContain('PRIVATE_REPLY_BODY');
-    expect(lines.map((line) => JSON.parse(line))).toContainEqual(
+    expect(JSON.stringify(recordedEvents)).not.toContain('PRIVATE_REPLY_BODY');
+    expect(recordedEvents).toContainEqual(
       expect.objectContaining({
         operation: 'notification-reply',
         phase: 'finish',
@@ -1274,10 +1297,7 @@ describe('notification gateway', () => {
         userId: 'user'
       })
     });
-    const diagnosticLines: string[] = [];
-    setDiagnosticWriter((line) => {
-      diagnosticLines.push(line);
-    });
+    const recordedEvents = captureDiagnosticEvents();
     try {
       await expect(
         nodeGateway.uploadReplyImage('nodeseek', {
@@ -1293,7 +1313,7 @@ describe('notification gateway', () => {
       'https://api.nodeimage.com/api/upload',
       expect.objectContaining({ method: 'POST' })
     );
-    expect(diagnosticLines.join('')).not.toMatch(/PRIVATE_IMAGE_NAME|PRIVATE_NODEIMAGE_KEY/);
+    expect(JSON.stringify(recordedEvents)).not.toMatch(/PRIVATE_IMAGE_NAME|PRIVATE_NODEIMAGE_KEY/);
 
     const discourseFetcher = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
@@ -1459,10 +1479,7 @@ describe('notification gateway', () => {
       },
       readAccess: async () => ({ identityKey: 'nodeseek:user', userId: 'user' })
     });
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const events = captureDiagnosticEvents();
 
     try {
       await gateway.listPage('nodeseek');
@@ -1470,7 +1487,6 @@ describe('notification gateway', () => {
       setDiagnosticWriter(null);
     }
 
-    const events = lines.map((line) => JSON.parse(line) as Record<string, unknown>);
     expect(events).toContainEqual(
       expect.objectContaining({
         area: 'source',
@@ -1481,7 +1497,7 @@ describe('notification gateway', () => {
         itemCount: 1
       })
     );
-    expect(lines.join('')).not.toMatch(/private-id|PRIVATE_ACTOR|PRIVATE_TITLE|PRIVATE_PREVIEW/);
+    expect(JSON.stringify(events)).not.toMatch(/private-id|PRIVATE_ACTOR|PRIVATE_TITLE|PRIVATE_PREVIEW/);
   });
 
   it('distinguishes parser loss and repeated cursors from an expected empty notification page', async () => {
@@ -1501,17 +1517,13 @@ describe('notification gateway', () => {
       adapters: { nodeseek: sourceAdapter, linuxdo: adapter('ok'), yaohuo: adapter('ok') },
       readAccess: async () => ({ identityKey: 'nodeseek:user', userId: 'user' })
     });
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const events = captureDiagnosticEvents();
     try {
       await gateway.listPage('nodeseek');
       await gateway.listPage('nodeseek', { cursor: 'PRIVATE_CURSOR' });
     } finally {
       setDiagnosticWriter(null);
     }
-    const events = lines.map((line) => JSON.parse(line));
     expect(events).toContainEqual(
       expect.objectContaining({ phase: 'parse', isExpectedEmpty: true, isParseEmpty: false })
     );
@@ -1521,6 +1533,6 @@ describe('notification gateway', () => {
     expect(events).toContainEqual(
       expect.objectContaining({ phase: 'finish', outcome: 'failure', reason: 'parse_empty' })
     );
-    expect(lines.join('')).not.toContain('PRIVATE_CURSOR');
+    expect(JSON.stringify(events)).not.toContain('PRIVATE_CURSOR');
   });
 });

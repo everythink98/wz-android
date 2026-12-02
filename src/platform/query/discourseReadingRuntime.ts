@@ -59,7 +59,7 @@ export function createDiscourseReadingRuntime({
   queryClient,
   scope,
   send,
-  now = () => performance.now(),
+  now: clock = () => performance.now(),
   onError,
   onVerificationRequired
 }: {
@@ -70,6 +70,8 @@ export function createDiscourseReadingRuntime({
   onError?: (error: unknown) => void;
   onVerificationRequired?: (recovery: LinuxDoReadingRecovery) => void;
 }) {
+  // Use integer clock boundaries so consecutive intervals retain fractional time without sending fractional timings.
+  const now = () => Math.floor(clock());
   let sequence = 0;
   let localVersion = 0;
   let foreground = true;

@@ -107,7 +107,7 @@ function replay(trace: Event[]): Model {
         handoffs.releaseImage(foreign);
         break;
       case 'invalidate-image':
-        handoffs.invalidateImage();
+        handoffs.invalidateImage('owner-changed');
         break;
     }
   }

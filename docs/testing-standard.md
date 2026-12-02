@@ -43,7 +43,7 @@ Canonical owner 指在最低可靠层负责证明某项行为的主要测试。�
 
 隔离设备补充证据沿用 `dev/reader-storage-proof/deletionBoundaries.ts` 与 `dev/review-remediation-proof/acceptance.tsx`，只验证 Android SQLite、完整 App 的系统文件导入和原生导航接线。恢复/通知 `.ad` 与最终带 token 的业务 receipt 必须同时通过；Node runner 的独立 checkpoint 还原和来源请求统计不可省略，HTTP/adapter 故障注入不冒充原站写入。执行命令以 operator runbook 为准。
 
-Native tooling owner `tests/tooling/native-test-plan.test.ts` 维护路径到既有 JVM 任务的映射及报告拒绝反例。静态任务表的预期类逐一核对新鲜、非跳过且零失败/错误报告；任务退出 0 或其他类通过不能作为目标 owner 的证据。设备 instrumentation 继续独立执行。
+Native tooling owner `tests/tooling/native-test-plan.test.ts` 验证变更路径到 JVM 任务的映射，以及 JUnit XML 的拒绝条件。运行器在 Gradle 启动前记录现有 XML，只采信本次新建或重写的报告。每个选中的测试方法都须有成功执行的 `testcase`，参数化执行还须覆盖声明的 SDK。报告的总数和跳过数须与明细一致，缺席、重复、失败或错误均使检查失败。`tests/tooling/native-unit-cases.test.ts` 还核对依赖补丁中版本化的 JVM 测试是否已安装并纳入 Gradle 选择范围。正文选择的设备 instrumentation 独立核对其 Android 测试方法。
 
 ## 二、证据层
 
@@ -104,7 +104,7 @@ ActionMode 菜单属于 Native canonical owner：全选后必须物理移除 Sel
 
 `src/platform/diagnostics/diagnosticFileStore.test.ts` 负责导出窗口、原 build/process 身份、超过旧 512 条 ring 的持久事件、损坏行、各来源覆盖状态/首尾时间、不可用/超时通道与临时分享文件清理；必须固定单个在写 batch、合并待写事件及合计 128 KiB 上限；超时只记录健康错误，底层调用未结算时不得启动下一批，导出的 writer、journal、legacy 和本地取证观察共用五秒 deadline；该预算不覆盖随后 RNG、文件物化、分享可用性及系统 chooser 的等待，不能据此宣称全流程五秒返回。测试还须证明致命摘要保存尚未批量落盘的最后 JS 阶段。`src/platform/diagnostics/diagnosticRuntime.test.ts` 负责 RN listener、legacy ExceptionsManager/ErrorUtils 委派、重复安装和发布版 Promise 观察。模块内 `DiagnosticLogStoreTest` 用实际文件证明分段容量、过期、重启读取、健康计数跨进程保存和写失败；过期淘汰、读取失败和崩溃读取失败分别报告。`NetworkProxyRuntimeTest` 用真实 OkHttp/受控服务证明同一 session/trace 下多个 request 的关联与所有内部 header 出网前消失。mock Native module 不能证明真实进程退出后的存活，Native 致命路径最多等待 250 ms flush 仍需隔离真实进程证据。
 
-`tests/tooling/diagnostic-symbols.test.ts` 固定 bootstrap 顺序、构建身份、exact source map/R8/APK 归档校验及 Hermes/RN parsed 坐标约定；Native 使用 SDK 官方 Retrace 的小型 fixture 验证类名、源码行、内联帧和错误 mapping 拒绝，CLI 另验证混合 build 只还原目标并准确报告跳过计数。真实 Retrace fixture 形成 tooling `UNIT_PASS`，对应源码文本检查只证明生成结构。`scripts/run-diagnostic-device-proof.mjs` 在唯一隔离 `WZ_ImageRuntime_Test_API35` 验证发布模式 Hermes 的 JS、renderer、Promise 和 Native 故障后重启读取、脱敏、前一进程归属及匹配 source map 还原。该 proof 使用开发签名、保留 R8/minify/resource shrink 和独立随机 buildId 的隔离构建，必须与恢复正常入口 APK 的 buildId 分离，并归档该 APK 实际生成的 source map/mapping；Java 栈用这份 mapping 经 SDK Retrace 还原。先前未混淆 proof 与 SDK fixture 的通过不能代表这条设备链；proof 仍不代替正式签名 APK、系统分享 UI、真实 ANR 或 OOM，故障注入不得在保留登录态设备运行。只有实际执行并取得相应产物才报告通过，未运行分支记 `NOT_VERIFIED`，缺少隔离环境记 `BLOCKED_BY_ENV`。
+`tests/tooling/diagnostic-symbols.test.ts` 固定 bootstrap 顺序、构建身份、exact source map/R8/APK 归档校验及 Hermes/RN parsed 坐标约定；Native 使用 SDK 官方 Retrace 的小型 fixture 验证类名、源码行、内联帧和错误 mapping 拒绝，CLI 另验证混合 build 只还原目标并准确报告跳过计数。真实 Retrace fixture 形成 tooling `UNIT_PASS`，对应源码文本检查只证明生成结构。`scripts/run-diagnostic-device-proof.mjs` 在匹配的隔离 API 35 设备验证发布模式 Hermes 的 JS、renderer、Promise 和 Native 故障后重启读取、脱敏、前一进程归属及匹配 source map 还原。该 proof 使用开发签名、保留 R8/minify/resource shrink 和独立随机 buildId 的隔离构建，必须与恢复正常入口 APK 的 buildId 分离，并归档该 APK 实际生成的 source map/mapping；Java 栈用这份 mapping 经 SDK Retrace 还原。先前未混淆 proof 与 SDK fixture 的通过不能代表这条设备链；proof 仍不代替正式签名 APK、系统分享 UI、真实 ANR 或 OOM，故障注入不得在保留登录态设备运行。只有实际执行并取得相应产物才报告通过，未运行分支记 `NOT_VERIFIED`，缺少隔离环境记 `BLOCKED_BY_ENV`。
 
 异常观察必须覆盖 Native listener 已存在但 `RN$useAlwaysAvailableJSErrorHandling` 不为 true 的真实 legacy 路径：`ExceptionsManager.handleException` 的直接 renderer 调用、该入口缺失时的 ErrorUtils fallback、重复安装和跨入口委托均保留原 this/参数/返回值/异常传播且不重复记录。四场景 proof 要求故障前尚未 finish 的 startup intent/apply 跨重启保留，JS appSessionId 与原会话对应，异常跨 JS/Native/crash 通道合并去重后恰好一份。JS/renderer proof 同时要求致命事件与归属于前一进程的有效系统退出记录；系统可能报告 `resource-limit` 等其他原因，不能把期望固定为 crash 或覆盖原始 exitReasonCode。Java 分支仍要求 crash，Promise 分支以三秒等待覆盖普通 Error 的两秒原生宽限并确认 rejection，再主动结束并要求 user-stopped；它证明 rejection 留存，不证明 Promise 会使 App 崩溃。
 
@@ -163,6 +163,8 @@ ActionMode 菜单属于 Native canonical owner：全选后必须物理移除 Sel
 
 顺序失败优先修复 owner 生命周期：每例重建或清空共享状态，等待异步任务，回收 root/DOM/timer/mock。不要通过固定排序、全局重试、扩大 timeout、吞 warning 或 production reset API 隐藏污染。
 
+Jest 中保留 TanStack Query 的默认通知。RNTL 已管理渲染和用户交互的异步 `act`。给每个 Query 通知再套同步 `act` 会提前结束外层更新。用例手动释放网络或存储结果时，在该动作的 `act` 中完成交付。刷新已有缓存时，断言应能区分本轮返回值和屏幕上的旧值。用例结束后先卸载组件，再清空共享 Query 缓存。
+
 ## 五、TDD 与历史事故
 
 产品 Bug 修复遵循 Red → Green → Refactor：先让最低可靠行为测试在修复前因正确原因失败，再做最小根因改动，最后在全绿下合并重复 owner。测试如果在未修复代码上已经通过，不能证明该 Bug。
@@ -184,7 +186,7 @@ Jest 的 `it.failing`/`test.failing` 与 Vitest 的 `it.fails`/`test.fails` 只�
 
 设备验证只使用与当前 revision、App version/versionCode、APK SHA、设备和会话匹配的证据。覆盖安装、`firstInstallTime`、主登录态 AVD、Replay scratch 与异常冻结步骤全部遵循 `docs/operator-runbook.md`；不得用桌面浏览器、未登录页面或相似对象冒充 App 内原站事实。
 
-`npm run test:instrumented:forum-selection` 只允许在独立 `WZ_ForumSelection_Test_API35` AVD 执行；runner 必须解析唯一匹配 serial 并只用该值设置 Gradle 的 `ANDROID_SERIAL`。禁止把主登录态、Smoke 或普通 Replay AVD 作为替代，也禁止在这些保留数据设备上直接执行 `connectedDebugAndroidTest`。独立 AVD 不可用时记录 `BLOCKED_BY_ENV`，不得通过卸载、清数据或重置主 AVD 绕过隔离。
+`npm run test:instrumented:forum-selection` 只在匹配的 API 35 专机执行。runner 必须将唯一匹配的 serial 交给 Gradle。测试包的 UID 和首次安装时间须跨运行保持一致，设备上的 APK 须与生成本轮报告的构建一致。全新专机的首次安装步骤见 `docs/operator-runbook.md`。主登录态、Smoke 和普通 Replay AVD 均不可用作替代。缺少符合条件的独立 AVD 时记录 `BLOCKED_BY_ENV`。
 
 ## 七、按改动类型验证
 
@@ -194,14 +196,14 @@ Jest 的 `it.failing`/`test.failing` 与 Vitest 的 `it.fails`/`test.fails` 只�
 | 仅测试/harness | 受影响测试先按复现 seed，再按默认随机 seed；测试代码涉及类型时运行 `npm run typecheck`。 |
 | 确定性 runtime 逻辑 | 最小 Red/Green owner、相关 Vitest、`npm run typecheck`；共享 seam 展开相关 sibling。 |
 | React Native 渲染/交互 | 相关 Vitest/RNTL、`npm run typecheck`；用户流程或真实布局风险再做匹配 APK 的只读设备验收。 |
-| Android 主楼正文连续选择 | compiler Vitest、`topic-rich-text-selection` 与 `topic-components` RNTL、`npm run test:native:forum-selection`、独立 `WZ_ForumSelection_Test_API35` 上的 `npm run test:instrumented:forum-selection`；RNTL 必须固定 visible opening→manifest→row marker、opening `selectable=false` 及回复/评论/采纳答案零 marker、整条长按复制，instrumentation 必须固定 marker-only 身份、瞬态映射不取消、普通链接 tap 不被吞、静止长按唯一入口、双击零原生选区、静止短按取消/滚动保留、生产等价 ScrollView 同 draw 的 TextView-local 高亮与同 ViewRoot viewport/surface handle wrapper 像素/AOSP 几何 oracle、TextView/marked-row 遮挡 falsifier、至少 `48dp` 命中与无跳变抓取、真实端点变化才请求 `TEXT_HANDLE_MOVE`、RecyclerView 回收重绑后的手柄/复制/投影恢复，以及 Copy/Select all 与 Share/`PROCESS_TEXT`/TextClassifier 三类平台动作的 API、排序、隐私和 snapshot/generation 异步 oracle；真实来源再按 runbook 核对同页原生标题对照、主楼复制顺序、跨回收窗口、快速往返逐帧贴合、负向 marker 边界、预算/PSS 和 `0px` bounds/baseline，物理设备缺失时实际触感标 `NOT_VERIFIED`，外部动作执行未经逐项授权时标 `NOT_VERIFIED`。 |
+| Android 主楼正文连续选择 | compiler Vitest、`topic-rich-text-selection` 与 `topic-components` RNTL、`npm run test:native:forum-selection`、API 35 专机上的 `npm run test:instrumented:forum-selection`；RNTL 必须固定 visible opening→manifest→row marker、opening `selectable=false` 及回复/评论/采纳答案零 marker、整条长按复制，instrumentation 必须固定 marker-only 身份、瞬态映射不取消、普通链接 tap 不被吞、静止长按唯一入口、双击零原生选区、静止短按取消/滚动保留、生产等价 ScrollView 同 draw 的 TextView-local 高亮与同 ViewRoot viewport/surface handle wrapper 像素/AOSP 几何 oracle、TextView/marked-row 遮挡 falsifier、至少 `48dp` 命中与无跳变抓取、真实端点变化才请求 `TEXT_HANDLE_MOVE`、RecyclerView 回收重绑后的手柄/复制/投影恢复，以及 Copy/Select all 与 Share/`PROCESS_TEXT`/TextClassifier 三类平台动作的 API、排序、隐私和 snapshot/generation 异步 oracle；真实来源再按 runbook 核对同页原生标题对照、主楼复制顺序、跨回收窗口、快速往返逐帧贴合、负向 marker 边界、预算/PSS 和 `0px` bounds/baseline，物理设备缺失时实际触感标 `NOT_VERIFIED`，外部动作执行未经逐项授权时标 `NOT_VERIFIED`。 |
 | WebView、登录态、真实来源或原生生命周期 | 静态/单元/UI owner 加 targeted build；按 runbook 做身份匹配的 APK sanity、Replay 或 Live，未授权分支明确 `NOT_VERIFIED`。 |
 | 版本、签名或原生配置的普通开发改动 | 相关 tooling test、fresh prebuild/compile 或 targeted build；不运行要求 clean tree 的正式 release。 |
 | 用户明确要求正式发布 | 默认按 runbook 运行 `npm run release:android` 及其完整门禁；当次明确授权特殊发布时，先完成受影响能力及共享 seam 的定向回归，再按 runbook 的显式选项发布并记录证据范围。 |
 
 多个入口受影响时逐类报告，不能用一个局部绿灯代表全部。相关验证失败且仍有安全、可证伪、在授权范围内的修复路径时继续修复；计划外既有产品 Bug 则停在证据和授权边界。
 
-Composer 键盘证据分层：`tests/native/ComposerWebViewInsetsTest.kt` 验证原生 Insets 分发；`tests/native/ComposerKeyboardTest.kt` 验证 IME 动画目标与当前帧，以及中断动画后退订/重订时归零旧计数、按真实窗口恢复隐藏或显示状态、旧 callback 不改新周期、漏 prepare 的运行中动画与无配对 end。`tests/tooling/reanimated-settled-props.test.ts` 仅拥有嵌套 host 的同步 GC 生命周期。新版 WebView、外部选图 Activity 暂停/恢复与 settledProps 的 C++ 应用结果必须用匹配构建同设备录屏确认，不能用上述局部测试代替。
+Composer 键盘证据分层：`tests/native/ComposerWebViewInsetsTest.kt` 验证原生 Insets 分发；`tests/native/ComposerKeyboardTest.kt` 执行 Keyboard Controller 的 Android 动画回调，验证弹出与收起的目标高度、中间帧和结束高度，以及窗口暂停时忽略回调、恢复后按实际 Insets 发布隐藏或显示高度。`tests/tooling/reanimated-settled-props.test.ts` 仅拥有嵌套 host 的同步 GC 生命周期。新版 WebView、外部选图 Activity 暂停/恢复与 settledProps 的 C++ 应用结果必须用匹配构建同设备录屏确认，不能用上述局部测试代替。
 
 核验「收起回复」时，普通回放先确认系统键盘状态已稳定，并用连续两次当前无障碍快照核对按钮位置，再点击中心。核验动画中的快速点击时，记录 Android 发给 App 的 `DOWN`、`UP` 与同一时钟的屏幕帧，用当帧的关闭图标和相邻标题定位按钮，再判断触点是否命中。落在按钮外或录像帧无法判定的样本单独记录。一次命中后，须同时观察到回复面板消失、键盘隐藏和原帖详情恢复。
 
@@ -245,7 +247,7 @@ Composer 键盘证据分层：`tests/native/ComposerWebViewInsetsTest.kt` 验证
 
 视觉 catalog 测试独自比较实际能力集合与 product map 的非 RELEASE 集合，另保留场景 ID 唯一、分类及双主题挂载。静态守卫扫描视觉目录全部非测试运行源码及 helper；它只是直接 I/O 守卫，不能宣称完整网络隔离。`NativeModules` 测试必须恢复原属性描述符，原来不存在则删除。图片尺寸、顺序与预览仍由原 owner 证明，不保留只重复编译同一输入的伪「动态加载」测试。`verify` 在 `check:unused` 执行一次严格类型检查，独立 `typecheck` 入口保留。
 
-`tests/tooling/visual-device.test.ts` 拥有视觉结果判定合同，实际像素 oracle 由 `npm run test:visual:device` 调用 agent-device CLI。首批六场景双主题及两帧 140% 字号共 14 帧，标准密度；专用 API35、1080×2400、420dpi、系统字号 1、en-US，记录系统镜像/工具/APK/代码身份。基准须同构建连续三次像素一致并审阅后显式批准；缺基准、环境不符、尺寸变化、基准被改写或非零差异均失败。颜色阈值固定 0.1，不自动放宽；截图差异是待分析证据，不自动宣称产品 Bug。Gallery 仅证明模拟器上生产组件的固定视觉状态，不替代业务 E2E、真实来源或设备生命周期。
+`tests/tooling/visual-device.test.ts` 拥有视觉结果判定合同，实际像素 oracle 由 `npm run test:visual:device` 调用 agent-device CLI。首批六场景双主题及两帧 140% 字号共 14 帧，标准密度；专用 API35、1080×2400、420dpi、系统字号 1、en-US，记录系统镜像/工具/APK/代码身份。基准须同构建连续三次同配置像素一致并审阅后显式批准。搜索和用户资料的大字号帧须与对应的 100% 帧有解码像素差异。缺基准、环境不符、尺寸变化、基准被改写或同配置出现非零差异均失败。颜色阈值固定 0.1，不自动放宽；截图差异是待分析证据，不自动宣称产品 Bug。Gallery 仅证明模拟器上生产组件的固定视觉状态，不替代业务 E2E、真实来源或设备生命周期。
 
 
 ## 审查修复的行为 owner

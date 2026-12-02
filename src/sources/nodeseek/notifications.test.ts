@@ -14,6 +14,56 @@ function html(value: string) {
 }
 
 describe('NodeSeek notifications', () => {
+  it('rejects explicit list and count errors and prefers valid nested counts over an empty field', async () => {
+    const access = {
+      userId: '7',
+      identityKey: 'nodeseek:7',
+      fetcher: async () =>
+        Response.json({ success: false, message: '读取失败', atList: [], atMe: 0, reply: 0, messageCount: 0 })
+    };
+    await expect(nodeSeekNotificationAdapter.listPage({ ...access, categoryId: 'mentions' })).rejects.toThrow(
+      '读取失败'
+    );
+    await expect(nodeSeekNotificationAdapter.readUnreadSnapshot(access)).rejects.toThrow('读取失败');
+    const result = await nodeSeekNotificationAdapter.readUnreadSnapshot({
+      ...access,
+      fetcher: async () => Response.json({ atMe: '  ', reply: 0, message: 0, data: { atMe: 4 } })
+    });
+    expect(result.total).toBe(4);
+  });
+  it('keeps indentation on private-message Markdown readback', async () => {
+    const item = {
+      source: 'nodeseek' as const,
+      id: 'message:8',
+      kind: 'private-message' as const,
+      actor: { id: '8', name: '乙' },
+      title: '会话',
+      createdAt: null,
+      unread: false,
+      target: { type: 'private-conversation' as const, conversationId: '8' }
+    };
+    const detail = await nodeSeekNotificationAdapter.loadDetail(item, {
+      userId: '7',
+      identityKey: 'nodeseek:7',
+      fetcher: async () =>
+        Response.json({
+          msgArray: [
+            { id: 1, sender_id: '8', content: '    code()  \n', markdown: true },
+            { id: 2, sender_id: '8', content: '  普通文字  ', markdown: false }
+          ]
+        })
+    });
+    expect(detail.messages?.[0].contentHtml).toContain('<pre>');
+    expect(detail.messages?.[1].contentText).toBe('普通文字');
+  });
+  it('opens an explicit floor-zero mention at the topic even when it has a comment id', async () => {
+    const fetcher = async (input: string) =>
+      new URL(input).pathname.endsWith('/at-me/list')
+        ? jsonResponse({ atList: [{ id: 7, post_id: 101, comment_id: 88, floor_id: 0, commenter_name: '甲' }] })
+        : jsonResponse({ notifications: [] });
+    const page = await nodeSeekNotificationAdapter.listPage({ fetcher, identityKey: 'nodeseek:7', userId: '7' });
+    expect(page.items[0]?.target).toMatchObject({ type: 'topic', topicId: '101' });
+  });
   it.each([
     ['mentions', 'error'],
     ['replies', 'message'],
@@ -44,7 +94,7 @@ describe('NodeSeek notifications', () => {
     [500, { error: 'USER NOT FOUND temporarily' }],
     [404, { error: 'USER NOT FOUND' }],
     [503, { error: 'USER NOT FOUND' }]
-  ])('does not turn an unrelated HTTP %s notification failure into account loss', async (status, payload) => {
+  ])('does not turn an HTTP %s notification failure with %j into account loss', async (status, payload) => {
     const error = await nodeSeekNotificationAdapter
       .readUnreadSnapshot({
         identityKey: 'nodeseek:7',
@@ -109,6 +159,19 @@ describe('NodeSeek notifications', () => {
       { id: 'replies', label: '回复主题' },
       { id: 'messages', label: '私信' }
     ]);
+  });
+
+  it('accepts numeric zero as a success sentinel and surfaces the first notification error detail', async () => {
+    const snapshot = (extra: Record<string, unknown>) =>
+      nodeSeekNotificationAdapter.readUnreadSnapshot({
+        identityKey: 'nodeseek:7',
+        userId: '7',
+        fetcher: async () => jsonResponse({ atMe: 0, reply: 0, message: 0, ...extra })
+      });
+    await expect(snapshot({ success: true, error: 0 })).resolves.toMatchObject({ total: 0 });
+    await expect(snapshot({ message: '0', errors: ['', 'Notification reading unavailable'] })).rejects.toThrow(
+      'Notification reading unavailable'
+    );
   });
 
   it('reads only the selected NodeSeek notification category', async () => {
@@ -361,21 +424,22 @@ describe('NodeSeek notifications', () => {
     );
   });
 
-  it.each([undefined, null, 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, '', 'not-an-id', true, {}, []])(
-    'keeps a missing or invalid max_id %j behind the partial fallback guard',
-    async (max_id) => {
-      const page = await nodeSeekNotificationAdapter.listPage({
-        categoryId: 'messages',
-        identityKey: 'nodeseek:7',
-        userId: '7',
-        fetcher: async () =>
-          jsonResponse({ msgArray: [{ max_id, sender_id: 9, receiver_id: 7, created_at: '2026-09-19T10:00:00Z' }] })
-      });
-      expect(page.quality).toBe('partial');
-      expect(page.items[0]?.id).toMatch(/^message:fallback:/);
-      expect(sourceDiagnosticSummary(page)).toMatchObject({ hasDegradation: true });
-    }
-  );
+  it.each(
+    [undefined, null, 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, '', 'not-an-id', true, {}, []].map((max_id) => ({
+      max_id
+    }))
+  )('keeps a missing or invalid max_id $max_id behind the partial fallback guard', async ({ max_id }) => {
+    const page = await nodeSeekNotificationAdapter.listPage({
+      categoryId: 'messages',
+      identityKey: 'nodeseek:7',
+      userId: '7',
+      fetcher: async () =>
+        jsonResponse({ msgArray: [{ max_id, sender_id: 9, receiver_id: 7, created_at: '2026-09-19T10:00:00Z' }] })
+    });
+    expect(page.quality).toBe('partial');
+    expect(page.items[0]?.id).toMatch(/^message:fallback:/);
+    expect(sourceDiagnosticSummary(page)).toMatchObject({ hasDegradation: true });
+  });
 
   it('does not use private-message max_id as the identity of mentions or replies', async () => {
     const page = await nodeSeekNotificationAdapter.listPage({
@@ -854,6 +918,52 @@ describe('NodeSeek notifications', () => {
     expect(fetcher.mock.calls.map(([input]) => new URL(input).pathname)).toContain('/post-703863-3');
   });
 
+  it('continues a long notification lookup only after a fresh user request and keeps its original topic', async () => {
+    const pages: number[] = [];
+    const fetcher = async (input: string) => {
+      const page = Number(new URL(input).pathname.split('-').at(-1));
+      pages.push(page);
+      const comments = [
+        { commentId: 500 + page, floorIndex: 10 * (page - 1) + 1, poster: { name: 'bob' }, markdown: 'Reply ' + page }
+      ];
+      if (page === 1) comments.unshift({ commentId: 1, floorIndex: 0, poster: { name: 'op' }, markdown: 'Opening' });
+      return html(
+        '<script>' +
+          Buffer.from(
+            JSON.stringify({
+              postData: { postId: 52, title: 'Original topic', postPage: page, postPageCount: 14, comments }
+            })
+          ).toString('base64') +
+          '</script>'
+      );
+    };
+    const item = {
+      source: 'nodeseek' as const,
+      id: 'at:12',
+      kind: 'mention' as const,
+      actor: { name: 'bob' },
+      title: 'Notice',
+      createdAt: null,
+      unread: true,
+      target: { type: 'topic-post' as const, topicId: '52', postId: '509', url: 'https://www.nodeseek.com/post-52-1' }
+    };
+    const access = { identityKey: 'nodeseek:7', userId: '7', fetcher };
+    const partial = await nodeSeekNotificationAdapter
+      .loadDetail(item, access)
+      .catch((error: import('@/domain/forum/replySearchContinuation').NodeSeekNotificationSearchIncomplete) => error);
+    expect(partial).toMatchObject({ cursor: { topicId: '52', commentId: 509 } });
+    expect(pages.length).toBeLessThanOrEqual(8);
+    if (!('cursor' in partial)) throw new Error('Expected continuation');
+    const firstReadCount = pages.length;
+    await expect(
+      nodeSeekNotificationAdapter.loadDetail(item, { ...access, identityKey: 'nodeseek:8', nodeSeekScan: partial })
+    ).rejects.toThrow();
+    expect(pages).toHaveLength(firstReadCount);
+    const result = await nodeSeekNotificationAdapter.loadDetail(item, { ...access, nodeSeekScan: partial });
+    expect(result).toMatchObject({ title: 'Original topic', contentHtml: expect.stringContaining('Reply 9') });
+    expect(pages.slice(firstReadCount)).not.toContain(1);
+  });
+
   it.each([
     [{}, false],
     [{ success: true }, true]
@@ -1039,13 +1149,20 @@ describe('NodeSeek notifications', () => {
     };
 
     await expect(
-      nodeSeekNotificationAdapter.replyToConversation(item, '  **你好**  ', {
+      nodeSeekNotificationAdapter.replyToConversation(item, '    **你好**  \n', {
         fetcher,
         identityKey: 'nodeseek:7',
         userId: '7'
       })
     ).resolves.toEqual({ confirmed: true });
-    expect(wireBody).toEqual({ receiverUid: 51153, content: '**你好**', markdown: true });
+    expect(wireBody).toEqual({ receiverUid: 51153, content: '    **你好**  \n', markdown: true });
+    await expect(
+      nodeSeekNotificationAdapter.replyToConversation(item, '  \n', {
+        fetcher,
+        identityKey: 'nodeseek:7',
+        userId: '7'
+      })
+    ).rejects.toThrow('请输入回复内容');
     expect(fetcher).toHaveBeenCalledTimes(1);
     expect(new URL(String(fetcher.mock.calls[0]?.[0])).pathname).toBe('/api/notification/message/send');
   });

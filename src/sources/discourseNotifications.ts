@@ -1,5 +1,16 @@
 import { positiveInteger } from '@/domain/forum/numericValues';
-import { isRecord, recordText as text, textContentFromHtml, toIsoString } from '@/domain/forum/html';
+import { discourseTopicPath } from '@/domain/forum/topicLinkIdentity.cjs';
+import {
+  escapeHtmlText,
+  hasRenderableHtmlContent,
+  isRecord,
+  parseForumContentHtml,
+  recordText as text,
+  textContentFromHtml,
+  transformForumElements,
+  toIsoString
+} from '@/domain/forum/html';
+import type { Reply, TopicPoll } from '@/domain/forum/models';
 import type { DiscoursePostPolicy } from '@/domain/forum/discoursePolicy';
 import { discoursePostPolicy } from '@/sources/discourse/policy';
 import { notificationPageQuality } from '@/domain/notifications/notificationQuality';
@@ -165,9 +176,7 @@ function parseNotification(value: unknown, ownUsername?: string): ForumNotificat
   const preview = textContentFromHtml(text(data, 'excerpt', 'post_excerpt', 'description'));
   const avatarTemplate = text(value, 'acting_user_avatar_template') || text(data, 'avatar_template');
   const kind = notificationKind(value.notification_type);
-  const topicUrl = topicId
-    ? `${baseUrl}/t/${encodeURIComponent(slug || topicId)}/${encodeURIComponent(topicId)}${postNumber ? `/${postNumber}` : ''}`
-    : '';
+  const topicUrl = topicId ? baseUrl + discourseTopicPath(topicId, slug, postNumber) : '';
   const target = topicId
     ? kind === 'private-message'
       ? ({ type: 'private-conversation', conversationId: topicId } as const)
@@ -341,6 +350,26 @@ const readOptions = (options: NotificationAdapterAccess) => ({
   linuxDoAccess: { authenticated: true, userAgent: options.userAgent }
 });
 
+function conversationBody(reply: Reply) {
+  if (!reply.polls?.length) return reply.contentHtml;
+  const renderPoll = (poll: TopicPoll) =>
+    '<p><strong>' +
+    escapeHtmlText(poll.title || '投票') +
+    '</strong></p><ul>' +
+    poll.options.map((option) => '<li>' + escapeHtmlText(option.label) + '</li>').join('') +
+    '</ul>';
+  const remaining = new Map(reply.polls.map((poll) => [poll.name, poll]));
+  const root = parseForumContentHtml(reply.contentHtml);
+  transformForumElements(root, root.querySelectorAll('forum-discourse-poll'), (marker) => {
+    const name = marker.getAttribute('name');
+    const poll = remaining.get(name);
+    if (!poll) return [];
+    remaining.delete(name);
+    return parseForumContentHtml(renderPoll(poll)).childNodes;
+  });
+  return root.toString() + Array.from(remaining.values(), renderPoll).join('');
+}
+
 function conversationMessages(
   page: Awaited<ReturnType<typeof getLinuxDoConversationPage>>,
   ownUsername?: string
@@ -350,7 +379,16 @@ function conversationMessages(
     messages: page.items.map((reply) => ({
       id: String(reply.commentId),
       author: reply.author,
-      contentHtml: reply.contentHtml,
+      ...((reply.systemAction || reply.actionCode) && !hasRenderableHtmlContent(reply.contentHtml)
+        ? {
+            contentText:
+              reply.actionCode === 'closed.enabled'
+                ? '关闭了会话'
+                : reply.actionCode === 'closed.disabled'
+                  ? '重新打开了会话'
+                  : '更新了会话'
+          }
+        : { contentHtml: conversationBody(reply) }),
       createdAt: reply.createdAt || null,
       mine: Boolean(username && reply.authorId?.toLowerCase() === username)
     })),
@@ -635,7 +673,12 @@ export const linuxDoNotificationAdapter = {
     _detail: NotificationDetail,
     options: NotificationAdapterAccess
   ): Promise<NotificationMarkResult> {
-    if (item.target.type === 'private-conversation') return { confirmed: true };
+    if (
+      item.target.type === 'private-conversation' &&
+      !item.remoteReadId &&
+      item.id === `private-topic:${item.target.conversationId}`
+    )
+      return { confirmed: true };
     const id = item.remoteReadId || item.id;
     return runMarkRead(id, options);
   },

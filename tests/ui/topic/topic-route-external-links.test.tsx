@@ -395,8 +395,32 @@ describe('Topic Route external links', () => {
   });
 
   it('keeps the previous packet account hidden when a user cancels reconnecting', async () => {
+    const preparation = Promise.withResolvers<void>();
+    const lifetime = new AbortController();
+    const authorization = {
+      ready: preparation.promise,
+      isActive: () => !lifetime.signal.aborted,
+      onRevoked(listener: () => void) {
+        lifetime.signal.addEventListener('abort', listener);
+        return () => lifetime.signal.removeEventListener('abort', listener);
+      },
+      observeMount: jest.fn(),
+      close: jest.fn(async () => {
+        lifetime.abort();
+        return true;
+      })
+    };
+    const beginAuthorization = jest
+      .fn<() => typeof authorization | null>(() => null)
+      .mockReturnValueOnce(authorization);
     const view = await render(
-      <LinuxDoPacketPage url="https://hb.lafi.sh/" username="reader" blockMessage="" onClose={jest.fn()} />
+      <LinuxDoPacketPage
+        url="https://hb.lafi.sh/"
+        username="reader"
+        blockMessage=""
+        onClose={jest.fn()}
+        beginAuthorization={beginAuthorization}
+      />
     );
     await fireEvent(view.getByTestId('linuxdo-packet-session', { includeHiddenElements: true }), 'message', {
       nativeEvent: {
@@ -404,14 +428,62 @@ describe('Topic Route external links', () => {
         data: 'mismatch'
       }
     });
-    await fireEvent.press(view.getByLabelText('连接当前账号'));
+    const connect = view.getByLabelText('连接当前账号');
+    await act(async () => {
+      const first = fireEvent.press(connect);
+      const second = fireEvent.press(connect);
+      await Promise.all([first, second]);
+    });
+    expect(beginAuthorization).toHaveBeenCalledTimes(1);
+    expect(view.queryByTestId('linuxdo-packet-page', { includeHiddenElements: true })).toBeNull();
+    await act(async () => preparation.resolve());
     const navigate = view.getByTestId('linuxdo-packet-page', { includeHiddenElements: true }).props
       .onShouldStartLoadWithRequest;
     await act(async () =>
       expect(navigate({ url: 'https://hb.lafi.sh/?authError=access_denied', isTopFrame: true })).toBe(false)
     );
     expect(view.queryByTestId('linuxdo-packet-page', { includeHiddenElements: true })).toBeNull();
+    expect(authorization.close).toHaveBeenCalledWith('cancel');
+    expect(view.getByText('账号连接未完成，请重试。')).toBeTruthy();
   });
+
+  it.each([true, false])(
+    'checks the packet identity again only after the same forum owner is confirmed (%s)',
+    async (sameOwner) => {
+      const reconciled = Promise.withResolvers<boolean>();
+      const close = jest.fn(() => reconciled.promise);
+      const beginAuthorization = jest.fn(() => ({
+        ready: Promise.resolve(),
+        isActive: () => true,
+        onRevoked: () => () => {},
+        observeMount: jest.fn(),
+        close
+      }));
+      const view = await render(
+        <LinuxDoPacketPage
+          url="https://hb.lafi.sh/"
+          username="reader"
+          blockMessage=""
+          onClose={jest.fn()}
+          beginAuthorization={beginAuthorization}
+        />
+      );
+      const probe = view.getByTestId('linuxdo-packet-session', { includeHiddenElements: true });
+      await fireEvent(probe, 'message', { nativeEvent: { url: probe.props.source.baseUrl, data: 'mismatch' } });
+      await fireEvent.press(view.getByLabelText('连接当前账号'));
+      const connection = view.getByTestId('linuxdo-packet-page', { includeHiddenElements: true });
+      await act(async () =>
+        connection.props.onShouldStartLoadWithRequest({
+          url: 'https://hb.lafi.sh/?wz_packet_connected=1',
+          isTopFrame: true
+        })
+      );
+      expect(close).toHaveBeenCalledWith('success');
+      expect(view.queryByTestId('linuxdo-packet-session', { includeHiddenElements: true })).toBeNull();
+      await act(async () => reconciled.resolve(sameOwner));
+      expect(Boolean(view.queryByTestId('linuxdo-packet-session', { includeHiddenElements: true }))).toBe(sameOwner);
+    }
+  );
 
   it('reports a Custom Tab rejection, keeps original-site opening in the full browser, and stops native content in the background', async () => {
     const { element, notify, runtime } = setup();

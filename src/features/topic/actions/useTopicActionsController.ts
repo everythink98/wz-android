@@ -77,6 +77,7 @@ import type { ReplyEditSnapshot, ReplyEditTarget, ReplyRefreshCommand, ReplyRefr
 import { topicKey } from '@/domain/reader/readerData';
 import {
   isDefinitiveHttpRejection,
+  RequestCanceledError,
   rejectUnauthorizedResponse,
   withFetchGuard,
   withRequestBeforeSend,
@@ -86,12 +87,11 @@ import {
 import type { ReadGateway } from '@/sources/readGateway';
 import { errorMessage } from '@/platform/network/errors';
 import { canToggleDiscourseLike } from '@/sources/discourse/permissions';
-import { isDiscourseSource, isSessionSource } from '@/domain/forum/sourceCatalog';
+import { isDiscourseSource, isSessionSource, sourceSupportsTopicAction } from '@/domain/forum/sourceCatalog';
 import {
   MAX_REPLY_IMAGE_UPLOAD_BYTES,
   normalizeReplyImageAsset,
-  replyImageMarkupForSource,
-  replyImageUploadSupported
+  replyImageMarkupForSource
 } from '@/sources/imageUpload';
 import { withPickedAttachmentCopies } from '@/platform/media/pickedAttachmentCopies';
 import { isNodeImageApiKeyExpiredError, uploadNodeSeekReplyImageWithApiKey } from '@/sources/nodeimage/upload';
@@ -119,13 +119,17 @@ import type {
   NodeSeekStardustReceive,
   PendingNodeSeekPoll
 } from '@/domain/forum/structuredComposer';
-import { nodeSeekStardustMarkerRanges } from '@/domain/forum/structuredComposer';
+import { firstNodeSeekStardustIssue } from '@/domain/forum/structuredComposer';
 import {
   materializePendingNodeSeekPolls,
   PendingNodeSeekPollError,
   type PendingNodeSeekPollCreation
 } from '@/sources/nodeseek/pendingPolls';
-import { fetchNodeSeekStardustStatus, nodeSeekStardustReceiverName } from '@/sources/nodeseek/stardust';
+import {
+  fetchNodeSeekStardustPaymentPage,
+  fetchNodeSeekStardustStatus,
+  nodeSeekStardustReceiverName
+} from '@/sources/nodeseek/stardust';
 import { fetchLinuxDoTemplates, recordLinuxDoTemplateUse } from '@/sources/linuxdo/templates';
 import { fetchLinuxDoPollCapabilities } from '@/sources/linuxdo/pollCapabilities';
 import {
@@ -144,6 +148,7 @@ import {
   canSubmitReplyToTopic,
   canVotePollOnTopic,
   currentTopicActionTopic,
+  canEditNodeSeekReply,
   applyEditedReplyContent,
   isNodeSeekActionTopic,
   isYaohuoActionTopic,
@@ -196,7 +201,7 @@ type MutationVariables = ActionCacheKeys & {
   trace: DiagnosticTrace;
   isCurrent?: () => boolean;
   editTarget?: ReplyEditTarget;
-  applyOptimistic?: () => void | (() => void);
+  applyOptimistic?: (keys: ActionCacheKeys) => void | (() => void);
 };
 
 type MutationInput = Omit<MutationVariables, keyof ActionCacheKeys | 'ticket' | 'source' | 'topicId'>;
@@ -349,12 +354,13 @@ function updateReplyCache(
 }
 
 function toggleBookmarkOptimistically(
-  patch: (active: boolean, bookmarkId?: number) => void,
+  queryClient: ReturnType<typeof useQueryClient>,
+  detailKey: QueryKey,
   bookmarked: boolean,
   detail: TopicDetail
 ) {
-  patch(!bookmarked, bookmarked ? undefined : detail.bookmarkId);
-  return () => patch(bookmarked, detail.bookmarkId);
+  updateBookmarkCache(queryClient, detailKey, !bookmarked, bookmarked ? undefined : detail.bookmarkId);
+  return () => updateBookmarkCache(queryClient, detailKey, bookmarked, detail.bookmarkId);
 }
 
 function updateBookmarkCache(
@@ -414,7 +420,9 @@ function replyEditTargetIsCurrent(
     for (const reply of page.items) {
       if (reply.commentId !== target.commentId) continue;
       if (
-        reply.canEdit !== true ||
+        !(source === 'nodeseek'
+          ? canEditNodeSeekReply(reply, ticket.identityKey.slice('nodeseek:'.length))
+          : reply.canEdit === true) ||
         reply.replyLocationConflict === 'identity' ||
         (reply.contentMarkdown !== target.contentMarkdown && !(target.cachedReply && !reply.contentMarkdown)) ||
         (target.cachedReply && !sameReplyEditSnapshot(reply, target.cachedReply)) ||
@@ -868,7 +876,11 @@ function useTopicReplyActions({
         notify('当前回复缺少评论 id，刷新主题后再试。');
         return;
       }
-      if (!reply.canEdit) {
+      if (
+        !(actionTopic.source === 'nodeseek'
+          ? canEditNodeSeekReply(reply, nodeSeekUserIdForSession(siteSessionViewModels.nodeseek))
+          : reply.canEdit)
+      ) {
         notify('当前回复不能编辑');
         return;
       }
@@ -962,6 +974,7 @@ function useTopicReplyActions({
       queryClient,
       selectedTopic,
       openReplyEditor,
+      siteSessionViewModels,
       topicComposer,
       topicDetail
     ]
@@ -999,11 +1012,9 @@ function useTopicReplyActions({
       }
       if (isNodeSeekActionTopic(actionTopic)) {
         const currentMemberId = String(siteSessionViewModels.nodeseek.currentUser?.id || '').trim();
-        const foreignReceive = nodeSeekStardustMarkerRanges(submittedContent).find(
-          (range) => range.receive && range.receive.receiverMemberId !== currentMemberId
-        );
-        if (foreignReceive) {
-          notify('收款卡片属于其他账号，请替换为当前账号或移除');
+        const markerIssue = firstNodeSeekStardustIssue(submittedContent, currentMemberId);
+        if (markerIssue) {
+          notify(markerIssue);
           finishDiagnosticTrace(trace, 'blocked', { source: actionTopic.source, reason: 'permission_denied' });
           return;
         }
@@ -1423,6 +1434,7 @@ function useTopicReplyActions({
                 (cookieHeader) =>
                   buildYaohuoDeleteReplyRequest({
                     deletePath: reply.deletePath || '',
+                    expectedTopicId: actionTopic.id,
                     sid: extractYaohuoSid(cookieHeader)
                   }),
                 trace,
@@ -1501,7 +1513,13 @@ function useTopicReplyActions({
       target.topicId !== selectedTopic.id ||
       target.ticket.source !== selectedTopic.source ||
       !isWritableSessionTicketCurrent(target.ticket) ||
-      !topicReplies.some((reply) => reply.commentId === target.commentId && reply.canEdit === true)
+      !topicReplies.some(
+        (reply) =>
+          reply.commentId === target.commentId &&
+          (selectedTopic.source === 'nodeseek'
+            ? canEditNodeSeekReply(reply, nodeSeekUserIdForSession(siteSessionViewModels.nodeseek))
+            : reply.canEdit === true)
+      )
     ) {
       detachReplyEdit(target);
     }
@@ -1580,6 +1598,9 @@ export function useTopicActionsController({
   const nodeSeekUserId = nodeSeekUserIdForSession(siteSessionViewModels.nodeseek);
   const [stardustPayments] = useState(createStardustPayments);
   const stardustPayer = siteSessionIdentityKey(siteSessionViewModels.nodeseek);
+  const stardustReadScope =
+    active && isNodeSeekActionTopic(detail) ? JSON.stringify([detail.id, stardustPayer, sessionEpochs.nodeseek]) : null;
+  const stardustScopeRef = useCommittedRef(stardustReadScope);
   const detachReplyEdit = topicComposer.detachEdit;
 
   const confirmationSource = detail && isSessionSource(detail.source) ? detail.source : undefined;
@@ -1672,7 +1693,10 @@ export function useTopicActionsController({
       if (request.action === 'reply' || request.action === 'upload') {
         objectAllowed ??= Boolean(request.reply?.canEdit) || Boolean(actionTopic);
       } else if (request.action === 'edit') {
-        objectAllowed ??= request.reply?.canEdit === true;
+        objectAllowed ??=
+          request.reply && actionTopic?.source === 'nodeseek'
+            ? canEditNodeSeekReply(request.reply, nodeSeekUserId)
+            : request.reply?.canEdit === true;
         targetPresent ??= Boolean(
           request.reply?.commentId && (request.reply.contentMarkdown || actionTopic?.source === 'linuxdo')
         );
@@ -1757,7 +1781,7 @@ export function useTopicActionsController({
         notify(STALE_REPLY_EDIT_MESSAGE);
         throw new HandledMutationError(STALE_REPLY_EDIT_MESSAGE, 'blocked', 'permission_denied');
       }
-      const rollbackOptimistic = variables.applyOptimistic?.();
+      const rollbackOptimistic = variables.applyOptimistic?.(variables);
       markDiagnosticStage(variables.trace, 'apply', {
         source: variables.source,
         state: variables.applyOptimistic ? 'optimistic' : 'pending',
@@ -2364,14 +2388,15 @@ export function useTopicActionsController({
     [cacheKeys, queryClient]
   );
 
+  type PostPatch = DiscourseInteractionPatch | ((post: Reply | TopicDetail) => DiscourseInteractionPatch);
   const patchLinuxDoPost = useCallback(
-    (postId: number, patch: DiscourseInteractionPatch, keys: Pick<MutationVariables, 'detailKey' | 'replyKeys'>) => {
-      const update = (reply: Reply) => (reply.commentId === postId ? { ...reply, ...patch } : reply);
+    (postId: number, patch: PostPatch, keys: Pick<MutationVariables, 'detailKey' | 'replyKeys'>) => {
+      const update = <T extends Reply | TopicDetail>(post: T) =>
+        post.commentId === postId ? { ...post, ...(typeof patch === 'function' ? patch(post) : patch) } : post;
       queryClient.setQueryData<TopicDetail>(keys.detailKey, (current) =>
         current
           ? {
-              ...current,
-              ...(current.commentId === postId ? patch : {}),
+              ...update(current),
               replies: current.replies.map(update)
             }
           : current
@@ -2598,13 +2623,14 @@ export function useTopicActionsController({
         trace,
         isCurrent,
         task: async (ticket) => {
-          let resultPatch: DiscourseInteractionPatch = {};
+          let resultPatch: PostPatch;
 
           interactionReadsRef.current.get(postId)?.controller.abort();
           interactionReadsRef.current.delete(postId);
           let request: DiscourseAction;
           let rollback: DiscourseInteractionPatch | undefined;
           const keys = cacheKeys(opening, ticket);
+          const ownsCache = () => scope === policyScopeRef.current && currentWritableTicket(ticket);
           const ownsConfigRead = () => isCurrent() && currentWritableTicket(ticket);
           if (intent.kind === 'reaction') {
             const config = await loadLinuxDoInteractionConfig(ownsConfigRead);
@@ -2633,6 +2659,7 @@ export function useTopicActionsController({
             rollback = {
               currentUserReaction: latest.currentUserReaction,
               reactionSummary: latest.reactionSummary,
+              likeCount: latest.likeCount,
               liked: latest.liked
             };
             patchLinuxDoPost(postId, discourseReactionPreview(latest, id, config.reactionForLike), keys);
@@ -2694,25 +2721,37 @@ export function useTopicActionsController({
             } else if (intent.kind === 'create-boost') {
               const created = linuxDoBoostFromData(result);
               if (!created) throw new Error('加电返回内容不完整');
-              resultPatch = {
-                siteExtension: {
-                  ...target.siteExtension,
-                  boosts: [...(target.siteExtension?.boosts || []), created],
-                  boostCount: (target.siteExtension?.boostCount || target.siteExtension?.boosts?.length || 0) + 1,
-                  canBoost: false
-                }
+              resultPatch = (post) => {
+                const extension = post.siteExtension;
+                const boosts = extension?.boosts ?? [];
+                const exists = boosts.some((item) => item.id === created.id);
+                return {
+                  siteExtension: {
+                    ...extension,
+                    boosts: exists
+                      ? boosts.map((item) => (item.id === created.id ? created : item))
+                      : [...boosts, created],
+                    boostCount: (extension?.boostCount ?? boosts.length) + (exists ? 0 : 1),
+                    canBoost: false
+                  }
+                };
               };
             } else
-              resultPatch = {
-                siteExtension: {
-                  ...target.siteExtension,
-                  boosts: target.siteExtension?.boosts?.filter((item) => item.id !== intent.boostId),
-                  boostCount: Math.max(
-                    0,
-                    (target.siteExtension?.boostCount || target.siteExtension?.boosts?.length || 0) - 1
-                  ),
-                  canBoost: false
-                }
+              resultPatch = (post) => {
+                const extension = post.siteExtension;
+                const boosts = extension?.boosts ?? [];
+                const remaining = boosts.filter((item) => item.id !== intent.boostId);
+                return {
+                  siteExtension: {
+                    ...extension,
+                    boosts: remaining,
+                    boostCount: Math.max(
+                      0,
+                      (extension?.boostCount ?? boosts.length) - (boosts.length - remaining.length)
+                    ),
+                    canBoost: false
+                  }
+                };
               };
             markDiagnosticStage(trace, 'parse', {
               source: 'linuxdo',
@@ -2720,16 +2759,9 @@ export function useTopicActionsController({
               state: 'confirmed',
               serverConfirmed: true
             });
-            if (!isCurrent())
-              patchLinuxDoPost(
-                postId,
-                { siteExtension: { ...target.siteExtension, interactionUnconfirmed: true } },
-                keys
-              );
-            await result;
+            if (ownsCache()) patchLinuxDoPost(postId, resultPatch, keys);
             return {
-              applyResult: (variables) => {
-                patchLinuxDoPost(postId, resultPatch, variables);
+              applyResult: () => {
                 if (intent.kind === 'create-boost' && boostDraftsRef.current.get(postId) === intent.content) {
                   boostDraftsRef.current.delete(postId);
                   setBoostComposer((current) =>
@@ -2752,15 +2784,10 @@ export function useTopicActionsController({
             };
           } catch (error) {
             const rejected = error instanceof HandledMutationError && error.serverRejected;
-            if (
-              dispatchState.mayHaveSent &&
-              !rejected &&
-              !isRawUnauthorized(error) &&
-              scope === policyScopeRef.current
-            ) {
+            if (dispatchState.mayHaveSent && !rejected && !isRawUnauthorized(error) && ownsCache()) {
               patchLinuxDoPost(
                 postId,
-                { siteExtension: { ...getLinuxDoPost(postId)?.target.siteExtension, interactionUnconfirmed: true } },
+                (post) => ({ siteExtension: { ...post.siteExtension, interactionUnconfirmed: true } }),
                 keys
               );
               if (isCurrent()) notify('互动结果尚未确认，请先核对，勿重复提交');
@@ -2772,7 +2799,7 @@ export function useTopicActionsController({
                 serverConfirmed: false,
                 reason: 'unconfirmed'
               });
-            } else if (rollback && isCurrent()) {
+            } else if (rollback && ownsCache()) {
               patchLinuxDoPost(postId, rollback, keys);
               markDiagnosticStage(trace, 'rollback', {
                 source: 'linuxdo',
@@ -2852,7 +2879,7 @@ export function useTopicActionsController({
       finishDiagnosticTrace(trace, 'blocked', { reason: 'not_ready' });
       return;
     }
-    if (!replyImageUploadSupported(actionTopic.source)) {
+    if (!sourceSupportsTopicAction(actionTopic.source, 'upload')) {
       notify('当前来源暂不支持上传图片');
       finishDiagnosticTrace(trace, 'blocked', { source: actionTopic.source, reason: 'unsupported' });
       return;
@@ -3113,14 +3140,13 @@ export function useTopicActionsController({
       finishDiagnosticTrace(trace, 'blocked', { source: actionTopic.source, reason: 'not_ready' });
       return;
     }
-    const patch = (active: boolean, bookmarkId?: number) =>
-      updateBookmarkCache(queryClient, cacheKeys(actionDetail).detailKey, active, bookmarkId);
     await executeMutation(actionDetail, {
       actionKey: yaohuoFavoriteActionKey(topicKey(actionTopic)),
       busy: false,
       decision: { action: 'bookmark', targetPresent: !bookmarked || Boolean(actionDetail.bookmarkId) },
       trace,
-      applyOptimistic: () => toggleBookmarkOptimistically(patch, bookmarked, actionDetail),
+      applyOptimistic: ({ detailKey }) =>
+        toggleBookmarkOptimistically(queryClient, detailKey, bookmarked, actionDetail),
       task: async (ticket) => {
         const result = await runYaohuoRequest(
           () =>
@@ -3134,15 +3160,13 @@ export function useTopicActionsController({
           ticket
         );
         return {
-          applyResult: () => {
-            const yaohuoResult = result;
-            patch(!bookmarked, bookmarked ? undefined : yaohuoResult.favoriteId);
-          },
+          applyResult: ({ detailKey }) =>
+            updateBookmarkCache(queryClient, detailKey, !bookmarked, bookmarked ? undefined : result.favoriteId),
           successMessage: bookmarked ? '已取消收藏' : '收藏已提交'
         };
       }
     });
-  }, [cacheKeys, executeMutation, notify, queryClient, runYaohuoRequest, selectedTopic, topicDetail]);
+  }, [executeMutation, notify, queryClient, runYaohuoRequest, selectedTopic, topicDetail]);
 
   const collectOnNodeSeekSite = useCallback(async () => {
     const actionTopic = currentTopicActionTopic(topicDetail, selectedTopic);
@@ -3153,8 +3177,7 @@ export function useTopicActionsController({
     }
     const actionDetail = actionTopic as TopicDetail;
     const collected = Boolean(actionDetail.collected);
-    const patch = (active: boolean) => {
-      const { detailKey } = cacheKeys(actionDetail);
+    const patch = (detailKey: QueryKey, active: boolean) => {
       queryClient.setQueryData<TopicDetail>(
         detailKey,
         (current) =>
@@ -3172,16 +3195,16 @@ export function useTopicActionsController({
       busy: false,
       decision: { action: 'bookmark' },
       trace,
-      applyOptimistic: () => {
-        patch(!collected);
-        return () => patch(collected);
+      applyOptimistic: ({ detailKey }) => {
+        patch(detailKey, !collected);
+        return () => patch(detailKey, collected);
       },
       task: async (ticket) => {
         await runNodeSeekRequest(buildNodeSeekCollectionRequest({ postId: actionTopic.id, collected }), trace, ticket);
         return { successMessage: collected ? '已取消收藏' : '收藏已提交' };
       }
     });
-  }, [cacheKeys, executeMutation, queryClient, runNodeSeekRequest, selectedTopic, topicDetail]);
+  }, [executeMutation, queryClient, runNodeSeekRequest, selectedTopic, topicDetail]);
 
   const bookmarkOnDiscourseSite = useCallback(async () => {
     const actionTopic = currentTopicActionTopic(topicDetail, selectedTopic);
@@ -3192,14 +3215,13 @@ export function useTopicActionsController({
     }
     const actionDetail = actionTopic as TopicDetail;
     const bookmarked = Boolean(actionDetail.bookmarked);
-    const patch = (active: boolean, bookmarkId?: number) =>
-      updateBookmarkCache(queryClient, cacheKeys(actionDetail).detailKey, active, bookmarkId);
     await executeMutation(actionDetail, {
       actionKey: topicActionStateKey({ topicKey: topicKey(actionTopic), targetId: actionTopic.id, action: 'bookmark' }),
       busy: false,
       decision: { action: 'bookmark' },
       trace,
-      applyOptimistic: () => toggleBookmarkOptimistically(patch, bookmarked, actionDetail),
+      applyOptimistic: ({ detailKey }) =>
+        toggleBookmarkOptimistically(queryClient, detailKey, bookmarked, actionDetail),
       task: async (ticket) => {
         const result = await runLinuxDoRequest(
           {
@@ -3213,47 +3235,90 @@ export function useTopicActionsController({
           ticket
         );
         return {
-          applyResult: () => patch(!bookmarked, bookmarked ? undefined : discourseBookmarkIdFromActionResult(result)),
+          applyResult: ({ detailKey }) =>
+            updateBookmarkCache(
+              queryClient,
+              detailKey,
+              !bookmarked,
+              bookmarked ? undefined : discourseBookmarkIdFromActionResult(result)
+            ),
           successMessage: bookmarked ? '已取消收藏' : '收藏已提交'
         };
       }
     });
-  }, [cacheKeys, executeMutation, queryClient, runLinuxDoRequest, selectedTopic, topicDetail]);
+  }, [executeMutation, queryClient, runLinuxDoRequest, selectedTopic, topicDetail]);
 
-  const readNodeSeekStardustStatus = useCallback(
-    (receive: NodeSeekStardustReceive, trace: DiagnosticTrace) =>
-      fetchNodeSeekStardustStatus({
-        currentMemberId: nodeSeekUserId ? String(nodeSeekUserId) : undefined,
-        fetcher: withDiagnosticFetcher(trace, authenticatedFetcher),
-        receive,
-        userAgent: getNodeSeekUserAgent()
-      }),
-    [authenticatedFetcher, getNodeSeekUserAgent, nodeSeekUserId]
-  );
-
-  const loadNodeSeekStardustStatus = useCallback(
-    async (receive: NodeSeekStardustReceive) => {
-      const actionTopic = currentTopicActionTopic(topicDetail, selectedTopic);
-      const trace = beginDiagnosticTrace('topic', 'stardust-status', {
-        ...(actionTopic ? { source: actionTopic.source } : {})
-      });
-      if (!isNodeSeekActionTopic(actionTopic)) {
-        finishDiagnosticTrace(trace, 'blocked', { reason: 'not_ready' });
-        throw new Error('当前主题不支持 Stardust');
-      }
+  const runStardustRead = useCallback(
+    async <Result>(
+      read: (transport: Fetcher) => Promise<Result>,
+      partial: (result: Result) => boolean,
+      signal?: AbortSignal
+    ) => {
+      const trace = beginDiagnosticTrace('topic', 'stardust-status', { source: 'nodeseek' });
+      const assertCurrent = () => {
+        if (
+          !stardustReadScope ||
+          stardustScopeRef.current !== stardustReadScope ||
+          signal?.aborted ||
+          isRouteFocused?.() === false
+        )
+          throw new RequestCanceledError();
+      };
       try {
-        const status = await readNodeSeekStardustStatus(receive, trace);
-        finishDiagnosticTrace(trace, 'success', { source: 'nodeseek' });
-        return status;
+        assertCurrent();
+        const result = await read(
+          withRequestBeforeSend(withDiagnosticFetcher(trace, authenticatedFetcher), assertCurrent)
+        );
+        assertCurrent();
+        finishDiagnosticTrace(trace, partial(result) ? 'partial' : 'success', { source: 'nodeseek' });
+        return result;
       } catch (error) {
-        finishDiagnosticTrace(trace, 'failure', {
-          source: 'nodeseek',
-          reason: normalizeDiagnosticReason(error)
-        });
+        finishDiagnosticTrace(
+          trace,
+          signal?.aborted || error instanceof RequestCanceledError ? 'canceled' : 'failure',
+          {
+            source: 'nodeseek',
+            reason: normalizeDiagnosticReason(error)
+          }
+        );
         throw error;
       }
     },
-    [readNodeSeekStardustStatus, selectedTopic, topicDetail]
+    [authenticatedFetcher, isRouteFocused, stardustReadScope, stardustScopeRef]
+  );
+
+  const loadNodeSeekStardustStatus = useCallback(
+    (receive: NodeSeekStardustReceive, signal?: AbortSignal) =>
+      runStardustRead(
+        (transport) =>
+          fetchNodeSeekStardustStatus({
+            currentMemberId: nodeSeekUserId ? String(nodeSeekUserId) : undefined,
+            fetcher: transport,
+            receive,
+            signal,
+            userAgent: getNodeSeekUserAgent()
+          }),
+        (status) => Boolean(status.partial),
+        signal
+      ),
+    [getNodeSeekUserAgent, nodeSeekUserId, runStardustRead]
+  );
+
+  const loadNodeSeekStardustPaymentPage = useCallback(
+    (receive: NodeSeekStardustReceive, beforeId: number | undefined, signal: AbortSignal) =>
+      runStardustRead(
+        (transport) =>
+          fetchNodeSeekStardustPaymentPage({
+            beforeId,
+            fetcher: transport,
+            receive,
+            signal,
+            userAgent: getNodeSeekUserAgent()
+          }),
+        (page) => page.continuation.kind !== 'end',
+        signal
+      ),
+    [getNodeSeekUserAgent, runStardustRead]
   );
 
   const payNodeSeekStardust = useCallback(
@@ -3700,6 +3765,7 @@ export function useTopicActionsController({
     editReply,
     favoriteOnYaohuoSite,
     interact,
+    loadNodeSeekStardustPaymentPage,
     loadNodeSeekStardustStatus,
     loadLinuxDoPollCapabilities,
     loadLinuxDoTemplates,
@@ -3710,6 +3776,7 @@ export function useTopicActionsController({
     payNodeSeekStardust,
     stardustPayments,
     stardustPayer,
+    stardustReadScope,
     submitReply,
     uploadReplyImage,
     uploadReplyImageMarkup,

@@ -8,6 +8,7 @@ vi.mock('expo-secure-store', () => ({
 
 import { getReplies, getReply, getTopic } from './sourceRead';
 import { browserFetchIntentFromInit } from '@/platform/network/browserFetchIntent';
+import type { Fetcher } from '@/platform/network/request';
 
 describe('source topic read', () => {
   it('marks NodeSeek topic and reply reads as foreground browser work', async () => {
@@ -23,17 +24,26 @@ describe('source topic read', () => {
         }
       })
     ).toString('base64');
-    const fetcher = vi.fn(async () => new Response(`<script>${payload}</script>`));
+    const response = async () => new Response(`<script>${payload}</script>`);
+    const topicFetcher = vi.fn<Fetcher>(response);
+    const replyFetcher = vi.fn<Fetcher>(response);
 
-    await getTopic({ source: 'nodeseek', id: '101', fetcher });
-    await getReplies({ source: 'nodeseek', id: '101', order: 'oldest', position: { kind: 'start' }, fetcher });
+    const topic = await getTopic({ source: 'nodeseek', id: '101', fetcher: topicFetcher });
+    const page = await getReplies({
+      source: 'nodeseek',
+      id: '101',
+      order: 'oldest',
+      position: { kind: 'start' },
+      fetcher: replyFetcher
+    });
 
-    const calls = fetcher.mock.calls as unknown as [string, RequestInit?][];
-    for (const [, init] of calls) {
-      expect(browserFetchIntentFromInit(init)).toMatchObject({
-        owner: 'topic',
-        priority: 'foreground'
-      });
+    expect(topic).toMatchObject({ id: '101', title: 'NodeSeek topic', author: 'alice' });
+    expect(page.items).toMatchObject([{ author: 'bob', commentId: 101 }]);
+    for (const fetcher of [topicFetcher, replyFetcher]) {
+      expect(fetcher).toHaveBeenCalled();
+      for (const [, init] of fetcher.mock.calls) {
+        expect(browserFetchIntentFromInit(init)).toEqual({ owner: 'topic', priority: 'foreground' });
+      }
     }
   });
 

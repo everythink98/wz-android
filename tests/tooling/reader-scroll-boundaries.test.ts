@@ -23,7 +23,8 @@ async function runFixture({
   const remoteFiles = new Set<string>();
   const exec = vi.fn((_command: string, args: readonly string[]) => {
     if (args.includes('emu'))
-      return runner === 'reader' ? 'WZ_Pixel_API_35\nOK\n' : 'WZ_ForumSelection_Test_API35\nOK\n';
+      return runner === 'reader' ? 'WZ_Pixel_API_35\nOK\n' : 'WZ_Performance_Isolated_20261201\nOK\n';
+    if (args.includes('getprop')) return '35';
     if (args.includes('push')) {
       remoteFiles.add(args.at(-1)!);
       if (push) throw push.error;

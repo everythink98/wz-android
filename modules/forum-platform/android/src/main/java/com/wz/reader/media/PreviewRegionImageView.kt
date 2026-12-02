@@ -11,6 +11,10 @@ import android.media.ExifInterface
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.ParcelFileDescriptor
+import android.system.Os
+import android.system.OsConstants
+import android.system.StructStat
 import android.view.View
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.ReadableMap
@@ -19,6 +23,9 @@ import com.facebook.react.uimanager.ThemedReactContext
 import com.facebook.react.uimanager.UIManagerHelper
 import com.facebook.react.uimanager.annotations.ReactProp
 import com.facebook.react.uimanager.events.Event
+import java.io.File
+import java.io.FileDescriptor
+import java.io.IOException
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.ceil
@@ -195,7 +202,6 @@ internal inline fun PreviewRegionGeneration.runIfCurrent(ticket: Int, block: () 
 }
 
 private data class DecodeRequest(
-  val filePath: String,
   val viewport: NormalizedViewport,
   val scale: Double,
   val viewWidth: Int,
@@ -214,11 +220,60 @@ private data class DecodedRegion(
 )
 
 class PreviewRegionImageView(private val reactContext: ThemedReactContext) : View(reactContext) {
+  private data class DisplayedRegion(val bitmap: Bitmap, val matrix: Matrix?)
+
+  private class OpenedDecoder(val descriptor: ParcelFileDescriptor) {
+    private val file = Os.fstat(descriptor.fileDescriptor)
+    val orientation = readOrientation(descriptor.fileDescriptor)
+    val decoder: BitmapRegionDecoder
+
+    init {
+      Os.lseek(descriptor.fileDescriptor, 0L, OsConstants.SEEK_SET)
+      decoder = createDecoder(descriptor)
+    }
+
+    fun matches(other: StructStat): Boolean =
+      file.st_dev == other.st_dev && file.st_ino == other.st_ino &&
+        file.st_size == other.st_size && file.st_mtim == other.st_mtim && file.st_ctim == other.st_ctim
+  }
+
+  // Only the decoder executor opens, uses and recycles this view's current source.
+  private class RegionSource(val path: String) {
+    private var opened: OpenedDecoder? = null
+
+    fun open(): OpenedDecoder {
+      opened?.let { current ->
+        if (current.matches(Os.stat(path))) return current
+        close()
+      }
+      val descriptor = ParcelFileDescriptor.open(File(path), ParcelFileDescriptor.MODE_READ_ONLY)
+      try {
+        return OpenedDecoder(descriptor).also { opened = it }
+      } finally {
+        if (opened == null) descriptor.close()
+      }
+    }
+
+    fun close() {
+      val current = opened ?: return
+      opened = null
+      try {
+        current.decoder.recycle()
+      } finally {
+        try {
+          current.descriptor.close()
+        } catch (_: IOException) {
+          // A read-only cache descriptor has no pending writes to recover.
+        }
+      }
+    }
+  }
+
   private val generation = PreviewRegionGeneration()
   private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.FILTER_BITMAP_FLAG)
-  private var decodedRegion: DecodedRegion? = null
+  private var displayedRegion: DisplayedRegion? = null
   private var decodePosted = false
-  private var filePath: String? = null
+  private var fileSource: RegionSource? = null
   private var reportedSize: PixelSize? = null
   private var scale = 1.0
   private var suspended = false
@@ -235,8 +290,9 @@ class PreviewRegionImageView(private val reactContext: ThemedReactContext) : Vie
 
   fun setFilePath(value: String?) {
     val next = value?.takeIf { it.isNotBlank() }
-    if (filePath == next) return
-    filePath = next
+    if (fileSource?.path == next) return
+    fileSource?.let { decoderExecutor.execute(it::close) }
+    fileSource = next?.let(::RegionSource)
     reportedSize = null
     requestDecode(clear = true)
   }
@@ -266,6 +322,7 @@ class PreviewRegionImageView(private val reactContext: ThemedReactContext) : Vie
     removeCallbacks(decodeRunnable)
     decodePosted = false
     replaceDecodedRegion(null)
+    fileSource?.let { decoderExecutor.execute(it::close) }
   }
 
   override fun onAttachedToWindow() {
@@ -285,7 +342,12 @@ class PreviewRegionImageView(private val reactContext: ThemedReactContext) : Vie
 
   override fun onDraw(canvas: Canvas) {
     super.onDraw(canvas)
-    val region = decodedRegion ?: return
+    val region = displayedRegion ?: return
+    val matrix = region.matrix ?: return
+    canvas.drawBitmap(region.bitmap, matrix, paint)
+  }
+
+  private fun drawMatrixFor(region: DecodedRegion): Matrix? {
     val rect = region.encodedRect
     val source =
       floatArrayOf(
@@ -308,10 +370,7 @@ class PreviewRegionImageView(private val reactContext: ThemedReactContext) : Vie
         bottomLeft.x.toFloat(),
         bottomLeft.y.toFloat(),
       )
-    val matrix = Matrix()
-    if (matrix.setPolyToPoly(source, 0, destination, 0, 3)) {
-      canvas.drawBitmap(region.bitmap, matrix, paint)
-    }
+    return Matrix().takeIf { it.setPolyToPoly(source, 0, destination, 0, 3) }
   }
 
   private fun uprightDestination(x: Int, y: Int, region: DecodedRegion): PixelPoint {
@@ -338,23 +397,26 @@ class PreviewRegionImageView(private val reactContext: ThemedReactContext) : Vie
   }
 
   private fun startDecode() {
-    val path = filePath ?: return
+    val source = fileSource ?: return
     if (!isAttachedToWindow || suspended || width <= 0 || height <= 0) return
     val ticket = generation.current()
     val metrics = resources.displayMetrics
     val request =
       DecodeRequest(
-        path,
         viewport,
         scale,
         width,
         height,
         metrics.widthPixels,
         metrics.heightPixels,
-    )
+      )
     decoderExecutor.execute {
       generation.runIfCurrent(ticket) {
-        val result = decode(request)
+        val result = decode(source, request)
+        if (!generation.owns(ticket)) {
+          result?.bitmap?.recycle()
+          return@runIfCurrent
+        }
         val posted =
           mainHandler.post {
             if (!generation.owns(ticket) || !isAttachedToWindow || suspended) {
@@ -375,8 +437,9 @@ class PreviewRegionImageView(private val reactContext: ThemedReactContext) : Vie
   }
 
   private fun replaceDecodedRegion(next: DecodedRegion?) {
-    val previous = decodedRegion
-    decodedRegion = next
+    val previous = displayedRegion
+    if (previous == null && next == null) return
+    displayedRegion = next?.let { DisplayedRegion(it.bitmap, drawMatrixFor(it)) }
     if (previous?.bitmap !== next?.bitmap) previous?.bitmap?.recycle()
     invalidate()
   }
@@ -394,14 +457,17 @@ class PreviewRegionImageView(private val reactContext: ThemedReactContext) : Vie
         Thread(runnable, "WzPreviewRegionDecoder").apply { isDaemon = true }
       }
 
-    private fun decode(request: DecodeRequest): DecodedRegion? {
-      var decoder: BitmapRegionDecoder? = null
+    private fun decode(source: RegionSource, request: DecodeRequest): DecodedRegion? {
       return try {
-        val orientation = readOrientation(request.filePath)
-        decoder = createDecoder(request.filePath) ?: return null
+        val opened = source.open()
+        val orientation = opened.orientation
+        val decoder = opened.decoder
         val sourceWidth = decoder.width
         val sourceHeight = decoder.height
-        if (sourceWidth <= 0 || sourceHeight <= 0) return null
+        if (sourceWidth <= 0 || sourceHeight <= 0) {
+          source.close()
+          return null
+        }
         val uprightSize = PreviewRegionMath.uprightSize(sourceWidth, sourceHeight, orientation)
         val encodedRect =
           PreviewRegionMath.expand(
@@ -431,32 +497,35 @@ class PreviewRegionImageView(private val reactContext: ThemedReactContext) : Vie
           decoder.decodeRegion(
             Rect(encodedRect.left, encodedRect.top, encodedRect.right, encodedRect.bottom),
             options,
-          ) ?: return null
+          ) ?: run {
+            source.close()
+            return null
+          }
         DecodedRegion(bitmap, encodedRect, orientation, sourceWidth, sourceHeight, uprightSize)
       } catch (_: Exception) {
+        source.close()
         null
       } catch (_: OutOfMemoryError) {
+        source.close()
         null
-      } finally {
-        decoder?.recycle()
       }
     }
 
-    private fun createDecoder(filePath: String): BitmapRegionDecoder? =
+    private fun createDecoder(descriptor: ParcelFileDescriptor): BitmapRegionDecoder =
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-        BitmapRegionDecoder.newInstance(filePath)
+        BitmapRegionDecoder.newInstance(descriptor)
       } else {
-        createLegacyDecoder(filePath)
+        createLegacyDecoder(descriptor.fileDescriptor)
       }
 
     @Suppress("DEPRECATION")
-    private fun createLegacyDecoder(filePath: String): BitmapRegionDecoder? =
-      BitmapRegionDecoder.newInstance(filePath, false)
+    private fun createLegacyDecoder(descriptor: FileDescriptor): BitmapRegionDecoder =
+      BitmapRegionDecoder.newInstance(descriptor, false)
 
-    private fun readOrientation(filePath: String): Int =
+    private fun readOrientation(file: FileDescriptor): Int =
       try {
         PreviewRegionMath.validOrientation(
-          ExifInterface(filePath).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+          ExifInterface(file).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
         )
       } catch (_: Exception) {
         ExifInterface.ORIENTATION_NORMAL

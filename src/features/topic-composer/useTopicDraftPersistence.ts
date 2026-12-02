@@ -88,7 +88,7 @@ export function useTopicDraftPersistence(input: {
       capture,
       accept
     }: {
-      capture?: () => Promise<ComposerSnapshot>;
+      capture?: () => Promise<ComposerSnapshot | void>;
       accept(snapshot: ComposerSnapshot, draftId: string): void;
     }) => {
       const before = inputRef.current.getDraft();
@@ -98,7 +98,7 @@ export function useTopicDraftPersistence(input: {
         if (capture) {
           const snapshot = await capture();
           if (inputRef.current.getDraft()?.id !== before.id) throw new Error('草稿已切换，请重试');
-          accept(snapshot, before.id);
+          if (snapshot) accept(snapshot, before.id);
         }
         let latest = inputRef.current.getDraft();
         while (latest) {

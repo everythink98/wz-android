@@ -20,6 +20,11 @@ import type { TopicActionsController } from '../actions/useTopicActionsControlle
 import { Avatar } from '@/ui/avatar/Avatar';
 import { NODESEEK_BASE_URL } from '@/sources/nodeseek/protocol';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
+import {
+  formatStardustPaymentSummary,
+  NodeSeekStardustPaymentsSheet,
+  type StardustPaymentSheetStart
+} from './NodeSeekStardustPaymentsSheet';
 
 function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
   const fontSize = createUiFontSizer(settings);
@@ -69,12 +74,30 @@ export function NodeSeekStardustCard({
   actions,
   receive
 }: {
-  actions: TopicActionsController;
+  actions: Pick<
+    TopicActionsController,
+    | 'actionBusy'
+    | 'decisionFor'
+    | 'loadNodeSeekStardustStatus'
+    | 'loadNodeSeekStardustPaymentPage'
+    | 'payNodeSeekStardust'
+    | 'stardustPayments'
+    | 'stardustPayer'
+    | 'stardustReadScope'
+  >;
   receive: NodeSeekStardustReceive;
 }) {
   const { styles } = useReaderThemeStyles(createStyles);
-  const { actionBusy, decisionFor, loadNodeSeekStardustStatus, payNodeSeekStardust, stardustPayments, stardustPayer } =
-    actions;
+  const {
+    actionBusy,
+    decisionFor,
+    loadNodeSeekStardustStatus,
+    loadNodeSeekStardustPaymentPage,
+    payNodeSeekStardust,
+    stardustPayments,
+    stardustPayer,
+    stardustReadScope
+  } = actions;
   const { receiverMemberId, amount, refId, description, oneTime } = receive;
   const stableReceive = useMemo(
     () => ({ receiverMemberId, amount, refId, description, oneTime }),
@@ -86,30 +109,41 @@ export function NodeSeekStardustCard({
   const paying = phase === 'paying';
   const paymentUnknown = phase === 'unknown';
   const paymentNotice = paymentUnknown ? '付款结果未知，请先在原站确认，切勿直接重复付款。' : '';
-  const binding = useMemo(() => ({ receive: stableReceive, paymentKey }), [stableReceive, paymentKey]);
+  const binding = useMemo(
+    () => ({ receive: stableReceive, paymentKey, readScope: stardustReadScope }),
+    [stableReceive, paymentKey, stardustReadScope]
+  );
   const currentBinding = useCommittedRef(binding);
-  const statusRequest = useRef<object | null>(null);
+  const readStatus = useCommittedRef(loadNodeSeekStardustStatus);
+  const statusRequest = useRef<{ controller: AbortController; result: Promise<NodeSeekStardustStatus | null> } | null>(
+    null
+  );
   const [status, setStatus] = useRecyclingState<NodeSeekStardustStatus | null>(null, [binding]);
   const [refreshingStatus, setRefreshingStatus] = useRecyclingState(false, [binding]);
+  const [details, setDetails] = useRecyclingState<StardustPaymentSheetStart | null>(null, [binding]);
 
   const loadStatus = useCallback(
     async (reason: 'refresh' | 'after-payment' = 'refresh') => {
+      if (!binding.readScope) return;
       if (statusRequest.current && reason !== 'after-payment') return;
-      const request = {};
+      statusRequest.current?.controller.abort();
+      const controller = new AbortController();
+      const request = { controller, result: readStatus.current(binding.receive, controller.signal).catch(() => null) };
       statusRequest.current = request;
       setRefreshingStatus(true);
-      const nextStatus = await loadNodeSeekStardustStatus(binding.receive).catch(() => null);
+      const nextStatus = await request.result;
       if (currentBinding.current !== binding || statusRequest.current !== request) return;
       statusRequest.current = null;
       setRefreshingStatus(false);
       if (nextStatus) setStatus(nextStatus);
     },
-    [binding, currentBinding, loadNodeSeekStardustStatus, setRefreshingStatus, setStatus]
+    [binding, currentBinding, readStatus, setRefreshingStatus, setStatus]
   );
 
   useEffect(() => {
     void loadStatus();
     return () => {
+      statusRequest.current?.controller.abort();
       statusRequest.current = null;
     };
   }, [loadStatus]);
@@ -125,14 +159,7 @@ export function NodeSeekStardustCard({
     if (!validRef || oneTimeClosed || paymentUnknown || !decision.allowed) return;
     const outcome = await stardustPayments.pay(paymentKey, oneTime, () => payNodeSeekStardust(stableReceive));
     if (!outcome || currentBinding.current !== binding) return;
-    if (outcome === 'submitted' && oneTime) {
-      setStatus((current) => ({
-        participantCount: current?.participantCount || 0,
-        totalAmount: current?.totalAmount || 0,
-        paid: true,
-        closed: true
-      }));
-    }
+    if (outcome === 'submitted' && oneTime) setStatus(null);
     if (outcome !== 'canceled') void loadStatus('after-payment');
   }, [
     binding,
@@ -150,15 +177,13 @@ export function NodeSeekStardustCard({
     validRef
   ]);
 
-  const statusText = status
-    ? status.closed
-      ? oneTimeClosed && !paymentUnknown
-        ? ''
-        : '该收款已关闭'
-      : status.paid
-        ? '当前账号已付款'
-        : `${status.participantCount} 人已付 · 累计 ${status.totalAmount} Stardust`
-    : '';
+  const statusText = status?.closed
+    ? oneTimeClosed && !paymentUnknown
+      ? ''
+      : '该收款已关闭'
+    : status?.paid
+      ? '当前账号已付款'
+      : '';
   const buttonLabel = !validRef
     ? 'Ref 无效'
     : paymentUnknown
@@ -195,6 +220,11 @@ export function NodeSeekStardustCard({
           {statusText}
         </Text>
       ) : null}
+      {status ? (
+        <Text accessibilityLiveRegion="polite" style={styles.meta}>
+          {formatStardustPaymentSummary(status)}
+        </Text>
+      ) : null}
       {!validRef ? <Text style={[styles.meta, styles.error]}>此卡片的 Ref 无效，不能付款</Text> : null}
       {paymentNotice ? (
         <Text accessibilityLiveRegion="assertive" style={[styles.meta, styles.error]}>
@@ -205,6 +235,22 @@ export function NodeSeekStardustCard({
         <Text style={styles.meta}>{topicActionDecisionMessage(decision)}</Text>
       ) : null}
       <View style={styles.actions}>
+        {stardustReadScope ? (
+          <AppButton
+            compact
+            variant="ghost"
+            label="付款记录"
+            onPress={() =>
+              setDetails(
+                status?.firstPage
+                  ? { kind: 'page', page: status.firstPage }
+                  : statusRequest.current
+                    ? { kind: 'pending', status: statusRequest.current.result }
+                    : { kind: 'unloaded' }
+              )
+            }
+          />
+        ) : null}
         {paymentUnknown ? (
           <AppButton
             compact
@@ -223,6 +269,13 @@ export function NodeSeekStardustCard({
           onPress={() => void pay()}
         />
       </View>
+      {details ? (
+        <NodeSeekStardustPaymentsSheet
+          start={details}
+          readPage={(beforeId, signal) => loadNodeSeekStardustPaymentPage(binding.receive, beforeId, signal)}
+          onClose={() => setDetails(null)}
+        />
+      ) : null}
     </View>
   );
 }

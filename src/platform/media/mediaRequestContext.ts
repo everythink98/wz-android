@@ -4,14 +4,16 @@ import type { MediaReferrerContext } from '@/domain/forum/models';
 export const FORUM_MEDIA_SOURCE_HEADER = 'X-WZ-Forum-Media-Source';
 export const FORUM_MEDIA_IDENTITY_HEADER = 'X-WZ-Forum-Media-Identity';
 
+export type MediaReadLane = 'public' | 'authenticated';
 export type ForumMediaRequestContext = Readonly<{
   contentSource: Source | null;
+  readLane?: MediaReadLane;
   referrer?: MediaReferrerContext;
   sessionIdentity: string;
 }>;
 
 export function forumMediaSourceHeaderValue(context: ForumMediaRequestContext | null | undefined) {
-  return context?.contentSource || 'anonymous';
+  return context?.readLane === 'public' ? 'anonymous' : context?.contentSource || 'anonymous';
 }
 
 export function forumMediaIdentityHeaderValue(context: ForumMediaRequestContext | null | undefined) {

@@ -2,7 +2,10 @@ import type { ReactElement } from 'react';
 import type { ReaderSettings } from '@/domain/reader/readerData';
 
 export type VisualAppearance = Partial<
-  Pick<ReaderSettings, 'contentWidth' | 'fontFamily' | 'fontScale' | 'lineHeight' | 'listDensity' | 'theme'>
+  Pick<
+    ReaderSettings,
+    'contentWidth' | 'fontFamily' | 'fontScale' | 'lineHeight' | 'listDensity' | 'theme' | 'uiFontScale'
+  >
 >;
 
 type VisualScenarioBase = {

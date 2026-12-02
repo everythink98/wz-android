@@ -23,22 +23,16 @@ jest.mock('expo-notifications', () => ({
   getLastNotificationResponse: jest.fn(() => null)
 }));
 
-jest.mock('@/platform/notifications/notificationSystem', () => ({
-  dismissSourceNotification: jest.fn(async () => undefined),
-  dismissSourceNotificationExact: jest.fn(async () => undefined),
-  notificationPermissionGranted: jest.fn(async () => true),
-  openNotificationSystemSettings: jest.fn(async () => undefined),
-  presentSourceNotification: jest.fn<
-    ReturnType<typeof presentSourceNotification>,
-    Parameters<typeof presentSourceNotification>
-  >(async (_source, _digest, identifier, assertCurrent) => {
+jest.mock('@/platform/notifications/notificationSystem', () => {
+  const system = jest
+    .requireActual<typeof import('../notificationSystemMock')>('../notificationSystemMock')
+    .mockNotificationSystem(true);
+  system.presentSourceNotification.mockImplementation(async (_source, _digest, identifier, assertCurrent) => {
     await assertCurrent();
     return identifier;
-  }),
-  requestNotificationPermission: jest.fn(async () => true),
-  reconcileSourceNotificationSlots: jest.fn(async () => undefined),
-  syncNotificationBackgroundRegistration: jest.fn(async () => true)
-}));
+  });
+  return system;
+});
 
 let mockWorkerActive = 0;
 let mockWorkerPeak = 0;
@@ -226,9 +220,16 @@ describe('notification runtime repeated lifecycle pressure', () => {
       stored.sources[source] = { ...stored.sources[source], intentEnabled: true, identityKey: `${source}:42` };
       await AsyncStorage.setItem(NOTIFICATION_STORAGE_KEY, JSON.stringify(stored));
       let id = 0;
-      let holdAfter = 0;
+      let holdNext = false;
+      let heldSignal: AbortSignal | null | undefined;
+      const slowResponse = (value: unknown, signal?: AbortSignal | null) => {
+        if (!holdNext) return response(value);
+        holdNext = false;
+        heldSignal = signal;
+        return heldResponse(value).promise;
+      };
       // Shapes match the existing Discourse and Yaohuo adapter fixtures; all parsing stays in production.
-      const fetcher = jest.fn<ReturnType<Fetcher>, Parameters<Fetcher>>(async (input) => {
+      const fetcher = jest.fn<ReturnType<Fetcher>, Parameters<Fetcher>>(async (input, init) => {
         const url = new URL(input);
         if (source === 'linuxdo') {
           expect(url.origin + url.pathname).toBe('https://linux.do/notifications');
@@ -247,7 +248,7 @@ describe('notification runtime repeated lifecycle pressure', () => {
               { id: id * 10 + 4, notification_type: 5, read: false, acting_user_name: 'reaction-only' }
             ]
           };
-          return --holdAfter === 0 ? heldResponse(payload).promise : response(payload);
+          return slowResponse(payload, init?.signal);
         }
         expect(url.origin + url.pathname).toBe('https://www.yaohuo.me/bbs/messagelist.aspx');
         expect(url.searchParams.get('types')).toBe('0');
@@ -257,10 +258,16 @@ describe('notification runtime repeated lifecycle pressure', () => {
           `<ul class="msglist-rows"><li><a class="msglist-row${unread ? ' is-unread' : ''}" href="/bbs/messagelist_view.aspx?id=${id * 10 + suffix}">` +
           `<span class="msglist-text">private-title</span><span class="msglist-from">${actor}</span>` +
           '<time class="msglist-time">刚刚</time></a></li></ul>';
-        const payload =
-          (page === 1 ? row(1, true) + row(3, false) : row(1, true) + row(2, true) + row(4, true, '系统')) +
-          `<div class="showpage">${page}/2 页</div>`;
-        return page === 2 && --holdAfter === 0 ? heldResponse(payload).promise : response(payload);
+        const rows =
+          page === 1
+            ? row(1, true) + row(3, false)
+            : row(1, true) +
+              row(4, true, '系统') +
+              Array.from({ length: 55 }, (_, n) => row(100_000 + n, false, 'already-read')).join('') +
+              row(2, true) +
+              row(5, true, 'beyond-window');
+        const payload = rows + `<div class="showpage">${page}/2 页</div>`;
+        return page === 2 ? slowResponse(payload, init?.signal) : response(payload);
       });
       let options = optionsFor(fetcher, '42', source);
       const hook = await renderHook(() => useNotificationsRuntime(options), { wrapper: QueryTestWrapper });
@@ -272,24 +279,32 @@ describe('notification runtime repeated lifecycle pressure', () => {
 
       for (let cycle = 1; cycle <= 20; cycle += 1) {
         id = cycle * 10;
-        // Yaohuo's first page-2 request belongs to the snapshot, the second to the delivery scan.
-        holdAfter = source === 'linuxdo' ? 1 : 2;
-        await act(async () => hook.result.current.refreshSnapshots());
+        holdNext = true;
+        let refresh!: Promise<unknown>;
+        await act(async () => {
+          refresh = hook.result.current.refreshSnapshots();
+        });
         await waitFor(() => expect(releases.size).toBe(1));
-        expect(runNotificationBackgroundWorker).toHaveBeenCalledTimes(++expectedWorkers);
+        // Discourse has a separate delivery endpoint. Yaohuo must finish page 2 before starting delivery.
+        expect(runNotificationBackgroundWorker).toHaveBeenCalledTimes(expectedWorkers + (source === 'linuxdo' ? 1 : 0));
+        expectedWorkers += 1;
         if (cycle % 5 === 0) {
           id += 1;
           options = optionsFor(fetcher, String(42 + cycle), source);
           await act(async () => hook.rerender({}));
           await waitFor(() => expect(hook.result.current.identityKeys[source]).toBe(`${source}:${42 + cycle}`));
           expectedIds = [];
-          expectedWorkers += 1;
+          if (source === 'yaohuo') await waitFor(() => expect(heldSignal?.aborted).toBe(true));
+          else expectedWorkers += 1;
         }
-        await act(async () => releases.forEach((release) => release()));
+        await act(async () => {
+          releases.forEach((release) => release());
+          await refresh;
+        });
         await waitFor(() => expect(runNotificationBackgroundWorker).toHaveBeenCalledTimes(expectedWorkers));
         await settleWorkers();
         expectedIds = [String(id * 10 + 1), String(id * 10 + 2), ...expectedIds];
-        const unreadCount = source === 'linuxdo' ? 50 + id : 3;
+        const unreadCount = source === 'linuxdo' ? 50 + id : 4;
         expect(hook.result.current.unreadTotal).toBe(unreadCount);
         expect((await loadNotificationState()).sources[source]).toMatchObject({
           identityKey: `${source}:${42 + Math.floor(cycle / 5) * 5}`,
@@ -310,10 +325,10 @@ describe('notification runtime repeated lifecycle pressure', () => {
             expect.any(Function)
           );
         }
+        expect(fetcher).toHaveBeenCalledTimes(2 * (1 + cycle + Math.floor(cycle / 5)));
         expect(mockWorkerPeak).toBe(1);
       }
-      expect(fetcher).toHaveBeenCalledTimes(source === 'linuxdo' ? 50 : 100);
-      expect(runNotificationBackgroundWorker).toHaveBeenCalledTimes(25);
+      expect(runNotificationBackgroundWorker).toHaveBeenCalledTimes(source === 'linuxdo' ? 25 : 21);
       await hook.unmount();
       await expectDetached(() => fetcher.mock.calls.length);
     }

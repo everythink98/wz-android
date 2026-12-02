@@ -23,6 +23,7 @@ import { sourceErrorFromUnknown, sourceReadRecoveryOutcome } from '@/sources/sou
 import type {
   Source,
   SourceErrorInfo,
+  UserActivityTab,
   UserDetails,
   UserTopicsPage,
   UserRepliesPage,
@@ -43,14 +44,15 @@ import {
 } from '@/platform/query/useFirstPageInfiniteQuery';
 import { isSessionSource, type SessionSource } from '@/domain/forum/sourceCatalog';
 
-type UserLane = 'topics' | 'replies';
-type UserRefreshLane = 'profile' | UserLane;
+type UserRefreshLane = 'profile' | UserActivityTab;
 type UserErrorLane = 'resolution' | UserRefreshLane;
 type UserActivityPage = Partial<UserTopicsPage & UserRepliesPage>;
 type UserActivityData = InfiniteData<UserActivityPage>;
 type ResumeUserRead = (ownsRead: () => boolean, signal?: AbortSignal) => ReturnType<typeof resumeExactQuery>;
 
 class UserRefreshError extends Error {
+  ordinaryErrorNotified = false;
+
   constructor(
     readonly lanes: Partial<Record<UserRefreshLane, { cause: unknown; queryState: QueryState | undefined }>>
   ) {
@@ -88,7 +90,11 @@ export function userSourceRecoveryTarget(source: Source, error: SourceErrorInfo)
     : null;
 }
 
-function nextUserActivityCursor(page: UserActivityPage | undefined, lane: UserLane, consumed: readonly unknown[]) {
+function nextUserActivityCursor(
+  page: UserActivityPage | undefined,
+  lane: UserActivityTab,
+  consumed: readonly unknown[]
+) {
   const hasMore = lane === 'topics' ? page?.hasMoreTopics : page?.hasMoreReplies;
   const cursor = lane === 'topics' ? page?.nextTopicsCursor : page?.nextRepliesCursor;
   return hasMore && cursor && !consumed.includes(cursor) ? cursor : undefined;
@@ -274,7 +280,7 @@ export function useUserController({
   };
   const profileQuery = useQuery(profileOptions);
 
-  async function readActivity(lane: UserLane, details: UserDetails, cursor: string | null, signal: AbortSignal) {
+  async function readActivity(lane: UserActivityTab, details: UserDetails, cursor: string | null, signal: AbortSignal) {
     const options = { source: details.source, profile: details, cursor, signal };
     const context = { plan: profileReadPlan };
     const page =
@@ -286,7 +292,7 @@ export function useUserController({
     return page;
   }
 
-  const createLaneQuery = (lane: UserLane, queryKey: QueryKey, details = profileQuery.data) => ({
+  const createLaneQuery = (lane: UserActivityTab, queryKey: QueryKey, details = profileQuery.data) => ({
     queryKey,
     enabled: enabled && Boolean(details),
     subscribed: active,
@@ -424,7 +430,8 @@ export function useUserController({
         showYaohuoLoginForRead(
           sourceError.kind === 'login-expired' ? '妖火登录已失效，请重新登录。' : sourceError.message
         );
-      } else {
+      } else if (!transactionError?.ordinaryErrorNotified) {
+        if (transactionError) transactionError.ordinaryErrorNotified = true;
         notify(sourceError.message);
       }
     },
@@ -555,6 +562,8 @@ export function useUserController({
           await onRetryIdentityStatus?.(selectedUser.source);
         } else if (blockedPlan.reason === 'login-required' && selectedUser.source === 'yaohuo') {
           showYaohuoLoginForRead('请先登录妖火后再读取。');
+        } else if (blockedPlan.reason === 'login-required' && selectedUser.source === 'nodeseek') {
+          showNodeSeekVerification('请先登录 NodeSeek 后再打开用户主页');
         }
         return 'stale';
       }
@@ -651,54 +660,42 @@ export function useUserController({
     resolutionReadPlan,
     selectedNeedsResolution,
     selectedUser,
+    showNodeSeekVerification,
     showYaohuoLoginForRead,
     topicKey
   ]);
 
-  const loadMoreUserTopics = useCallback(async (): Promise<LinuxDoReadResumeOutcome> => {
-    const owner = currentRead();
-    if (!owner || refreshingRead.current === owner) return 'stale';
-    if (queryClient.getQueryState(profileKey)?.fetchStatus === 'fetching') return 'completed';
-    if (topicsQuery.isFetchingNextPage || !profileQuery.data) return 'completed';
-    if (queryClient.getQueryState(topicKey)?.fetchStatus === 'fetching') {
-      return 'completed';
-    }
-    const cached = queryClient.getQueryData<UserActivityData>(topicKey);
-    if (!cached || !nextUserActivityCursor(cached.pages.at(-1), 'topics', cached.pageParams)) return 'completed';
-    const result = await topicsQuery.fetchNextPage({ cancelRefetch: false });
-    if (activeRead.current !== owner) return 'stale';
-    return result.isError ? 'failed' : 'completed';
-  }, [
-    currentRead,
-    profileKey,
-    profileQuery.data,
-    queryClient,
-    topicKey,
-    topicsQuery.fetchNextPage,
-    topicsQuery.isFetchingNextPage
-  ]);
-  const loadMoreUserReplies = useCallback(async (): Promise<LinuxDoReadResumeOutcome> => {
-    const owner = currentRead();
-    if (!owner || refreshingRead.current === owner) return 'stale';
-    if (queryClient.getQueryState(profileKey)?.fetchStatus === 'fetching') return 'completed';
-    if (repliesQuery.isFetchingNextPage || !profileQuery.data) return 'completed';
-    if (queryClient.getQueryState(replyKey)?.fetchStatus === 'fetching') {
-      return 'completed';
-    }
-    const cached = queryClient.getQueryData<UserActivityData>(replyKey);
-    if (!cached || !nextUserActivityCursor(cached.pages.at(-1), 'replies', cached.pageParams)) return 'completed';
-    const result = await repliesQuery.fetchNextPage({ cancelRefetch: false });
-    if (activeRead.current !== owner) return 'stale';
-    return result.isError ? 'failed' : 'completed';
-  }, [
-    currentRead,
-    profileKey,
-    profileQuery.data,
-    queryClient,
-    repliesQuery.fetchNextPage,
-    repliesQuery.isFetchingNextPage,
-    replyKey
-  ]);
+  const { fetchNextPage: fetchMoreTopics, isFetchingNextPage: userLoadingMoreTopics } = topicsQuery;
+  const { fetchNextPage: fetchMoreReplies, isFetchingNextPage: userLoadingMoreReplies } = repliesQuery;
+  const loadMoreActivity = useCallback(
+    async (tab: UserActivityTab): Promise<LinuxDoReadResumeOutcome> => {
+      const owner = currentRead();
+      if (!owner || refreshingRead.current === owner) return 'stale';
+      if (!profileQuery.data || queryClient.getQueryState(profileKey)?.fetchStatus === 'fetching') return 'completed';
+      const { key, loading, fetchPage } =
+        tab === 'topics'
+          ? { key: topicKey, loading: userLoadingMoreTopics, fetchPage: fetchMoreTopics }
+          : { key: replyKey, loading: userLoadingMoreReplies, fetchPage: fetchMoreReplies };
+      if (loading || queryClient.getQueryState(key)?.fetchStatus === 'fetching') return 'completed';
+      const cached = queryClient.getQueryData<UserActivityData>(key);
+      if (!cached || !nextUserActivityCursor(cached.pages.at(-1), tab, cached.pageParams)) return 'completed';
+      const result = await fetchPage({ cancelRefetch: false });
+      if (activeRead.current !== owner) return 'stale';
+      return result.isError ? 'failed' : 'completed';
+    },
+    [
+      currentRead,
+      fetchMoreReplies,
+      fetchMoreTopics,
+      profileKey,
+      profileQuery.data,
+      queryClient,
+      replyKey,
+      topicKey,
+      userLoadingMoreReplies,
+      userLoadingMoreTopics
+    ]
+  );
 
   function retryUserRead(read: () => Promise<{ error: unknown; isError: boolean }>) {
     const owner = currentRead();
@@ -709,8 +706,7 @@ export function useUserController({
 
   return {
     currentUserFollowed,
-    loadMoreUserReplies,
-    loadMoreUserTopics,
+    loadMoreActivity,
     refreshUser,
     selectedUser,
     userBusy:
@@ -724,11 +720,13 @@ export function useUserController({
     retryUserTopics: () => retryUserRead(() => retryTopicsRead({ cancelRefetch: false })),
     retryUserReplies: () => retryUserRead(() => retryRepliesRead({ cancelRefetch: false })),
     retryUserProfile: () =>
-      selectedNeedsResolution && !identity
+      (selectedNeedsResolution && !identity) ||
+      (profileReadPlan.state === 'blocked' &&
+        (profileReadPlan.reason === 'identity-pending' || profileReadPlan.reason === 'identity-unavailable'))
         ? refreshUser()
         : retryUserRead(() => profileQuery.refetch({ cancelRefetch: false })),
-    userLoadingMoreReplies: repliesQuery.isFetchingNextPage,
-    userLoadingMoreTopics: topicsQuery.isFetchingNextPage,
+    userLoadingMoreReplies,
+    userLoadingMoreTopics,
     userProfile
   };
 }

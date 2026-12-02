@@ -1308,8 +1308,13 @@ describe('notification screens', () => {
   });
 
   it('keeps unavailable-source status out of an otherwise useful overview', async () => {
-    const view = await render(<NotificationsScreen {...listProps()} activeSources={['nodeseek']} />);
+    const props = listProps();
+    const view = await render(<NotificationsScreen {...props} activeSources={['nodeseek']} />);
 
+    const message = view.getByLabelText('NodeSeek，未读，张三，回复了你，一个主题');
+    expect(message).toBeVisible();
+    await fireEvent.press(message);
+    expect(props.onItemPress.mock.calls).toEqual([[notification]]);
     expect(view.queryByText(/暂停：/)).toBeNull();
   });
 
@@ -1633,7 +1638,7 @@ describe('notification screens', () => {
     });
     expect(view.getByText(formatDateTime('2026-08-03T10:00:00Z'))).toBeTruthy();
     expect(view.getByText(formatDateTime('2026-08-03T10:01:00Z'))).toBeTruthy();
-    fireEvent(view.getByTestId('notification-detail-scroll'), 'contentSizeChange', 360, 640);
+    await fireEvent(view.getByTestId('notification-detail-scroll'), 'contentSizeChange', 360, 640);
     await waitFor(() => expect(scrollToEnd).toHaveBeenCalledWith({ animated: false }));
     expect(view.getByText('原站仅提供最近 20 条聊天记录。')).toBeTruthy();
     await fireEvent.press(view.getByLabelText('继续编辑私信草稿'));
@@ -1774,10 +1779,13 @@ describe('notification screens', () => {
     scrollToEnd.mockRestore();
   });
 
-  it.each(['snapshot', 'error', 'unmount'] as const)(
+  it.each(['snapshot', 'error', 'unmount', 'reopen', 'retry', 'confirmed-draft', 'edited-after-failure'] as const)(
     'limits a pending message close to its still mounted opening: %s',
     async (outcome) => {
       const onReplyClose = jest.fn();
+      const backAfterClose = jest.fn();
+      const closeRequest = React.createRef<() => void>();
+      const onReplySnapshot = jest.fn();
       const detail = {
         notification: { ...notification, kind: 'private-message' as const },
         title: '与 Bob 的私信',
@@ -1794,6 +1802,9 @@ describe('notification screens', () => {
           routeActive
           onOpenTopic={jest.fn()}
           onReplyClose={onReplyClose}
+          replyCloseRequestRef={closeRequest}
+          onBackAfterReplyClose={backAfterClose}
+          onReplySnapshot={onReplySnapshot}
           onRetry={jest.fn()}
         />
       );
@@ -1819,8 +1830,8 @@ describe('notification screens', () => {
                       documentEpoch: 0,
                       requestId,
                       snapshot: {
-                        revision: 0,
-                        markdown: '保留私信草稿',
+                        revision: outcome === 'edited-after-failure' ? 1 : 0,
+                        markdown: outcome === 'edited-after-failure' ? '用户继续输入' : '保留私信草稿',
                         mode: 'rich',
                         isEmpty: false,
                         validationIssues: [],
@@ -1834,15 +1845,48 @@ describe('notification screens', () => {
       await fireEvent.press(view.getByLabelText('取消'));
       expect(requests()).toHaveLength(1);
       const oldRequest = requests()[0]!.payload.requestId;
+      expect(view.queryByLabelText('取消')).toBeNull();
       if (outcome === 'unmount') {
         await view.unmount();
         await act(async () => Promise.resolve());
         expect(onReplyClose).not.toHaveBeenCalled();
         return;
       }
-      await view.rerender(screen(false));
-      await view.rerender(screen(true));
-      await reply(oldRequest, outcome === 'error');
+      if (outcome === 'edited-after-failure') await act(() => closeRequest.current?.());
+      if (outcome === 'retry' || outcome === 'confirmed-draft' || outcome === 'edited-after-failure') {
+        await reply(oldRequest, true);
+        expect(view.getByTestId('structured-composer-webview')).toBe(webView);
+        expect(view.getByText('无法取得正文')).toBeTruthy();
+        expect(onReplyClose).not.toHaveBeenCalled();
+        if (outcome === 'edited-after-failure') {
+          await fireEvent(webView, 'message', {
+            nativeEvent: {
+              data: JSON.stringify({
+                type: 'STATE_CHANGED',
+                payload: { documentEpoch: 0, revision: 1, mode: 'rich', isEmpty: false, canUndo: true, canRedo: false }
+              })
+            }
+          });
+        }
+        if (outcome === 'confirmed-draft') {
+          await fireEvent.press(view.getByLabelText('按上次草稿收起，最新输入可能丢失'));
+          expect(onReplyClose).toHaveBeenCalledTimes(1);
+          expect(requests()).toHaveLength(1);
+          await view.rerender(screen(false));
+          await view.rerender(screen(true));
+          expect(view.queryByText('无法取得正文')).toBeNull();
+          return;
+        }
+      } else {
+        if (outcome === 'reopen') {
+          await fireEvent.press(view.getByLabelText('继续编辑私信草稿'));
+        } else {
+          await view.rerender(screen(false));
+          await view.rerender(screen(true));
+        }
+        await reply(oldRequest, outcome === 'error');
+      }
+      expect(onReplySnapshot).not.toHaveBeenCalled();
       expect(onReplyClose).not.toHaveBeenCalled();
       await fireEvent.press(view.getByLabelText('取消'));
       expect(requests()).toHaveLength(2);
@@ -1850,12 +1894,17 @@ describe('notification screens', () => {
       expect(currentRequest).not.toBe(oldRequest);
       await reply(currentRequest, false);
       await waitFor(() => expect(onReplyClose).toHaveBeenCalledTimes(1));
+      if (outcome === 'edited-after-failure') {
+        await view.rerender(screen(false));
+        expect(backAfterClose).not.toHaveBeenCalled();
+      }
     }
   );
 
   it('snapshots exactly once before route blur closes the structured composer', async () => {
     const onReplyClose = jest.fn();
     const onReplySnapshot = jest.fn();
+    const closeRequest = React.createRef<() => void>();
     const detail = {
       notification: { ...notification, kind: 'private-message' as const },
       title: '与 Bob 的私信',
@@ -1868,6 +1917,7 @@ describe('notification screens', () => {
         detail={detail}
         loading={false}
         replyContent="路由切换前草稿"
+        replyCloseRequestRef={closeRequest}
         replyVisible
         routeActive
         onOpenTopic={jest.fn()}
@@ -1883,7 +1933,13 @@ describe('notification screens', () => {
     });
 
     await fireEvent.press(view.getByLabelText('取消'));
-    await fireEvent.press(view.getByLabelText('取消'));
+    expect(view.queryByLabelText('取消')).toBeNull();
+    expect(view.getByTestId('composer-bottom-sheet', { includeHiddenElements: true })).toHaveProp(
+      'pointerEvents',
+      'none'
+    );
+    expect(view.getByTestId('structured-composer-webview', { includeHiddenElements: true })).toBe(webView);
+    await act(() => closeRequest.current?.());
 
     await view.rerender(
       <NotificationDetailScreen

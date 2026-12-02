@@ -36,6 +36,7 @@ export function useAccountCredentialController({
   changeLinuxDoPanel,
   changeNodeSeekLoginPanel,
   changeYaohuoLoginPanel,
+  canPrepareCredentialFill,
   notify,
   refreshAccountStatus,
   setYaohuoLoginPrompt,
@@ -44,6 +45,7 @@ export function useAccountCredentialController({
   changeLinuxDoPanel: (visible: boolean, startAtChallenge?: boolean) => boolean;
   changeNodeSeekLoginPanel: (visible: boolean) => void;
   changeYaohuoLoginPanel: (visible: boolean) => void;
+  canPrepareCredentialFill?: (site: CredentialSite) => boolean;
   notify: (message: string) => void;
   refreshAccountStatus: () => Promise<unknown>;
   setYaohuoLoginPrompt: (message: string) => void;
@@ -56,7 +58,7 @@ export function useAccountCredentialController({
   const publishFill = useCallback(() => setFillSnapshot(fillSession.snapshot), [fillSession]);
   const credentialFillAttemptRef = useRef(0);
   const summaryLoadGenerationRef = useRef(0);
-  const summaryRevisionRef = useRef(0);
+  const summaryRevisionRef = useRef({ nodeseek: 0, linuxdo: 0, yaohuo: 0 });
   const lifetimeRef = useRef(new AbortController());
   const pendingWritesRef = useRef(new Set<CredentialWrite>());
   const notifyRef = useCommittedRef(notify);
@@ -75,20 +77,18 @@ export function useAccountCredentialController({
     const owner = lifetimeRef.current.signal;
     if (owner.aborted) return false;
     const generation = ++summaryLoadGenerationRef.current;
-    const revision = summaryRevisionRef.current;
+    const revisions = { ...summaryRevisionRef.current };
     const result = await loadCredentialSummariesWithTrace((site) => credentialVault.getSummary(site), {
       generation,
       isCurrent: () =>
-        !owner.aborted &&
-        lifetimeRef.current.signal === owner &&
-        summaryLoadGenerationRef.current === generation &&
-        summaryRevisionRef.current === revision
+        !owner.aborted && lifetimeRef.current.signal === owner && summaryLoadGenerationRef.current === generation,
+      isSiteCurrent: (site) => summaryRevisionRef.current[site] === revisions[site]
     });
     if (!result.ok) {
+      if (result.summaries) setCredentialSummaries((current) => ({ ...current, ...result.summaries }));
       if ('stale' in result) {
         return false;
       }
-      setCredentialSummaries((current) => ({ ...current, ...result.summaries }));
       notifyRef.current(`读取保存的登录信息失败：${errorMessage(result.error)}`);
       return false;
     }
@@ -114,8 +114,8 @@ export function useAccountCredentialController({
   );
 
   const clearCredentialLoginIntent = useCallback(
-    (site: CredentialSite) => {
-      finishCredentialFillTrace(site, 'canceled', { reason: 'canceled' });
+    (site: CredentialSite, reason: 'canceled' | 'storage_error' = 'canceled') => {
+      finishCredentialFillTrace(site, reason === 'canceled' ? 'canceled' : 'failure', { reason });
       fillSession.close(site);
       publishFill();
     },
@@ -167,7 +167,7 @@ export function useAccountCredentialController({
       } else {
         opened = changeLinuxDoPanel(true, startAtChallenge);
       }
-      if (!opened) {
+      if (!opened || (fill && canPrepareCredentialFill?.(site) === false)) {
         clearCredentialLoginIntent(site);
         return;
       }
@@ -200,6 +200,7 @@ export function useAccountCredentialController({
       changeLinuxDoPanel,
       changeNodeSeekLoginPanel,
       changeYaohuoLoginPanel,
+      canPrepareCredentialFill,
       clearCredentialLoginIntent,
       fillSession,
       finishCredentialFillTrace,
@@ -345,7 +346,7 @@ export function useAccountCredentialController({
         return;
       }
 
-      const generation = ++summaryRevisionRef.current;
+      const generation = ++summaryRevisionRef.current[command.site];
       if (command.type === 'save-credential') {
         const isAuthenticationRequired = command.allowUnprotected !== true;
         const trace = beginDiagnosticTrace('credential', 'save', {
@@ -401,7 +402,7 @@ export function useAccountCredentialController({
           throw error;
         } finally {
           pendingWritesRef.current.delete(write);
-          summaryRevisionRef.current += 1;
+          summaryRevisionRef.current[command.site] += 1;
         }
       }
 
@@ -444,7 +445,7 @@ export function useAccountCredentialController({
         throw error;
       } finally {
         pendingWritesRef.current.delete(write);
-        summaryRevisionRef.current += 1;
+        summaryRevisionRef.current[command.site] += 1;
       }
     },
     [notifyRef, openAccountLogin, refreshAccountStatus]

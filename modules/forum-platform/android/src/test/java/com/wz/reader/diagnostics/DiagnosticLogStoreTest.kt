@@ -106,6 +106,22 @@ class DiagnosticLogStoreTest {
 
   @get:Rule val temporary = TemporaryFolder()
 
+  @Test fun persistsHealthOnlyWhenTheCountersChange() {
+    val folder = temporary.newFolder()
+    val store = DiagnosticLogStore(folder, "js", segmentBytes = 32)
+    val health = File(folder, "js-health.properties")
+    store.append(listOf("ordinary entry"))
+    store.read()
+    assertFalse(health.exists())
+    store.append(listOf("x".repeat(33)))
+    assertEquals(1L, DiagnosticLogStore(folder, "js").droppedCount)
+    assertTrue(health.setLastModified(123456789000L))
+    val modified = health.lastModified()
+    store.append(listOf("ok"))
+    store.read()
+    assertEquals(modified, health.lastModified())
+  }
+
   @Test fun startupTimingRejectsUnknownPhasesAndRecordsEachPhaseOnce() {
     assertFalse(DiagnosticJournal.recordStartupPhase("PRIVATE_STARTUP_PAYLOAD"))
     assertTrue(DiagnosticJournal.recordStartupPhase("page-ready"))

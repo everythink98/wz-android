@@ -1,7 +1,15 @@
 // @vitest-environment node
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { expect, it, vi } from 'vitest';
+import { fileURLToPath } from 'node:url';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+
+beforeEach(() => {
+  vi.stubEnv('ANDROID_SERIAL', undefined);
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
 
 async function fixture(
   failures: {
@@ -19,7 +27,8 @@ async function fixture(
     incompleteSnapshotReads?: boolean;
   } = {}
 ) {
-  const temporary = path.resolve('.codex-tmp/diagnostic-device-proof-fixture');
+  const project = fileURLToPath(new URL('../../', import.meta.url));
+  const temporary = path.join(project, '.codex-tmp/diagnostic-device-proof-fixture');
   let installs = 0;
   let proofBuilt = false;
   let running = false;
@@ -103,7 +112,7 @@ async function fixture(
   vi.doMock('node:timers/promises', () => ({ setTimeout: delay }));
   vi.doMock('node:child_process', () => ({ execFileSync: exec, spawnSync: spawn }));
   vi.doMock('node:fs', () => ({
-    existsSync: (file: string) => file === path.resolve('android/diagnostic-build.json'),
+    existsSync: (file: string) => file === path.join(project, 'android/diagnostic-build.json'),
     mkdirSync: vi.fn(),
     mkdtempSync: () => temporary,
     copyFileSync: vi.fn(),

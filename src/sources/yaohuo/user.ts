@@ -1,22 +1,20 @@
 import type { Topic, UserDetails, UserTopicsPage, UserRepliesPage } from '@/domain/forum/models';
-import { parseHtml, sortTopicsByCreatedAt } from '@/domain/forum/html';
-import { fetchWithTimeout, type Fetcher } from '@/platform/network/request';
+import { sortTopicsByCreatedAt } from '@/domain/forum/html';
+import type { Fetcher } from '@/platform/network/request';
 import {
   copySourceDiagnosticSummary,
   mergeSourceDiagnosticSummaries
 } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import { parseYaohuoUserProfileDocument, parseYaohuoUserRepliesDocument } from './userParser';
 import { parseYaohuoListDocument } from './feedParser';
-import { ensureYaohuoHtmlLoggedIn } from './sessionParser';
+import { fetchYaohuoDocument } from './reader';
 import {
   YAOHUO_BASE_URL,
-  YAOHUO_BBS_REFERER,
   isYaohuoUserReplyListUrl,
   isYaohuoUserTopicListUrl,
   requireYaohuoRequestUrl,
   yaohuoUserActivityPage,
-  yaohuoUserProfileReplyListUrlFromRoot,
-  yaohuoUserProfileTopicListUrlFromRoot,
+  yaohuoUserProfileActivityUrl,
   yaohuoUserReplyNextPageUrlFromRoot,
   yaohuoUserTopicNextPageUrlFromRoot
 } from './protocol';
@@ -40,22 +38,9 @@ async function readHtml(url: string, options: UserReadOptions, matchesActivity?:
   };
   const safeUrl = requireYaohuoRequestUrl(url);
   requireActivity(safeUrl);
-  const response = await fetchWithTimeout(
-    safeUrl,
-    {
-      headers: {
-        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-        Referer: YAOHUO_BBS_REFERER
-      }
-    },
-    options
-  );
-  const html = await response.text();
-  if (!response.ok) throw new Error(`HTTP ${response.status}`);
-  const resolvedUrl = requireYaohuoRequestUrl(response.url || safeUrl, safeUrl);
-  ensureYaohuoHtmlLoggedIn(html, resolvedUrl);
-  requireActivity(resolvedUrl);
-  return { html, root: parseHtml(html), url: resolvedUrl };
+  const { page, root } = await fetchYaohuoDocument(safeUrl, options.fetcher, options);
+  requireActivity(page.url);
+  return { ...page, root };
 }
 
 function profileUrl(id: string) {
@@ -66,10 +51,10 @@ export async function getYaohuoUserDetails(id: string, username: string | undefi
   const page = await readHtml(profileUrl(id), options);
   const parsed = parseYaohuoUserProfileDocument(page.root, { id, username });
   const { topics, ...details } = parsed;
-  const topicsUrl = yaohuoUserProfileTopicListUrlFromRoot(page.root, id, page.url);
+  const topicsUrl = yaohuoUserProfileActivityUrl(page.root, id, 'topics', page.url);
   const yaohuoActivity: YaohuoActivity = {
     topicsUrl,
-    repliesUrl: yaohuoUserProfileReplyListUrlFromRoot(page.root, id, page.url),
+    repliesUrl: yaohuoUserProfileActivityUrl(page.root, id, 'replies', page.url),
     emptyReplies: parsed.replyCount === 0
   };
   if (!topicsUrl && (topics.length || parsed.topicCount === 0))
@@ -110,6 +95,10 @@ export async function getYaohuoUserTopics(
     visited.add(scan.url);
     const page = await readHtml(scan.url, options, matchesActivity);
     const pageNumber = yaohuoUserActivityPage(new URL(page.url))?.page ?? 1;
+    if (pageNumber !== (yaohuoUserActivityPage(new URL(scan.url))?.page ?? 1)) {
+      scan = { kind: 'cycle', nextUrl: page.url };
+      break;
+    }
     const result = parseYaohuoListDocument(page.root, page.html, {
       classId: '0',
       limit: 30,
@@ -132,8 +121,8 @@ export async function getYaohuoUserTopics(
   return mergeSourceDiagnosticSummaries(
     {
       topics: sortTopicsByCreatedAt(topics),
-      hasMoreTopics: Boolean(scan.nextUrl),
-      nextTopicsCursor: scan.nextUrl || null
+      hasMoreTopics: scan.kind === 'ready' && Boolean(scan.nextUrl),
+      nextTopicsCursor: scan.kind === 'ready' ? scan.nextUrl || null : null
     },
     'html-user',
     evidence,
@@ -156,6 +145,14 @@ export async function getYaohuoUserReplies(
     }
   }
   const page = await readHtml(url, options, matchesActivity);
+  if ((yaohuoUserActivityPage(new URL(url))?.page ?? 1) !== (yaohuoUserActivityPage(new URL(page.url))?.page ?? 1)) {
+    return mergeSourceDiagnosticSummaries(
+      { replies: [], hasMoreReplies: false, nextRepliesCursor: null },
+      'html-user',
+      [],
+      { hasRepeatedCursor: true }
+    );
+  }
   const replies = parseYaohuoUserRepliesDocument(page.root, {
     id: profile.id,
     username: profile.displayName || profile.username

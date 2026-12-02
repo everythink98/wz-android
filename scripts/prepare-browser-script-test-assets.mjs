@@ -1,30 +1,24 @@
 import { buildSync } from 'esbuild';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { runInNewContext } from 'node:vm';
+import { resolveNewScratchOutput } from './scratch-output.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const entry = 'src/features/account/useHiddenBrowserFetchController.ts';
 const { values } = parseArgs({ options: { output: { type: 'string' } } });
 if (!values.output) throw new Error('Use --output <new directory under .codex-tmp>');
-const output = path.resolve(root, values.output);
-const scratch = path.join(root, '.codex-tmp');
-const inside = (parent, child) => {
-  const relative = path.relative(parent, child);
-  return relative !== '' && relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
-};
-if (!inside(scratch, output) || existsSync(output)) throw new Error('Output must be a new .codex-tmp directory');
-let ancestor = path.dirname(output);
-while (!existsSync(ancestor)) ancestor = path.dirname(ancestor);
-const realScratch = existsSync(scratch) ? realpathSync(scratch) : path.join(realpathSync(root), '.codex-tmp');
-const realOutput = path.resolve(realpathSync(ancestor), path.relative(ancestor, output));
-if (!inside(realScratch, realOutput)) throw new Error('Output resolves outside .codex-tmp');
-execFileSync('git', ['check-ignore', '--quiet', '--', output], { cwd: root, stdio: 'pipe', windowsHide: true });
+const output = resolveNewScratchOutput(path.join(root, '.codex-tmp'), path.resolve(root, values.output));
+execFileSync('git', ['check-ignore', '--quiet', '--', path.relative(root, output)], {
+  cwd: root,
+  stdio: 'pipe',
+  windowsHide: true
+});
 
 const bundle = buildSync({
   absWorkingDir: root,

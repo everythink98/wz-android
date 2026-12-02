@@ -3,20 +3,20 @@ import { describe, expect, it, vi } from 'vitest';
 
 import {
   discourseAvatarUrl,
-  discourseQuoteMetadataFromRoot,
   normalizeDiscourseCallouts,
   stripDiscourseCalloutMarkersFromExcerpt
 } from '@/sources/discourse/content';
 import { compileForumContent, discoursePollPlaceholder } from '@/domain/forum/topicContentSplit';
 import { prepareLinuxDoContent, sanitizeLinuxDoContentHtml } from '@/sources/linuxdo/parser';
-import { forumNodeText, parseForumContentHtml, parseHtml } from '@/domain/forum/html';
+import { forumNodeText, parseForumContentHtml } from '@/domain/forum/html';
 import { withHtmlWorkBudget } from '../helpers/htmlWorkBudget';
 
-function discourseQuoteMetadata(html: string, source: 'linuxdo', topicId?: string) {
-  const root = parseHtml(html);
-  const quotedPosts = discourseQuoteMetadataFromRoot(root, source, topicId);
+function discourseQuoteMetadata(html: string, topicId: string) {
+  const { preparedContent, quotedPosts } = prepareLinuxDoContent(html, [], { role: 'reply', topicId });
   return {
-    html: root.toString(),
+    bodyText: preparedContent.contentPlan.rows.flatMap((row) =>
+      row.type === 'richText' ? [forumNodeText(parseForumContentHtml(row.html))] : []
+    ),
     quotedPosts
   };
 }
@@ -384,7 +384,6 @@ describe('portable Discourse content parts', () => {
   it('does not decode DOM attributes a second time', () => {
     const metadata = discourseQuoteMetadata(
       '<aside class="quote" data-post="2" data-display-name="Alice &amp;lt;Admin&amp;gt;"><div class="title"></div><blockquote>hi</blockquote></aside>',
-      'linuxdo',
       '1'
     );
 
@@ -394,7 +393,6 @@ describe('portable Discourse content parts', () => {
   it('extracts a cross-topic reply quote with its complete identity', () => {
     const metadata = discourseQuoteMetadata(
       '<aside class="quote" data-topic="2679944" data-post="7" data-username="alice"><div class="title">Referenced topic</div><blockquote>Cross-topic preview.</blockquote></aside><p>Reply body.</p>',
-      'linuxdo',
       '2685882'
     );
 
@@ -405,13 +403,12 @@ describe('portable Discourse content parts', () => {
         preview: 'Cross-topic preview.'
       }
     ]);
-    expect(metadata.html).toBe('<p>Reply body.</p>');
+    expect(metadata.bodyText).toEqual(['Reply body.']);
   });
 
   it('removes Callout markers from quoted-post previews', () => {
     const metadata = discourseQuoteMetadata(
       '<aside class="quote" data-topic="342888" data-post="1"><div class="title"></div><blockquote><p>盘点徽章</p><blockquote><p>[!warning] 注意！！<br>正文</p></blockquote></blockquote></aside>',
-      'linuxdo',
       '2685882'
     );
 
@@ -422,7 +419,6 @@ describe('portable Discourse content parts', () => {
     const oversizedPreview = '引'.repeat(400);
     const metadata = discourseQuoteMetadata(
       `<aside class="quote" data-topic="2679944" data-post="7"><blockquote>${oversizedPreview}</blockquote></aside>`,
-      'linuxdo',
       '2685882'
     );
 
@@ -430,10 +426,9 @@ describe('portable Discourse content parts', () => {
     expect(Array.from(metadata.quotedPosts[0]?.preview || '')).toHaveLength(320);
   });
 
-  it('keeps rich metadata when the same quoted post appears again with fewer fields', () => {
+  it('keeps each excerpt when the same quoted post appears again with fewer fields', () => {
     const metadata = discourseQuoteMetadata(
       '<aside class="quote" data-topic="2679944" data-post="7" data-username="alice"><div class="title"><span class="quote-title__text-content"><a href="https://linux.do/t/topic/2679944/7">Referenced topic</a></span></div><blockquote>Cross-topic preview.</blockquote></aside><aside class="quote" data-topic="2679944" data-post="7"><div class="title"></div><blockquote></blockquote></aside><p>Reply body.</p>',
-      'linuxdo',
       '2685882'
     );
 
@@ -444,8 +439,11 @@ describe('portable Discourse content parts', () => {
         preview: 'Cross-topic preview.',
         topicTitle: 'Referenced topic',
         topicUrl: 'https://linux.do/t/topic/2679944/7'
+      },
+      {
+        reference: { source: 'linuxdo', topicId: '2679944', postNumber: 7 }
       }
     ]);
-    expect(metadata.html).toBe('<p>Reply body.</p>');
+    expect(metadata.bodyText).toEqual(['Reply body.']);
   });
 });

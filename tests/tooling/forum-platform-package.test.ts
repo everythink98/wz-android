@@ -6,6 +6,19 @@ const native = (file: string) => readFileSync(`modules/forum-platform/android/${
 const xml = (file: string) => new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '' }).parse(native(file));
 
 describe('forum platform Android packaging', () => {
+  it('keeps TTF resources mappable after release path shortening without replacing other packaging rules', async () => {
+    const config = require('../../plugins/withForumPlatform')({ name: 'test', slug: 'test' });
+    const template = `android { androidResources { noCompress.add('existing.bin') } }\n`;
+    const input = { ...config, modResults: { language: 'groovy', contents: template } };
+    const apply = config.mods.android.appBuildGradle;
+    const first = await apply(input);
+
+    const generated = first.modResults.contents;
+    expect(generated).toContain(template);
+    expect(generated).toContain("android.androidResources.noCompress.add('ttf')");
+    expect((await apply(first)).modResults.contents).toBe(generated);
+  });
+
   it('enables the Fresco animated WebP decoder during Expo prebuild', async () => {
     const withForumPlatform = require('../../plugins/withForumPlatform');
     const config = withForumPlatform({ name: 'test', slug: 'test' });
@@ -31,7 +44,8 @@ describe('forum platform Android packaging', () => {
     const manifest = xml('src/main/AndroidManifest.xml').manifest;
     expect(manifest['uses-permission']).toEqual([
       { 'android:name': 'android.permission.REQUEST_INSTALL_PACKAGES' },
-      { 'android:name': 'android.permission.ACCESS_NETWORK_STATE' }
+      { 'android:name': 'android.permission.ACCESS_NETWORK_STATE' },
+      { 'android:name': 'android.permission.USE_BIOMETRIC' }
     ]);
     expect(manifest.application.provider).toEqual({
       'android:name': 'androidx.core.content.FileProvider',
@@ -48,15 +62,5 @@ describe('forum platform Android packaging', () => {
       'cache-path': { name: 'cache', path: '.' },
       'files-path': { name: 'files', path: '.' }
     });
-  });
-
-  it('keeps the Custom Tab handoff explicit and mutable for the current URL', () => {
-    const source = native('src/main/java/com/wz/reader/navigation/ForumSearchCustomTabModule.kt');
-    expect(source).toContain('addMenuItem("在阅坛中打开当前主题", pendingIntent)');
-    expect(source).toContain('PendingIntent.FLAG_MUTABLE');
-    expect(source).toContain('Intent().setClassName(reactContext, reactContext.packageName + ".MainActivity")');
-    expect(source).toContain('CustomTabsClient.getPackageName(activity, null)');
-    expect(source).toContain('customTab.intent.setPackage(provider)');
-    expect(source).not.toContain('addCategory(Intent.CATEGORY_BROWSABLE)');
   });
 });

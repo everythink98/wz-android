@@ -51,9 +51,13 @@ export class MediaPlaybackSession {
   }
 
   claim(handle: MediaPlaybackHandle) {
-    if (!this.active && !(this.allowFullscreen && handle.isFullscreenActive())) return false;
+    if (!this.allows(handle)) return false;
     for (const other of this.handles) if (other !== handle) other.pause();
     return true;
+  }
+
+  allows(handle: MediaPlaybackHandle) {
+    return this.active || (this.allowFullscreen && handle.isFullscreenActive());
   }
 
   updateGate(active: boolean, allowFullscreen = true) {
@@ -64,10 +68,7 @@ export class MediaPlaybackSession {
       if (active) preparation.arm();
       else preparation.pause();
     }
-    if (!active)
-      for (const handle of this.handles) {
-        if (!allowFullscreen || !handle.isFullscreenActive()) handle.pause();
-      }
+    for (const handle of this.handles) handle.routeGateChanged();
   }
 
   position(id: string) {
@@ -106,6 +107,8 @@ export class MediaPlaybackHandle {
   private buffering: BufferingState = 'loading';
   private presentation: FullscreenPresentation = { phase: 'inline' };
   private timer: ReturnType<typeof setTimeout> | null = null;
+  private deadline = 0;
+  private remainingMs = NO_PROGRESS_TIMEOUT_MS;
   private lastBufferedPosition: number | null = null;
   private subscriptions: { remove: () => void }[];
   private disposeCallbacks: (() => void)[] = [];
@@ -121,8 +124,9 @@ export class MediaPlaybackHandle {
     this.subscriptions = [
       player.addListener('fullscreenChange', ({ fullscreen, active = fullscreen }) => {
         this.presentation = fullscreen ? { phase: 'fullscreen', active } : { phase: 'inline' };
-        if (fullscreen && !active) this.pause();
         if (!fullscreen && this.lifetime.phase === 'detached') this.dispose();
+        else if (fullscreen && !active) this.pause();
+        else this.routeGateChanged();
       }),
       player.addListener('playWhenReadyChange', ({ playWhenReady }) => this.intent(playWhenReady)),
       player.addListener('playingChange', ({ isPlaying }) => {
@@ -163,6 +167,17 @@ export class MediaPlaybackHandle {
 
   isFullscreenActive() {
     return this.presentation.phase === 'fullscreen' && this.presentation.active;
+  }
+
+  routeGateChanged() {
+    if (this.lifetime.phase === 'disposed') return;
+    if (!this.session.allows(this)) {
+      this.clearTimer(false);
+      if (this.playIntent === 'playing') this.commitIntent('idle');
+      this.player.pause();
+    } else {
+      this.schedule();
+    }
   }
 
   pause() {
@@ -240,12 +255,20 @@ export class MediaPlaybackHandle {
     else this.disposeCallbacks.push(callback);
   }
 
-  private clearTimer() {
-    if (this.timer !== null) clearTimeout(this.timer);
+  private clearTimer(resetBudget = true) {
+    if (this.timer !== null) {
+      clearTimeout(this.timer);
+      if (!resetBudget) this.remainingMs = Math.max(0, this.deadline - performance.now());
+    }
     this.timer = null;
+    if (resetBudget) this.remainingMs = NO_PROGRESS_TIMEOUT_MS;
   }
 
   private schedule() {
+    if (!this.session.allows(this)) {
+      this.clearTimer(false);
+      return;
+    }
     if (
       this.playIntent === 'suspended' ||
       this.buffering !== 'loading' ||
@@ -255,13 +278,14 @@ export class MediaPlaybackHandle {
       return;
     }
     if (this.timer !== null) return;
+    this.deadline = performance.now() + this.remainingMs;
     this.timer = setTimeout(() => {
       this.timer = null;
       this.buffering = 'failed';
       this.pause();
       recordMediaBudgetTimeout(this.id, this.kind, NO_PROGRESS_TIMEOUT_MS);
       this.callbacks.onTimeout();
-    }, NO_PROGRESS_TIMEOUT_MS);
+    }, this.remainingMs);
   }
 }
 

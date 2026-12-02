@@ -31,7 +31,7 @@ export async function setLinuxDoPolicyAcceptance({
       body: new URLSearchParams({ post_id: policy.postId }).toString()
     }
   });
-  return result.success === true || result.success === 'OK'
+  return !Array.isArray(result) && (result.success === true || result.success === 'OK')
     ? { confirmed: true }
     : { confirmed: false, message: '原站尚未明确确认操作结果，请刷新公告核对' };
 }

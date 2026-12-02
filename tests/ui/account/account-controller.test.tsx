@@ -1,3 +1,4 @@
+import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { act, renderHook as renderNativeHook, waitFor } from '@testing-library/react-native';
 import type { ReadGateway } from '@/sources/readGateway';
@@ -12,7 +13,6 @@ import type { AccountReconcileResult } from '@/domain/session/sessionContracts';
 import type { ReadRecovery } from '@/platform/query/readRecovery';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
-import type { DiagnosticEvent } from '@/platform/diagnostics/diagnosticPolicy';
 
 const ref = <T,>(current: T) => ({ current });
 const loggedInSession: SiteSessionState = {
@@ -127,37 +127,37 @@ describe('account workflows with canonical identity reconciliation', () => {
     let refresh!: Promise<boolean>;
     await act(async () => {
       refresh = hook.result.current.refreshLinuxDoLevel();
-      await Promise.resolve();
-    });
-    await expect(refresh).resolves.toBe(true);
-
-    expect(getLevelProfile).toHaveBeenCalledWith({
-      source: 'linuxdo',
-      signal: expect.any(Object)
     });
     await waitFor(() => {
       expect(hook.result.current.linuxDoLevelProfile).toEqual(profile);
+    });
+    await expect(refresh).resolves.toBe(true);
+    expect(getLevelProfile).toHaveBeenCalledWith({
+      source: 'linuxdo',
+      signal: expect.any(Object)
     });
     notify.mockClear();
     await act(async () => {
       refresh = hook.result.current.refreshLinuxDoLevel();
       await expect(hook.result.current.refreshLinuxDoLevel()).resolves.toBe(false);
     });
-    expect(getLevelProfile).toHaveBeenCalledTimes(2);
-    expect(hook.result.current.linuxDoLevelBusy).toBe(true);
+    await waitFor(() => {
+      expect(getLevelProfile).toHaveBeenCalledTimes(2);
+      expect(hook.result.current.linuxDoLevelBusy).toBe(true);
+    });
     expect(hook.result.current.linuxDoLevelProfile).toEqual(profile);
     await act(async () => failedRefresh.reject(new Error('等级读取失败')));
+    await waitFor(() => expect(hook.result.current.linuxDoLevelError).toBe('等级读取失败'));
     await expect(refresh).resolves.toBe(false);
-    expect(hook.result.current.linuxDoLevelError).toBe('等级读取失败');
     expect(hook.result.current.linuxDoLevelProfile).toEqual(profile);
     expect(notify).not.toHaveBeenCalled();
     await act(async () => {
       refresh = hook.result.current.refreshLinuxDoLevel();
     });
+    await waitFor(() => expect(hook.result.current.linuxDoLevelProfile).toEqual(updatedProfile));
     await expect(refresh).resolves.toBe(true);
     expect(getLevelProfile).toHaveBeenCalledTimes(3);
     expect(hook.result.current.linuxDoLevelError).toBe('');
-    expect(hook.result.current.linuxDoLevelProfile).toEqual(updatedProfile);
     expect(notify).toHaveBeenCalledWith('linux.do 等级已更新。');
   });
 
@@ -206,12 +206,11 @@ describe('account workflows with canonical identity reconciliation', () => {
     let refresh!: Promise<boolean>;
     await act(async () => {
       refresh = hook.result.current.refreshLinuxDoLevel();
-      await Promise.resolve();
     });
-    await expect(refresh).resolves.toBe(false);
     await waitFor(() => {
       expect(showLinuxDoVerification).toHaveBeenCalledTimes(1);
     });
+    await expect(refresh).resolves.toBe(false);
     const recovery = showLinuxDoVerification.mock.calls[0]?.[1] as ReadRecovery;
 
     expect(
@@ -234,6 +233,7 @@ describe('account workflows with canonical identity reconciliation', () => {
   });
 
   it('does not open late Level verification over Network Settings', async () => {
+    const ready = jest.spyOn(navigationRef, 'isReady').mockReturnValue(true);
     const route = jest.spyOn(navigationRef, 'getCurrentRoute').mockReturnValue({ key: 'account', name: 'more' });
     const pending = Promise.withResolvers<LinuxDoLevelProfile>();
     const getLevelProfile = jest.fn<ReadGateway['getLinuxDoLevelProfile']>().mockReturnValue(pending.promise);
@@ -256,6 +256,7 @@ describe('account workflows with canonical identity reconciliation', () => {
       expect(showLinuxDoVerification).not.toHaveBeenCalled();
     } finally {
       route.mockRestore();
+      ready.mockRestore();
     }
   });
 
@@ -294,10 +295,7 @@ describe('account workflows with canonical identity reconciliation', () => {
     await waitFor(() => expect(getLevelProfile).toHaveBeenCalledTimes(2));
 
     overrides.screen = 'feed';
-    await act(async () => {
-      hook.rerender({});
-      await Promise.resolve();
-    });
+    await hook.rerender({});
 
     await waitFor(() => expect(recoverySignal?.aborted).toBe(true));
     await act(async () => {
@@ -702,11 +700,8 @@ describe('account workflows with canonical identity reconciliation', () => {
   });
 
   it('observes a replaced Yaohuo panel while visible and a reopened panel with the same request id', async () => {
-    const events: DiagnosticEvent[] = [];
     const overrides = { showLoginPanel: false, showYaohuoLoginPanel: false, yaohuoLoginPanelRequestRef: ref(9) };
-    setDiagnosticWriter((line) => {
-      events.push(JSON.parse(line));
-    });
+    const events = captureDiagnosticEvents();
     try {
       const { hook } = await renderAccountController(overrides);
       overrides.showYaohuoLoginPanel = true;

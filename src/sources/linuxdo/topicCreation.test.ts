@@ -7,6 +7,15 @@ vi.mock('expo-secure-store', () => ({
 import { emptyTopicDraft, type CreateTopicInput } from '@/domain/forum/topicComposer';
 import { createLinuxDoTopic, loadLinuxDoTopicCreationContext, searchLinuxDoTopicTags } from './topicCreation';
 
+it('routes an explicit current-session logout from topic rule discovery to account recheck', async () => {
+  const fetcher = async (url: string) =>
+    url.endsWith('/session/current.json') ? new Response('', { status: 404 }) : Response.json({});
+  await expect(loadLinuxDoTopicCreationContext({ fetcher, userAgent: 'test' })).rejects.toMatchObject({
+    reason: 'account-recheck-required',
+    accountEvidence: 'session-404'
+  });
+});
+
 function input(): CreateTopicInput {
   return {
     draft: {
@@ -62,7 +71,7 @@ describe('linux.do topic creation', () => {
     async (status) => {
       const fetcher = vi.fn(async (url: string) =>
         url.endsWith('/latest')
-          ? new Response('<html><title>Just a moment...</title></html>', {
+          ? new Response('<html><title>Just a moment...</title><form id="challenge-form"></form></html>', {
               status,
               headers: { 'Content-Type': 'text/html' }
             })
@@ -248,6 +257,14 @@ describe('linux.do topic creation', () => {
       expect(fetcher).toHaveBeenCalledTimes(requests);
     }
   );
+
+  it('reports a recoverable preflight error when the CSRF response is malformed before publication', async () => {
+    const fetcher = vi.fn(async () => new Response('ordinary incomplete response'));
+    expect(await createLinuxDoTopic({ input: input(), fetcher, userAgent: 'test' })).toMatchObject({
+      status: 'rejected'
+    });
+    expect(fetcher.mock.calls).toHaveLength(1);
+  });
 
   it('propagates transport cancellation without retrying', async () => {
     const failure = new Error('timeout');

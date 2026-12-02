@@ -2,9 +2,10 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import apkSigning from './apk-signing.cjs';
+import { androidSdkRoot } from './android-sdk.mjs';
 
 export function findApkSignerJar() {
-  const sdk = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT;
+  const sdk = androidSdkRoot();
   if (!sdk) return null;
   const buildTools = path.join(sdk, 'build-tools');
   if (!existsSync(buildTools)) return null;

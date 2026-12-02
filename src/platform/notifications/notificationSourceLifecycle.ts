@@ -1,7 +1,9 @@
 import { notificationSources, type NotificationSource } from '@/domain/forum/sourceCatalog';
 
 export type NotificationSourceLifecycle =
-  { phase: 'clean' | 'cleanup-required' | 'cleanup-failed' } | { phase: 'cleaning'; operation: Promise<void> };
+  | { phase: 'clean' | 'cleanup-required' }
+  | { phase: 'cleanup-failed'; message: string }
+  | { phase: 'cleaning'; operation: Promise<void> };
 
 type SourceLifecycles = Readonly<Record<NotificationSource, NotificationSourceLifecycle>>;
 
@@ -41,7 +43,13 @@ export function createNotificationSourceLifecycleRegistry() {
         .then(
           () => publish({ ...snapshot, [source]: { phase: 'clean' } }),
           (error) => {
-            publish({ ...snapshot, [source]: { phase: 'cleanup-failed' } });
+            publish({
+              ...snapshot,
+              [source]: {
+                phase: 'cleanup-failed',
+                message: error instanceof Error ? error.message : '清理消息通知失败，请重试。'
+              }
+            });
             throw error;
           }
         );

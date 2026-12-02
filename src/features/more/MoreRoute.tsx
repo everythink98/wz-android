@@ -85,12 +85,18 @@ export function MoreRoute() {
         ...center,
         openCredits: whenFocused(center.openCredits),
         openLinuxDoCredit: whenFocused(center.openLinuxDoCredit),
+        linuxDoCredit: {
+          ...center.linuxDoCredit,
+          open: whenFocused(() => center.linuxDoCredit.open(navigation.isFocused)),
+          connectSilently: whenFocused(center.linuxDoCredit.connectSilently)
+        },
+        linuxDoLevel: { ...center.linuxDoLevel, refresh: whenFocused(center.linuxDoLevel.refresh) },
         command: whenFocused(center.command),
         nodeImageKey: {
           ...center.nodeImageKey,
           authorize: whenFocused(center.nodeImageKey.authorize),
           clear: whenFocused(center.nodeImageKey.clear),
-          save: whenFocused(center.nodeImageKey.save)
+          save: async (value) => navigation.isFocused() && center.nodeImageKey.save(value)
         },
         nodeSeek: {
           ...center.nodeSeek,
@@ -98,7 +104,7 @@ export function MoreRoute() {
         }
       }
     };
-  }, [active, runtime.account, whenFocused]);
+  }, [active, navigation, runtime.account, whenFocused]);
   const utilities = useMemo(
     () => ({
       library: {
@@ -117,7 +123,7 @@ export function MoreRoute() {
         exportLog: whenFocused(exportDiagnosticLogFile)
       },
       proxy: {
-        summary: proxy.effectiveMode === 'system' ? '跟随系统' : proxy.summary,
+        summary: proxy.summary,
         open: whenFocused(() => navigation.getParent<NavigationProp<RootStackParamList>>()?.navigate('NetworkSettings'))
       },
       settings: {
@@ -158,9 +164,9 @@ export function MoreRoute() {
         message: update.appUpdateMessage,
         openReleaseNoteLink,
         check: update.checkAppUpdate,
-        start: update.startAppUpdateDownload,
+        start: whenFocused(update.startAppUpdateDownload),
         pause: update.pauseAppUpdateDownload,
-        resume: update.resumeAppUpdateDownload,
+        resume: whenFocused(update.resumeAppUpdateDownload),
         install: whenFocused(update.installAppUpdate)
       }}
       utilities={utilities}

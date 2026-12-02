@@ -1,4 +1,5 @@
 import { normalizeTopicId } from '@/domain/forum/numericValues';
+import { discourseTopicPath } from '@/domain/forum/topicLinkIdentity.cjs';
 import { withBrowserFetchIntent, withDefaultBrowserFetchIntent } from '@/platform/network/browserFetchIntent';
 import { fetchWithTimeout } from '@/platform/network/request';
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
@@ -27,7 +28,12 @@ import { proveForumReadResponse } from '@/sources/forumSourceReadAttempt';
 import { stripDiscourseCalloutMarkersFromExcerpt } from '@/sources/discourse/content';
 import { discourseAccountCount } from '@/sources/discourse/level';
 import { discourseDisplayName } from '@/sources/discourse/model';
-import { LINUXDO_BASE_URL as BASE_URL, linuxDoAvatarUrl as avatarUrl, linuxDoUserUrl as userUrl } from './protocol';
+import {
+  LINUXDO_BASE_URL as BASE_URL,
+  linuxDoAvatarUrl as avatarUrl,
+  linuxDoSessionLogoutEvidence,
+  linuxDoUserUrl as userUrl
+} from './protocol';
 import {
   LIST_PAGE_SIZE,
   categoryMapForTopics,
@@ -60,9 +66,9 @@ function normalizeUserActionReply(
   }
   const floor = Number(raw.post_number || raw.postNumber || 0) || undefined;
   const postId = String(raw.post_id || raw.id || '').trim();
-  const slug = String(raw.slug || topicId);
   const category = raw.category_id ? categoryMap.get(String(raw.category_id)) : undefined;
-  const url = `${BASE_URL}/t/${slug}/${topicId}${floor ? `/${floor}` : ''}`;
+  const topicUrl = BASE_URL + discourseTopicPath(topicId, raw.slug);
+  const url = floor ? topicUrl + '/' + floor : topicUrl;
   const rawHtmlExcerpt = recordText(raw, 'excerpt', 'content');
   const excerpt = rawHtmlExcerpt
     ? textExcerptFromPlainText(stripDiscourseCalloutMarkersFromExcerpt(textContentFromHtml(rawHtmlExcerpt)))
@@ -72,7 +78,7 @@ function normalizeUserActionReply(
     id: postId || `${topicId}:${floor || 0}`,
     topicId,
     topicTitle,
-    topicUrl: `${BASE_URL}/t/${slug}/${topicId}`,
+    topicUrl,
     url,
     author: profile.displayName?.trim() || profile.username,
     authorId: profile.username,
@@ -234,12 +240,11 @@ export async function getLinuxDoUserReplies(
   const replies = raw
     .map((action) => normalizeUserActionReply(action, categories, profile))
     .filter((reply): reply is UserReplyActivity => reply !== null);
-  const hasMoreReplies = Boolean(
-    data.user_actions[LIST_PAGE_SIZE] &&
-    normalizeUserActionReply(data.user_actions[LIST_PAGE_SIZE], categories, profile)
-  );
+  const hasMoreReplies =
+    data.user_actions.length > raw.length &&
+    (replies.length > 0 || Boolean(normalizeUserActionReply(data.user_actions[raw.length], categories, profile)));
   return annotateSourceDiagnosticSummary(
-    { replies, hasMoreReplies, nextRepliesCursor: hasMoreReplies ? String(offset + LIST_PAGE_SIZE) : null },
+    { replies, hasMoreReplies, nextRepliesCursor: hasMoreReplies ? String(offset + raw.length) : null },
     {
       parserVariant: 'discourse-user',
       candidateCount: raw.length,
@@ -306,26 +311,25 @@ export async function getLinuxDoCurrentUserIdentity(options: LinuxDoCurrentUserO
       accountEvidence('invalid-response');
       throw new Error('linux.do 当前用户响应地址与账号接口不符');
     }
-    if (response.status === 404 && !text.trim()) throw noUser('session-404');
-    const unauthorized = response.status === 401 || response.status === 403 || response.status === 404;
-    if (unauthorized && response.headers.get('Discourse-Logged-Out')?.trim() === '1') throw noUser('server-logged-out');
     let parsed: unknown;
     try {
       parsed = text ? JSON.parse(text) : {};
     } catch {
+      const evidence = linuxDoSessionLogoutEvidence(response, text);
+      if (evidence) throw noUser(evidence);
       accountEvidence('invalid-response');
       throw new Error('linux.do 当前用户返回内容格式不正确');
     }
     if (!response.ok) {
-      if (unauthorized && isRecord(parsed) && parsed.error_type === 'not_logged_in') throw noUser('server-logged-out');
+      const evidence = linuxDoSessionLogoutEvidence(response, text, parsed);
+      if (evidence) throw noUser(evidence);
       accountEvidence('http-error');
       throw new Error(linuxDoErrorText(parsed, `HTTP ${response.status}`));
     }
     return parsed;
   });
-  if (isRecord(data) && (data.current_user === null || data.user === null)) {
-    throw noUser('null-user');
-  }
+  const loggedOut = linuxDoSessionLogoutEvidence(response, text, data);
+  if (loggedOut) throw noUser(loggedOut);
   const currentUser = isRecord(data) && isRecord(data.current_user) ? data.current_user : {};
   const user = isRecord(data) && isRecord(data.user) ? data.user : {};
   const merged = { ...user, ...currentUser };

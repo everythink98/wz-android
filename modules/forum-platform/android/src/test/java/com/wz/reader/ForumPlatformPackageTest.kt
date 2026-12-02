@@ -12,16 +12,18 @@ class ForumPlatformPackageTest {
   fun registersEachNativeViewWithoutReplacingTheExistingImageView() {
     ReactNativeFeatureFlagsForTests.setUp()
     val context = BridgeReactContext(android.content.ContextWrapper(null))
+    val registered = ForumPlatformPackage().createViewManagers(context).map { it.getName() }
     assertEquals(
-      listOf(
+      setOf(
         "WzPreviewRegionImage",
         "WzComposerKeyboardHost",
         "WzSearchHistoryIcon",
         "WzSearchHistoryFrame",
         "WzRetainedTabScene",
       ),
-      ForumPlatformPackage().createViewManagers(context).map { it.getName() },
+      registered.toSet(),
     )
+    assertEquals("each native view has exactly one manager", registered.toSet().size, registered.size)
   }
 
   @Test
@@ -31,7 +33,7 @@ class ForumPlatformPackageTest {
     val platform = ForumPlatformPackage()
     val modules = platform.getReactModuleInfoProvider().getReactModuleInfos()
     assertEquals(
-      setOf("ApkInstallerModule", "ForumSearchCustomTabModule", "SecureRandomModule", "NotificationDigestModule"),
+      setOf("ApkInstallerModule", "ForumSearchCustomTabModule", "NotificationDigestModule"),
       modules.keys,
     )
     modules.forEach { (name, info) ->

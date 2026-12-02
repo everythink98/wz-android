@@ -457,6 +457,28 @@ describe('linux.do login WebView probe script', () => {
     expect(JSON.parse(postMessage.mock.lastCall?.[0] || '{}')).toMatchObject({ hasChallengeMarker: true });
   });
 
+  it('reports a changed account marker against the current same-document location', async () => {
+    const original = window.location.href;
+    try {
+      runLinuxDoLoginProbe('<main>公开页面</main>');
+      const post = (window as typeof window & { ReactNativeWebView: { postMessage: ReturnType<typeof vi.fn> } })
+        .ReactNativeWebView.postMessage;
+      post.mockClear();
+      window.history.replaceState(null, '', '/next-topic');
+      document.body.appendChild(document.createElement('main'));
+      await Promise.resolve();
+      expect(post).not.toHaveBeenCalled();
+      document.body.innerHTML = '<header class="d-header"><button class="login-button">登录</button></header>';
+      await Promise.resolve();
+      expect(JSON.parse(post.mock.lastCall?.[0] || '{}')).toMatchObject({
+        status: 'logged-out',
+        documentKey: expect.stringContaining('/next-topic:')
+      });
+    } finally {
+      window.history.replaceState(null, '', original);
+    }
+  });
+
   it('reports changing challenge and login markers without forwarding page text or duplicating observers', async () => {
     const payload = runLinuxDoLoginProbe('<form id="challenge-form">PRIVATE_CHALLENGE_TEXT</form>');
     expect(payload).toMatchObject({ status: 'unknown', hasChallengeMarker: true });
@@ -529,7 +551,8 @@ describe('NodeImage existing-session probe script', () => {
       async () =>
         new Response(
           JSON.stringify({
-            api_key: ' existing-secret '
+            api_key: ' existing-secret ',
+            nodeseek_id: 42
           }),
           {
             status: 200,
@@ -554,8 +577,36 @@ describe('NodeImage existing-session probe script', () => {
       type: 'nodeimage-session-key',
       documentUrl: 'https://www.nodeimage.com/',
       nonce: NODEIMAGE_AUTH_NONCE,
-      data: { api_key: ' existing-secret ' }
+      apiKey: 'existing-secret',
+      nodeSeekUserId: '42'
     });
+  });
+
+  it.each(['session', 'verified'])('passes one canonical key from nested JSON to the %s bridge', async (phase) => {
+    const fetcher: typeof fetch = async (input) =>
+      Response.json(
+        String(input).endsWith('/verify') ? { success: true } : { data: { api_key: ' fixture-only ', nodeseek_id: 42 } }
+      );
+    const post = phase === 'session' ? runNodeImageSessionProbe('', fetcher) : runNodeImageApiKeyProbe('', fetcher);
+    await vi.waitFor(() => expect(post).toHaveBeenCalledTimes(1));
+    const event = JSON.parse(post.mock.calls[0]?.[0] || '{}');
+    expect(event.apiKey === 'fixture-only').toBe(true);
+    expect(event).not.toHaveProperty('data');
+  });
+
+  it.each(['session', 'verified'])('keeps an explicit failed key response out of the %s bridge', async (phase) => {
+    const fetcher: typeof fetch = async (input) =>
+      Response.json(
+        String(input).endsWith('/verify')
+          ? { success: true }
+          : { success: false, error: '未授权', data: { api_key: 'fixture-only' } }
+      );
+    const post = phase === 'session' ? runNodeImageSessionProbe('', fetcher) : runNodeImageApiKeyProbe('', fetcher);
+    await vi.waitFor(() => expect(post).toHaveBeenCalledTimes(1));
+    const event = JSON.parse(post.mock.calls[0]?.[0] || '{}');
+    expect(event).not.toHaveProperty('apiKey');
+    expect(event).not.toHaveProperty('data');
+    expect(event.type === 'nodeimage-session-error' || Boolean(event.error)).toBe(true);
   });
 
   it('reports only the verified anonymous JSON contract as an expired session', async () => {
@@ -584,19 +635,18 @@ describe('NodeImage existing-session probe script', () => {
     });
   });
 
-  it('keeps the rendered API key input as the existing-session fallback', async () => {
-    const fetchMock = vi.fn() as unknown as typeof fetch;
+  it('requires independent provider ownership when a key is already rendered', async () => {
+    const fetchMock = vi.fn(async () => Response.json({ api_key: 'fixture', id: 42 })) as unknown as typeof fetch;
     const postMessage = runNodeImageSessionProbe('<input id="apiKeyInput" value="dom-session-secret">', fetchMock);
 
     await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(1));
 
     expect(JSON.parse(postMessage.mock.calls[0]?.[0] || '{}')).toEqual({
-      type: 'nodeimage-session-key',
+      type: 'nodeimage-session-owner-unconfirmed',
       documentUrl: 'https://www.nodeimage.com/',
-      nonce: NODEIMAGE_AUTH_NONCE,
-      apiKey: 'dom-session-secret'
+      nonce: NODEIMAGE_AUTH_NONCE
     });
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it.each([
@@ -698,7 +748,9 @@ describe('NodeImage API key WebView probe script', () => {
     const fetchMock = vi.fn(
       async (input) =>
         new Response(
-          JSON.stringify(String(input).endsWith('/api/auth/verify') ? { success: true } : { api_key: ' secret ' }),
+          JSON.stringify(
+            String(input).endsWith('/api/auth/verify') ? { success: true } : { api_key: ' secret ', nodeseek_id: 42 }
+          ),
           { status: 200 }
         )
     ) as unknown as typeof fetch;
@@ -716,14 +768,15 @@ describe('NodeImage API key WebView probe script', () => {
       type: 'nodeimage-api-key',
       documentUrl: 'https://www.nodeimage.com/',
       nonce: NODEIMAGE_AUTH_NONCE,
-      data: { api_key: ' secret ' }
+      apiKey: 'secret',
+      nodeSeekUserId: '42'
     });
   });
 
-  it('falls back to the API key input already rendered by NodeImage', async () => {
+  it('requires the API response even when the page renders a key', async () => {
     const fetchMock = vi.fn(
       async (input) =>
-        new Response('{}', {
+        new Response(JSON.stringify({ success: true }), {
           status: String(input).endsWith('/api/auth/verify') ? 200 : 401
         })
     ) as unknown as typeof fetch;
@@ -731,12 +784,36 @@ describe('NodeImage API key WebView probe script', () => {
 
     await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(1));
 
-    expect(JSON.parse(postMessage.mock.calls[0]?.[0] || '{}')).toEqual({
+    const result = JSON.parse(postMessage.mock.calls[0]?.[0] || '{}');
+    expect(result).toMatchObject({
       type: 'nodeimage-api-key',
-      documentUrl: 'https://www.nodeimage.com/',
-      nonce: NODEIMAGE_AUTH_NONCE,
-      apiKey: 'dom-secret'
+      error: expect.any(String),
+      status: 401
     });
+    expect(result).not.toHaveProperty('apiKey');
+  });
+
+  it.each([{ success: false }, { error: 'denied' }, {}])(
+    'requires business confirmation before reading a key',
+    async (body) => {
+      const fetchMock = vi.fn(async () => Response.json(body));
+      const post = runNodeImageApiKeyProbe('', fetchMock);
+      await vi.waitFor(() => expect(post).toHaveBeenCalledOnce());
+      expect(fetchMock).toHaveBeenCalledOnce();
+      expect(JSON.parse(post.mock.calls[0][0])).toMatchObject({ error: expect.any(String) });
+    }
+  );
+
+  it('requires key and owner in the same provider record', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ success: true }))
+      .mockResolvedValueOnce(Response.json({ nodeseek_id: 42, data: { api_key: 'sample' } }));
+    const post = runNodeImageApiKeyProbe('', fetchMock);
+    await vi.waitFor(() => expect(post).toHaveBeenCalledOnce());
+    const message = JSON.parse(post.mock.calls[0][0]);
+    expect(message).toMatchObject({ error: expect.any(String) });
+    expect(message).not.toHaveProperty('apiKey');
   });
 
   it('verifies NodeSeek auth data on NodeImage before reading the API key', async () => {
@@ -754,7 +831,9 @@ describe('NodeImage API key WebView probe script', () => {
         return new Response(JSON.stringify({ success: true }), { status: 200 });
       }
       if (input === 'https://api.nodeimage.com/api/user/api-key') {
-        return new Response(JSON.stringify({ api_key: ' verified-secret ' }), { status: 200 });
+        return new Response(JSON.stringify({ data: { api_key: ' verified-secret ', nodeseek_id: '42' } }), {
+          status: 200
+        });
       }
       throw new Error(`Unexpected fetch ${String(input)}`);
     }) as unknown as typeof fetch;
@@ -767,7 +846,8 @@ describe('NodeImage API key WebView probe script', () => {
       type: 'nodeimage-api-key',
       documentUrl: 'https://www.nodeimage.com/',
       nonce: NODEIMAGE_AUTH_NONCE,
-      data: { api_key: ' verified-secret ' }
+      apiKey: 'verified-secret',
+      nodeSeekUserId: '42'
     });
   });
 
@@ -823,7 +903,7 @@ describe('NodeImage API key WebView probe script', () => {
     const postMessage = runNodeImageApiKeyProbe('', fetchMock);
 
     window.history.pushState(null, '', '/account');
-    verifyResponse.resolve(new Response('{}', { status: 200 }));
+    verifyResponse.resolve(Response.json({ success: true }));
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
     await Promise.resolve();
 

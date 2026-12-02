@@ -27,6 +27,7 @@ type HiddenBrowserDocumentProps = Pick<
   | 'injectedJavaScriptBeforeContentLoaded'
   | 'onShouldStartLoadWithRequest'
   | 'onMessage'
+  | 'onLoad'
   | 'onError'
   | 'onHttpError'
   | 'onRenderProcessGone'
@@ -80,6 +81,7 @@ function HiddenBrowserDocument(props: HiddenBrowserDocumentProps) {
         }
       }}
       onLoadEnd={() => documentRef.current?.injectJavaScript(script)}
+      onLoad={props.onLoad}
       onMessage={props.onMessage}
       onError={props.onError}
       onHttpError={(event) => {
@@ -108,6 +110,7 @@ export function HiddenBrowserHost({
   nodeSeekBrowserWebViewRef,
   onLinuxDoHttpErrorStatus,
   onNodeSeekHttpErrorStatus,
+  onNodeSeekAccountHomeLoaded,
   state,
   styles
 }: {
@@ -120,6 +123,7 @@ export function HiddenBrowserHost({
   nodeSeekBrowserWebViewRef: RefObject<WebView | null>;
   onLinuxDoHttpErrorStatus: (requestId: number, statusCode?: number) => void;
   onNodeSeekHttpErrorStatus: (requestId: number, statusCode?: number) => void;
+  onNodeSeekAccountHomeLoaded: (requestId: number) => void;
   state: HiddenBrowserState;
   styles: AccountHostStyles;
 }) {
@@ -205,6 +209,19 @@ export function HiddenBrowserHost({
             injectedJavaScriptBeforeContentLoaded={nodeSeekBrowserFetchScript}
             clearHttpError={() => onNodeSeekHttpErrorStatus(nodeSeekBrowserFetchRequest.id, undefined)}
             onMessage={handleNodeSeekBrowserFetchMessage}
+            onLoad={(event) => {
+              const loadedUrl = event?.nativeEvent?.url;
+              const { id, owner, url } = nodeSeekBrowserFetchRequest;
+              if (
+                owner === 'account' &&
+                loadedUrl &&
+                isNodeSeekBrowserRequestPair(loadedUrl, url) &&
+                new URL(url).pathname === '/' &&
+                new URL(loadedUrl).pathname === '/'
+              ) {
+                onNodeSeekAccountHomeLoaded(id);
+              }
+            }}
             onError={(event) => {
               failNodeSeekBrowserFetchById(
                 nodeSeekBrowserFetchRequest.id,

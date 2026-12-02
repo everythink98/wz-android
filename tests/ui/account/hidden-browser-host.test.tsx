@@ -26,10 +26,48 @@ jest.mock('react-native-webview', () => {
   };
 });
 
+const ignoreAccountHomeLoad = () => {};
+
 describe('HiddenBrowserHost linux.do transport', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     mockWebViewPropsByUrl.clear();
+  });
+
+  it('starts the account document window only after the requested NodeSeek homepage loads successfully', async () => {
+    const url = 'https://www.nodeseek.com/';
+    const loaded = jest.fn();
+    const props: React.ComponentProps<typeof HiddenBrowserHost> = {
+      blockedMessage: '',
+      failLinuxDoBrowserFetchById: jest.fn(),
+      failNodeSeekBrowserFetchById: jest.fn(),
+      handleLinuxDoBrowserFetchMessage: jest.fn(),
+      handleNodeSeekBrowserFetchMessage: jest.fn(),
+      linuxDoBrowserWebViewRef: createRef<WebView>(),
+      nodeSeekBrowserWebViewRef: createRef<WebView>(),
+      onLinuxDoHttpErrorStatus: jest.fn(),
+      onNodeSeekHttpErrorStatus: jest.fn(),
+      onNodeSeekAccountHomeLoaded: loaded,
+      state: {
+        linuxDo: { request: null, userAgent: '' },
+        nodeSeek: { request: { id: 7, url, owner: 'account' }, userAgent: '' }
+      },
+      styles: {} as never
+    };
+    const screen = await render(<HiddenBrowserHost {...props} />);
+    const page = mockWebViewPropsByUrl.get(url)!;
+    page.onMainFrameLoadStart({ nativeEvent: { url } });
+    page.onLoad(undefined);
+    page.onLoad({ nativeEvent: { url: 'not-a-url' } });
+    page.onLoad({ nativeEvent: { url: 'https://outside.invalid/' } });
+    page.onLoad({ nativeEvent: { url: url + 'setting' } });
+    expect(loaded).not.toHaveBeenCalled();
+    page.onLoad({ nativeEvent: { url } });
+    expect(loaded.mock.calls).toEqual([[7]]);
+    props.state.nodeSeek.request = { id: 8, url, owner: 'feed' };
+    await screen.rerender(<HiddenBrowserHost {...props} />);
+    mockWebViewPropsByUrl.get(url)!.onLoad({ nativeEvent: { url } });
+    expect(loaded).toHaveBeenCalledTimes(1);
   });
 
   it.each(['nodeSeek', 'linuxDo'] as const)(
@@ -46,6 +84,7 @@ describe('HiddenBrowserHost linux.do transport', () => {
         nodeSeekBrowserWebViewRef: createRef<WebView>(),
         onLinuxDoHttpErrorStatus: jest.fn(),
         onNodeSeekHttpErrorStatus: jest.fn(),
+        onNodeSeekAccountHomeLoaded: ignoreAccountHomeLoad,
         state: {
           linuxDo: { request: null, userAgent: '' },
           nodeSeek: { request: null, userAgent: '' }
@@ -80,6 +119,7 @@ describe('HiddenBrowserHost linux.do transport', () => {
         nodeSeekBrowserWebViewRef: createRef<WebView>(),
         onLinuxDoHttpErrorStatus: jest.fn(),
         onNodeSeekHttpErrorStatus: jest.fn(),
+        onNodeSeekAccountHomeLoaded: ignoreAccountHomeLoad,
         state: {
           linuxDo: { request: null, userAgent: '' },
           nodeSeek: { request: null, userAgent: '' }
@@ -114,6 +154,7 @@ describe('HiddenBrowserHost linux.do transport', () => {
       nodeSeekBrowserWebViewRef: createRef<WebView>(),
       onLinuxDoHttpErrorStatus: jest.fn(),
       onNodeSeekHttpErrorStatus: jest.fn(),
+      onNodeSeekAccountHomeLoaded: ignoreAccountHomeLoad,
       state: {
         linuxDo: { request: { id: 2, url: 'https://linux.do/latest.json' }, userAgent: 'LinuxDo Agent' },
         nodeSeek: { request: { id: 1, url: 'https://www.nodeseek.com/post-1-1' }, userAgent: 'NodeSeek Agent' }
@@ -151,6 +192,7 @@ describe('HiddenBrowserHost linux.do transport', () => {
           nodeSeekBrowserWebViewRef={createRef<WebView>()}
           onLinuxDoHttpErrorStatus={jest.fn()}
           onNodeSeekHttpErrorStatus={jest.fn()}
+          onNodeSeekAccountHomeLoaded={ignoreAccountHomeLoad}
           state={{
             linuxDo: { request: null, userAgent: 'LinuxDo Agent' },
             nodeSeek: {
@@ -190,6 +232,7 @@ describe('HiddenBrowserHost linux.do transport', () => {
         nodeSeekBrowserWebViewRef={createRef<WebView>()}
         onLinuxDoHttpErrorStatus={onLinuxDoHttpErrorStatus}
         onNodeSeekHttpErrorStatus={jest.fn()}
+        onNodeSeekAccountHomeLoaded={ignoreAccountHomeLoad}
         state={{
           linuxDo: {
             request: { id: 7, url: 'https://linux.do/latest.json' },
@@ -224,6 +267,7 @@ describe('HiddenBrowserHost linux.do transport', () => {
         nodeSeekBrowserWebViewRef={createRef<WebView>()}
         onLinuxDoHttpErrorStatus={onLinuxDoHttpErrorStatus}
         onNodeSeekHttpErrorStatus={jest.fn()}
+        onNodeSeekAccountHomeLoaded={ignoreAccountHomeLoad}
         state={{
           linuxDo: {
             request: { id: 8, url: 'https://linux.do/latest.json' },
@@ -266,6 +310,7 @@ describe('HiddenBrowserHost linux.do transport', () => {
         nodeSeekBrowserWebViewRef={createRef<WebView>()}
         onLinuxDoHttpErrorStatus={jest.fn()}
         onNodeSeekHttpErrorStatus={jest.fn()}
+        onNodeSeekAccountHomeLoaded={ignoreAccountHomeLoad}
         state={{
           linuxDo: {
             request: { id: 12, url: 'https://linux.do/latest.json' },

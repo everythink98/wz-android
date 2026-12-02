@@ -1,6 +1,6 @@
 export type ComposerImageHandoff = Readonly<{ uploadId: string; epoch: number }>;
 type Panel = { kind: 'idle' } | { kind: 'claimed' | 'waiting'; request: object };
-type Image = { kind: 'idle' } | { kind: 'current' | 'invalidated'; request: ComposerImageHandoff };
+type Image = { kind: 'idle' } | { kind: 'preparing' | 'picker-open' | 'invalidated'; request: ComposerImageHandoff };
 type Snapshot = Readonly<{ imagePending: boolean; panelPending: boolean }>;
 
 export function createComposerHandoffs() {
@@ -37,14 +37,18 @@ export function createComposerHandoffs() {
     },
     claimImage(uploadId: string, epoch: number) {
       const request = { uploadId, epoch };
-      image = { kind: 'current', request };
+      image = { kind: 'preparing', request };
       return request;
     },
-    ownsImage(request: ComposerImageHandoff) {
-      return image.kind === 'current' && image.request === request;
+    openImagePicker(request: ComposerImageHandoff) {
+      if (image.kind === 'preparing' && image.request === request) image = { kind: 'picker-open', request };
     },
-    invalidateImage() {
-      if (image.kind === 'current') image = { kind: 'invalidated', request: image.request };
+    ownsImage(request: ComposerImageHandoff) {
+      return (image.kind === 'preparing' || image.kind === 'picker-open') && image.request === request;
+    },
+    invalidateImage(reason: 'owner-changed' | 'background') {
+      if (image.kind === 'preparing' || (image.kind === 'picker-open' && reason === 'owner-changed'))
+        image = { kind: 'invalidated', request: image.request };
     },
     releaseImage(request: ComposerImageHandoff) {
       if (image.kind !== 'idle' && image.request === request) image = { kind: 'idle' };

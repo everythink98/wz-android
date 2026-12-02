@@ -177,7 +177,8 @@ describe('auth surface coordinator', () => {
 
     closeOtherAuthSurfaces('yaohuo-login', close);
 
-    expect(close).toHaveBeenCalledTimes(4);
+    expect(close).toHaveBeenCalledTimes(5);
+    expect(close).toHaveBeenCalledWith('linuxdo-packet', 'switch-surface');
     expect(close).toHaveBeenCalledWith('linuxdo-login', 'switch-surface');
     expect(close).toHaveBeenCalledWith('linuxdo-credit', 'switch-surface');
     expect(close).toHaveBeenCalledWith('nodeimage-auth', 'switch-surface');

@@ -1,20 +1,22 @@
 import { fromByteArray } from 'base64-js';
+import { LRUCache } from 'lru-cache';
 import { decodeLooseBase64, decodeResponseUtf8 } from '@/platform/network/responseBytes';
 import { isSvgContentType, positiveHeaderNumber } from './imageResponseHeaders';
 import type { ImageURISource } from 'react-native';
 import { normalizeImagePreviewUrl } from './imageRequestSource';
 import { fetchWithTimeout, type Fetcher } from '@/platform/network/request';
 import { fetchBoundedSvgDocument, renderSvgPoster, type SvgPosterRenderResult } from './svgPosterRenderer';
+import { MAX_SVG_DOCUMENT_BYTES, SVG_POSTER_TIMEOUT_MS } from './svgPosterRendererResult';
 import { isImageDiagnosticHeader } from './imageLoadDiagnostics';
 
 const COMPATIBLE_SVG_ARTIFACT_CACHE_LIMIT = 32;
 const COMPATIBLE_SVG_MAX_WORK_ITEMS = 32;
 const COMPATIBLE_SVG_WORK_CONCURRENCY = 2;
-const MAX_COMPATIBLE_SVG_BYTES = 1024 * 1024;
 const COMPATIBLE_SVG_TIMEOUT_MS = 10_000;
-const COMPATIBLE_SVG_TOTAL_TIMEOUT_MS = 30_000;
 
-const compatibleSvgArtifactCache = new Map<string, CompatibleSvgArtifact>();
+const compatibleSvgArtifactCache = new LRUCache<string, CompatibleSvgArtifact>({
+  max: COMPATIBLE_SVG_ARTIFACT_CACHE_LIMIT
+});
 const compatibleSvgArtifactRequests = new Map<string, CompatibleSvgSharedRequest<CompatibleSvgArtifact | null>>();
 const compatibleSvgPosterRefreshes = new Map<
   CompatibleSvgArtifact,
@@ -85,18 +87,15 @@ export function compatibleImageRequestIdentity(source: ImageURISource) {
 }
 
 export function cachedCompatibleSvgArtifact(source: ImageURISource) {
-  const identity = compatibleImageRequestIdentity(source);
-  return compatibleSvgArtifactCache.get(identity) || null;
+  return cachedCompatibleSvgArtifactForIdentity(compatibleImageRequestIdentity(source));
+}
+
+export function cachedCompatibleSvgArtifactForIdentity(identity: string) {
+  return compatibleSvgArtifactCache.peek(identity) ?? null;
 }
 
 export function promoteCachedCompatibleSvgArtifact(identity: string) {
-  const artifact = compatibleSvgArtifactCache.get(identity);
-  if (!artifact) {
-    return null;
-  }
-  compatibleSvgArtifactCache.delete(identity);
-  compatibleSvgArtifactCache.set(identity, artifact);
-  return artifact;
+  return compatibleSvgArtifactCache.get(identity) ?? null;
 }
 
 export function recoverCompatibleSvgArtifact(
@@ -203,7 +202,7 @@ export function refreshCompatibleSvgPoster(
       if (!refreshed) {
         throw new Error('SVG 海报重建超时');
       }
-      if (request.consumers.size > 0 && compatibleSvgArtifactCache.get(artifact.requestIdentity) === artifact) {
+      if (request.consumers.size > 0 && compatibleSvgArtifactCache.peek(artifact.requestIdentity) === artifact) {
         rememberCompatibleSvgArtifact(artifact.requestIdentity, refreshed);
       }
       return refreshed;
@@ -247,7 +246,7 @@ async function loadCompatibleSvgArtifact(
       ? await fetchCompatibleSvgBytes(uri, headers, options.fetcher || fetch, fetchTimeoutMs, signal)
       : nativeDocument && { bytes: decodeLooseBase64(nativeDocument.base64), noStore: nativeDocument.noStore === true };
   const bytes = document?.bytes;
-  if (signal.aborted || !bytes || bytes.length > MAX_COMPATIBLE_SVG_BYTES) {
+  if (signal.aborted || !bytes || bytes.length > MAX_SVG_DOCUMENT_BYTES) {
     return null;
   }
   const svg = decodeResponseUtf8(bytes);
@@ -296,7 +295,7 @@ async function fetchCompatibleSvgBytes(
     return null;
   }
   const contentLength = positiveHeaderNumber(response.headers.get('content-length'));
-  if (contentLength > MAX_COMPATIBLE_SVG_BYTES) {
+  if (contentLength > MAX_SVG_DOCUMENT_BYTES) {
     return null;
   }
   return {
@@ -391,7 +390,7 @@ function scheduleCompatibleSvgWork(run: CompatibleSvgWorkItem['run']): Compatibl
   const promise = new Promise<CompatibleSvgArtifact | null>((resolve, reject) => {
     item = {
       abortController: new AbortController(),
-      deadlineAt: Date.now() + COMPATIBLE_SVG_TOTAL_TIMEOUT_MS,
+      deadlineAt: Date.now() + SVG_POSTER_TIMEOUT_MS,
       reject,
       resolve,
       run
@@ -443,7 +442,7 @@ function remainingCompatibleSvgTime(deadlineAt: number) {
 async function boundedResponseBytes(response: Response) {
   const blob = await response.blob();
   try {
-    if (blob.size > MAX_COMPATIBLE_SVG_BYTES) {
+    if (blob.size > MAX_SVG_DOCUMENT_BYTES) {
       return null;
     }
     return new Uint8Array(await readBlobArrayBuffer(blob));
@@ -482,15 +481,8 @@ function svgBase64FromDocumentDataUri(value: string) {
 }
 
 function rememberCompatibleSvgArtifact(identity: string, artifact: CompatibleSvgArtifact) {
-  compatibleSvgArtifactCache.delete(identity);
-  if (artifact.noStore) return;
-  if (compatibleSvgArtifactCache.size >= COMPATIBLE_SVG_ARTIFACT_CACHE_LIMIT) {
-    const oldestIdentity = compatibleSvgArtifactCache.keys().next().value;
-    if (oldestIdentity) {
-      compatibleSvgArtifactCache.delete(oldestIdentity);
-    }
-  }
-  compatibleSvgArtifactCache.set(identity, artifact);
+  if (artifact.noStore) compatibleSvgArtifactCache.delete(identity);
+  else compatibleSvgArtifactCache.set(identity, artifact);
 }
 
 function isAnimatedSvg(svg: string) {

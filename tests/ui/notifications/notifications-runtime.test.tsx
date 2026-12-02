@@ -1,3 +1,4 @@
+import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { projectTestAccountSessions } from '../../helpers/accountSessions';
 import React from 'react';
 import { NavigationContainer } from '@react-navigation/native';
@@ -31,6 +32,7 @@ import {
   defaultNotificationState,
   loadNotificationState,
   markAndroidNotificationPermissionRequestStarted,
+  NOTIFICATION_STORAGE_KEY,
   readNotificationDeliveryScope,
   recordNotificationDelivery,
   recordNotificationSnapshot,
@@ -54,6 +56,7 @@ import {
 } from '@/platform/notifications/notificationSystem';
 import { runNotificationBackgroundWorker } from '@/platform/notifications/notificationWorker';
 import { QueryTestWrapper } from '../QueryTestWrapper';
+import { settleLocalIdentityRestore } from '../settleLocalIdentityRestore';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import { useReaderRuntime } from '@/app/useReaderRuntime';
 import {
@@ -111,17 +114,9 @@ jest.mock('expo-notifications', () => ({
   getLastNotificationResponse: jest.fn(() => null)
 }));
 
-jest.mock('@/platform/notifications/notificationSystem', () => ({
-  dismissSourceNotification: jest.fn(async () => undefined),
-  dismissSourceNotificationExact: jest.fn(async () => undefined),
-  ensureMessageNotificationChannel: jest.fn(async () => undefined),
-  notificationPermissionGranted: jest.fn(async () => false),
-  openNotificationSystemSettings: jest.fn(async () => undefined),
-  presentSourceNotification: jest.fn(async (_source: string, _digest: unknown, identifier: string) => identifier),
-  requestNotificationPermission: jest.fn(async () => false),
-  reconcileSourceNotificationSlots: jest.fn(async () => undefined),
-  syncNotificationBackgroundRegistration: jest.fn(async () => false)
-}));
+jest.mock('@/platform/notifications/notificationSystem', () =>
+  jest.requireActual<typeof import('../notificationSystemMock')>('../notificationSystemMock').mockNotificationSystem()
+);
 
 jest.mock('@/platform/notifications/notificationWorker', () => ({
   runNotificationBackgroundWorker: jest.fn(async () => ({
@@ -138,7 +133,7 @@ jest.mock('@/platform/notifications/notificationStore', () => {
   const actual = jest.requireActual<typeof import('@/platform/notifications/notificationStore')>(
     '@/platform/notifications/notificationStore'
   );
-  return {
+  const store = {
     ...actual,
     clearNotificationSourceForContentDisable: jest.fn(
       (...args: Parameters<typeof actual.clearNotificationSourceForContentDisable>) =>
@@ -155,6 +150,14 @@ jest.mock('@/platform/notifications/notificationStore', () => {
     resetNotificationSourceIdentity: jest.fn(actual.resetNotificationSourceIdentity),
     setGlobalNotificationIntent: jest.fn(actual.setGlobalNotificationIntent),
     setSourceNotificationIntent: jest.fn(actual.setSourceNotificationIntent)
+  };
+  return {
+    ...store,
+    notificationWorkerStore: {
+      load: store.loadNotificationState,
+      record: store.recordNotificationDelivery,
+      clearForContentDisable: store.clearNotificationSourceForContentDisable
+    }
   };
 });
 
@@ -274,6 +277,11 @@ function runtimeOptions(
   };
 }
 
+// Query notifies observers on a timer. Advancing it in act also settles the resulting durable write and badge update.
+function useSnapshotClock() {
+  jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
+}
+
 async function settleStartedRuntimeTasks(unmount = true) {
   if (unmount) await cleanup();
   await act(async () => {
@@ -311,6 +319,7 @@ describe('notification runtime', () => {
     [403, 'unknown'],
     [404, 'unknown']
   ] as const)('recovers detail HTTP %s through the production Account runtime after %s', async (status, outcome) => {
+    useSnapshotClock();
     appQueryClient.clear();
     appQueryClient.setQueryData(
       accountQueryKeys.snapshot('linuxdo'),
@@ -321,18 +330,27 @@ describe('notification runtime', () => {
       })
     );
     const readStorage = jest.mocked(AsyncStorage.getItem);
+    const writeStorage = jest.mocked(AsyncStorage.setItem);
     const previousStorageRead = readStorage.getMockImplementation()!;
-    readStorage.mockImplementation(async (key) =>
-      key === 'account-session.migration.v1'
-        ? '1'
-        : key === 'account-session.v1.linuxdo'
-          ? JSON.stringify({
-              version: 1,
-              state: 'authenticated',
-              identity: { source: 'linuxdo', id: 'alice', username: 'alice', url: 'https://linux.do/u/alice' }
-            })
-          : previousStorageRead(key)
-    );
+    const previousStorageWrite = writeStorage.getMockImplementation()!;
+    const storedNotifications = defaultNotificationState();
+    storedNotifications.sources.linuxdo.identityKey = 'linuxdo:alice';
+    const persisted = new Map([
+      ['account-session.migration.v1', '1'],
+      [
+        'account-session.v1.linuxdo',
+        JSON.stringify({
+          version: 1,
+          state: 'authenticated',
+          identity: { source: 'linuxdo', id: 'alice', username: 'alice', url: 'https://linux.do/u/alice' }
+        })
+      ],
+      [NOTIFICATION_STORAGE_KEY, JSON.stringify(storedNotifications)]
+    ]);
+    readStorage.mockImplementation(async (key) => persisted.get(key) ?? null);
+    writeStorage.mockImplementation(async (key, value) => {
+      persisted.set(key, value);
+    });
     const userAgentRead = jest
       .spyOn(SecureStore, 'getItemAsync')
       .mockImplementation(async (key) => (key.endsWith('-user-agent') ? 'Saved fixture browser UA' : null));
@@ -373,9 +391,9 @@ describe('notification runtime', () => {
       unread: false,
       target: { type: 'private-conversation', conversationId: '201' }
     };
-    let account!: ReturnType<typeof useAccountRuntime>;
+    let committedAccount!: ReturnType<typeof useAccountRuntime>;
     function Harness() {
-      account = useAccountRuntime({
+      const account = useAccountRuntime({
         appActive: true,
         enabledSources: ['linuxdo'],
         fetcher,
@@ -387,6 +405,9 @@ describe('notification runtime', () => {
         screen: 'notifications',
         webViewBlockMessage: ''
       });
+      React.useLayoutEffect(() => {
+        committedAccount = account;
+      }, [account]);
       const notifications = useNotificationsRuntime({
         ...runtimeOptions(),
         enabledNotificationSources: ['linuxdo'],
@@ -431,15 +452,18 @@ describe('notification runtime', () => {
         </NavigationContainer>
       );
     }
-    const view = await render(<Harness />, { wrapper: QueryTestWrapper });
+    const view = await settleLocalIdentityRestore('linuxdo', () => render(<Harness />, { wrapper: QueryTestWrapper }));
     const probes = () => fetcher.mock.calls.filter(([url]) => url.endsWith('/session/current.json'));
     try {
-      await waitFor(() => expect(account.read.sessionsReady).toBe(true));
+      await waitFor(() => expect(committedAccount.read.sessionsReady).toBe(true));
       await waitFor(() => expect(fetcher.mock.calls.filter(([url]) => url.includes('/t/201'))).toHaveLength(1));
       await waitFor(() => expect(probes()).toHaveLength(1));
       await act(async () => {
         // Concurrent reads share the real Account controller's in-flight probe.
-        account.write.requestAccountRecheck('linuxdo', account.read.forumSessionEpochs.linuxdo);
+        const concurrentCheck = committedAccount.write.requestAccountRecheck(
+          'linuxdo',
+          committedAccount.read.forumSessionEpochs.linuxdo
+        );
         if (outcome === 'expired') {
           accountResponse.resolve(new Response('', { status: 404 }));
         } else {
@@ -449,18 +473,19 @@ describe('notification runtime', () => {
               : new Response(JSON.stringify({ current_user: outcome === 'anonymous' ? null : { username: 'alice' } }))
           );
         }
-        await accountResponse.promise;
+        await concurrentCheck;
       });
-      await waitFor(() => expect(account.read.accountSessionViewModels.linuxdo.isVerifying).toBe(false));
+      await waitFor(() => expect(committedAccount.read.accountSessionViewModels.linuxdo.isVerifying).toBe(false));
       expect(probes()).toHaveLength(1);
-      expect(account.read.accountSessionViewModels.linuxdo.isLoggedIn).toBe(
+      expect(committedAccount.read.accountSessionViewModels.linuxdo.isLoggedIn).toBe(
         outcome !== 'anonymous' && outcome !== 'expired'
       );
-      if (outcome === 'unknown') expect(account.read.accountSessionViewModels.linuxdo.lastError).toBeTruthy();
+      if (outcome === 'unknown')
+        await waitFor(() => expect(committedAccount.read.accountSessionViewModels.linuxdo.lastError).toBeTruthy());
       await waitFor(() => expect(view.getByText('去登录')).toBeTruthy());
       await fireEvent.press(view.getByText('去登录'));
       await waitFor(() => expect(view.getByTestId('notification-login-webview')).toBeTruthy());
-      expect(account.hosts.linuxDoVerificationVisible).toBe(true);
+      expect(committedAccount.hosts.linuxDoVerificationVisible).toBe(true);
       expect(fetcher.mock.calls.filter(([url]) => url.includes('/t/201'))).toHaveLength(1);
       restored = true;
       await fireEvent(view.getByTestId('notification-login-webview'), 'message', {
@@ -477,7 +502,7 @@ describe('notification runtime', () => {
         }
       });
       await fireEvent.press(view.getByText('检测登录'));
-      await waitFor(() => expect(account.hosts.linuxDoVerificationVisible).toBe(false));
+      await waitFor(() => expect(committedAccount.hosts.linuxDoVerificationVisible).toBe(false));
       await waitFor(() => expect(view.getByText('恢复后的正文')).toBeTruthy());
       expect(fetcher.mock.calls.every(([, init]) => !init?.method || init.method === 'GET')).toBe(true);
     } finally {
@@ -486,6 +511,7 @@ describe('notification runtime', () => {
       await settleStartedRuntimeTasks(false);
       userAgentRead.mockRestore();
       readStorage.mockImplementation(previousStorageRead);
+      writeStorage.mockImplementation(previousStorageWrite);
     }
   });
 
@@ -689,7 +715,10 @@ describe('notification runtime', () => {
     const options = runtimeOptions();
     let latest: ReturnType<typeof useNotificationsRuntime> | undefined;
     function Harness() {
-      latest = useNotificationsRuntime(options);
+      const current = useNotificationsRuntime(options);
+      React.useLayoutEffect(() => {
+        latest = current;
+      }, [current]);
       return null;
     }
     const renderer = createRoot({ isStrictMode: true });
@@ -720,14 +749,11 @@ describe('notification runtime', () => {
 
   it('records restoration failure without starting notification reads', async () => {
     jest.mocked(loadNotificationState).mockRejectedValueOnce(new Error('storage PRIVATE_RESTORE'));
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const recordedEvents = captureDiagnosticEvents();
     try {
       const hook = await renderHook(() => useNotificationsRuntime(runtimeOptions()), { wrapper: QueryTestWrapper });
       await waitFor(() =>
-        expect(lines.map((line) => JSON.parse(line))).toContainEqual(
+        expect(recordedEvents).toContainEqual(
           expect.objectContaining({
             operation: 'notification-runtime',
             phase: 'finish',
@@ -738,7 +764,7 @@ describe('notification runtime', () => {
       );
       expect(hook.result.current.ready).toBe(false);
       expect(runNotificationBackgroundWorker).not.toHaveBeenCalled();
-      expect(lines.join('')).not.toContain('PRIVATE_RESTORE');
+      expect(JSON.stringify(recordedEvents)).not.toContain('PRIVATE_RESTORE');
       await hook.unmount();
     } finally {
       setDiagnosticWriter(null);
@@ -827,7 +853,10 @@ describe('notification runtime', () => {
   it.each(['epoch', 'confirmed-login'] as const)(
     'releases only the current source read block after %s changes',
     async (change) => {
-      let persisted: string | null = null;
+      const stored = defaultNotificationState();
+      stored.sources.nodeseek.identityKey = 'nodeseek:42';
+      stored.sources.linuxdo.identityKey = 'linuxdo:84';
+      let persisted = JSON.stringify(stored);
       jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
       jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
         persisted = value;
@@ -875,6 +904,7 @@ describe('notification runtime', () => {
   );
 
   it('pauses a challenged source while other foreground notification polling continues', async () => {
+    useSnapshotClock();
     let persisted: string | null = null;
     jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
     jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
@@ -904,7 +934,6 @@ describe('notification runtime', () => {
         { wrapper: QueryTestWrapper }
       );
       await waitFor(() => expect(hook.result.current.getReadBlock('linuxdo')?.kind).toBe('verification-required'));
-      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
       await act(async () => hook.result.current.setCenterVisible(true));
       const linuxCalls = () => fetcher.mock.calls.filter(([url]) => String(url).includes('linux.do')).length;
       const nodeSeekCalls = () => fetcher.mock.calls.filter(([url]) => String(url).includes('nodeseek.com')).length;
@@ -954,9 +983,16 @@ describe('notification runtime', () => {
     jest.mocked(syncNotificationBackgroundRegistration).mockResolvedValue(false);
   });
 
-  afterEach(() => settleStartedRuntimeTasks());
+  afterEach(async () => {
+    try {
+      await settleStartedRuntimeTasks();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
 
   it('does not read credentials or start notification work before content-source settings are ready', async () => {
+    useSnapshotClock();
     let contentSourcesReady = false;
     const stored = defaultNotificationState();
     stored.sources.nodeseek.identityKey = 'nodeseek:42';
@@ -1232,7 +1268,7 @@ describe('notification runtime', () => {
     try {
       enabledNotificationSources = [];
       await act(async () => {
-        hook.rerender({});
+        await hook.rerender({});
         await new Promise((resolve) => setTimeout(resolve, 20));
       });
 
@@ -1292,6 +1328,7 @@ describe('notification runtime', () => {
   });
 
   it('reads only the newly added source without rereading a stable sibling', async () => {
+    useSnapshotClock();
     const stored = defaultNotificationState();
     stored.sources.nodeseek.identityKey = 'nodeseek:42';
     stored.sources.linuxdo.identityKey = 'linuxdo:84';
@@ -1334,6 +1371,7 @@ describe('notification runtime', () => {
   });
 
   it('runs one source read and one persistence per ready, resume, and explicit refresh event', async () => {
+    useSnapshotClock();
     const stored = defaultNotificationState();
     stored.globalEnabled = true;
     stored.hasOptedIn = true;
@@ -1392,13 +1430,16 @@ describe('notification runtime', () => {
   });
 
   it('persists the first fresh snapshot after remount without replaying the cached delivery', async () => {
+    useSnapshotClock();
     const stored = defaultNotificationState();
     stored.globalEnabled = true;
     stored.hasOptedIn = true;
     stored.sources.nodeseek = { ...stored.sources.nodeseek, identityKey: 'nodeseek:42', intentEnabled: true };
     let persisted = JSON.stringify(stored);
+    const freshWrite = Promise.withResolvers<void>();
     jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
     jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
+      if (JSON.parse(value).sources.nodeseek.unreadCount === 7) await freshWrite.promise;
       persisted = value;
     });
     jest.mocked(notificationPermissionGranted).mockResolvedValue(true);
@@ -1422,7 +1463,13 @@ describe('notification runtime', () => {
       const scansWhileFetching = jest.mocked(runNotificationBackgroundWorker).mock.calls.length;
       await act(async () => fresh.resolve(unread(7)));
       await waitFor(() => expect(replacement.result.current.unreadTotal).toBe(7));
+      await waitFor(() => expect(recordNotificationSnapshot).toHaveBeenCalledTimes(2));
+      expect(replacement.result.current.state.sources.nodeseek.unreadCount).toBe(2);
+      expect(JSON.parse(persisted).sources.nodeseek.unreadCount).toBe(2);
+      expect(runNotificationBackgroundWorker).toHaveBeenCalledTimes(1);
+      await act(async () => freshWrite.resolve());
       await settleStartedRuntimeTasks(false);
+      expect(replacement.result.current.state.sources.nodeseek.unreadCount).toBe(7);
       expect({
         writesWhileFetching,
         scansWhileFetching,
@@ -1431,7 +1478,10 @@ describe('notification runtime', () => {
         scans: jest.mocked(runNotificationBackgroundWorker).mock.calls.length
       }).toEqual({ writesWhileFetching: 1, scansWhileFetching: 1, storedUnread: 7, persistedCounts: [2, 7], scans: 2 });
     } finally {
-      fresh.resolve(unread(7));
+      await act(async () => {
+        fresh.resolve(unread(7));
+        freshWrite.resolve();
+      });
       await settleStartedRuntimeTasks();
     }
   });
@@ -1501,6 +1551,7 @@ describe('notification runtime', () => {
   it.each(['identity', 'epoch', 'background', 'resume', 'source-disabled', 'source-reenabled', 'unmount'] as const)(
     'does not resume a snapshot refresh after %s changes during cancellation',
     async (change) => {
+      useSnapshotClock();
       const stored = defaultNotificationState();
       stored.sources.nodeseek.identityKey = 'nodeseek:42';
       let persisted = JSON.stringify(stored);
@@ -1611,6 +1662,7 @@ describe('notification runtime', () => {
   );
 
   it('does not replay a cached snapshot when an identity returns before its refetch completes', async () => {
+    useSnapshotClock();
     const stored = defaultNotificationState();
     stored.sources.nodeseek.identityKey = 'nodeseek:42';
     jest.mocked(AsyncStorage.getItem).mockResolvedValue(JSON.stringify(stored));
@@ -1669,6 +1721,7 @@ describe('notification runtime', () => {
   });
 
   it('waits for identity reset before reading and persisting its first snapshot', async () => {
+    useSnapshotClock();
     const stored = defaultNotificationState();
     stored.sources.nodeseek.identityKey = 'nodeseek:42';
     let persisted = JSON.stringify(stored);
@@ -1736,6 +1789,7 @@ describe('notification runtime', () => {
   });
 
   it('keeps a rapidly re-enabled source operationally paused until its disable cleanup finishes', async () => {
+    useSnapshotClock();
     jest.mocked(notificationPermissionGranted).mockResolvedValue(true);
     const stored = defaultNotificationState();
     stored.globalEnabled = true;
@@ -1829,6 +1883,7 @@ describe('notification runtime', () => {
   ])(
     'hands pending content-source cleanup to a replacement runtime (user $userId, settings ready $settingsReady)',
     async ({ userId, settingsReady }) => {
+      useSnapshotClock();
       const initial = defaultNotificationState();
       initial.hasOptedIn = true;
       initial.globalEnabled = true;
@@ -1979,7 +2034,7 @@ describe('notification runtime', () => {
     }
   });
 
-  it('keeps a failed disable cleanup fail-closed and retries it after another explicit source change', async () => {
+  it.each([1, 2])('can recover from %i failures to clean a disabled source', async (failures) => {
     const stored = defaultNotificationState();
     stored.globalEnabled = true;
     stored.hasOptedIn = true;
@@ -2005,10 +2060,10 @@ describe('notification runtime', () => {
     );
     await waitFor(() => expect(hook.result.current.activeSources).toContain('nodeseek'));
 
-    jest
-      .mocked(dismissSourceNotification)
-      .mockRejectedValueOnce(new Error('dismiss failed'))
-      .mockResolvedValue(undefined);
+    const dismiss = jest.mocked(dismissSourceNotification).mockResolvedValue(undefined);
+    for (let attempt = 0; attempt < failures; attempt++) {
+      dismiss.mockRejectedValueOnce(new Error('dismiss failed'));
+    }
     enabledNotificationSources = [];
     await act(async () => hook.rerender({}));
     await settleStartedRuntimeTasks(false);
@@ -2032,9 +2087,24 @@ describe('notification runtime', () => {
         jest.mocked(dismissSourceNotification).mock.calls.filter(([source]) => source === 'nodeseek')
       ).toHaveLength(2)
     );
+    if (failures === 2) {
+      expect(hook.result.current.activeSources).not.toContain('nodeseek');
+      const failure = hook.result.current.sourceCleanupFailures?.nodeseek;
+      expect(failure?.message).toContain('系统通知');
+      let retry!: Promise<void>;
+      await act(async () => {
+        retry = failure!.retry();
+      });
+      await settleStartedRuntimeTasks(false);
+      await retry;
+      expect(dismiss.mock.calls.filter(([source]) => source === 'nodeseek')).toHaveLength(3);
+      await act(async () => failure!.retry());
+      expect(dismiss.mock.calls.filter(([source]) => source === 'nodeseek')).toHaveLength(3);
+    }
     await waitFor(() => expect(hook.result.current.activeSources).toContain('nodeseek'));
     expect(dismissSourceNotification).toHaveBeenLastCalledWith('nodeseek', 'old-android-id', 'nodeseek:42');
     expect(hook.result.current.state.sources.nodeseek.notificationIdentifier).toBeUndefined();
+    expect(hook.result.current.sourceCleanupFailures?.nodeseek).toBeUndefined();
     await settleStartedRuntimeTasks();
   });
 
@@ -2163,9 +2233,7 @@ describe('notification runtime', () => {
     const firstIdentityKeys = hook.result.current.identityKeys;
 
     sessions = projectTestAccountSessions(createSiteSessionStates());
-    await act(async () => {
-      hook.rerender({});
-    });
+    await hook.rerender({});
 
     expect(hook.result.current.identityKeys).toBe(firstIdentityKeys);
     await settleStartedRuntimeTasks();
@@ -2411,10 +2479,7 @@ describe('notification runtime', () => {
     async (completion) => {
       const openSource = jest.fn(() => false);
       let enabledNotificationSources: readonly NotificationSource[] = ['nodeseek'];
-      const lines: string[] = [];
-      setDiagnosticWriter((line) => {
-        lines.push(line);
-      });
+      const recordedEvents = captureDiagnosticEvents();
       try {
         const hook = await renderHook(
           () =>
@@ -2427,13 +2492,11 @@ describe('notification runtime', () => {
         await waitFor(() => expect(Notifications.addNotificationResponseReceivedListener).toHaveBeenCalledTimes(1));
         const listener = jest.mocked(Notifications.addNotificationResponseReceivedListener).mock.calls[0]![0];
         await act(async () => listener(notificationResponse('nodeseek', 'PRIVATE_RESPONSE', 5)));
-        const intent = lines
-          .map((line) => JSON.parse(line))
-          .find((event) => event.operation === 'notification-response' && event.phase === 'intent');
-        const finishes = () =>
-          lines
-            .map((line) => JSON.parse(line))
-            .filter((event) => event.traceId === intent.traceId && event.phase === 'finish');
+        const traceId = recordedEvents.find(
+          (event) => event.operation === 'notification-response' && event.phase === 'intent'
+        )?.traceId;
+        expect(traceId).toEqual(expect.any(String));
+        const finishes = () => recordedEvents.filter((event) => event.traceId === traceId && event.phase === 'finish');
         expect(finishes()).toEqual([]);
         if (completion === 'opened') {
           openSource.mockReturnValue(true);
@@ -2471,7 +2534,7 @@ describe('notification runtime', () => {
                 })
           })
         ]);
-        expect(lines.join('')).not.toContain('PRIVATE_');
+        expect(JSON.stringify(recordedEvents)).not.toContain('PRIVATE_');
       } finally {
         await settleStartedRuntimeTasks();
         setDiagnosticWriter(null);
@@ -2502,6 +2565,7 @@ describe('notification runtime', () => {
   it.each(['granted', 'denied', 'native-error', 'native-error-after-probe-failure', 'storage-error'] as const)(
     'handles first Android notification opt-in for %s while keeping persisted intent and background reconciliation consistent',
     async (outcome) => {
+      useSnapshotClock();
       const initial = defaultNotificationState();
       initial.sources.nodeseek.identityKey = 'nodeseek:42';
       let persisted = JSON.stringify(initial);
@@ -3280,7 +3344,120 @@ describe('notification runtime', () => {
     await settleStartedRuntimeTasks();
   });
 
+  function renderYaohuoDeliveryRuntime(fetcher: Fetcher) {
+    const actual = jest.requireActual<typeof import('@/platform/notifications/notificationWorker')>(
+      '@/platform/notifications/notificationWorker'
+    );
+    jest.mocked(runNotificationBackgroundWorker).mockImplementation(actual.runNotificationBackgroundWorker);
+    jest.mocked(notificationPermissionGranted).mockResolvedValue(true);
+    const stored = defaultNotificationState();
+    stored.globalEnabled = true;
+    stored.sources.yaohuo = {
+      ...stored.sources.yaohuo,
+      intentEnabled: true,
+      identityKey: 'yaohuo:7',
+      baselineReady: true
+    };
+    let persisted = JSON.stringify(stored);
+    jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
+    jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
+      persisted = value;
+    });
+    const sessions = projectTestAccountSessions(
+      createSiteSessionStates({
+        yaohuo: {
+          site: 'yaohuo',
+          status: 'logged-in',
+          cookieSummary: [],
+          isVerifying: false,
+          currentUser: {
+            source: 'yaohuo',
+            id: '7',
+            username: 'alice',
+            url: 'https://yaohuo.me/bbs/userinfo.aspx?touserid=7'
+          }
+        }
+      })
+    );
+    const options = { ...runtimeOptions(undefined, sessions, ['yaohuo']), appActive: true, fetcher };
+    return renderHook(() => useNotificationsRuntime(options), { wrapper: QueryTestWrapper });
+  }
+
+  function inboxPage(page: number, total: number, unread: boolean) {
+    return new Response(
+      `<ul class="msglist-rows"><li><a class="msglist-row${unread ? ' is-unread' : ''}" href="/bbs/messagelist_view.aspx?id=${page}"><span class="msglist-from">甲</span></a></li></ul>
+       <div class="showpage">${page}/${total} 页</div>`,
+      { status: 200, headers: { 'content-type': 'text/html' } }
+    );
+  }
+
+  it('reads each Yaohuo inbox page once per foreground round and delivers only within the first 60 raw rows', async () => {
+    useSnapshotClock();
+    let unreadPage = 65;
+    let brokenTail = false;
+    const requestedPages: number[] = [];
+    const fetcher: Fetcher = async (input) => {
+      const url = new URL(input);
+      expect(url.pathname).toBe('/bbs/messagelist.aspx');
+      const page = Number(url.searchParams.get('page'));
+      requestedPages.push(page);
+      if (brokenTail && page === 65) return new Response('<p>无法识别的收件箱</p>');
+      return inboxPage(page, 65, page === unreadPage);
+    };
+    const hook = await renderYaohuoDeliveryRuntime(fetcher);
+    await waitFor(() => expect(recordNotificationDelivery).toHaveBeenCalledTimes(1));
+    expect(hook.result.current.unreadTotal).toBe(1);
+    expect((await loadNotificationState()).sources.yaohuo).toMatchObject({ unreadCount: 1, deliveredIds: [] });
+    expect(presentSourceNotification).not.toHaveBeenCalled();
+    const onePass = Array.from({ length: 65 }, (_, i) => i + 1);
+    expect(requestedPages).toEqual(onePass);
+
+    unreadPage = 60;
+    await act(async () => {
+      await hook.result.current.refreshSnapshots();
+    });
+    await waitFor(() => expect(recordNotificationDelivery).toHaveBeenCalledTimes(2));
+    expect(requestedPages).toEqual([...onePass, ...onePass]);
+    expect(presentSourceNotification).toHaveBeenCalledTimes(1);
+    expect((await loadNotificationState()).sources.yaohuo).toMatchObject({ unreadCount: 1, deliveredIds: ['60'] });
+
+    unreadPage = 1;
+    brokenTail = true;
+    await act(async () => {
+      await hook.result.current.refreshSnapshots();
+    });
+    expect(requestedPages).toEqual([...onePass, ...onePass, ...onePass]);
+    expect(recordNotificationSnapshot).toHaveBeenCalledTimes(2);
+    expect(recordNotificationDelivery).toHaveBeenCalledTimes(2);
+    expect(presentSourceNotification).toHaveBeenCalledTimes(1);
+  });
+
+  it('drops a Yaohuo delivery waiting on Android after a new snapshot sees the message was read', async () => {
+    useSnapshotClock();
+    let unread = true;
+    const release = Promise.withResolvers<void>();
+    jest.mocked(reconcileSourceNotificationSlots).mockImplementationOnce(() => release.promise);
+    const fetcher = jest.fn(async () => inboxPage(1, 1, unread));
+    const hook = await renderYaohuoDeliveryRuntime(fetcher);
+    try {
+      await waitFor(() => expect(reconcileSourceNotificationSlots).toHaveBeenCalledTimes(1));
+      unread = false;
+      await act(async () => {
+        await hook.result.current.refreshSnapshots();
+      });
+      await waitFor(() => expect(hook.result.current.unreadTotal).toBe(0));
+      await act(async () => release.resolve());
+      await settleStartedRuntimeTasks(false);
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      expect(presentSourceNotification).not.toHaveBeenCalled();
+      expect((await loadNotificationState()).sources.yaohuo).toMatchObject({ unreadCount: 0, deliveredIds: [] });
+    } finally {
+      release.resolve();
+    }
+  });
+
   it('refreshes and persists current unread before running shared delivery', async () => {
+    useSnapshotClock();
     jest.mocked(notificationPermissionGranted).mockResolvedValue(true);
     const stored = defaultNotificationState();
     stored.globalEnabled = true;
@@ -3336,7 +3513,7 @@ describe('notification runtime', () => {
       async () => undefined
     );
     expect(presentSourceNotification).toHaveBeenCalledTimes(1);
-    await dependencies.system.dismissDigest('nodeseek', 'wz-message-nodeseek-nodeseek%3A42');
+    await dependencies.system.dismissDigest('wz-message-nodeseek-nodeseek%3A42');
     expect(dismissSourceNotificationExact).toHaveBeenCalledWith('wz-message-nodeseek-nodeseek%3A42');
     expect(dismissSourceNotification).not.toHaveBeenCalled();
     await dependencies.system.reconcileDigests('nodeseek', 'nodeseek:42', 'wz-message-nodeseek-nodeseek%3A42');
@@ -3349,6 +3526,7 @@ describe('notification runtime', () => {
   });
 
   it('gives the foreground worker a canonical private-access predicate', async () => {
+    useSnapshotClock();
     jest.mocked(notificationPermissionGranted).mockResolvedValue(true);
     const stored = defaultNotificationState();
     stored.globalEnabled = true;
@@ -3423,6 +3601,7 @@ describe('notification runtime', () => {
   it.each(['rerun', 'cleanup', 'epoch', 'identity', 'disable', 'unmount', 'permission'] as const)(
     'coalesces repeated foreground deliveries and respects %s before the next run',
     async (change) => {
+      useSnapshotClock();
       jest.mocked(notificationPermissionGranted).mockResolvedValue(true);
       const stored = defaultNotificationState();
       stored.globalEnabled = true;
@@ -3532,6 +3711,7 @@ describe('notification runtime', () => {
   );
 
   it('delivers changed message IDs from both sources after one coalesced rerun with unchanged unread totals', async () => {
+    useSnapshotClock();
     const actual = jest.requireActual<typeof import('@/platform/notifications/notificationWorker')>(
       '@/platform/notifications/notificationWorker'
     );
@@ -3765,6 +3945,7 @@ describe('notification runtime', () => {
   });
 
   it('still presents an Android notification while the message center is visible', async () => {
+    useSnapshotClock();
     jest.mocked(notificationPermissionGranted).mockResolvedValue(true);
     const stored = defaultNotificationState();
     stored.globalEnabled = true;
@@ -3982,6 +4163,73 @@ describe('notification runtime', () => {
       });
     } finally {
       blocked.resolve();
+      await settleStartedRuntimeTasks();
+    }
+  });
+
+  it('keeps a newer notification preference when an identity reconciliation read returns late', async () => {
+    const store = jest.requireActual<typeof import('@/platform/notifications/notificationStore')>(
+      '@/platform/notifications/notificationStore'
+    );
+    const initial = defaultNotificationState();
+    initial.globalEnabled = true;
+    initial.hasOptedIn = true;
+    initial.sources.nodeseek = { ...initial.sources.nodeseek, identityKey: 'nodeseek:42', intentEnabled: true };
+    let persisted = JSON.stringify(initial);
+    jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
+    jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
+      persisted = value;
+    });
+    const written = Promise.withResolvers<void>();
+    const returnWrite = Promise.withResolvers<void>();
+    const read = Promise.withResolvers<void>();
+    const returnRead = Promise.withResolvers<void>();
+    const all = ['nodeseek', 'linuxdo', 'yaohuo'] as const;
+    let sessions = nodeSeekSessions('confirmed', '42');
+    let appActive = false;
+    const hook = await renderHook(
+      () =>
+        useNotificationsRuntime({
+          ...runtimeOptions(undefined, sessions, [...all]),
+          appActive,
+          remoteReady: false
+        }),
+      { wrapper: QueryTestWrapper }
+    );
+    try {
+      await waitFor(() => expect(hook.result.current.ready).toBe(true));
+      jest.mocked(resetNotificationSourceIdentity).mockImplementationOnce(async (source, identity) => {
+        const state = await store.resetNotificationSourceIdentity(source, identity);
+        written.resolve();
+        await returnWrite.promise;
+        return state;
+      });
+      sessions = nodeSeekSessions('confirmed', '84');
+      await act(async () => hook.rerender({}));
+      await written.promise;
+      appActive = true;
+      await act(async () => hook.rerender({}));
+      jest.mocked(loadNotificationState).mockImplementationOnce(async () => {
+        const state = await store.loadNotificationState();
+        read.resolve();
+        await returnRead.promise;
+        return state;
+      });
+      await act(async () => returnWrite.resolve());
+      await read.promise;
+      await act(async () => hook.result.current.setSourceEnabled('nodeseek', false));
+      const saved = (await store.loadNotificationState()).sources.nodeseek;
+      expect(saved.intentEnabled).toBe(false);
+      await act(async () => returnRead.resolve());
+      await settleStartedRuntimeTasks(false);
+      expect(hook.result.current.state.sources.nodeseek).toMatchObject({
+        identityKey: 'nodeseek:84',
+        intentEnabled: false,
+        deliveryGeneration: saved.deliveryGeneration
+      });
+    } finally {
+      returnWrite.resolve();
+      returnRead.resolve();
       await settleStartedRuntimeTasks();
     }
   });

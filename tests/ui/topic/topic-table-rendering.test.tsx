@@ -1,6 +1,7 @@
 import { describe, expect, it, jest } from '@jest/globals';
 import React from 'react';
 import * as Clipboard from 'expo-clipboard';
+import { RenderHTMLConfigProvider, TRenderEngineProvider } from 'react-native-render-html';
 import { StyleSheet, ToastAndroid, View, type StyleProp, type ViewStyle } from 'react-native';
 import { compileForumContent, type CompiledForumContentRow } from '@/domain/forum/topicContentSplit';
 import { TopicContentBlock } from '@/features/topic/components/TopicContentBlock';
@@ -91,7 +92,7 @@ jest.mock('react-native-gesture-handler', () => {
   };
   const pan = (config: Record<string, unknown> = {}) => {
     const handlers = Object.fromEntries(
-      ['onBegin', 'onDeactivate', 'onTouchesDown', 'onTouchesMove', 'onUpdate']
+      ['onBegin', 'onActivate', 'onDeactivate', 'onTouchesDown', 'onTouchesMove', 'onUpdate']
         .filter((name) => typeof config[name] === 'function')
         .map((name) => [name, config[name]])
     ) as MockPanGesture['handlers'];
@@ -196,10 +197,19 @@ jest.mock('react-native-worklets', () => ({
   scheduleOnRN: (callback: (...args: unknown[]) => unknown, ...args: unknown[]) => callback(...args)
 }));
 
-jest.mock('react-native-render-html', () => ({
-  RenderHTMLSource: () => null,
-  useContentWidth: () => 320
-}));
+jest.mock('react-native-render-html', () => {
+  const nativeHtml = jest.requireActual<typeof import('react-native-render-html')>('react-native-render-html');
+  return {
+    ...nativeHtml,
+    useContentWidth: () => 320,
+    RenderHTMLSource(props: React.ComponentProps<typeof nativeHtml.RenderHTMLSource>) {
+      const engine = nativeHtml.useAmbientTRenderEngine();
+      return typeof engine?.buildTTree === 'function'
+        ? require('react').createElement(nativeHtml.RenderHTMLSource, props)
+        : null;
+    }
+  };
+});
 
 type TestNode = {
   attributes: Record<string, string>;
@@ -557,16 +567,16 @@ describe('native topic structured rendering', () => {
 
     mockAnimatedScrollTo.mockClear();
     await fireEvent(scroll, 'begin', {});
-    await fireEvent(scroll, 'update', { translationX: -999, translationY: 0, changeX: -999 });
+    await fireEvent(scroll, 'update', { absoluteX: -999 });
     expect(mockAnimatedScrollTo).toHaveBeenLastCalledWith(expect.anything(), 256, 0, false);
 
-    await fireEvent(scroll, 'update', { translationX: -989, translationY: 0, changeX: 10 });
+    await fireEvent(scroll, 'update', { absoluteX: -989 });
     expect(mockAnimatedScrollTo).toHaveBeenLastCalledWith(expect.anything(), 246, 0, false);
-    await fireEvent(scroll, 'update', { translationX: -999, translationY: 0, changeX: -10 });
+    await fireEvent(scroll, 'update', { absoluteX: -999 });
 
     mockAnimatedScrollTo.mockClear();
     await fireEvent(scroll, 'begin', {});
-    await fireEvent(scroll, 'update', { translationX: 0, translationY: 100, changeX: 0 });
+    await fireEvent(scroll, 'update', { absoluteX: -999, absoluteY: 100 });
     expect(mockAnimatedScrollTo.mock.calls.every(([, x]) => x === 256)).toBe(true);
 
     await fireEvent(scroll, 'accessibilityAction', { nativeEvent: { actionName: 'decrement' } });
@@ -580,6 +590,30 @@ describe('native topic structured rendering', () => {
     mockWithDecay.mockClear();
     await fireEvent(scroll, 'deactivate', { canceled: true, velocityX: -900 });
     expect(mockWithDecay).not.toHaveBeenCalled();
+  });
+
+  it('moves the full distance from touch-down on activation and counts that position only once', async () => {
+    const screen = await render(
+      <TopicHorizontalScroll
+        accessibilityLabel="代码块"
+        contentWidth={800}
+        semanticId="code"
+        testID="code"
+        viewportWidth={320}
+      >
+        <View />
+      </TopicHorizontalScroll>
+    );
+    const scroll = screen.getByTestId('code');
+    const stateManager = { activate: jest.fn(), fail: jest.fn() };
+    scroll.props.onTouchesDown({ allTouches: [{ absoluteX: 100, absoluteY: 80 }], numberOfTouches: 1 }, stateManager);
+    scroll.props.onTouchesMove({ allTouches: [{ absoluteX: 94, absoluteY: 80 }], numberOfTouches: 1 }, stateManager);
+    expect(stateManager.activate).toHaveBeenCalledTimes(1);
+    await fireEvent(scroll, 'activate', { absoluteX: 94, translationX: 0 });
+    expect(mockAnimatedScrollTo).toHaveBeenLastCalledWith(expect.anything(), 6, 0, false);
+    await fireEvent(scroll, 'update', { absoluteX: 94, changeX: -6 });
+    await fireEvent(scroll, 'update', { absoluteX: 90, changeX: -4 });
+    expect(mockAnimatedScrollTo).toHaveBeenLastCalledWith(expect.anything(), 10, 0, false);
   });
 
   it('updates the horizontal limit when the viewport changes without a new content measurement', async () => {
@@ -604,6 +638,91 @@ describe('native topic structured rendering', () => {
       nativeEvent: { actionName: 'increment' }
     });
     expect(mockAnimatedScrollTo).toHaveBeenLastCalledWith(expect.anything(), 80, 0, false);
+  });
+
+  it('resets the horizontal offset when a rich-text cell reuses its native scroll view for another table', async () => {
+    const html = ['A', 'B']
+      .map(
+        (name) =>
+          '<table><tbody><tr>' +
+          Array.from({ length: 6 }, (_, index) => `<td>${name}${index}</td>`).join('') +
+          '</tr><tr><td><forum-discourse-poll name="choice"></forum-discourse-poll></td></tr></tbody></table>'
+      )
+      .join('');
+    const tables = compileForumContent({
+      html,
+      source: 'linuxdo',
+      role: 'opening',
+      polls: [{ name: 'choice', options: [{ id: 'a', label: 'A' }] }]
+    }).rows.filter(
+      (row): row is Extract<CompiledForumContentRow, { type: 'richText' }> =>
+        row.type === 'richText' && row.html.includes('<table')
+    );
+    expect(tables).toHaveLength(2);
+    const renderers = createTopicTableRenderers({ minColumnWidth: 112, styles });
+    const cell = (row: (typeof tables)[number]) => (
+      <TRenderEngineProvider>
+        <RenderHTMLConfigProvider renderers={renderers}>
+          <TopicTableScrollProvider>
+            <TopicSplitDisclosureScope scopeKey="opening">
+              <TopicContentBlock contentWidth={320} row={row} />
+            </TopicSplitDisclosureScope>
+          </TopicTableScrollProvider>
+        </RenderHTMLConfigProvider>
+      </TRenderEngineProvider>
+    );
+    const view = await render(cell(tables[0]!));
+    const scroll = view.getByTestId('topic-html-table-scroll');
+    await fireEvent(scroll, 'contentSizeChange', 384, 192);
+    await fireEvent(scroll, 'accessibilityAction', { nativeEvent: { actionName: 'increment' } });
+    expect(mockAnimatedScrollTo).toHaveBeenLastCalledWith(expect.anything(), 64, 0, false);
+    const ref = mockAnimatedScrollTo.mock.lastCall![0];
+    mockAnimatedScrollTo.mockClear();
+    await view.rerender(cell(tables[1]!));
+    expect(view.getByTestId('topic-html-table-scroll')).toBe(scroll);
+    await fireEvent(scroll, 'contentSizeChange', 384, 192);
+    expect(mockAnimatedScrollTo).toHaveBeenLastCalledWith(ref, 0, 0, false);
+  });
+
+  it('preserves the wide fragment offset when its narrow sibling measures', async () => {
+    const tree = (narrow: boolean) => (
+      <TopicTableScrollProvider>
+        <TopicSplitDisclosureScope scopeKey="same-topic">
+          <TopicHorizontalScroll
+            semanticId="code"
+            testID="wide-fragment"
+            accessibilityLabel="宽"
+            contentWidth={900}
+            viewportWidth={300}
+          >
+            <View />
+          </TopicHorizontalScroll>
+          {narrow ? (
+            <TopicHorizontalScroll
+              semanticId="code"
+              testID="narrow-fragment"
+              accessibilityLabel="窄"
+              contentWidth={320}
+              viewportWidth={300}
+            >
+              <View />
+            </TopicHorizontalScroll>
+          ) : null}
+        </TopicSplitDisclosureScope>
+      </TopicTableScrollProvider>
+    );
+    const view = await render(tree(false));
+    await fireEvent(view.getByTestId('wide-fragment'), 'accessibilityAction', {
+      nativeEvent: { actionName: 'increment' }
+    });
+    expect(mockAnimatedScrollTo.mock.calls.some((call) => call[1] === 240)).toBe(true);
+    mockAnimatedScrollTo.mockClear();
+    await view.rerender(tree(true));
+    await fireEvent(view.getByTestId('wide-fragment'), 'accessibilityAction', {
+      nativeEvent: { actionName: 'increment' }
+    });
+    expect(mockAnimatedScrollTo.mock.calls.some((call) => call[1] === 480)).toBe(true);
+    expect(mockAnimatedScrollTo.mock.calls.some((call) => call[1] === 20)).toBe(true);
   });
 
   it('routes drag scroll to shared table offsets and rejects finished or stale drags', async () => {
@@ -657,7 +776,7 @@ describe('native topic structured rendering', () => {
     });
     expect(mockAnimatedScrollTo).not.toHaveBeenCalled();
     await fireEvent(screen.getByTestId('second'), 'begin', {});
-    await fireEvent(screen.getByTestId('second'), 'update', { translationX: -16, translationY: 0, changeX: -16 });
+    await fireEvent(screen.getByTestId('second'), 'update', { absoluteX: -16 });
     expect(mockAnimatedScrollTo.mock.calls.filter(([, x]) => x === 80)).toHaveLength(2);
   });
 
@@ -911,7 +1030,7 @@ describe('native topic structured rendering', () => {
 
     mockAnimatedScrollTo.mockClear();
     await fireEvent(scrolls[0], 'begin', {});
-    await fireEvent(scrolls[0], 'update', { translationX: -120, changeX: -120 });
+    await fireEvent(scrolls[0], 'update', { absoluteX: -120 });
     expect(mockAnimatedScrollTo.mock.calls.filter(([, x]) => x === 120)).toHaveLength(2);
     await screen.rerender(pair(false));
     mockAnimatedScrollTo.mockClear();

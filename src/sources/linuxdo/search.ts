@@ -90,7 +90,12 @@ async function linuxDoCsrfToken(options: LinuxDoOptions) {
     const data = await fetchLinuxDoJson<Record<string, unknown>>('/session/csrf.json', undefined, options);
     const token = typeof data.csrf === 'string' ? data.csrf.trim() : '';
     return token || undefined;
-  } catch {
+  } catch (error) {
+    if (
+      options.signal?.aborted ||
+      (typeof error === 'object' && error !== null && 'status' in error && error.status === 429)
+    )
+      throw error;
     return undefined;
   }
 }
@@ -99,12 +104,13 @@ async function topicsFromLinuxDoSearchData(
   data: Record<string, unknown>,
   options: LinuxDoOptions
 ): Promise<{ items: SearchTopic[]; rawItems: (SearchTopic | null)[]; hasMore: boolean }> {
+  if (!Array.isArray(data.topics)) throw new Error('linux.do 搜索响应缺少主题列表');
   const users = discourseUsersById(data.users);
   const postsByTopicId = new Map<string, Record<string, unknown>>();
   if (Array.isArray(data.posts)) {
     data.posts.filter(isRecord).forEach((post) => postsByTopicId.set(String(post.topic_id), post));
   }
-  const topics = Array.isArray(data.topics) ? data.topics : [];
+  const topics = data.topics;
   const categoryMap = await categoryMapForTopics(data, topics, categoryMapFromData(data), options);
   const rawItems = topics.map<SearchTopic | null>((topic) => {
     const post = isRecord(topic) ? postsByTopicId.get(String(topic.id)) : undefined;
@@ -173,7 +179,7 @@ export async function searchLinuxDo(query: string, options: LinuxDoSearchOptions
         page: scan.page
       },
       options,
-      { referer: searchReferer, csrfToken }
+      { referer: searchReferer, csrfToken, requireObject: true }
     );
     const result = await topicsFromLinuxDoSearchData(data, options);
     const pageSummary = sourceDiagnosticSummary(result);
@@ -183,7 +189,13 @@ export async function searchLinuxDo(query: string, options: LinuxDoSearchOptions
     if (result.rawItems.length && result.hasMore && scan.raw.length < needed) {
       scan = { kind: 'reading', page: scan.page + 1, raw: scan.raw, candidateCount, droppedCount };
     } else {
-      scan = { kind: 'ready', raw: scan.raw, candidateCount, droppedCount, remoteHasMore: result.hasMore };
+      scan = {
+        kind: 'ready',
+        raw: scan.raw,
+        candidateCount,
+        droppedCount,
+        remoteHasMore: result.rawItems.length > 0 && result.hasMore
+      };
     }
   }
   const items = scan.raw.slice(firstOffset, needed).filter((topic): topic is SearchTopic => topic !== null);
@@ -225,7 +237,7 @@ export async function searchLinuxDoSemantic(query: string, options: LinuxDoOptio
       q: cleanQuery
     },
     options,
-    { referer: `${BASE_URL}/search?expanded=true&q=${encodeURIComponent(cleanQuery)}` }
+    { referer: `${BASE_URL}/search?expanded=true&q=${encodeURIComponent(cleanQuery)}`, requireObject: true }
   );
   const parsed = await topicsFromLinuxDoSearchData(data, options);
   const items = parsed.items.map((topic) => ({ ...topic, isAiGenerated: true }));
@@ -237,7 +249,7 @@ export async function searchLinuxDoSemantic(query: string, options: LinuxDoOptio
       candidateCount: summary?.candidateCount || items.length,
       validCount: items.length,
       droppedCount: summary?.droppedCount || 0,
-      isExpectedEmpty: items.length === 0
+      isExpectedEmpty: summary?.isExpectedEmpty === true
     }
   );
 }

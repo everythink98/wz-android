@@ -1,4 +1,5 @@
 import { readInstalledDeviceApk } from './device-apk-install.mjs';
+import { sharedApi35Avd } from './isolated-proof-avd.mjs';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
@@ -7,6 +8,9 @@ import path from 'node:path';
 import os from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
+const proofNamespace = JSON.parse(
+  readFileSync(new URL('../dev/reader-storage-proof/namespace.json', import.meta.url), 'utf8')
+);
 
 const databaseFiles = (file) => [file, `${file}-wal`, `${file}-shm`];
 const version2Files = [
@@ -15,12 +19,20 @@ const version2Files = [
   'files/SQLite/composer-journal.db'
 ].flatMap(databaseFiles);
 export const PROOF_DATABASE_FILES = [...version2Files, ...databaseFiles('files/SQLite/topic-drafts.db')];
+const privateReader = `files/SQLite/${proofNamespace.directory}/reader-data.db`;
+const privateSidecar = `databases/${proofNamespace.sidecar}`;
+export const PRIVATE_PROOF_DATABASE_FILES = [
+  privateReader,
+  privateSidecar,
+  `files/SQLite/${proofNamespace.directory}/composer-journal.db`,
+  `files/SQLite/${proofNamespace.directory}/topic-drafts.db`
+].flatMap(databaseFiles);
 
 const hash = (bytes) => (bytes === null ? null : createHash('sha256').update(bytes).digest('hex'));
 const storageAvds = new Map([
-  [29, 'WZ_ReaderRecovery_API29_20261119'],
-  [30, 'WZ_ReaderStorage_API30_20260910'],
-  [35, 'WZ_ReaderStorage_API35_20260910']
+  [29, ['WZ_ReaderRecovery_API29_20261119']],
+  [30, ['WZ_ReaderStorage_API30_20260910']],
+  [35, ['WZ_ReaderStorage_API35_20260910', sharedApi35Avd]]
 ]);
 const manifestPath = (directory) => path.join(directory, 'checkpoint.json');
 const readManifest = (directory) => JSON.parse(readFileSync(manifestPath(directory), 'utf8'));
@@ -56,7 +68,7 @@ function readModes(device, files) {
 }
 function assertIdentity(actual, expected) {
   if (
-    ![...storageAvds.values()].includes(actual.avd) ||
+    ![...storageAvds.values()].some((names) => names.includes(actual.avd)) ||
     actual.package !== 'com.wz.reader' ||
     !actual.uid ||
     !actual.firstInstallTime ||
@@ -122,7 +134,7 @@ async function withCheckpointLease(directory, operation) {
   return outcome.value;
 }
 
-function logicalSnapshot(directory, files) {
+function logicalSnapshot(directory, files, paths) {
   const scratch = mkdtempSync(path.join(directory, 'readback-'));
   try {
     for (const [file, bytes] of Object.entries(files)) {
@@ -131,7 +143,8 @@ function logicalSnapshot(directory, files) {
       mkdirSync(path.dirname(target), { recursive: true });
       writeFileSync(target, bytes);
     }
-    const draftFile = 'files/SQLite/topic-drafts.db';
+    const [readerFile, , , storageFile, , , journalFile, , , draftFile] = paths;
+    const privateFixture = readerFile === privateReader;
     if (files[draftFile]) {
       const drafts = new DatabaseSync(path.join(scratch, draftFile), { readOnly: true });
       try {
@@ -141,27 +154,39 @@ function logicalSnapshot(directory, files) {
         drafts.close();
       }
     }
-    const reader = new DatabaseSync(path.join(scratch, PROOF_DATABASE_FILES[0]), { readOnly: true });
+    const reader = new DatabaseSync(path.join(scratch, readerFile), { readOnly: true });
     let tables;
     try {
-      tables = [
-        reader.prepare('SELECT * FROM reader_meta ORDER BY id').all(),
-        reader.prepare('SELECT * FROM reader_counts ORDER BY kind').all(),
-        reader.prepare('SELECT * FROM reader_records ORDER BY kind, key').all(),
-        reader.prepare('SELECT * FROM reader_deleted ORDER BY kind, key').all()
-      ];
+      if (
+        privateFixture &&
+        reader.prepare('PRAGMA application_id').get()?.application_id !== proofNamespace.applicationId
+      )
+        throw new Error('Refusing data without the private Reader database owner');
+      // A newly staged private fixture has its owner and legacy sidecar before the first migration creates any tables.
+      const fresh =
+        privateFixture &&
+        reader.prepare('PRAGMA user_version').get()?.user_version === 0 &&
+        !reader.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT 1").get();
+      tables = fresh
+        ? []
+        : [
+            reader.prepare('SELECT * FROM reader_meta ORDER BY id').all(),
+            reader.prepare('SELECT * FROM reader_counts ORDER BY kind').all(),
+            reader.prepare('SELECT * FROM reader_records ORDER BY kind, key').all(),
+            reader.prepare('SELECT * FROM reader_deleted ORDER BY kind, key').all()
+          ];
     } finally {
       reader.close();
     }
-    const storage = new DatabaseSync(path.join(scratch, 'databases/AsyncStorage'), { readOnly: true });
+    const storage = new DatabaseSync(path.join(scratch, storageFile), { readOnly: true });
     try {
       const entries = storage.prepare('SELECT key, value FROM Storage ORDER BY key').all();
       if (entries.find((entry) => entry.key === 'reader-storage-proof-owner')?.value !== 'isolated') {
         throw new Error('Refusing data without the isolated fixture owner');
       }
       let journal = null;
-      if (files['files/SQLite/composer-journal.db'] !== null) {
-        const composer = new DatabaseSync(path.join(scratch, 'files/SQLite/composer-journal.db'), { readOnly: true });
+      if (files[journalFile] !== null) {
+        const composer = new DatabaseSync(path.join(scratch, journalFile), { readOnly: true });
         try {
           journal = {
             version: composer.prepare('PRAGMA user_version').get(),
@@ -184,9 +209,14 @@ function logicalSnapshot(directory, files) {
 }
 
 function restore(directory, device, manifest) {
-  const paths = manifest.version === 2 ? version2Files : PROOF_DATABASE_FILES;
+  const paths =
+    manifest.version === 4
+      ? PRIVATE_PROOF_DATABASE_FILES
+      : manifest.version === 2
+        ? version2Files
+        : PROOF_DATABASE_FILES;
   if (
-    ![2, 3].includes(manifest.version) ||
+    ![2, 3, 4].includes(manifest.version) ||
     manifest.phase !== 'restoring' ||
     !validFileModes(paths, manifest.baseline, manifest.baselineModes) ||
     !validFileModes(paths, manifest.restoreFrom, manifest.restoreFromModes)
@@ -219,7 +249,7 @@ function restore(directory, device, manifest) {
   if (
     !isDeepStrictEqual(hashes(restored), manifest.baseline) ||
     !isDeepStrictEqual(readModes(device, restored), manifest.baselineModes) ||
-    logicalSnapshot(directory, restored) !== manifest.logicalHash
+    logicalSnapshot(directory, restored, paths) !== manifest.logicalHash
   )
     throw new Error('Checkpoint readback differs from baseline');
   manifest.phase = 'restored';
@@ -238,7 +268,7 @@ export async function resumeProofCheckpoint({ directory, device }) {
   return outcome.checkpoint;
 }
 
-export async function withProofCheckpoint({ directory, device, prepare = () => {}, run }) {
+export async function withProofCheckpoint({ directory, device, privateStorage = false, prepare = () => {}, run }) {
   return withCheckpointLease(directory, async () => {
     if (existsSync(manifestPath(directory)) && readManifest(directory).phase !== 'restored') {
       throw new Error('Pending checkpoint blocks new acceptance; preserve it for inspection');
@@ -247,11 +277,12 @@ export async function withProofCheckpoint({ directory, device, prepare = () => {
     assertIdentity(previousIdentity);
     device.stop();
     assertIdentity(device.identity(), previousIdentity);
-    const originals = readFiles(device);
+    const paths = privateStorage ? PRIVATE_PROOF_DATABASE_FILES : PROOF_DATABASE_FILES;
+    const originals = readFiles(device, paths);
     const baselineModes = readModes(device, originals);
-    const logicalHash = logicalSnapshot(directory, originals);
+    const logicalHash = logicalSnapshot(directory, originals, paths);
     const manifest = {
-      version: 3,
+      version: privateStorage ? 4 : 3,
       token: randomUUID(),
       identity: previousIdentity,
       phase: 'running',
@@ -259,7 +290,7 @@ export async function withProofCheckpoint({ directory, device, prepare = () => {
       baselineModes,
       logicalHash
     };
-    for (const file of PROOF_DATABASE_FILES) {
+    for (const file of paths) {
       if (originals[file] === null) continue;
       const target = path.join(directory, 'baseline', file);
       mkdirSync(path.dirname(target), { recursive: true });
@@ -283,7 +314,7 @@ export async function withProofCheckpoint({ directory, device, prepare = () => {
       assertIdentity(device.identity(), manifest.identity);
       device.stop();
       assertIdentity(device.identity(), manifest.identity);
-      const restoreFromFiles = readFiles(device);
+      const restoreFromFiles = readFiles(device, paths);
       manifest.restoreFrom = hashes(restoreFromFiles);
       manifest.restoreFromModes = readModes(device, restoreFromFiles);
       manifest.phase = 'restoring';
@@ -317,13 +348,14 @@ export function proofDeviceForSerial(serial, api = 35) {
   const pkg = 'com.wz.reader';
   const environment = () => {
     const avd = adb('emu', 'avd', 'name').split(/\r?\n/u)[0].trim();
-    if (avd !== storageAvds.get(api) || adb('shell', 'getprop', 'ro.build.version.sdk').trim() !== String(api))
+    if (!storageAvds.get(api)?.includes(avd) || adb('shell', 'getprop', 'ro.build.version.sdk').trim() !== String(api))
       throw new Error(`Refusing non-isolated AVD or mismatched SDK: ${avd}`);
     return avd;
   };
   const avd = environment();
   const fixedFile = (file) => {
-    if (!PROOF_DATABASE_FILES.includes(file)) throw new Error('Not a checkpoint database file');
+    if (!PROOF_DATABASE_FILES.includes(file) && !PRIVATE_PROOF_DATABASE_FILES.includes(file))
+      throw new Error('Not a checkpoint database file');
     return file;
   };
   const fileExists = (file) => {

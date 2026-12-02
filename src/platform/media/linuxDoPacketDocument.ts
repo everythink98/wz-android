@@ -1,6 +1,13 @@
 import { escapeHtmlAttribute } from '@/domain/forum/html';
 import { isLinuxDoPacketCover, LINUX_DO_PACKET_ORIGIN } from '@/domain/forum/linuxDoPacket';
 
+export interface DisplayedPacketCover {
+  cover: string;
+  readPng(signal: AbortSignal): Promise<string>;
+}
+
+export const MAX_PACKET_PNG_CHARACTERS = 24 * 1024 * 1024;
+
 // Chromium owns the credentials. Native callers only receive display or identity status.
 const sessionScript = `
 const report=(status)=>window.ReactNativeWebView.postMessage(status);
@@ -31,7 +38,7 @@ packetIdentity(document.body.dataset.viewer).then(report,error=>report(/^http:[4
   };
 }
 
-// Only the packet site's image enters the page. Its session and image bytes stay in Chromium.
+// The session stays in Chromium. A requested save exports only pixels of the displayed image.
 export function packetCoverDocument(cover: string, username: string) {
   if (!isLinuxDoPacketCover(cover)) throw new Error('红包封面地址无效');
   return {
@@ -77,7 +84,23 @@ async function showCover(){
     if(version===generation)next.src=blob=URL.createObjectURL(svg);
   }catch{failed();}
 }
-document.addEventListener('message',event=>{if(event.data==='refresh')void showCover();});
+document.addEventListener('message',event=>{
+  const command=event.data;
+  if(command==='refresh'){void showCover();return;}
+  if(typeof command!=='string' || !/^packet-save-[0-9]+$/.test(command))return;
+  try{
+    if(image.hidden || !image.complete || !image.naturalWidth || !image.naturalHeight)throw Error();
+    const width=image.naturalWidth,height=image.naturalHeight;
+    const scale=Math.min(1,4096/width,4096/height,Math.sqrt(4194304/(width*height)));
+    const canvas=document.createElement('canvas');
+    canvas.width=Math.max(1,Math.floor(width*scale));
+    canvas.height=Math.max(1,Math.floor(height*scale));
+    canvas.getContext('2d').drawImage(image,0,0,canvas.width,canvas.height);
+    const png=canvas.toDataURL('image/png');
+    if(png.length>${MAX_PACKET_PNG_CHARACTERS} || !png.startsWith('data:image/png;base64,'))throw Error();
+    report(command+':'+png);
+  }catch{report(command+':error');}
+});
 showCover();
 </script></body></html>`
   };

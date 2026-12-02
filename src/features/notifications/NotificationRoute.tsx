@@ -1,3 +1,4 @@
+import { NodeSeekNotificationSearchIncomplete } from '@/domain/forum/replySearchContinuation';
 import {
   createDiscoursePolicyOperation,
   policyRequestBusy,
@@ -16,11 +17,28 @@ import {
 import { createNotificationReadReceipt } from './notificationReadReceipt';
 import { createNotificationConversationHistory } from './notificationConversationHistory';
 import { topicLocationForReply } from '@/domain/forum/topicLocation';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore
+} from 'react';
 import { Alert } from 'react-native';
 import { withPickedAttachmentCopies } from '@/platform/media/pickedAttachmentCopies';
 import * as WebBrowser from 'expo-web-browser';
-import { useFocusEffect, useIsFocused, useNavigation, type CompositeScreenProps } from '@react-navigation/native';
+import {
+  NavigationRouteContext,
+  useFocusEffect,
+  useIsFocused,
+  useNavigation,
+  usePreventRemove,
+  type CompositeScreenProps,
+  type NavigationAction
+} from '@react-navigation/native';
 import type { BottomTabScreenProps } from '@react-navigation/bottom-tabs';
 import {
   focusManager,
@@ -38,7 +56,7 @@ import { isRecord } from '@/domain/forum/html';
 import type { LinuxDoReadResumeOutcome } from '@/domain/session/sessionContracts';
 import type { ReadRecovery } from '@/platform/query/readRecovery';
 import { isDiscourseSource, notificationSources, sourceCatalog } from '@/domain/forum/sourceCatalog';
-import type { ForumNotification, NotificationCategory } from '@/domain/notifications/models';
+import type { ForumNotification, NotificationCategory, NotificationDetail } from '@/domain/notifications/models';
 import { notificationPageError } from '@/domain/notifications/notificationQuality';
 
 import type {
@@ -73,6 +91,7 @@ import { currentNodeImageApiKeyGeneration } from '@/sources/nodeimage/credential
 import { isNodeImageApiKeyExpiredError } from '@/sources/nodeimage/upload';
 import { ContentSourceDisabledState } from '@/ui/controls/FeedbackStates';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
+import type { ComposerCloseRequest } from '@/ui/sheets/useComposerDismissal';
 
 import { notificationErrorAction, sortNotifications } from './notificationPresentation';
 import {
@@ -225,6 +244,7 @@ export function NotificationsRoute({
     source === 'all'
       ? ''
       : categories.find((category) => category.id === selectedCategoryId)?.id || categories[0]?.id || '';
+  const retryCategories = source !== 'all' && (!categoryId || Boolean(categoriesQuery.error));
   const listQueryKey = useMemo(
     () =>
       forumQueryKeys.notificationList({
@@ -735,6 +755,7 @@ export function NotificationsRoute({
   const fetchNextPage = listQuery.fetchNextPage;
   const hasNextPage = listQuery.hasNextPage;
   const isFetchingNextPage = listQuery.isFetchingNextPage;
+  const autoPageAvailable = (listQuery.data?.pages.length ?? 0) < 3;
   const loadMore = useCallback(() => {
     const visit = currentList();
     if (!visit?.sourceAvailable || !hasNextPage || listReads.getRefreshing()) return;
@@ -744,12 +765,21 @@ export function NotificationsRoute({
     if (!fetchingNextPage) void fetchNextPage();
   }, [currentList, fetchNextPage, hasNextPage, listQuery.data, listReads, queryClient]);
   useEffect(() => {
-    if (source === 'all' || !isFocused || !appFocused || items.length || !hasNextPage || isFetchingNextPage) {
+    if (
+      source === 'all' ||
+      !isFocused ||
+      !appFocused ||
+      items.length ||
+      !hasNextPage ||
+      isFetchingNextPage ||
+      !autoPageAvailable
+    ) {
       return;
     }
     loadMore();
   }, [
     loadMore,
+    autoPageAvailable,
     hasNextPage,
     isFetchingNextPage,
     isFocused,
@@ -783,6 +813,8 @@ export function NotificationsRoute({
       if (source !== 'all' && source !== candidate) continue;
       const block = runtime.getReadBlock(candidate);
       if (block) result[candidate] = block;
+      const cleanup = runtime.sourceCleanupFailures[candidate];
+      if (cleanup) result[candidate] = { kind: 'ordinary', message: cleanup.message };
     }
     Object.keys(result).forEach((candidate) => {
       if (!runtime.enabledNotificationSources.includes(candidate as NotificationSource)) {
@@ -810,13 +842,15 @@ export function NotificationsRoute({
     return result;
   }, [errors, listQuery.data, runtime.activeSources, source]);
   const refetch = listQuery.refetch;
+  const refetchCategories = categoriesQuery.refetch;
   const refresh = useCallback(() => {
     const visit = currentList();
     if (!visit?.sourceAvailable) return;
     const request = listReads.beginRefresh();
     if (!request) return;
-    void Promise.allSettled([refetch(), refreshSnapshots()]).finally(() => listReads.finishRefresh(request));
-  }, [currentList, listReads, refetch, refreshSnapshots]);
+    const listRead = source !== 'all' && !categoryId ? refetchCategories() : refetch();
+    void Promise.allSettled([listRead, refreshSnapshots()]).finally(() => listReads.finishRefresh(request));
+  }, [categoryId, currentList, listReads, refetch, refetchCategories, refreshSnapshots, source]);
   const aggregateSourceCovered = useCallback(
     (candidate: NotificationSource, baselineSeq: number) => {
       const latestRuntime = latestRuntimeRef.current;
@@ -881,7 +915,6 @@ export function NotificationsRoute({
           });
         }
       };
-      const retryCategories = source !== 'all' && Boolean(categoriesQuery.error);
       try {
         if (!current()) return 'stale';
         let result: Parameters<typeof commitNotificationSourceRetry>[2] | undefined;
@@ -940,7 +973,7 @@ export function NotificationsRoute({
     },
     [
       activeListRef,
-      categoriesQuery.error,
+      retryCategories,
       categoriesQueryKey,
       categoryId,
       latestRuntimeRef,
@@ -1045,6 +1078,8 @@ export function NotificationsRoute({
         listRecoveries.pending
       )
         return;
+      const cleanup = runtime.sourceCleanupFailures[candidate];
+      if (cleanup) return cleanup.retry();
       const intent = listRecoveries.begin();
       if (!intent) return;
       const epoch = runtime.sessionEpochs[candidate];
@@ -1064,7 +1099,7 @@ export function NotificationsRoute({
         latestRuntimeRef.current.sessionEpochs[candidate] === epoch &&
         (!expectedIdentityKey || latestRuntimeRef.current.identityKeys[candidate] === expectedIdentityKey);
       const recovery: ReadRecovery = {
-        queryKey: source !== 'all' && categoriesQuery.error ? categoriesQueryKey : listQueryKey,
+        queryKey: retryCategories ? categoriesQueryKey : listQueryKey,
         explicit: true,
         isCurrent: current,
         cancel: () => {
@@ -1124,7 +1159,7 @@ export function NotificationsRoute({
     },
     [
       activeListRef,
-      categoriesQuery.error,
+      retryCategories,
       categoriesQueryKey,
       currentList,
       errors,
@@ -1247,17 +1282,6 @@ export function NotificationsRoute({
                 if (markAllRef.current !== run || controller.signal.aborted) return;
                 runtime.notify(result.confirmed ? '已按原站状态标记全部已读' : result.message || '原站未确认已读');
               })
-              .finally(async () => {
-                await Promise.all([
-                  queryClient.invalidateQueries({ queryKey: [...forumQueryKeys.notifications(source), 'list'] }),
-                  queryClient.invalidateQueries({ queryKey: [...forumQueryKeys.notifications('all'), 'list'] }),
-                  runtime.refreshSnapshots({
-                    source,
-                    identityKey: expectedIdentityKey,
-                    sessionEpoch: selectedSourceEpoch
-                  })
-                ]);
-              })
               .catch((error) => {
                 if (markAllRef.current === run && !controller.signal.aborted) {
                   const message = errorMessage(error);
@@ -1271,9 +1295,19 @@ export function NotificationsRoute({
                 }
               })
               .finally(() => {
-                if (markAllRef.current !== run) return;
-                markAllRef.current = { phase: 'idle' };
-                setMarkAllBusy(false);
+                if (markAllRef.current === run) {
+                  markAllRef.current = { phase: 'idle' };
+                  setMarkAllBusy(false);
+                }
+                return Promise.allSettled([
+                  queryClient.invalidateQueries({ queryKey: [...forumQueryKeys.notifications(source), 'list'] }),
+                  queryClient.invalidateQueries({ queryKey: [...forumQueryKeys.notifications('all'), 'list'] }),
+                  runtime.refreshSnapshots({
+                    source,
+                    identityKey: expectedIdentityKey,
+                    sessionEpoch: selectedSourceEpoch
+                  })
+                ]);
               });
           }
         }
@@ -1430,10 +1464,19 @@ export function NotificationsRoute({
 
 type NotificationDetailRouteProps = NativeStackScreenProps<RootStackParamList, 'NotificationDetail'>;
 
+function MessageReplyRemovalGuard({ onRemove }: { onRemove: (action: NavigationAction) => void }) {
+  usePreventRemove(true, ({ data }) => onRemove(data.action));
+  return null;
+}
+
 export function NotificationDetailRoute({ navigation, route }: NotificationDetailRouteProps) {
   const runtime = useNotificationRouteRuntime();
   const source = route.params.notification.source;
-  if (!runtime.enabledNotificationSources.includes(source)) {
+  const enabled = runtime.enabledNotificationSources.includes(source);
+  useLayoutEffect(() => {
+    if (!enabled) navigation.setOptions?.({ title: '消息详情', headerTitle: undefined });
+  }, [enabled, navigation]);
+  if (!enabled) {
     return <ContentSourceDisabledState source={source} navigation={navigation} />;
   }
   return (
@@ -1477,14 +1520,15 @@ function EnabledNotificationDetailRoute({
 
   const [replyContent, setReplyContent] = useState('');
   const replyDraftRevisionRef = useRef(0);
-  const changeReplyContent = useCallback((content: string) => {
-    replyDraftRevisionRef.current += 1;
-    setReplyContent(content);
-  }, []);
   const [replyPendingNodeSeekPolls, setReplyPendingNodeSeekPolls] = useState<PendingNodeSeekPoll[]>([]);
   const [replyError, setReplyError] = useState('');
   const [replyStatus, setReplyStatus] = useState('');
-  const [replyVisible, setReplyVisible] = useState(false);
+  const [openReplyFormat, setOpenReplyFormat] = useState<NonNullable<NotificationDetail['reply']>['format'] | null>(
+    null
+  );
+  const replyVisible = openReplyFormat !== null;
+  const replyCloseRequest = useRef<ComposerCloseRequest>(null);
+  const navigationRoute = useContext(NavigationRouteContext);
   const replyScopeRef = useCommittedRef({ canAccessSource, identityKey, itemId: item.id, replySessionEpoch });
   const showDetailVerification = useCallback(
     (error: unknown) => {
@@ -1517,10 +1561,19 @@ function EnabledNotificationDetailRoute({
     isUncertain: isReplyUncertain,
     forgetUncertain: forgetUncertainReplies,
     beginConfirmation: beginReplyConfirmation,
+    cancelChangedDraft,
     consumeConfirmation: consumeReplyConfirmation,
     cancelConfirmation: cancelReplyConfirmation,
     cancel: cancelReply
   } = useNotificationReplyOperation(() => replyScopeRef.current);
+  const changeReplyContent = useCallback(
+    (content: string) => {
+      cancelChangedDraft(content);
+      replyDraftRevisionRef.current += 1;
+      setReplyContent(content);
+    },
+    [cancelChangedDraft]
+  );
 
   const [policyError, setPolicyError] = useState('');
 
@@ -1555,7 +1608,7 @@ function EnabledNotificationDetailRoute({
 
   useEffect(
     () => cancelReplyConfirmation,
-    [cancelReplyConfirmation, replyContent, routeFocused, canAccessSource, identityKey, replySessionEpoch]
+    [cancelReplyConfirmation, routeFocused, canAccessSource, identityKey, item.id, replySessionEpoch]
   );
   useEffect(
     () =>
@@ -1568,32 +1621,52 @@ function EnabledNotificationDetailRoute({
       }),
     [cancelReply, cancelReplyConfirmation, isReplySending]
   );
-  const detailQueryKey = forumQueryKeys.notificationDetail({
-    source: item.source,
-    identityKey,
-    notificationId: item.id,
-    sessionEpoch: replySessionEpoch
-  });
+  const detailQueryKey = useMemo(
+    () =>
+      forumQueryKeys.notificationDetail({
+        source: item.source,
+        identityKey,
+        notificationId: item.id,
+        sessionEpoch: replySessionEpoch
+      }),
+    [identityKey, item.id, item.source, replySessionEpoch]
+  );
+  useEffect(() => {
+    if (!routeFocused) return;
+    return () => {
+      // The observer switches its query after effects clean up. Keep any other open copy of this detail.
+      queueMicrotask(() => {
+        const query = queryClient.getQueryCache().find({ queryKey: detailQueryKey, exact: true });
+        if (!(query?.state.error instanceof NodeSeekNotificationSearchIncomplete) || query.getObserversCount() > 0)
+          return;
+        if (query.state.data !== undefined) queryClient.setQueryData(detailQueryKey, query.state.data);
+        else queryClient.removeQueries({ queryKey: detailQueryKey, exact: true });
+      });
+    };
+  }, [detailQueryKey, queryClient, routeFocused]);
   const detailReadTraceRef = useRef<DiagnosticTrace | undefined>(undefined);
   const policyAccount = item.source === 'linuxdo' ? { identityKey, sessionEpoch: replySessionEpoch } : undefined;
   const policyState = useDiscoursePolicyState(policyAccount);
-  const detailRead = {
-    queryKey: detailQueryKey,
-    queryFn: async ({ signal }: { signal: AbortSignal }) => {
-      const topicId =
-        item.target.type === 'topic' || item.target.type === 'topic-post' ? item.target.topicId : undefined;
-      const observe =
-        policyAccount && topicId ? captureDiscoursePolicyRead(queryClient, policyAccount, topicId, true) : undefined;
-      const detail = await (detailReadTraceRef.current
+  const readDetailPage = async (signal: AbortSignal, search?: NodeSeekNotificationSearchIncomplete) => {
+    const topicId = item.target.type === 'topic' || item.target.type === 'topic-post' ? item.target.topicId : undefined;
+    const observe =
+      policyAccount && topicId ? captureDiscoursePolicyRead(queryClient, policyAccount, topicId, true) : undefined;
+    const detail = await (search
+      ? runtime.gateway.loadDetail(item, identityKey, signal, detailReadTraceRef.current, search)
+      : detailReadTraceRef.current
         ? runtime.gateway.loadDetail(item, identityKey, signal, detailReadTraceRef.current)
         : runtime.gateway.loadDetail(item, identityKey, signal));
-      return !signal.aborted && observe ? observe(detail) : detail;
-    }
+    return !signal.aborted && observe ? observe(detail) : detail;
+  };
+  const detailRead = {
+    queryKey: detailQueryKey,
+    queryFn: ({ signal }: { signal: AbortSignal }) => readDetailPage(signal)
   };
   const detailQuery = useQuery({
     ...detailRead,
     subscribed: routeFocused,
-    enabled: canAccessSource && routeFocused,
+    enabled: (query) =>
+      canAccessSource && routeFocused && !(query.state.error instanceof NodeSeekNotificationSearchIncomplete),
     staleTime: 0,
     refetchOnMount: 'always',
     refetchOnWindowFocus: true,
@@ -1602,12 +1675,12 @@ function EnabledNotificationDetailRoute({
     refetchIntervalInBackground: false
   });
   const [detailRecoveries] = useState(createNotificationRecoveryOwner);
-  const detailRecoveryScopeRef = useCommittedRef({ runtime, routeFocused });
+  const detailRecoveryScopeRef = useCommittedRef({ runtime, routeFocused, itemId: item.id, source: item.source });
   useEffect(
     () => () => {
       detailRecoveries.cancel();
     },
-    [routeFocused, detailRecoveries]
+    [routeFocused, detailRecoveries, item.id, item.source, identityKey]
   );
   useEffect(
     () =>
@@ -1623,6 +1696,8 @@ function EnabledNotificationDetailRoute({
   }, [currentIdentityKey, identityKey, detailRecoveries]);
   const needsLogin = !currentIdentityKey && !runtime.sessions[item.source].isLoggedIn;
   const detailReadError = detailQuery.error ? sourceErrorFromUnknown(item.source, detailQuery.error) : undefined;
+  const pendingReplySearch =
+    detailQuery.error instanceof NodeSeekNotificationSearchIncomplete ? detailQuery.error : undefined;
   const retryDetail = useLatestCallback(async () => {
     const trace = beginDiagnosticTrace('source', 'notification-detail-retry', {
       source: item.source,
@@ -1643,6 +1718,8 @@ function EnabledNotificationDetailRoute({
       const latest = detailRecoveryScopeRef.current;
       return (
         detailRecoveries.current(intent) &&
+        latest.itemId === item.id &&
+        latest.source === item.source &&
         latest.routeFocused &&
         focusManager.isFocused() &&
         latest.runtime.enabledNotificationSources.includes(item.source) &&
@@ -1722,6 +1799,20 @@ function EnabledNotificationDetailRoute({
         return;
       }
       if (!canAccessSource) return;
+      if (pendingReplySearch && exactCurrent()) {
+        const result = await resumeExactQuery(
+          queryClient,
+          { ...detailRead, queryFn: ({ signal }) => readDetailPage(signal, pendingReplySearch) },
+          exactCurrent,
+          intent.controller.signal
+        );
+        finishDiagnosticTrace(
+          trace,
+          result.kind === 'success' ? 'success' : result.kind === 'stale' ? 'stale' : 'failure',
+          { source: item.source }
+        );
+        return;
+      }
       let info = detailReadError;
       if (notificationErrorAction(info) === '重试') {
         markDiagnosticStage(trace, 'credential', { source: item.source, state: 'session-check' });
@@ -1792,32 +1883,6 @@ function EnabledNotificationDetailRoute({
   const policyRecord = policy ? policyState[policy.postId] : undefined;
   const policyMarker = policyRecord?.phase === 'awaiting-readback' ? policyRecord.receipt : undefined;
   const policyBlocked = policy ? selectDiscoursePolicyWriteBlock(policyState, policy) : undefined;
-  useEffect(() => {
-    const messages = detailQuery.data?.messages;
-    const pagination = detailQuery.data?.messageHistory;
-    if (
-      !canAccessSource ||
-      !messages ||
-      !pagination ||
-      !detailQuery.isSuccess ||
-      detailQuery.isFetching ||
-      !routeFocused
-    )
-      return;
-    historyFlow.latest(replySessionEpoch, messages, pagination.olderCursor, pagination.newerCursor);
-    publishHistory();
-  }, [
-    canAccessSource,
-    cancelHistory,
-    detailQuery.data,
-    detailQuery.dataUpdatedAt,
-    detailQuery.isFetching,
-    detailQuery.isSuccess,
-    historyFlow,
-    replySessionEpoch,
-    routeFocused,
-    publishHistory
-  ]);
   const historyRequestCurrent = useCallback(
     (controller: AbortController, sessionEpoch: number) =>
       historyFlow.owns(controller) &&
@@ -1828,49 +1893,80 @@ function EnabledNotificationDetailRoute({
       focusManager.isFocused(),
     [historyScopeRef, historyFlow]
   );
-  const loadMessageHistory = useLatestCallback(async (direction: 'earlier' | 'later') => {
-    const history = historyFlow.committed;
+  const loadMessageHistory = useLatestCallback(
+    async (direction: 'earlier' | 'later', tailRefresh?: NonNullable<ReturnType<typeof historyFlow.beginLater>>) => {
+      const history = historyFlow.committed;
+      if (
+        !history ||
+        history.sessionEpoch !== replySessionEpoch ||
+        !canAccessSource ||
+        !routeFocused ||
+        !focusManager.isFocused()
+      )
+        return;
+      const request =
+        tailRefresh ??
+        (direction === 'earlier'
+          ? historyFlow.beginEarlier(history.sessionEpoch)
+          : historyFlow.beginLater(history.sessionEpoch));
+      if (!request) return;
+      const controller = request.controller;
+      publishHistory();
+      try {
+        const notification = item.source === 'yaohuo' ? (detailQuery.data?.notification ?? item) : item;
+        if (direction === 'earlier') {
+          const page = await gateway.loadEarlierMessages(notification, request.cursor, identityKey, controller.signal);
+          if (!historyRequestCurrent(controller, history.sessionEpoch)) return;
+          historyFlow.receivedEarlier(controller, page);
+        } else {
+          const page = await gateway.loadLaterMessages(notification, request.cursor, identityKey, controller.signal);
+          if (!historyRequestCurrent(controller, history.sessionEpoch)) return;
+          historyFlow.receivedLater(controller, page);
+        }
+        publishHistory();
+      } catch (error) {
+        if (historyRequestCurrent(controller, history.sessionEpoch)) {
+          historyFlow.failed(
+            controller,
+            `${direction === 'earlier' ? '更早' : '更新'}消息读取失败：${errorMessage(error)}`
+          );
+          publishHistory();
+          showDetailVerification(error);
+        }
+      } finally {
+        historyFlow.finished(controller);
+        publishHistory();
+      }
+    }
+  );
+  useEffect(() => {
+    const messages = detailQuery.data?.messages;
+    const pagination = detailQuery.data?.messageHistory;
     if (
-      !history ||
-      history.sessionEpoch !== replySessionEpoch ||
       !canAccessSource ||
+      !messages ||
+      !pagination ||
+      !detailQuery.isSuccess ||
+      detailQuery.isFetching ||
       !routeFocused ||
       !focusManager.isFocused()
     )
       return;
-    const request =
-      direction === 'earlier'
-        ? historyFlow.beginEarlier(history.sessionEpoch)
-        : historyFlow.beginLater(history.sessionEpoch);
-    if (!request) return;
-    const controller = request.controller;
+    const tailRefresh = historyFlow.latest(replySessionEpoch, messages, pagination.olderCursor, pagination.newerCursor);
     publishHistory();
-    try {
-      const notification = item.source === 'yaohuo' ? (detailQuery.data?.notification ?? item) : item;
-      if (direction === 'earlier') {
-        const page = await gateway.loadEarlierMessages(notification, request.cursor, identityKey, controller.signal);
-        if (!historyRequestCurrent(controller, history.sessionEpoch)) return;
-        historyFlow.receivedEarlier(controller, page);
-      } else {
-        const page = await gateway.loadLaterMessages(notification, request.cursor, identityKey, controller.signal);
-        if (!historyRequestCurrent(controller, history.sessionEpoch)) return;
-        historyFlow.receivedLater(controller, page);
-      }
-      publishHistory();
-    } catch (error) {
-      if (historyRequestCurrent(controller, history.sessionEpoch)) {
-        historyFlow.failed(
-          controller,
-          `${direction === 'earlier' ? '更早' : '更新'}消息读取失败：${errorMessage(error)}`
-        );
-        publishHistory();
-        showDetailVerification(error);
-      }
-    } finally {
-      historyFlow.finished(controller);
-      publishHistory();
-    }
-  });
+    if (tailRefresh) void loadMessageHistory('later', tailRefresh);
+  }, [
+    canAccessSource,
+    detailQuery.data,
+    detailQuery.dataUpdatedAt,
+    detailQuery.isFetching,
+    detailQuery.isSuccess,
+    historyFlow,
+    loadMessageHistory,
+    publishHistory,
+    replySessionEpoch,
+    routeFocused
+  ]);
   const resetMessageHistory = useLatestCallback(async () => {
     if (!canAccessSource || !routeFocused || !focusManager.isFocused()) return;
     const request = historyFlow.beginReset();
@@ -1994,7 +2090,7 @@ function EnabledNotificationDetailRoute({
     }
     setReplyError('');
     setReplyStatus('');
-    setReplyVisible(false);
+    setOpenReplyFormat(null);
   }, [cancelReply, canAccessSource, currentIdentityKey, identityKey, forgetUncertainReplies]);
   useEffect(() => {
     readReceipt.beginVisit();
@@ -2244,6 +2340,11 @@ function EnabledNotificationDetailRoute({
       );
     }
   });
+  const runAfterReplyClose = useLatestCallback((action?: NavigationAction) => {
+    if (!routeFocused || !focusManager.isFocused() || !canAccessSource) return;
+    if (action) navigation.dispatch(action);
+    else void detailQuery.refetch();
+  });
   const submitReply = useCallback(
     (snapshot?: ComposerSnapshot, settleSubmission?: ComposerSubmissionSettlement) => {
       const submittedSnapshot = snapshot && Array.isArray(snapshot.validationIssues) ? snapshot : undefined;
@@ -2256,7 +2357,8 @@ function EnabledNotificationDetailRoute({
         hasReplyOperation() ||
         !submittedContent.trim() ||
         submittedSnapshot?.validationIssues.length ||
-        detailQuery.data?.reply?.disabledReason
+        !detailQuery.data?.reply ||
+        detailQuery.data.reply.disabledReason
       ) {
         return;
       }
@@ -2291,7 +2393,7 @@ function EnabledNotificationDetailRoute({
               setReplyContent('');
               setReplyPendingNodeSeekPolls([]);
               setReplyStatus('');
-              setReplyVisible(false);
+              setOpenReplyFormat(null);
               return true;
             };
             if (!isCurrent()) return;
@@ -2328,7 +2430,7 @@ function EnabledNotificationDetailRoute({
       if (!isReplyUncertain(contentKey)) {
         return send();
       }
-      const confirmation = beginReplyConfirmation();
+      const confirmation = beginReplyConfirmation(submittedContent);
       if (!confirmation) return;
       const confirmCurrent = () => consumeReplyConfirmation(confirmation);
       const dismissConfirmation = () => {
@@ -2347,8 +2449,8 @@ function EnabledNotificationDetailRoute({
             text: '核对会话',
             onPress: () => {
               if (!confirmCurrent()) return;
-              setReplyVisible(false);
-              void detailQuery.refetch();
+              if (replyCloseRequest.current) replyCloseRequest.current(runAfterReplyClose);
+              else runAfterReplyClose();
               confirmation.complete();
             }
           },
@@ -2386,11 +2488,14 @@ function EnabledNotificationDetailRoute({
       markReplyUncertain,
       isReplyUncertain,
       beginReplyConfirmation,
-      consumeReplyConfirmation
+      consumeReplyConfirmation,
+      runAfterReplyClose
     ]
   );
   const uploadReplyImage = useCallback(async () => {
+    const ownsFocus = () => routeFocused && (navigation.isFocused?.() ?? true) && focusManager.isFocused();
     if (
+      !ownsFocus() ||
       !canAccessSource ||
       hasReplyOperation() ||
       detailQuery.data?.reply?.format !== 'markdown' ||
@@ -2402,6 +2507,10 @@ function EnabledNotificationDetailRoute({
     const run = beginReplyUpload({ identityKey, itemId: item.id, replySessionEpoch });
     if (!run) return undefined;
     const { controller } = run;
+    const stopRoute = navigation.addListener?.('blur', () => controller.abort());
+    const stopPreparing = focusManager.subscribe((focused) => {
+      if (!focused) controller.abort();
+    });
     setReplyError('');
     setReplyStatus('');
     try {
@@ -2422,6 +2531,7 @@ function EnabledNotificationDetailRoute({
         }
       };
       assertCurrent();
+      if (!ownsFocus()) return undefined;
       let nodeImageApiKey: string | undefined;
       if (item.source === 'nodeseek') {
         nodeImageApiKey = (await runtime.composer.ensureNodeImageApiKey()) || undefined;
@@ -2431,11 +2541,13 @@ function EnabledNotificationDetailRoute({
           throw new Error('NodeImage API Key 不可用，请到账号中心重新获取授权或手动粘贴');
         }
       }
+      if (!ownsFocus()) return undefined;
+      stopPreparing();
       return await withPickedAttachmentCopies(
         { type: 'image/*', maxFiles: 1, maxBytes: MAX_REPLY_IMAGE_UPLOAD_BYTES },
         async (picked) => {
           assertCurrent();
-          if (picked.canceled || !picked.assets?.[0]) return undefined;
+          if (!ownsFocus() || picked.canceled || !picked.assets?.[0]) return undefined;
           const file = normalizeReplyImageAsset(picked.assets[0]);
           const result = await gateway.uploadReplyImage(item.source, {
             expectedIdentityKey: identityKey,
@@ -2459,6 +2571,8 @@ function EnabledNotificationDetailRoute({
       );
       return undefined;
     } finally {
+      stopPreparing();
+      stopRoute?.();
       finishReply(controller);
     }
   }, [
@@ -2471,6 +2585,8 @@ function EnabledNotificationDetailRoute({
     hasReplyOperation,
     beginReplyUpload,
     finishReply,
+    navigation,
+    routeFocused,
     showDetailVerification,
     item.id,
     replySessionEpoch
@@ -2483,11 +2599,11 @@ function EnabledNotificationDetailRoute({
         navigation.navigate('Topic', { topic, location: linkedTopic ? linkedLocation : location })
       );
   });
-  return (
+  const screen = (
     <NotificationDetailScreen
       canOpenTopic={Boolean(targetTopic)}
       canRetry={canAccessSource || needsLogin}
-      retryLabel={needsLogin ? '去登录' : notificationErrorAction(detailReadError)}
+      retryLabel={needsLogin ? '去登录' : pendingReplySearch ? '继续查找' : notificationErrorAction(detailReadError)}
       contentWidth={runtime.contentWidth}
       detail={canAccessSource ? displayDetail : undefined}
       error={canAccessSource ? (detailQuery.error ? errorMessage(detailQuery.error) : undefined) : accessError}
@@ -2507,6 +2623,13 @@ function EnabledNotificationDetailRoute({
           : undefined
       }
       replyBusy={replyBusy}
+      replyCloseRequestRef={replyCloseRequest}
+      pendingReplyTarget={
+        canAccessSource && openReplyFormat
+          ? { id: item.id, source: item.source, format: openReplyFormat, disabledReason: '请先核对会话后再发送。' }
+          : undefined
+      }
+      replySessionEpoch={replySessionEpoch}
       replyContent={replyContent}
       replyPendingNodeSeekPolls={replyPendingNodeSeekPolls}
       discourseEmojiUrls={discourseEmojiUrls}
@@ -2556,12 +2679,14 @@ function EnabledNotificationDetailRoute({
       onOpenReply={() => {
         setReplyError('');
         setReplyStatus('');
-        setReplyVisible(true);
+        setOpenReplyFormat(detailQuery.data?.reply?.format ?? null);
       }}
-      onReplyClose={() => setReplyVisible(false)}
+      onReplyClose={() => setOpenReplyFormat(null)}
+      onBackAfterReplyClose={() => {
+        if (navigation.isFocused()) navigation.goBack();
+      }}
       onReplyContentChange={changeReplyContent}
       onReplySnapshot={(snapshot) => {
-        changeReplyContent(snapshot.markdown);
         setReplyPendingNodeSeekPolls(snapshot.pendingNodeSeekPolls);
       }}
       onSubmitReply={submitReply}
@@ -2571,6 +2696,20 @@ function EnabledNotificationDetailRoute({
       onUseLinuxDoTemplate={item.source === 'linuxdo' ? useLinuxDoTemplate : undefined}
       onUploadReplyImage={uploadReplyImage}
     />
+  );
+  return (
+    <>
+      {screen}
+      {navigationRoute?.key === route.key && replyVisible && canAccessSource && (
+        <MessageReplyRemovalGuard
+          onRemove={(action) => {
+            const close = replyCloseRequest.current;
+            if (close) close(() => runAfterReplyClose(action));
+            else runAfterReplyClose(action);
+          }}
+        />
+      )}
+    </>
   );
 }
 
@@ -2618,19 +2757,8 @@ export function NotificationSettingsRoute() {
     [latestRuntimeRef, navigation]
   );
   const notifyPermissionOutcome = useCallback(
-    (outcome: NotificationOperationOutcome | boolean, enabled: boolean) => {
+    (outcome: NotificationOperationOutcome, enabled: boolean) => {
       if (!enabled || !mountedRef.current) return;
-      if (typeof outcome === 'boolean') {
-        if (outcome) return;
-        const currentPermission =
-          latestRuntimeRef.current.readPermissionState?.() ?? latestRuntimeRef.current.permission;
-        runtime.notify(
-          currentPermission === 'unavailable'
-            ? '系统通知权限读取失败，已保留你的设置，请重试通知初始化'
-            : '系统通知权限未开启，已保留你的设置'
-        );
-        return;
-      }
       if (outcome.status === 'invalidated') return;
       if (outcome.status === 'permission-read-failed') {
         runtime.notify('系统通知权限读取失败，已保留你的设置，请重试通知初始化');
@@ -2640,7 +2768,7 @@ export function NotificationSettingsRoute() {
         runtime.notify('系统通知权限未开启，已保留你的设置');
       }
     },
-    [latestRuntimeRef, runtime]
+    [runtime]
   );
   const toggleGlobal = useCallback(
     (enabled: boolean) => {
@@ -2692,14 +2820,11 @@ export function NotificationSettingsRoute() {
       onOpenSystemSettings={() => {
         if (navigation.isFocused()) void runtime.openSystemSettings();
       }}
-      onRequestPermission={
-        runtime.requestPermission
-          ? () =>
-              run(async (current) => {
-                const outcome = await runtime.requestPermission?.();
-                if (outcome && current()) notifyPermissionOutcome(outcome, true);
-              })
-          : undefined
+      onRequestPermission={() =>
+        run(async (current) => {
+          const outcome = await runtime.requestPermission();
+          if (current()) notifyPermissionOutcome(outcome, true);
+        })
       }
       onToggleGlobal={toggleGlobal}
       onToggleSource={(source, enabled) => run(() => runtime.setSourceEnabled(source, enabled))}

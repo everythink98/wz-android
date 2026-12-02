@@ -5,6 +5,7 @@ import {
   getChangedRanges,
   mergeAttributes,
   type JSONContent,
+  type MarkdownTokenizer,
   type Editor as TiptapEditor
 } from '@tiptap/core';
 import { Markdown } from '@tiptap/markdown';
@@ -25,8 +26,36 @@ import { Paragraph } from '@tiptap/extension-paragraph';
 import { EditorState, StateEffect, StateField, Transaction as CodeMirrorTransaction } from '@codemirror/state';
 import { Decoration as SourceDecoration, EditorView, WidgetType, keymap } from '@codemirror/view';
 import { markdown as markdownLanguage } from '@codemirror/lang-markdown';
+import { parser as markdownParser } from '@lezer/markdown';
 import { defaultKeymap, history, historyKeymap, indentWithTab, redo, undo } from '@codemirror/commands';
 import DOMPurify from 'dompurify';
+import {
+  Bold,
+  ChartColumnIncreasing,
+  ChevronDown,
+  CodeXml,
+  Eye,
+  FileText,
+  Italic,
+  Link as LinkIcon,
+  List,
+  Minus,
+  Pilcrow,
+  Plus,
+  Quote,
+  Redo2,
+  Search,
+  SquareCode,
+  Strikethrough,
+  Table2,
+  Trash2,
+  Type,
+  Underline,
+  Undo2,
+  Wallet,
+  Wrench,
+  X
+} from 'lucide-react';
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -35,8 +64,11 @@ import { createEditorRuntimeDocument } from './editorRuntimeDocument';
 import { createEditorRuntimePanels } from './editorRuntimePanels';
 import { createEditorPollCapabilities, createEditorTemplateCatalog } from './editorRuntimeCatalogs';
 import {
+  MAX_COMPOSER_MARKDOWN_LENGTH,
+  composerMarkdownIsEmpty,
   MAX_COMPOSER_POLL_COUNT,
   MAX_COMPOSER_VALIDATION_ISSUES,
+  generateNodeSeekPendingPollId,
   generateNodeSeekStardustRefId,
   nodeSeekPendingPollIdFromToken,
   nodeSeekPendingPollToken,
@@ -62,13 +94,13 @@ import {
 } from '@/domain/forum/linuxDoPoll';
 import { NODESEEK_STICKER_CATEGORIES, nodeSeekStickerForCode } from '@/domain/forum/nodeSeekStickers';
 import { maskMarkdownCode } from '@/domain/forum/markdownCode';
+import { htmlTagAttribute, transformHtmlSegments } from '@/domain/forum/htmlSegments';
 import { useCommittedRef, useCommitRefValue } from '@/ui/hooks/useCommittedRef';
 import {
   composerHostMessageSchema,
   nextComposerRequestId,
   EDIT_RECOVERY_CHUNK_LENGTH,
   linuxDoPollCapabilitiesSchema,
-  MAX_COMPOSER_MARKDOWN_LENGTH,
   type ComposerHostMessage,
   type ComposerToolbarAction,
   type ComposerToolbarState as HostToolbarState
@@ -230,14 +262,14 @@ function setExpressionConfig(editor: TiptapEditor | null, config: RuntimeConfig 
   if (!editor) return;
   ((editor.storage as unknown as Record<string, unknown>).image as { config: RuntimeConfig | null }).config = config;
   const storage = (editor.storage as unknown as Record<string, unknown>).forumExpression as ExpressionStorage;
+  const previous = storage.config;
   storage.config = config;
-  storage.refreshers.forEach((refresh) => refresh());
-}
-
-function syncEditorEmptyState(editor: TiptapEditor) {
-  const firstChild = editor.state.doc.firstChild;
-  editor.view.dom.dataset.empty =
-    editor.state.doc.childCount === 1 && firstChild?.isTextblock && firstChild.content.size === 0 ? 'true' : 'false';
+  if (
+    previous?.site !== config?.site ||
+    (config?.site === 'linuxdo' && previous?.discourseEmoji !== config.discourseEmoji)
+  ) {
+    storage.refreshers.forEach((refresh) => refresh());
+  }
 }
 
 function replaceRichMarkdownDocument(editor: TiptapEditor | null, markdown: string) {
@@ -247,7 +279,45 @@ function replaceRichMarkdownDocument(editor: TiptapEditor | null, markdown: stri
     .setMeta('addToHistory', false)
     .setContent(markdown, { contentType: 'markdown', emitUpdate: false })
     .run();
-  syncEditorEmptyState(editor);
+}
+
+// Neither editor exposes a public synchronous DOM flush. Keep the pinned input-observer contract at this boundary.
+function flushInputForClose(view: EditorView | TiptapEditor['view']) {
+  const source = view instanceof EditorView;
+  const observer:
+    | {
+        flush(): void;
+        flushSoon(): void;
+        pendingRecords(): unknown;
+        delayedAndroidKey?: unknown;
+        delayedFlush?: number;
+        flushingSoon?: number;
+      }
+    | undefined = Reflect.get(view, source ? 'observer' : 'domObserver');
+  if (
+    !observer ||
+    typeof observer.flush !== 'function' ||
+    typeof observer.flushSoon !== 'function' ||
+    typeof observer.pendingRecords !== 'function'
+  )
+    return false;
+  const inputSettled = () =>
+    source
+      ? !view.compositionStarted && observer.delayedAndroidKey === null && observer.delayedFlush === -1
+      : !view.composing && observer.flushingSoon === -1;
+  if (!inputSettled()) return false;
+  const queued = observer.pendingRecords();
+  if (!Array.isArray(queued)) return false;
+  if (queued.length) {
+    observer.flush();
+    const remaining = observer.pendingRecords();
+    if (!Array.isArray(remaining) || remaining.length) {
+      // pendingRecords takes native records into the editor's queue. Let its own observer finish processing them.
+      observer.flushSoon();
+      return false;
+    }
+  }
+  return inputSettled();
 }
 
 const pendingPolls = new Map<string, PendingNodeSeekPoll>();
@@ -293,6 +363,8 @@ function markdownTokenFromStart(source: string, prefix: string) {
   while (end < source.length && !/[\s<>"']/u.test(source[end]!)) end += 1;
   return source.slice(0, end);
 }
+
+const pendingPollPrefix = '<!-- wz:nodeseek-poll:';
 
 const PendingNodeSeekPollNode = TiptapNode.create({
   name: 'pendingNodeSeekPoll',
@@ -340,10 +412,10 @@ const PendingNodeSeekPollNode = TiptapNode.create({
   markdownTokenizer: {
     name: 'pendingNodeSeekPoll',
     level: 'block',
-    start: (source) => source.indexOf('<!-- wz:nodeseek-poll:'),
+    start: (source) => source.indexOf(pendingPollPrefix),
     tokenize(source) {
       const suffix = ' -->';
-      if (!source.startsWith('<!-- wz:nodeseek-poll:')) return undefined;
+      if (!source.startsWith(pendingPollPrefix)) return undefined;
       const end = source.indexOf(suffix);
       if (end < 0) return undefined;
       const raw = source.slice(0, end + suffix.length);
@@ -410,6 +482,7 @@ const NodeSeekRemotePollNode = TiptapNode.create({
   }
 });
 
+const stardustPrefix = 'nsapp://stardust-receive?';
 const NodeSeekStardustNode = TiptapNode.create({
   name: 'nodeSeekStardust',
   group: 'block',
@@ -447,9 +520,9 @@ const NodeSeekStardustNode = TiptapNode.create({
   markdownTokenizer: {
     name: 'nodeSeekStardust',
     level: 'block',
-    start: (source) => source.indexOf('nsapp://stardust-receive?'),
+    start: (source) => source.indexOf(stardustPrefix),
     tokenize(source) {
-      const raw = markdownTokenFromStart(source, 'nsapp://stardust-receive?');
+      const raw = markdownTokenFromStart(source, stardustPrefix);
       if (!raw) return undefined;
       const receive = parseNodeSeekStardustReceive(raw);
       return receive ? { type: 'nodeSeekStardust', raw, receive } : undefined;
@@ -473,22 +546,24 @@ const NodeSeekStardustNode = TiptapNode.create({
 
 type PrivateBlock = { kind: string; raw: string };
 
+const pairedPrivateBlocks = [
+  [/^\[poll(?=[\s=\]])[^\]\n]*\](?![(\[])[\s\S]*?\[\/poll\]/i, 'linuxdo-poll'],
+  [/^\[details(?=[\s=\]])[^\]\n]*\](?![(\[])[\s\S]*?\[\/details\]/i, 'details'],
+  [/^\[spoiler(?=[\s=\]])[^\]\n]*\](?![(\[])[\s\S]*?\[\/spoiler\]/i, 'spoiler'],
+  [/^\[math[\s\S]*?\[\/math\]/i, 'formula'],
+  [/^\[wrap=[\s\S]*?\[\/wrap\]/i, 'scrolling']
+] as const;
+
 function asciiLowerCase(text: string) {
   return text.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
 }
 
 function privateBlockFromStart(source: string): PrivateBlock | null {
-  const lowerSource = asciiLowerCase(source);
-  for (const [opening, closing, kind] of [
-    ['[poll', '[/poll]', 'linuxdo-poll'],
-    ['[details', '[/details]', 'details'],
-    ['[spoiler', '[/spoiler]', 'spoiler'],
-    ['[math', '[/math]', 'formula'],
-    ['[wrap=', '[/wrap]', 'scrolling']
-  ] as const) {
-    if (!lowerSource.startsWith(opening)) continue;
-    const closeAt = lowerSource.indexOf(closing, opening.length);
-    if (closeAt >= 0) return { kind, raw: source.slice(0, closeAt + closing.length) };
+  // Marked passes the entire remaining draft to each block tokenizer.
+  if (!/^[[$:<`]/.test(source)) return null;
+  for (const [pattern, kind] of pairedPrivateBlocks) {
+    const match = pattern.exec(source);
+    if (match) return { kind, raw: match[0] };
   }
   if (source.startsWith('$$')) {
     const closeAt = source.indexOf('$$', 2);
@@ -501,9 +576,8 @@ function privateBlockFromStart(source: string): PrivateBlock | null {
   }
   const fenced = source.match(/^```(mermaid|chart|graphviz)\b[^\n]*\n[\s\S]*?\n```(?=\n|$)/i);
   if (fenced) return { kind: fenced[1]!.toLowerCase(), raw: fenced[0] };
-  for (const marker of ['[toc]', '<!-- toc -->']) {
-    if (lowerSource.startsWith(marker)) return { kind: 'toc', raw: source.slice(0, marker.length) };
-  }
+  const toc = source.match(/^(?:\[toc\]|<!-- toc -->)/i);
+  if (toc) return { kind: 'toc', raw: toc[0] };
   const unknownPair = source.match(/^\[([a-z][\w-]*)(?:[^\]\n]*)\][\s\S]*?\[\/\1\](?=\n|$)/i);
   if (unknownPair) return { kind: 'private-block', raw: unknownPair[0] };
   const unknownSingle = source.match(/^\[(?!date=)[a-z][^\]\n]*\](?=\n|$)/i);
@@ -512,26 +586,10 @@ function privateBlockFromStart(source: string): PrivateBlock | null {
 }
 
 function privateBlockStart(source: string) {
-  const lowerSource = asciiLowerCase(source);
-  const candidates = [
-    '[poll',
-    '[details',
-    '[spoiler',
-    '[math',
-    '[wrap=',
-    '$$',
-    ':::',
-    '```mermaid',
-    '```chart',
-    '```graphviz',
-    '[toc]',
-    '<!-- toc -->'
-  ]
-    .map((prefix) => lowerSource.indexOf(prefix))
-    .filter((index) => index >= 0);
-  const unknown = source.search(/^\[(?!date=)[a-z][^\]\n]*\](?:\n|$)/im);
-  if (unknown >= 0) candidates.push(unknown);
-  return candidates.length ? Math.min(...candidates) : -1;
+  // Known markers may interrupt a paragraph. Unknown tags must occupy their own line.
+  return source.search(
+    /\[(?:poll|details|spoiler|math|wrap=|toc\])|\$\$|:::|```(?:mermaid|chart|graphviz)|<!-- toc -->|^\[(?!date=)[a-z][^\]\n]*\](?:\n|$)/im
+  );
 }
 
 function privateBlockPresentation(kind: string, raw: string) {
@@ -800,7 +858,51 @@ export function setGfmColumnAlignment(editor: TiptapEditor, alignment: 'left' | 
     .run();
 }
 
+// Tiptap's list tokenizers split the whole remaining draft before checking their first item.
+// Only reject impossible prefixes here. The original tokenizer owns list grammar and nesting.
+function listTokenizer(tokenizer: MarkdownTokenizer | undefined, prefix: RegExp): MarkdownTokenizer | undefined {
+  if (!tokenizer) return undefined;
+  return {
+    ...tokenizer,
+    tokenize(source, tokens, lexer) {
+      if (prefix.test(source)) return tokenizer.tokenize(source, tokens, lexer);
+    }
+  };
+}
+
+const ComposerStarterKit = StarterKit.extend({
+  addExtensions() {
+    return (this.parent?.() ?? []).map((extension) =>
+      extension.name === 'orderedList' && extension instanceof TiptapNode
+        ? extension.extend({
+            markdownTokenizer: listTokenizer(extension.config.markdownTokenizer, /^\s*[a-zA-Z0-9]+[.)]\s/)
+          })
+        : extension
+    );
+  }
+});
+
+const ComposerTaskList = TaskList.extend({
+  markdownTokenizer: listTokenizer(TaskList.config.markdownTokenizer, /^\s*[-+*]\s+\[[ xX]\]\s/)
+});
+
+function tableTokenizer(tokenizer: MarkdownTokenizer | undefined): MarkdownTokenizer | undefined {
+  if (!tokenizer || typeof tokenizer.start !== 'function') return tokenizer;
+  const start = tokenizer.start;
+  return {
+    ...tokenizer,
+    start(source) {
+      // GFM's table-start check reads exactly the header and delimiter rows.
+      const firstBreak = source.indexOf('\n');
+      if (firstBreak < 0) return -1;
+      const nextBreak = source.indexOf('\n', firstBreak + 1);
+      return start(nextBreak < 0 ? source : source.slice(0, nextBreak));
+    }
+  };
+}
+
 const StrictGfmTable = Table.extend({
+  markdownTokenizer: tableTokenizer(Table.config.markdownTokenizer),
   renderMarkdown(node, helpers) {
     return renderTableToMarkdown(node, {
       ...helpers,
@@ -813,10 +915,11 @@ const StrictGfmTableHeaders = Extension.create({
   name: 'strictGfmTableHeaders',
   addProseMirrorPlugins() {
     const headerType = this.editor.schema.nodes.tableHeader;
+    const cellType = this.editor.schema.nodes.tableCell;
     return [
       new Plugin({
         appendTransaction(transactions, _oldState, newState) {
-          if (!headerType || !transactions.some((transaction) => transaction.docChanged)) return null;
+          if (!headerType || !cellType || !transactions.some((transaction) => transaction.docChanged)) return null;
           const transaction = newState.tr;
           const mapping = new Mapping();
           for (const change of transactions) mapping.appendMapping(change.mapping);
@@ -836,9 +939,12 @@ const StrictGfmTableHeaders = Extension.create({
                   if (node.type.name !== 'table') return;
                   if (checked.has(position)) return false;
                   checked.add(position);
-                  node.firstChild?.forEach((cell, offset) => {
-                    if (cell.type !== headerType)
-                      transaction.setNodeMarkup(position + 2 + offset, headerType, cell.attrs);
+                  node.forEach((row, rowOffset, index) => {
+                    const expected = index === 0 ? headerType : cellType;
+                    row.forEach((cell, offset) => {
+                      if (cell.type !== expected)
+                        transaction.setNodeMarkup(position + 2 + rowOffset + offset, expected, cell.attrs);
+                    });
                   });
                   return false;
                 }
@@ -1099,7 +1205,7 @@ const sourceUploadEffect = StateEffect.define<UploadRange | null>();
 const sourceKeyboardPolicyEffect = StateEffect.define<string | null>();
 type SourcePollRange = { from: number; to: number };
 type SourcePollProtection = { ranges: readonly SourcePollRange[]; requiresFullScan: boolean };
-const SOURCE_POLL_PREFIXES = ['<!-- wz:nodeseek-poll:', 'nsapp://vote?id='] as const;
+const SOURCE_POLL_PREFIXES = [pendingPollPrefix, 'nsapp://vote?id='] as const;
 const SOURCE_POLL_PREFIX_LOOKAROUND = Math.max(...SOURCE_POLL_PREFIXES.map((prefix) => prefix.length)) - 1;
 
 function sourcePollProtection(source: string): SourcePollProtection {
@@ -1118,43 +1224,45 @@ function sourcePollProtection(source: string): SourcePollProtection {
   return { ranges, requiresFullScan: false };
 }
 
-const sourcePollProtectionField = StateField.define<SourcePollProtection>({
-  create: (state) => sourcePollProtection(state.doc.toString()),
-  update(current, transaction) {
-    if (!transaction.docChanged) return current;
-    const document = transaction.newDoc;
-    if (current.requiresFullScan) return sourcePollProtection(document.toString());
-    const changedLines: SourcePollRange[] = [];
-    transaction.changes.iterChangedRanges((fromA, toA, fromB, toB) => {
-      const nearby = document.sliceString(
-        Math.max(0, fromB - SOURCE_POLL_PREFIX_LOOKAROUND),
-        Math.min(document.length, toB + SOURCE_POLL_PREFIX_LOOKAROUND)
-      );
-      if (
-        !current.ranges.some((range) => fromA <= range.to && toA >= range.from) &&
-        !SOURCE_POLL_PREFIXES.some((prefix) => nearby.includes(prefix))
-      )
-        return;
-      const from = document.lineAt(fromB).from;
-      const to = document.lineAt(toB).to;
-      const previous = changedLines.at(-1);
-      if (previous && from <= previous.to + 1) previous.to = Math.max(previous.to, to);
-      else changedLines.push({ from, to });
-    });
-    const ranges: SourcePollRange[] = [];
-    for (const range of current.ranges) {
-      const from = transaction.changes.mapPos(range.from, 1);
-      const to = transaction.changes.mapPos(range.to, -1);
-      if (from < to && !changedLines.some((line) => from <= line.to && to >= line.from)) ranges.push({ from, to });
+function createSourcePollProtectionField(getMarkdown: (document: EditorState['doc']) => string) {
+  return StateField.define<SourcePollProtection>({
+    create: (state) => sourcePollProtection(getMarkdown(state.doc)),
+    update(current, transaction) {
+      if (!transaction.docChanged) return current;
+      const document = transaction.newDoc;
+      if (current.requiresFullScan) return sourcePollProtection(getMarkdown(document));
+      const changedLines: SourcePollRange[] = [];
+      transaction.changes.iterChangedRanges((fromA, toA, fromB, toB) => {
+        const nearby = document.sliceString(
+          Math.max(0, fromB - SOURCE_POLL_PREFIX_LOOKAROUND),
+          Math.min(document.length, toB + SOURCE_POLL_PREFIX_LOOKAROUND)
+        );
+        if (
+          !current.ranges.some((range) => fromA <= range.to && toA >= range.from) &&
+          !SOURCE_POLL_PREFIXES.some((prefix) => nearby.includes(prefix))
+        )
+          return;
+        const from = document.lineAt(fromB).from;
+        const to = document.lineAt(toB).to;
+        const previous = changedLines.at(-1);
+        if (previous && from <= previous.to + 1) previous.to = Math.max(previous.to, to);
+        else changedLines.push({ from, to });
+      });
+      const ranges: SourcePollRange[] = [];
+      for (const range of current.ranges) {
+        const from = transaction.changes.mapPos(range.from, 1);
+        const to = transaction.changes.mapPos(range.to, -1);
+        if (from < to && !changedLines.some((line) => from <= line.to && to >= line.from)) ranges.push({ from, to });
+      }
+      for (const line of changedLines) {
+        const next = sourcePollProtection(document.sliceString(line.from, line.to));
+        if (next.requiresFullScan) return sourcePollProtection(getMarkdown(document));
+        for (const range of next.ranges) ranges.push({ from: line.from + range.from, to: line.from + range.to });
+      }
+      return { ranges, requiresFullScan: false };
     }
-    for (const line of changedLines) {
-      const next = sourcePollProtection(document.sliceString(line.from, line.to));
-      if (next.requiresFullScan) return sourcePollProtection(document.toString());
-      for (const range of next.ranges) ranges.push({ from: line.from + range.from, to: line.from + range.to });
-    }
-    return { ranges, requiresFullScan: false };
-  }
-});
+  });
+}
 
 const sourceKeyboardPolicyField = StateField.define<string | null>({
   create: () => null,
@@ -1257,7 +1365,7 @@ export function composerEditorExtensions(getSite: () => RuntimeConfig['site'] | 
     }
   }).configure({ openOnClick: false, autolink: true });
   return [
-    StarterKit.configure({
+    ComposerStarterKit.configure({
       link: false,
       paragraph: false,
       heading: { levels: [1, 2, 3, 4, 5, 6] },
@@ -1271,7 +1379,7 @@ export function composerEditorExtensions(getSite: () => RuntimeConfig['site'] | 
     StrictGfmTableHeaders,
     ComposerTextCaret,
     ComposerImageUpload,
-    TaskList,
+    ComposerTaskList,
     TaskItem.configure({ nested: true }),
     ComposerImage.configure({ allowBase64: false, resize: false }),
     ForumExpressionNode,
@@ -1327,12 +1435,18 @@ function insertBlockContent(editor: TiptapEditor, type: string, attrs: Record<st
 }
 
 function htmlHasMergedTableCells(html: string) {
-  const parsed = new DOMParser().parseFromString(html, 'text/html');
-  return [...parsed.querySelectorAll('td,th')].some((cell) => {
-    const colSpan = Number(cell.getAttribute('colspan') || '1');
-    const rowSpan = Number(cell.getAttribute('rowspan') || '1');
-    return colSpan !== 1 || rowSpan !== 1;
-  });
+  let merged = false;
+  transformHtmlSegments(
+    html,
+    () => '',
+    (tag) => {
+      if (!merged && /^<t[dh](?=[\s/>])/i.test(tag)) {
+        merged = ['colspan', 'rowspan'].some((name) => Number(htmlTagAttribute(tag, name) || '1') !== 1);
+      }
+      return '';
+    }
+  );
+  return merged;
 }
 
 export function sanitizePastedHtml(html: string) {
@@ -1377,14 +1491,18 @@ export function sanitizePastedHtml(html: string) {
   });
 }
 
-function validateMarkdown(
-  markdown: string,
-  config: RuntimeConfig | null,
-  pollsById: Map<string, PendingNodeSeekPoll>,
-  activeMarkdown: string
-) {
+function analyzeMarkdown(markdown: string, site: RuntimeConfig['site'] | undefined) {
+  const hasPollMarker = markdown.includes(pendingPollPrefix);
+  const hasStardust = site === 'nodeseek' && markdown.includes(stardustPrefix);
+  const hasPrivateTags = /\[(?:poll|details|spoiler)/i.test(markdown);
+  const hasTableCells = /<t[dh]/i.test(markdown);
+  // Code masking preserves offsets. A draft without any candidate validation markup needs no syntax tree.
+  const activeMarkdown =
+    hasPollMarker || hasStardust || hasPrivateTags || hasTableCells
+      ? maskMarkdownCode(markdown, hasPrivateTags, markdownParser)
+      : markdown;
   const issues: ComposerValidationIssue[] = [];
-  const lowerMarkdown = asciiLowerCase(activeMarkdown);
+  const lowerMarkdown = hasPrivateTags ? asciiLowerCase(activeMarkdown) : '';
   if (markdown.length > MAX_COMPOSER_MARKDOWN_LENGTH) {
     issues.push({ code: 'too-long', message: '正文超过允许长度' });
   }
@@ -1395,6 +1513,11 @@ function validateMarkdown(
   ] as const) {
     let cursor = 0;
     while ((cursor = lowerMarkdown.indexOf(opening, cursor)) >= 0) {
+      const next = lowerMarkdown[cursor + opening.length];
+      if (next && !/[\s=\]]/.test(next)) {
+        cursor += opening.length;
+        continue;
+      }
       const closeAt = lowerMarkdown.indexOf(closing, cursor + opening.length);
       if (closeAt < 0) {
         issues.push({ code, message: `${opening} 缺少 ${closing}`, from: cursor, to: cursor + opening.length });
@@ -1403,10 +1526,32 @@ function validateMarkdown(
       cursor = closeAt + closing.length;
     }
   }
-  if (/<(?:td|th)\b[^>]*(?:rowspan|colspan)\s*=\s*["']?(?!1\b)/i.test(activeMarkdown)) {
+  if (hasTableCells && htmlHasMergedTableCells(activeMarkdown)) {
     issues.push({ code: 'merged-table', message: '合并单元格无法无损发布为 GFM' });
   }
-  for (const token of nodeSeekPendingPollTokenRanges(activeMarkdown)) {
+  const activePolls = hasPollMarker ? nodeSeekPendingPollTokenRanges(activeMarkdown) : [];
+  return {
+    markdown,
+    site,
+    issues,
+    isEmpty: composerMarkdownIsEmpty(markdown),
+    hasPollMarker,
+    activePolls,
+    sourcePolls:
+      hasPollMarker && site === 'nodeseek' && activeMarkdown !== markdown
+        ? nodeSeekPendingPollTokenRanges(markdown)
+        : activePolls,
+    stardust: hasStardust ? nodeSeekStardustMarkerRanges(activeMarkdown) : []
+  };
+}
+
+function validateMarkdown(
+  analysis: ReturnType<typeof analyzeMarkdown>,
+  config: RuntimeConfig | null,
+  pollsById: Map<string, PendingNodeSeekPoll>
+) {
+  const issues = [...analysis.issues];
+  for (const token of analysis.activePolls) {
     if (!pollsById.has(token.localId)) {
       issues.push({
         code: 'missing-poll-sidecar',
@@ -1417,7 +1562,7 @@ function validateMarkdown(
     }
   }
   if (config?.site === 'nodeseek') {
-    nodeSeekStardustMarkerRanges(activeMarkdown).forEach((range) => {
+    analysis.stardust.forEach((range) => {
       if (range.receive && !normalizeNodeSeekStardustRefId(range.receive.refId)) {
         issues.push({
           code: 'stardust-ref-invalid',
@@ -1439,7 +1584,8 @@ function validateMarkdown(
   return issues.slice(0, MAX_COMPOSER_VALIDATION_ISSUES);
 }
 
-function readPollsFromEditor(editor: TiptapEditor | null) {
+function readPollsFromEditor(editor: TiptapEditor | null, hasPollMarker: boolean) {
+  if (!hasPollMarker) return [];
   const result = new Map<string, PendingNodeSeekPoll>();
   editor?.state.doc.descendants((node) => {
     if (node.type.name !== 'pendingNodeSeekPoll') return;
@@ -1462,157 +1608,45 @@ function readPollsFromEditor(editor: TiptapEditor | null) {
   return [...result.values()];
 }
 
-function pollsForSource(markdown: string) {
-  return [...new Set(nodeSeekPendingPollTokenRanges(markdown).map((token) => token.localId))]
+function pollsForSource(tokens: ReturnType<typeof nodeSeekPendingPollTokenRanges>) {
+  return [...new Set(tokens.map((token) => token.localId))]
     .map((id) => pendingPolls.get(id))
     .filter((poll): poll is PendingNodeSeekPoll => Boolean(poll));
 }
 
-// Lucide icon nodes (ISC; see ./lucide.LICENSE). The native package is already a
-// project dependency; the local editor renders the same icon language without bundling it twice.
-const EDITOR_ICON_NODES = {
-  bold: [['path', { d: 'M6 12h9a4 4 0 0 1 0 8H7a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h7a4 4 0 0 1 0 8', key: 'bold' }]],
-  italic: [
-    ['line', { x1: '19', x2: '10', y1: '4', y2: '4', key: 'top' }],
-    ['line', { x1: '14', x2: '5', y1: '20', y2: '20', key: 'bottom' }],
-    ['line', { x1: '15', x2: '9', y1: '4', y2: '20', key: 'stem' }]
-  ],
-  strike: [
-    ['path', { d: 'M16 4H9a3 3 0 0 0-2.83 4', key: 'top' }],
-    ['path', { d: 'M14 12a4 4 0 0 1 0 8H6', key: 'bottom' }],
-    ['path', { d: 'M4 12h16', key: 'line' }]
-  ],
-  underline: [
-    ['path', { d: 'M6 4v6a6 6 0 0 0 12 0V4', key: 'stem' }],
-    ['line', { x1: '4', x2: '20', y1: '22', y2: '22', key: 'line' }]
-  ],
-  link: [
-    ['path', { d: 'M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71', key: 'right' }],
-    ['path', { d: 'M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71', key: 'left' }]
-  ],
-  quote: [
-    [
-      'path',
-      {
-        d: 'M16 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z',
-        key: 'right'
-      }
-    ],
-    [
-      'path',
-      {
-        d: 'M5 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z',
-        key: 'left'
-      }
-    ]
-  ],
-  code: [
-    ['path', { d: 'm18 16 4-4-4-4', key: 'right' }],
-    ['path', { d: 'm6 8-4 4 4 4', key: 'left' }],
-    ['path', { d: 'm14.5 4-5 16', key: 'slash' }]
-  ],
-  list: [
-    ['path', { d: 'M3 5h.01', key: 'dot-1' }],
-    ['path', { d: 'M3 12h.01', key: 'dot-2' }],
-    ['path', { d: 'M3 19h.01', key: 'dot-3' }],
-    ['path', { d: 'M8 5h13', key: 'line-1' }],
-    ['path', { d: 'M8 12h13', key: 'line-2' }],
-    ['path', { d: 'M8 19h13', key: 'line-3' }]
-  ],
-  codeBlock: [
-    ['rect', { x: '3', y: '3', width: '18', height: '18', rx: '2', key: 'frame' }],
-    ['path', { d: 'm9 9-3 3 3 3', key: 'left' }],
-    ['path', { d: 'm15 9 3 3-3 3', key: 'right' }]
-  ],
-  divider: [['path', { d: 'M4 12h16', key: 'line' }]],
-  table: [
-    [
-      'path',
-      {
-        d: 'M9 3H5a2 2 0 0 0-2 2v4m6-6h10a2 2 0 0 1 2 2v4M9 3v18m0 0h10a2 2 0 0 0 2-2V9M9 21H5a2 2 0 0 1-2-2V9m0 0h18',
-        key: 'table'
-      }
-    ]
-  ],
-  poll: [
-    ['path', { d: 'M4 20V10', key: 'bar-1' }],
-    ['path', { d: 'M10 20V4', key: 'bar-2' }],
-    ['path', { d: 'M16 20v-7', key: 'bar-3' }],
-    ['path', { d: 'M22 20H2', key: 'base' }]
-  ],
-  wallet: [
-    ['path', { d: 'M20 7V5a2 2 0 0 0-2-2H5a3 3 0 0 0 0 6h15v10a2 2 0 0 1-2 2H5a3 3 0 0 1-3-3V6', key: 'body' }],
-    ['path', { d: 'M16 13h.01', key: 'dot' }]
-  ],
-  tools: [
-    ['path', { d: 'M14.7 6.3a4 4 0 0 0-5-5L7 4l3 3 2.7-.7Z', key: 'head' }],
-    ['path', { d: 'm8 8-6 6 4 4 6-6', key: 'handle' }],
-    ['path', { d: 'm14 14 6 6', key: 'tail' }]
-  ],
-  template: [
-    ['path', { d: 'M6 2h9l5 5v15H6z', key: 'page' }],
-    ['path', { d: 'M14 2v6h6', key: 'fold' }],
-    ['path', { d: 'M9 13h8', key: 'line-1' }],
-    ['path', { d: 'M9 17h6', key: 'line-2' }]
-  ],
-  trash: [
-    ['path', { d: 'M10 11v6', key: 'left' }],
-    ['path', { d: 'M14 11v6', key: 'right' }],
-    ['path', { d: 'M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6', key: 'body' }],
-    ['path', { d: 'M3 6h18', key: 'top' }],
-    ['path', { d: 'M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2', key: 'handle' }]
-  ],
-  plus: [
-    ['path', { d: 'M5 12h14', key: 'horizontal' }],
-    ['path', { d: 'M12 5v14', key: 'vertical' }]
-  ],
-  search: [
-    ['circle', { cx: '11', cy: '11', r: '8', key: 'lens' }],
-    ['path', { d: 'm21 21-4.3-4.3', key: 'handle' }]
-  ],
-  chevronDown: [['path', { d: 'm6 9 6 6 6-6', key: 'chevron' }]],
-  type: [
-    ['path', { d: 'M12 4v16', key: 'stem' }],
-    ['path', { d: 'M4 7V5a1 1 0 0 1 1-1h14a1 1 0 0 1 1 1v2', key: 'top' }],
-    ['path', { d: 'M9 20h6', key: 'base' }]
-  ],
-  paragraph: [
-    ['path', { d: 'M13 4v16M17 4v16', key: 'stems' }],
-    ['path', { d: 'M19 4H9.5a4.5 4.5 0 0 0 0 9H13', key: 'bowl' }]
-  ],
-  eye: [
-    [
-      'path',
-      {
-        d: 'M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0',
-        key: 'outline'
-      }
-    ],
-    ['circle', { cx: '12', cy: '12', r: '3', key: 'pupil' }]
-  ],
-  undo: [
-    ['path', { d: 'M9 14 4 9l5-5', key: 'arrow' }],
-    ['path', { d: 'M4 9h10.5a5.5 5.5 0 0 1 0 11H11', key: 'curve' }]
-  ],
-  redo: [
-    ['path', { d: 'm15 14 5-5-5-5', key: 'arrow' }],
-    ['path', { d: 'M20 9H9.5a5.5 5.5 0 0 0 0 11H13', key: 'curve' }]
-  ],
-  close: [
-    ['path', { d: 'M18 6 6 18', key: 'down' }],
-    ['path', { d: 'm6 6 12 12', key: 'up' }]
-  ]
-} as const;
+const editorIcons = {
+  bold: Bold,
+  italic: Italic,
+  strike: Strikethrough,
+  underline: Underline,
+  link: LinkIcon,
+  quote: Quote,
+  code: CodeXml,
+  list: List,
+  codeBlock: SquareCode,
+  divider: Minus,
+  table: Table2,
+  poll: ChartColumnIncreasing,
+  wallet: Wallet,
+  tools: Wrench,
+  template: FileText,
+  trash: Trash2,
+  plus: Plus,
+  search: Search,
+  chevronDown: ChevronDown,
+  type: Type,
+  paragraph: Pilcrow,
+  eye: Eye,
+  undo: Undo2,
+  redo: Redo2,
+  close: X
+};
 
-type EditorIconName = keyof typeof EDITOR_ICON_NODES;
+type EditorIconName = keyof typeof editorIcons;
 
 function EditorIcon({ name }: { name: EditorIconName }) {
-  const nodes = EDITOR_ICON_NODES[name] as readonly (readonly [string, Record<string, string>])[];
-  return (
-    <svg aria-hidden="true" className="tool-icon" fill="none" viewBox="0 0 24 24">
-      {nodes.map(([element, attributes]) => React.createElement(element, attributes))}
-    </svg>
-  );
+  const Icon = editorIcons[name];
+  return <Icon aria-hidden="true" className="tool-icon" />;
 }
 
 function applyTheme(theme: RuntimeTheme) {
@@ -2153,7 +2187,8 @@ export function ComposerEditorRuntime() {
   const [config, setConfig] = useState(runtimeDocument.renderConfig);
   const publishDocument = useCallback(() => setConfig(runtimeDocument.renderConfig), [runtimeDocument]);
   const submissionLockedRef = useRef(false);
-  const maskedMarkdownRef = useRef<{ markdown: string; masked: string } | null>(null);
+  const markdownAnalysisRef = useRef<ReturnType<typeof analyzeMarkdown> | null>(null);
+  const sourceMarkdownRef = useRef<{ document: EditorState['doc']; markdown: string } | null>(null);
   const richMarkdownRef = useRef<{
     editor: TiptapEditor;
     document: TiptapEditor['state']['doc'];
@@ -2241,7 +2276,9 @@ export function ComposerEditorRuntime() {
   const [pollOptions, setPollOptions] = useState(['选项一', '选项二']);
   const [pollMultiple, setPollMultiple] = useState(false);
   const [pollPublic, setPollPublic] = useState(false);
-  const [linuxPoll, setLinuxPoll] = useState<LinuxDoPollDraft>(emptyLinuxDoPoll);
+  const [linuxPoll, setLinuxPoll] = useState<Omit<LinuxDoPollDraft, 'publicPoll'> & { publicPoll?: boolean }>(
+    emptyLinuxDoPoll
+  );
   const [linuxPollAdvanced, setLinuxPollAdvanced] = useState(false);
   const [pollCapabilities] = useState(createEditorPollCapabilities);
   const [pollCapabilitiesSnapshot, setPollCapabilitiesSnapshot] = useState(pollCapabilities.snapshot);
@@ -2311,8 +2348,10 @@ export function ComposerEditorRuntime() {
         }
         return false;
       },
-      attributes: () => ({
+      attributes: ({ doc }) => ({
         class: 'ProseMirror composer-document',
+        'data-empty':
+          doc.childCount === 1 && doc.firstChild?.isTextblock && doc.firstChild.content.size === 0 ? 'true' : 'false',
         'aria-label':
           runtimeDocument.config?.intentKind === 'create-topic' || runtimeDocument.config?.intentKind === 'edit-topic'
             ? '主题正文富文本编辑器'
@@ -2324,9 +2363,7 @@ export function ComposerEditorRuntime() {
         spellcheck: 'true'
       })
     },
-    onCreate: ({ editor: currentEditor }) => syncEditorEmptyState(currentEditor),
-    onUpdate: ({ editor: currentEditor }) => {
-      syncEditorEmptyState(currentEditor);
+    onUpdate: () => {
       if (suppressChangesRef.current) return;
       revisionRef.current += 1;
       scheduleSignalsRef.current();
@@ -2352,12 +2389,20 @@ export function ComposerEditorRuntime() {
     return richMarkdownRef.current.markdown;
   }, [editorRef]);
 
-  const validate = useCallback(
+  const getSourceMarkdown = useCallback((document = sourceViewRef.current?.state.doc) => {
+    if (!document) return '';
+    if (sourceMarkdownRef.current?.document !== document) {
+      sourceMarkdownRef.current = { document, markdown: document.toString() };
+    }
+    return sourceMarkdownRef.current.markdown;
+  }, []);
+  const getMarkdownAnalysis = useCallback(
     (markdown: string) => {
-      if (maskedMarkdownRef.current?.markdown !== markdown) {
-        maskedMarkdownRef.current = { markdown, masked: maskMarkdownCode(markdown) };
+      const site = runtimeDocument.config?.site;
+      if (markdownAnalysisRef.current?.markdown !== markdown || markdownAnalysisRef.current.site !== site) {
+        markdownAnalysisRef.current = analyzeMarkdown(markdown, site);
       }
-      return validateMarkdown(markdown, runtimeDocument.config, pendingPolls, maskedMarkdownRef.current.masked);
+      return markdownAnalysisRef.current;
     },
     [runtimeDocument]
   );
@@ -2365,23 +2410,25 @@ export function ComposerEditorRuntime() {
   const makeSnapshot = useCallback(
     (forcedMode?: ComposerMode): ComposerSnapshot => {
       const snapshotMode = forcedMode || modeRef.current;
-      const markdown =
-        snapshotMode === 'source' ? sourceViewRef.current?.state.doc.toString() || '' : getRichMarkdown();
+      const markdown = snapshotMode === 'source' ? getSourceMarkdown() : getRichMarkdown();
+      const analysis = getMarkdownAnalysis(markdown);
       let polls: PendingNodeSeekPoll[] = [];
       if (runtimeDocument.config?.site === 'nodeseek') {
-        polls = snapshotMode === 'source' ? pollsForSource(markdown) : readPollsFromEditor(editorRef.current);
+        polls =
+          snapshotMode === 'source'
+            ? pollsForSource(analysis.sourcePolls)
+            : readPollsFromEditor(editorRef.current, analysis.hasPollMarker);
       }
-      const issues = validate(markdown);
       return {
         revision: revisionRef.current,
         markdown,
         mode: snapshotMode,
-        isEmpty: !markdown.replace(/<!-- wz:nodeseek-poll:[^>]+ -->/g, '').trim(),
-        validationIssues: issues,
+        isEmpty: analysis.isEmpty,
+        validationIssues: validateMarkdown(analysis, runtimeDocument.config, pendingPolls),
         pendingNodeSeekPolls: polls
       };
     },
-    [editorRef, getRichMarkdown, runtimeDocument, validate]
+    [editorRef, getMarkdownAnalysis, getRichMarkdown, getSourceMarkdown, runtimeDocument]
   );
 
   const postSnapshot = useCallback(
@@ -2412,45 +2459,104 @@ export function ComposerEditorRuntime() {
     [makeSnapshot, runtimeDocument]
   );
 
+  const postCloseSnapshot = useCallback(
+    (requestId: string, documentEpoch: number) => {
+      const generation = runtimeDocument.generation;
+      const mode = modeRef.current;
+      const reject = () =>
+        postMessage('ERROR', {
+          requestId,
+          documentEpoch,
+          revision: revisionRef.current,
+          code: 'close-snapshot-unavailable',
+          message: '暂时无法确认最新正文，请稍后重试关闭'
+        });
+      if (!runtimeDocument.initialized || (runtimeDocument.config?.documentEpoch ?? 0) !== documentEpoch)
+        return reject();
+      const editor = editorRef.current;
+      const view = mode === 'source' ? sourceViewRef.current : editor && !editor.isDestroyed ? editor.view : null;
+      if (!view) return reject();
+      // Android may commit the composition after the close action. Leave time for native to offer its fallback.
+      const deadline = performance.now() + 600;
+      const capture = () => {
+        if (!runtimeDocument.initialized || runtimeDocument.generation !== generation || modeRef.current !== mode)
+          return reject();
+        try {
+          if (flushInputForClose(view)) return postSnapshot(requestId, mode);
+          if (performance.now() < deadline) {
+            window.setTimeout(capture, 20);
+            return;
+          }
+        } catch {
+          // A replaced or unavailable input observer cannot confirm this document.
+        }
+        reject();
+      };
+      capture();
+    },
+    [editorRef, postSnapshot, runtimeDocument]
+  );
+
   const postState = useCallback(() => {
     if (!runtimeDocument.initialized) return;
     const currentEditor = editorRef.current;
     const currentMode = modeRef.current;
+    const commands = currentMode === 'rich' ? currentEditor?.can() : null;
+    const isEmpty = () => {
+      if (currentMode === 'rich') {
+        if (!currentEditor || currentEditor.isEmpty) return true;
+        return currentEditor.state.doc.content.content.every(
+          (node) =>
+            node.type.name === 'pendingNodeSeekPoll' ||
+            (node.type.name === 'paragraph' &&
+              node.content.content.every((child) => child.isText && !child.text?.trim()))
+        );
+      }
+      const document = sourceViewRef.current?.state.doc;
+      if (!document) return true;
+      for (const part of document.iter()) {
+        const text = part.trimStart();
+        if (text) return text.startsWith(pendingPollPrefix) && composerMarkdownIsEmpty(getSourceMarkdown(document));
+      }
+      return true;
+    };
     postMessage('STATE_CHANGED', {
       documentEpoch: runtimeDocument.config?.documentEpoch ?? 0,
       revision: revisionRef.current,
       mode: currentMode,
-      isEmpty:
-        currentMode === 'rich' ? Boolean(currentEditor?.isEmpty) : (sourceViewRef.current?.state.doc.length ?? 0) === 0,
-      canUndo: currentMode === 'rich' ? Boolean(currentEditor?.can().undo()) : true,
-      canRedo: currentMode === 'rich' ? Boolean(currentEditor?.can().redo()) : true
+      isEmpty: isEmpty(),
+      canUndo: currentMode === 'source' || Boolean(commands?.undo()),
+      canRedo: currentMode === 'source' || Boolean(commands?.redo())
     });
-  }, [editorRef, runtimeDocument]);
+  }, [editorRef, getSourceMarkdown, runtimeDocument]);
 
   const scheduleSignals = useCallback(() => {
     if (!runtimeDocument.initialized) return;
     const generation = runtimeDocument.generation;
+    if (autosaveTimerRef.current === null && runtimeDocument.config?.intentKind === 'edit-topic') postState();
     if (stateTimerRef.current !== null) window.clearTimeout(stateTimerRef.current);
     stateTimerRef.current = window.setTimeout(() => {
       if (runtimeDocument.generation === generation) postState();
     }, 100);
     if (autosaveTimerRef.current !== null) window.clearTimeout(autosaveTimerRef.current);
     autosaveTimerRef.current = window.setTimeout(() => {
+      autosaveTimerRef.current = null;
       if (runtimeDocument.generation === generation) postSnapshot();
     }, 600);
   }, [postSnapshot, postState, runtimeDocument]);
   useCommitRefValue(scheduleSignalsRef, scheduleSignals);
 
-  const ensureSourceView = useCallback(() => {
-    if (sourceViewRef.current) return sourceViewRef.current;
-    const host = sourceHostRef.current;
-    if (!host) return null;
-    const view = new EditorView({
-      parent: host,
-      state:
+  const ensureSourceView = useCallback(
+    (initialMarkdown = '', newDocument = false) => {
+      const existing = sourceViewRef.current;
+      if (existing && !newDocument) return existing;
+      const host = sourceHostRef.current;
+      if (!host) return null;
+      const sourcePollProtectionField = createSourcePollProtectionField(getSourceMarkdown);
+      const state =
         sourceStateHandoffRef.current ??
         EditorState.create({
-          doc: '',
+          doc: initialMarkdown,
           extensions: [
             markdownLanguage(),
             history(),
@@ -2488,17 +2594,27 @@ export function ComposerEditorRuntime() {
               scheduleSignalsRef.current();
             })
           ]
-        })
-    });
-    sourceStateHandoffRef.current = null;
-    sourceViewRef.current = view;
-    return view;
-  }, [runtimeDocument]);
+        });
+      if (existing) {
+        existing.setState(state);
+        return existing;
+      }
+      const view = new EditorView({ parent: host, state });
+      sourceStateHandoffRef.current = null;
+      sourceViewRef.current = view;
+      return view;
+    },
+    [getSourceMarkdown, runtimeDocument]
+  );
 
   const setSource = useCallback(
     (value: string) => {
+      if (!sourceViewRef.current && !sourceStateHandoffRef.current) {
+        ensureSourceView(value);
+        return;
+      }
       const view = ensureSourceView();
-      if (!view || view.state.doc.toString() === value) return;
+      if (!view || (view.state.doc.length === value.length && getSourceMarkdown() === value)) return;
       sourceProgrammaticRef.current = true;
       try {
         replaceCodeMirrorDocument(view, value);
@@ -2506,7 +2622,7 @@ export function ComposerEditorRuntime() {
         sourceProgrammaticRef.current = false;
       }
     },
-    [ensureSourceView]
+    [ensureSourceView, getSourceMarkdown]
   );
 
   const restoreImageKeyboardPolicy = useCallback((id?: string) => {
@@ -2599,6 +2715,7 @@ export function ComposerEditorRuntime() {
           ensureTextSelectionAfterBlock(editor);
         } else editor.view.dispatch(editor.state.tr.setMeta(imageUploadKey, null));
       } else if (source) {
+        const previous = source.state.doc;
         source.dispatch({
           effects: sourceUploadEffect.of(null),
           ...(markdown
@@ -2608,6 +2725,10 @@ export function ComposerEditorRuntime() {
               }
             : {})
         });
+        if (markdown && source.state.doc === previous) {
+          source.dispatch({ effects: sourceUploadEffect.of(null) });
+          return false;
+        }
       } else return false;
       return true;
     },
@@ -2631,7 +2752,7 @@ export function ComposerEditorRuntime() {
       }
       if (nextMode === 'source') {
         const markdown = getRichMarkdown();
-        readPollsFromEditor(editorRef.current);
+        readPollsFromEditor(editorRef.current, markdown.includes(pendingPollPrefix));
         setSource(markdown);
         commitMode('source', true);
         sourceViewRef.current?.focus();
@@ -2639,8 +2760,8 @@ export function ComposerEditorRuntime() {
         postState();
         return;
       }
-      const markdown = sourceViewRef.current?.state.doc.toString() || '';
-      const issues = validate(markdown);
+      const markdown = getSourceMarkdown();
+      const issues = validateMarkdown(getMarkdownAnalysis(markdown), runtimeDocument.config, pendingPolls);
       if (issues.length) {
         const issue = issues[0]!;
         const view = sourceViewRef.current;
@@ -2671,11 +2792,12 @@ export function ComposerEditorRuntime() {
     [
       closeBuilder,
       editorRef,
+      getMarkdownAnalysis,
       getRichMarkdown,
+      getSourceMarkdown,
       postSnapshot,
       postState,
       setSource,
-      validate,
       runtimeDocument,
       runtimeError,
       runtimePanels,
@@ -2694,8 +2816,11 @@ export function ComposerEditorRuntime() {
     publishPanel();
     restoreImageKeyboardPolicy();
     const editor = editorRef.current;
-    if (editor && !editor.isDestroyed) editor.view.dispatch(editor.state.tr.setMeta(imageUploadKey, null));
-    sourceViewRef.current?.dispatch({ effects: sourceUploadEffect.of(null) });
+    if (editor && !editor.isDestroyed && imageUploadKey.getState(editor.state)) {
+      editor.view.dispatch(editor.state.tr.setMeta(imageUploadKey, null));
+    }
+    const source = sourceViewRef.current;
+    if (source?.state.field(sourceUploadField)) source.dispatch({ effects: sourceUploadEffect.of(null) });
     imageBusyRef.current = false;
     setImageBusy(false);
     pollCapabilities.retire();
@@ -2720,7 +2845,8 @@ export function ComposerEditorRuntime() {
       sourceStateHandoffRef.current = null;
       submissionLockedRef.current = false;
       cancelHostActions();
-      maskedMarkdownRef.current = null;
+      markdownAnalysisRef.current = null;
+      sourceMarkdownRef.current = null;
       richMarkdownRef.current = null;
       closeBuilder();
       setExpressionsOpened(false);
@@ -2735,14 +2861,20 @@ export function ComposerEditorRuntime() {
       next.pendingNodeSeekPolls.forEach((poll) => pendingPolls.set(poll.localId, poll));
       suppressChangesRef.current = true;
       try {
-        setExpressionConfig(editorRef.current, next);
         // Identical content can reuse NodeViews with requests from the previous document.
         if (previous) replaceRichMarkdownDocument(editorRef.current, '');
+        setExpressionConfig(editorRef.current, next);
         if (next.mode === 'rich' || next.readOnly) replaceRichMarkdownDocument(editorRef.current, next.markdown);
-        editorRef.current?.setEditable(!next.readOnly);
-        if (next.mode === 'source' || sourceViewRef.current) setSource(next.markdown);
-        // Identical Markdown still needs the new document intent's accessible name.
-        sourceViewRef.current?.dispatch({});
+        editorRef.current?.setEditable(!next.readOnly, false);
+        const existingSource = sourceViewRef.current;
+        const sourceState = existingSource?.state;
+        if (existingSource && previous && previous.documentEpoch !== next.documentEpoch)
+          ensureSourceView(next.markdown, true);
+        else if (next.mode === 'source' || existingSource) setSource(next.markdown);
+        // A document replacement already updates content attributes. An identical draft may still need the new label.
+        if (existingSource && existingSource.state === sourceState && previous?.intentKind !== next.intentKind) {
+          existingSource.dispatch({});
+        }
       } finally {
         suppressChangesRef.current = false;
       }
@@ -2757,6 +2889,7 @@ export function ComposerEditorRuntime() {
       cancelHostActions,
       closeBuilder,
       editorRef,
+      ensureSourceView,
       postState,
       setSource,
       runtimeDocument,
@@ -2773,6 +2906,10 @@ export function ComposerEditorRuntime() {
     (message: ComposerHostMessage) => {
       if (message.type === 'INIT') {
         applyInit(message.payload);
+        return;
+      }
+      if (message.type === 'REQUEST_SNAPSHOT' && message.payload.closeDocumentEpoch !== undefined) {
+        postCloseSnapshot(message.payload.requestId, message.payload.closeDocumentEpoch);
         return;
       }
       if (!runtimeDocument.initialized) return;
@@ -2799,16 +2936,20 @@ export function ComposerEditorRuntime() {
           // Preview the source without changing its mode or replacing its undo history.
           suppressChangesRef.current = true;
           try {
-            replaceRichMarkdownDocument(editorRef.current, sourceViewRef.current?.state.doc.toString() || '');
+            replaceRichMarkdownDocument(editorRef.current, getSourceMarkdown());
           } catch {
             runtimeError('markdown-parse-failed', '预览无法解析，已保留源码');
           } finally {
             suppressChangesRef.current = false;
           }
         }
-        runtimeDocument.readOnlyChanged(readOnly);
-        publishDocument();
-        editorRef.current?.setEditable(!readOnly, false);
+        if (readOnly !== current.readOnly) {
+          runtimeDocument.readOnlyChanged(readOnly);
+          publishDocument();
+        }
+        const editor = editorRef.current;
+        const editable = !readOnly;
+        if (editor && editor.options.editable !== editable) editor.setEditable(editable, false);
         if (readOnly) {
           closeBuilder();
           editorRef.current?.view.dom.blur();
@@ -2821,10 +2962,12 @@ export function ComposerEditorRuntime() {
         const { documentEpoch, requestId } = message.payload;
         if (config?.intentKind !== 'edit-reply' || (config.documentEpoch ?? 0) !== documentEpoch) return;
         const source = modeRef.current === 'source';
-        const markdown = source ? (sourceViewRef.current?.state.doc.toString() ?? '') : getRichMarkdown();
+        const markdown = source ? getSourceMarkdown() : getRichMarkdown();
         const text = replyEditRecoveryText(
           markdown,
-          source ? pollsForSource(markdown) : readPollsFromEditor(editorRef.current)
+          source
+            ? pollsForSource(nodeSeekPendingPollTokenRanges(markdown))
+            : readPollsFromEditor(editorRef.current, markdown.includes(pendingPollPrefix))
         );
         const count = Math.max(1, Math.ceil(text.length / EDIT_RECOVERY_CHUNK_LENGTH));
         for (let index = 0; index < count; index++) {
@@ -2852,7 +2995,8 @@ export function ComposerEditorRuntime() {
         publishDocument();
         sourceStateHandoffRef.current = null;
         cancelHostActions();
-        maskedMarkdownRef.current = null;
+        markdownAnalysisRef.current = null;
+        sourceMarkdownRef.current = null;
         richMarkdownRef.current = null;
         editorRef.current?.destroy();
         sourceViewRef.current?.destroy();
@@ -2931,6 +3075,8 @@ export function ComposerEditorRuntime() {
       editorRef,
       finishImageUpload,
       getRichMarkdown,
+      getSourceMarkdown,
+      postCloseSnapshot,
       postSnapshot,
       runtimeDocument,
       runtimeError,
@@ -3143,7 +3289,7 @@ export function ComposerEditorRuntime() {
     } else {
       const current = editorRef.current;
       if (!current) return;
-      if (current.state.selection.empty) insertMarkdown(current, `[链接文字](${href})`);
+      if (current.state.selection.empty && !current.isActive('link')) insertMarkdown(current, `[链接文字](${href})`);
       else current.chain().focus().extendMarkRange('link').setLink({ href }).run();
     }
   };
@@ -3160,9 +3306,11 @@ export function ComposerEditorRuntime() {
         documentEpoch: runtimeDocument.config?.documentEpoch ?? 0
       });
       const markdown = typeof result === 'string' ? result : (result as { markdown?: string })?.markdown;
-      if (isCurrentDocument()) finishImageUpload(uploadId, markdown);
+      if (isCurrentDocument() && !finishImageUpload(uploadId, markdown) && markdown)
+        runtimeError('image-insert-failed', '无法在此位置插入图片，请移到正文后重试');
     } catch (error) {
-      if (isCurrentDocument()) window.alert(error instanceof Error ? error.message : '图片上传失败');
+      if (isCurrentDocument())
+        runtimeError('image-upload-failed', error instanceof Error ? error.message : '图片上传失败');
     } finally {
       if (isCurrentDocument()) {
         finishImageUpload(uploadId);
@@ -3232,9 +3380,7 @@ export function ComposerEditorRuntime() {
   const saveNodeSeekPoll = () => {
     try {
       const selected = modeRef.current === 'rich' ? currentAtom(editor, 'pendingNodeSeekPoll') : null;
-      const localId = String(
-        selected?.attrs.localId || `poll_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`
-      );
+      const localId = String(selected?.attrs.localId || generateNodeSeekPendingPollId());
       const previousRemoteId = String(selected?.attrs.remoteId || '');
       const poll = normalizePendingNodeSeekPoll({
         localId,
@@ -3285,7 +3431,7 @@ export function ComposerEditorRuntime() {
     }
   };
 
-  const loadLinuxDoPollCapabilities = (newPoll = false) => {
+  const loadLinuxDoPollCapabilities = () => {
     if (pollCapabilities.value || pollCapabilities.pending) return;
     const request = requestHostAction(runtimeDocument.config, 'load-linuxdo-poll-capabilities');
     pollCapabilities.begin(request);
@@ -3297,8 +3443,6 @@ export function ComposerEditorRuntime() {
         if (!parsed.success) throw new Error('原站投票配置格式不正确');
         pollCapabilities.received(request, parsed.data);
         publishPollCapabilities();
-        if (newPoll && parsed.data.defaultPublic !== undefined)
-          setLinuxPoll((current) => ({ ...current, publicPoll: parsed.data.defaultPublic! }));
       })
       .catch((error) => {
         pollCapabilities.failed(request, error instanceof Error ? error.message : '用户组加载失败');
@@ -3313,7 +3457,7 @@ export function ComposerEditorRuntime() {
   const openLinuxPoll = () => {
     const selected = modeRef.current === 'rich' ? currentAtom(editor, 'forumPrivateBlock') : null;
     const parsed = selected?.attrs.kind === 'linuxdo-poll' ? parseLinuxDoPoll(String(selected.attrs.raw || '')) : null;
-    setLinuxPoll(parsed || { ...emptyLinuxDoPoll(), publicPoll: linuxPollCapabilities?.defaultPublic ?? false });
+    setLinuxPoll(parsed || { ...emptyLinuxDoPoll(), publicPoll: undefined });
     setLinuxPollAdvanced(
       Boolean(
         parsed &&
@@ -3327,13 +3471,16 @@ export function ComposerEditorRuntime() {
       )
     );
     showBuilder('linuxdo-poll');
-    loadLinuxDoPollCapabilities(!parsed);
+    loadLinuxDoPollCapabilities();
   };
 
   const saveLinuxPoll = () => {
     try {
-      const raw = serializeLinuxDoPoll(linuxPoll, linuxPollCapabilities);
-      if (modeRef.current === 'source') insertAtSelection(raw);
+      const raw = serializeLinuxDoPoll(
+        { ...linuxPoll, publicPoll: linuxPoll.publicPoll ?? linuxPollCapabilities?.defaultPublic ?? false },
+        linuxPollCapabilities
+      );
+      if (modeRef.current === 'source') insertSourceBlock(raw);
       else if (editor) insertBlockContent(editor, 'forumPrivateBlock', { kind: 'linuxdo-poll', raw });
       closeBuilder();
     } catch (error) {
@@ -3357,6 +3504,7 @@ export function ComposerEditorRuntime() {
     };
     const value = values[kind];
     if (kind === 'hardbreak' && modeRef.current === 'rich') editor?.chain().focus().setHardBreak().run();
+    else if (value && modeRef.current === 'source' && kind !== 'date' && kind !== 'hardbreak') insertSourceBlock(value);
     else if (value) insertAtSelection(value);
     closeBuilder();
   };
@@ -4054,7 +4202,7 @@ export function ComposerEditorRuntime() {
               <label className="tiptap-field check">
                 <input
                   type="checkbox"
-                  checked={linuxPoll.publicPoll}
+                  checked={linuxPoll.publicPoll ?? linuxPollCapabilities?.defaultPublic ?? false}
                   onChange={(event) => setLinuxPoll((value) => ({ ...value, publicPoll: event.target.checked }))}
                 />
                 显示投票人

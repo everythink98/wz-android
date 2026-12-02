@@ -7,6 +7,7 @@ import {
   forumImagePreviewDescriptorsFromHtmlFallback,
   isBoundedInlineForumImage,
   normalizeForumContentMediaNodes,
+  parseSrcsetCandidates,
   normalizeForumStickerMediaHtml
 } from './forumContentMedia';
 
@@ -17,6 +18,62 @@ function normalizeForumContentMediaHtml(html: string) {
 }
 
 describe('forum content media normalization', () => {
+  it('keeps a small inline sticker beside a large sticker in the same paragraph', () => {
+    const root = parseHtml(
+      normalizeForumContentMediaHtml(
+        '<p>Text <img class="sticker" src="https://img.example/tiny.png" width="24" alt="tiny">' +
+          '<img class="sticker" src="https://img.example/large.png" width="100" alt="large"></p>'
+      )
+    );
+    expect(root.querySelector('p forum-inline-image')?.getAttribute('alt')).toBe('tiny');
+    expect(root.querySelector('forum-sticker-row forum-sticker')?.getAttribute('alt')).toBe('large');
+  });
+
+  it('keeps linked and formatted text around an extracted large sticker', () => {
+    const root = parseHtml(
+      normalizeForumContentMediaHtml(
+        '<p>before <a href="/post"><strong>left <em>middle</em> <img class="sticker" src="https://img.example/big.png" width="100" alt="sticker"> right</strong></a> after</p>'
+      )
+    );
+    expect(root.childNodes.map((node) => node.text.trim())).toEqual(['before left middle', 'sticker', 'right after']);
+    expect(root.querySelectorAll('p a[href="/post"] strong').map((node) => node.text.trim())).toEqual([
+      'left middle',
+      'right'
+    ]);
+    expect(root.querySelector('forum-sticker-row forum-sticker')?.getAttribute('alt')).toBe('sticker');
+  });
+
+  it('keeps commas inside image URLs and separates descriptors and trailing candidate delimiters', () => {
+    expect(
+      parseSrcsetCandidates(
+        'https://img.invalid/crop,100,200.png 1x, data:image/svg+xml,%3Csvg%3E,a,b 2x, /fallback.webp, /last.webp'
+      )
+    ).toEqual([
+      'https://img.invalid/crop,100,200.png 1x',
+      'data:image/svg+xml,%3Csvg%3E,a,b 2x',
+      '/fallback.webp',
+      '/last.webp'
+    ]);
+  });
+  const bigSticker =
+    '<img class="sticker" width="100" height="100" src="https://www.nodeseek.com/static/image/sticker/ac/01.png" alt="large">';
+  const smallEmoji = '<img class="emoji" width="20" src="https://img.example/emoji/joy.png" alt="joy">';
+
+  it('preserves inline image identity alongside a sticker and inside a quote title', () => {
+    const html = `<p>alone ${smallEmoji}</p><p>${bigSticker} emoji ${smallEmoji}</p><aside class="quote" data-username="reader"><div class="title">named ${smallEmoji}</div></aside>`;
+    const result = parseHtml(normalizeForumContentMediaHtml(html));
+    expect(result.querySelectorAll('forum-inline-image[alt="joy"]')).toHaveLength(3);
+    expect(result.querySelector('aside forum-inline-image')).toBeTruthy();
+  });
+
+  it('keeps the clickable sticker inside its link and following video outside the sticker row', () => {
+    const input = `<p>before <a href="https://example.org/original"><em>${bigSticker}</em></a> after</p><p>${bigSticker}<video src="https://img.example/movie.mp4"></video></p>`;
+    const result = parseHtml(normalizeForumContentMediaHtml(input));
+    expect(result.querySelector('a[href="https://example.org/original"] em forum-sticker')).toBeTruthy();
+    expect(result.querySelector('forum-sticker-row video')).toBeNull();
+    expect(result.querySelector('video')?.parentNode).toBe(result);
+  });
+
   it('normalizes wide sticker paragraphs without copying the siblings for each replacement', () => {
     const count = 512;
     const html =

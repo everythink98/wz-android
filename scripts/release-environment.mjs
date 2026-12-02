@@ -1,7 +1,12 @@
 import { readFileSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { nativeTestTasks, verifyNativeTestReports } from './native-test-plan.mjs';
+import {
+  beginNativeTestReportRun,
+  nativeTestTasks,
+  nativeUnitTestCases,
+  verifyNativeTestReports
+} from './native-test-plan.mjs';
 
 export const RELEASE_SIGNING_ENV_NAMES = Object.freeze([
   'WZ_ANDROID_KEYSTORE_PATH',
@@ -154,6 +159,7 @@ export function restorePackageJsonAfterPrebuild(packageJsonPath, originalContent
 export function runReleaseBuildStages({ androidDir, builtAbis, ordinaryEnv, releaseEnv, run }) {
   const task = ':app:testReleaseUnitTest';
   const nativeTest = nativeTestTasks[task];
+  const expected = nativeUnitTestCases(path.resolve(androidDir, '..'), nativeTest);
   const releaseBuildEnv = { ...ordinaryEnv, NODE_ENV: 'production' };
   const commonArgs = [
     `-PreactNativeArchitectures=${builtAbis.join(',')}`,
@@ -161,7 +167,8 @@ export function runReleaseBuildStages({ androidDir, builtAbis, ordinaryEnv, rele
     '-Pandroid.enableMinifyInReleaseBuilds=true',
     '-PEX_DEV_CLIENT_NETWORK_INSPECTOR=false'
   ];
-  const startedAt = Date.now();
+  const reports = path.resolve(androidDir, '..', nativeTest.reports);
+  const reportRun = beginNativeTestReportRun(reports);
   run(
     'java',
     [
@@ -176,7 +183,9 @@ export function runReleaseBuildStages({ androidDir, builtAbis, ordinaryEnv, rele
     ],
     { cwd: androidDir, env: releaseBuildEnv }
   );
-  verifyNativeTestReports(path.resolve(androidDir, '..', nativeTest.reports), startedAt, nativeTest.classes);
+  verifyNativeTestReports(reports, reportRun, expected, {
+    exactCases: true
+  });
   run(
     'java',
     [

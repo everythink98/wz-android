@@ -18,9 +18,12 @@ wait "id=\"notification-outcome-data-yaohuo\" || id=\"notification-outcome-empty
 press id="notification-source-linuxdo"
 wait "id=\"notification-outcome-data-linuxdo\" || id=\"notification-outcome-empty-linuxdo\" || id=\"notification-outcome-partial-linuxdo\" || id=\"notification-outcome-error-linuxdo\" || id=\"notification-outcome-auth-linuxdo\"" 60000
 
+wait id="notification-filter-all" 10000
 press role=switch label="只看未读"
+wait id="notification-filter-unread" 10000
 wait "id=\"notification-outcome-data-linuxdo\" || id=\"notification-outcome-empty-linuxdo\" || id=\"notification-outcome-partial-linuxdo\" || id=\"notification-outcome-error-linuxdo\" || id=\"notification-outcome-auth-linuxdo\"" 60000
 press role=switch label="只看未读"
+wait id="notification-filter-all" 10000
 wait "id=\"notification-outcome-data-linuxdo\" || id=\"notification-outcome-empty-linuxdo\" || id=\"notification-outcome-partial-linuxdo\" || id=\"notification-outcome-error-linuxdo\" || id=\"notification-outcome-auth-linuxdo\"" 60000
 
 press label="消息通知设置"

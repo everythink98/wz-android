@@ -1,6 +1,16 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync
+} from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { NODESEEK_BROWSER_FETCH_SCRIPT } from '@/features/account/useHiddenBrowserFetchController';
@@ -18,6 +28,31 @@ afterAll(() => {
 });
 
 describe('Android browser-script test assets', () => {
+  it('accepts a fresh nested destination under a linked project and refuses a link leading outside scratch', () => {
+    const owner = mkdtempSync(path.join(tmpdir(), 'wz-browser-script-links-'));
+    const type = process.platform === 'win32' ? 'junction' : 'dir';
+    try {
+      const linkedRoot = path.join(owner, 'linked-project');
+      symlinkSync(root, linkedRoot, type);
+      const nested = path.join(linkedRoot, path.relative(root, directory), 'fresh', 'assets-proof');
+      const created = JSON.parse(
+        execFileSync(process.execPath, [generator, '--output', nested], { cwd: linkedRoot, encoding: 'utf8' })
+      );
+      expect(realpathSync(created.assetsDirectory)).toBe(realpathSync(path.join(nested, 'assets')));
+
+      const outside = path.join(directory, 'link-to-outside');
+      symlinkSync(owner, outside, type);
+      const rejected = spawnSync(process.execPath, [generator, '--output', path.join(outside, 'unexpected')], {
+        cwd: root,
+        encoding: 'utf8'
+      });
+      expect(rejected.status).toBe(1);
+      expect(existsSync(path.join(owner, 'unexpected'))).toBe(false);
+    } finally {
+      rmSync(owner, { recursive: true, force: true });
+    }
+  });
+
   it('materializes the actual export and hashes its evaluated inputs without claiming device verification', () => {
     const output = path.join(directory, 'actual-export');
     const prepared = JSON.parse(

@@ -52,11 +52,8 @@ class ForumContentSelectionModule : Module() {
       }.runOnQueue(Queues.MAIN)
 
       GroupView<ForumContentSelectionView> {
-        AddChildView { parent, child: View, index -> parent.addReactChild(child, index) }
-        GetChildCount { parent -> parent.reactChildCount() }
-        GetChildViewAt { parent, index -> parent.reactChildAt(index) }
-        RemoveChildView { parent, child: View -> parent.removeReactChild(child) }
-        RemoveChildViewAt { parent, index -> parent.removeReactChildAt(index) }
+        RemoveChildView { parent, child: View -> parent.removeView(child) }
+        RemoveChildViewAt { parent, index -> parent.removeViewAt(index) }
       }
     }
   }

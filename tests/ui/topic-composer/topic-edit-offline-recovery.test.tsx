@@ -39,8 +39,7 @@ jest.mock('react-native-reanimated', () => ({
     View: require('react-native').View,
     createAnimatedComponent: (component: unknown) => component
   },
-  useAnimatedKeyboard: () =>
-    (require('react') as typeof import('react')).useRef({ height: { value: 0 }, state: { value: 0 } }).current,
+
   useSharedValue: (value: unknown) =>
     (require('react') as typeof import('react')).useRef({
       value,
@@ -60,6 +59,7 @@ jest.mock('react-native-reanimated', () => ({
 const mockDatabases = new Map<string, DatabaseSync>();
 const mockExistingFiles = new Set<string>();
 let mockDraftWriteCount = 0;
+let mockDraftWriteGate: Promise<void> | undefined;
 let mockSqlReadFailure = '';
 
 jest.mock('expo-file-system', () => {
@@ -87,7 +87,10 @@ jest.mock('expo-sqlite', () => ({
     return {
       execAsync: async (sql: string) => db.exec(sql),
       runAsync: async (sql: string, ...args: unknown[]) => {
-        if (/INSERT INTO topic_drafts|UPDATE topic_drafts/i.test(sql)) mockDraftWriteCount += 1;
+        if (/INSERT INTO topic_drafts|UPDATE topic_drafts/i.test(sql)) {
+          mockDraftWriteCount += 1;
+          if (mockDraftWriteGate) await mockDraftWriteGate;
+        }
         return db.prepare(sql).run(...mockSqliteParameters(args));
       },
       getFirstAsync: async (sql: string, ...args: unknown[]) => {
@@ -420,6 +423,94 @@ afterAll(() => {
 });
 
 describe('H12 offline untouched edit recovery & refocus receipt settlement', () => {
+  it.each(['leave', 'switch', 'discard', 'retry'] as const)(
+    'offers confirmed draft recovery for %s when the topic WebView never becomes ready',
+    async (action) => {
+      const accountId = String(70000 + ++sequence);
+      const transport = createTopicProofTransport('success');
+      const runtime = createRuntime({ accountId, fetcher: transport.fetcher });
+      let controller!: Controller;
+      const view = await render(
+        <ComposerTestHost
+          runtime={runtime}
+          intent={{ kind: 'create', initialSource: 'nodeseek' }}
+          onController={(value) => {
+            controller = value;
+          }}
+        />
+      );
+      const alert = jest
+        .spyOn(Alert, 'alert')
+        .mockImplementation((_title, _message, buttons) => buttons?.at(-1)?.onPress?.());
+      try {
+        await view.findByTestId('structured-composer-webview');
+        const original = controller.draft!.id;
+        await act(() => controller.change((draft) => ({ ...draft, title: '已经确认的标题' })));
+        if (action === 'leave') {
+          let left = false;
+          await act(async () => {
+            left = await controller.leave();
+          });
+          expect(left).toBe(true);
+        } else if (action === 'switch') {
+          await act(async () => {
+            await controller.switchSource('linuxdo');
+          });
+          expect(controller.source).toBe('linuxdo');
+        } else if (action === 'discard') {
+          await act(async () => {
+            await controller.discard();
+          });
+          expect(controller.draft?.id).not.toBe(original);
+        } else {
+          await act(async () => {
+            await controller.retryDraft();
+          });
+          await waitFor(() => expect(controller.saveStatus).toBe('已恢复本机草稿'), { timeout: 3500 });
+        }
+        if (action !== 'discard')
+          expect((await loadTopicDraft('nodeseek', `nodeseek:${accountId}`))?.title).toBe('已经确认的标题');
+      } finally {
+        alert.mockRestore();
+        await view.unmount();
+      }
+    }
+  );
+  it.each(['leave', 'switch'] as const)('locks the native Yaohuo draft while %s waits for storage', async (action) => {
+    const accountId = String(70000 + ++sequence);
+    const transport = createTopicEditTransport('yaohuo', accountId);
+    const runtime = createRuntime({ accountId, fetcher: transport.fetcher });
+    let controller!: Controller;
+    const view = await render(
+      <ComposerTestHost
+        runtime={runtime}
+        intent={{ kind: 'create', initialSource: 'yaohuo' }}
+        onController={(value) => {
+          controller = value;
+        }}
+      />
+    );
+    const storage = Promise.withResolvers<void>();
+    let pending: Promise<unknown> | undefined;
+    try {
+      const body = await view.findByLabelText('帖子正文');
+      await fireEvent.changeText(body, '保留这段');
+      mockDraftWriteGate = storage.promise;
+      await act(() => {
+        pending = action === 'leave' ? controller.leave() : controller.switchSource('nodeseek');
+      });
+      expect(view.getByLabelText('帖子正文').props.editable).toBe(false);
+      expect(controller.draft?.body).toBe('保留这段');
+    } finally {
+      mockDraftWriteGate = undefined;
+      await act(async () => {
+        storage.resolve();
+        await pending;
+      });
+      await view.unmount();
+    }
+    expect((await loadTopicDraft('yaohuo', `yaohuo:${accountId}`))?.body).toBe('保留这段');
+  });
   it('offers verification for the new editor account while preserving the previous account draft', async () => {
     const originalId = String(60000 + ++sequence);
     const nextId = String(60000 + ++sequence);
@@ -1004,6 +1095,62 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
       });
       expect(transport.writes()).toHaveLength(0);
     } finally {
+      await view.unmount();
+    }
+  });
+
+  it('retries an untouched original when a hydration read finishes while its edit screen is blurred', async () => {
+    const accountId = String(70000 + ++sequence);
+    const { transport, olderDraft } = await seedOlderUntouchedEditDraft({
+      source: 'yaohuo',
+      accountId,
+      title: '旧标题',
+      body: '本机未改的原文'
+    });
+    transport.state.body = '已更新的原文';
+    let offline = true;
+    let waitOnRead = true;
+    const reading = Promise.withResolvers<void>();
+    const resumeRead = Promise.withResolvers<void>();
+    const runtime = createRuntime({
+      accountId,
+      fetcher: async (url, init) => {
+        if (offline) throw new Error('offline');
+        if (waitOnRead) {
+          waitOnRead = false;
+          reading.resolve();
+          await resumeRead.promise;
+        }
+        return transport.fetcher(url, init);
+      }
+    });
+    let controller!: Controller;
+    const screen = (active: boolean) => (
+      <ComposerTestHost
+        runtime={runtime}
+        active={active}
+        intent={{ kind: 'edit', source: 'yaohuo', topicId: '123' }}
+        onController={(value) => {
+          controller = value;
+        }}
+      />
+    );
+    const view = await render(screen(true));
+    try {
+      await waitFor(() => expect(controller.draft?.id).toBe(olderDraft.id));
+      offline = false;
+      await act(() => controller.retryDraft());
+      await reading.promise;
+      await view.rerender(screen(false));
+      await act(async () => {
+        resumeRead.resolve();
+      });
+      await waitFor(() => expect(controller.loading).toBe(false));
+      await view.rerender(screen(true));
+      await waitFor(() => expect(controller.draft?.body).toBe('已更新的原文'));
+      expect(transport.writes()).toHaveLength(0);
+    } finally {
+      resumeRead.resolve();
       await view.unmount();
     }
   });

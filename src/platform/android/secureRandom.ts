@@ -1,17 +1,7 @@
-import { NativeModules, Platform } from 'react-native';
+import { getRandomBytesAsync } from 'expo-crypto';
 
-type NativeSecureRandomModule = {
-  randomHex?: (byteCount: number) => Promise<string>;
-};
-
-function nativeModule() {
-  return NativeModules.SecureRandomModule as NativeSecureRandomModule | undefined;
-}
-
-export function nativeSecureRandomHex(byteCount: number) {
-  const method = nativeModule()?.randomHex;
-  if (Platform.OS !== 'android' || typeof method !== 'function') {
-    throw new Error('当前安装包不支持安全随机数，请更新后重试。');
-  }
-  return method.call(nativeModule(), byteCount);
+export async function nativeSecureRandomHex(byteCount: number) {
+  if (!Number.isInteger(byteCount) || byteCount < 1 || byteCount > 128) throw new RangeError('无法生成安全随机值');
+  const bytes = await getRandomBytesAsync(byteCount);
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
 }

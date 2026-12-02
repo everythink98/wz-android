@@ -98,7 +98,7 @@ export function parseLinuxDoPoll(raw: string): LinuxDoPollDraft | null {
     .split(/\r?\n/)
     .forEach((line) => {
       if (!title && /^#\s+/.test(line)) title = line.replace(/^#\s+/, '').trim();
-      else if (/^\s*\*\s+/.test(line)) options.push(line.replace(/^\s*\*\s+/, '').trim());
+      else if (/^\s*[*+-]\s+/.test(line)) options.push(line.replace(/^\s*[*+-]\s+/, '').trim());
       else if (line.trim()) unknownBodyLines.push(line);
     });
   return {
@@ -134,13 +134,18 @@ export function serializeLinuxDoPoll(draft: LinuxDoPollDraft, capabilities?: Lin
   if (draft.type !== 'number' && capabilities?.maxOptions !== undefined && options.length > capabilities.maxOptions)
     throw new Error(`投票最多允许 ${capabilities.maxOptions} 个选项`);
   if (draft.type !== 'number' && options.length < 1) throw new Error('投票至少需要一个选项');
-  if (new Set(options).size !== options.length) throw new Error('投票选项不能重复');
-  if (!Number.isSafeInteger(draft.min) || draft.min < 0) throw new Error('最小值不正确');
-  if (!Number.isSafeInteger(draft.max) || draft.max < draft.min) throw new Error('最大值不正确');
-  if (!Number.isSafeInteger(draft.step) || draft.step < 1) throw new Error('步长不正确');
+  if (draft.type !== 'number' && new Set(options).size !== options.length) throw new Error('投票选项不能重复');
+  if (draft.type === 'multiple' || draft.type === 'number') {
+    if (!Number.isSafeInteger(draft.min) || draft.min < 0) throw new Error('最小值不正确');
+    if (!Number.isSafeInteger(draft.max) || draft.max < draft.min) throw new Error('最大值不正确');
+  }
+  if (draft.type === 'number' && (!Number.isSafeInteger(draft.step) || draft.step < 1)) throw new Error('步长不正确');
   if (draft.type === 'multiple' && draft.max > options.length) throw new Error('最大选择数不能超过选项数');
+  const name = cleanInline(draft.name);
+  if (name.includes(']') || (name.includes('"') && name.includes("'"))) throw new Error('投票名称不正确');
+  const quote = /[\s"']/.test(name) ? (name.includes('"') ? "'" : '"') : '';
   const attributes = [
-    draft.name ? `name=${cleanInline(draft.name)}` : '',
+    name ? `name=${quote}${name}${quote}` : '',
     `type=${draft.type}`,
     `results=${draft.results}`,
     draft.type === 'multiple' || draft.type === 'number' ? `min=${draft.min}` : '',

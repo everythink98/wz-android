@@ -1,6 +1,7 @@
+import { resolveNewScratchOutput } from './scratch-output.mjs';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
@@ -66,7 +67,7 @@ export function timingSummary(values) {
   };
 }
 
-async function main() {
+export async function checkColdStart() {
   const { values } = parseArgs({
     options: {
       serial: { type: 'string' },
@@ -81,10 +82,7 @@ async function main() {
     runs = Number(values.runs);
   if (![batches, runs].every((n) => Number.isSafeInteger(n) && n > 0 && n <= 30)) throw new Error('Invalid run count');
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-  const output = path.resolve(values.output);
-  const relative = path.relative(path.join(root, '.codex-tmp'), output);
-  if (relative.startsWith('..') || path.isAbsolute(relative) || existsSync(output))
-    throw new Error('Use a new output under .codex-tmp');
+  const output = resolveNewScratchOutput(path.join(root, '.codex-tmp'), values.output);
   const adb = (...args) =>
     execFileSync('adb', ['-s', values.serial, ...args], {
       encoding: 'utf8',
@@ -187,6 +185,6 @@ async function main() {
   console.log(JSON.stringify(result.summaries));
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  await main();
+if (import.meta.main) {
+  await checkColdStart();
 }

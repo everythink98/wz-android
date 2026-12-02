@@ -17,6 +17,53 @@ import {
 import type { UserIdentity } from '@/domain/forum/models';
 
 describe('site session state', () => {
+  it.each(['verification-started', 'authorization-started'] as const)('ends %s when the attempt fails', (type) => {
+    const pending = accountSessionSnapshotFromEvent(
+      { ...createAccountSessionSnapshot('linuxdo'), handoffPending: true },
+      { type }
+    );
+    for (const failure of ['check-failed', 'recovery-failed'] as const) {
+      const ended = accountSessionSnapshotFromEvent(pending, { type: failure, message: '请重试' });
+      expect(ended).toMatchObject({ isVerifying: false, handoffPending: true, lastError: '请重试' });
+      expect(['verifying', 'authorizing']).not.toContain(ended.status);
+      expect(accountSessionAccess(ended).canWrite).toBe(false);
+    }
+  });
+  it.each([
+    ['verification-required', 'verification-required'],
+    ['verification-started', 'verifying'],
+    ['authorization-started', 'authorizing']
+  ] as const)('projects %s for an anonymous account while retaining its handoff', (type, status) => {
+    const previous = { ...createAccountSessionSnapshot('linuxdo'), handoffPending: true as const };
+    const next = accountSessionSnapshotFromEvent(previous, { type });
+    expect(next).toMatchObject({ status, handoffPending: true, identityTrust: 'unknown' });
+    expect(createAccountSessionViewModel(next)).toMatchObject({ isLoggedIn: false, canWrite: false });
+  });
+
+  it('retains an open handoff after a nonterminal account observation', () => {
+    const previous = { ...createAccountSessionSnapshot('linuxdo'), handoffPending: true as const };
+    expect(
+      accountSessionSnapshotFromObservation(previous, {
+        session: { ...createSiteSessionStates().linuxdo, status: 'verification-required' }
+      })
+    ).toMatchObject({ handoffPending: true, identityTrust: 'unknown' });
+  });
+
+  it('terminates anonymous verification after an invalid account observation', () => {
+    const pending = accountSessionSnapshotFromEvent(createAccountSessionSnapshot('linuxdo'), {
+      type: 'verification-started'
+    });
+    const ended = accountSessionSnapshotFromObservation(pending, {
+      session: { ...createSiteSessionStates().linuxdo, status: 'logged-in' }
+    });
+    expect(ended).toMatchObject({
+      isVerifying: false,
+      status: 'verification-required',
+      identityTrust: 'unknown',
+      lastError: expect.any(String)
+    });
+  });
+
   it('keeps identity facts and trust in one normalized account snapshot', () => {
     const initial = createAccountSessionSnapshot('linuxdo');
     const confirmed = accountSessionSnapshotFromObservation(initial, {

@@ -9,6 +9,7 @@ const firstOptInSources = new Set<NotificationSource>(['nodeseek', 'linuxdo', 'y
 interface NotificationSourceState {
   intentEnabled: boolean;
   identityKey?: string;
+  identityGeneration?: number;
   deliveryGeneration?: number;
   baselineReady: boolean;
   deliveredIds: string[];
@@ -57,9 +58,13 @@ function normalizeSourceState(source: NotificationSource, value: unknown): Notif
     : [];
   const unreadCount = Number(data.unreadCount);
   const deliveryGeneration = data.deliveryGeneration;
+  const identityGeneration = data.identityGeneration;
   return {
     intentEnabled: data.intentEnabled === true,
     ...(identityKey?.startsWith(`${source}:`) ? { identityKey } : {}),
+    ...(typeof identityGeneration === 'number' && Number.isSafeInteger(identityGeneration) && identityGeneration > 0
+      ? { identityGeneration }
+      : {}),
     ...(typeof deliveryGeneration === 'number' && Number.isSafeInteger(deliveryGeneration) && deliveryGeneration > 0
       ? { deliveryGeneration }
       : {}),
@@ -93,8 +98,7 @@ export function normalizeNotificationState(value: unknown): NotificationState {
   };
 }
 
-export async function loadNotificationState() {
-  const raw = await AsyncStorage.getItem(NOTIFICATION_STORAGE_KEY);
+function parseNotificationState(raw: string | null) {
   if (raw === null) return defaultNotificationState();
   try {
     const stored = JSON.parse(raw) as Partial<NotificationState> | null;
@@ -114,19 +118,29 @@ export async function loadNotificationState() {
   }
 }
 
-export async function saveNotificationState(state: NotificationState) {
+export async function loadNotificationState() {
+  return parseNotificationState(await AsyncStorage.getItem(NOTIFICATION_STORAGE_KEY));
+}
+
+async function persistNotificationState(state: NotificationState, previousRaw?: string | null) {
   const normalized = normalizeNotificationState(state);
-  await AsyncStorage.setItem(NOTIFICATION_STORAGE_KEY, JSON.stringify(normalized));
+  const raw = JSON.stringify(normalized);
+  if (raw !== previousRaw) await AsyncStorage.setItem(NOTIFICATION_STORAGE_KEY, raw);
   return normalized;
+}
+
+export function saveNotificationState(state: NotificationState) {
+  return persistNotificationState(state);
 }
 
 let mutationQueue = Promise.resolve<unknown>(undefined);
 
 function updateNotificationState(update: (state: NotificationState) => NotificationState | Promise<NotificationState>) {
   const operation = mutationQueue.then(async () => {
-    const current = await loadNotificationState();
+    const raw = await AsyncStorage.getItem(NOTIFICATION_STORAGE_KEY);
+    const current = parseNotificationState(raw);
     const next = await update(current);
-    return next === current ? current : saveNotificationState(next);
+    return next === current ? current : persistNotificationState(next, raw);
   });
   mutationQueue = operation.catch(() => undefined);
   return operation;
@@ -206,6 +220,7 @@ export function confirmDisabledNotificationDismissal(
 export type NotificationContentDisableGuard = {
   identityKey: string | undefined;
   deliveryGeneration: number;
+  identityGeneration?: number;
   sourceStillDisabled?(): Promise<boolean>;
 };
 
@@ -216,11 +231,11 @@ export function clearNotificationSourceForContentDisable(
   return updateNotificationState(async (current) => {
     const previous = current.sources[source];
     const { identityKey, intentEnabled } = previous;
-    if (
-      !ownsNotificationDelivery(previous, guard) ||
-      (guard.sourceStillDisabled && !(await guard.sourceStillDisabled()))
-    )
-      return current;
+    const owned =
+      guard.identityGeneration === undefined
+        ? ownsNotificationDelivery(previous, guard)
+        : previous.identityKey === guard.identityKey && (previous.identityGeneration ?? 0) === guard.identityGeneration;
+    if (!owned || (guard.sourceStillDisabled && !(await guard.sourceStillDisabled()))) return current;
     return {
       ...current,
       sources: {
@@ -228,6 +243,7 @@ export function clearNotificationSourceForContentDisable(
         [source]: {
           intentEnabled,
           ...(identityKey ? { identityKey } : {}),
+          ...(previous.identityGeneration ? { identityGeneration: previous.identityGeneration } : {}),
           ...restartNotificationDelivery(previous)
         }
       }
@@ -386,6 +402,7 @@ export function resetNotificationSourceIdentity(source: NotificationSource, iden
       ...current.sources,
       [source]: {
         ...restartNotificationDelivery(current.sources[source]),
+        identityGeneration: (current.sources[source].identityGeneration ?? 0) + 1,
         intentEnabled: current.sources[source].intentEnabled,
         ...(identityKey ? { identityKey } : {})
       }
@@ -408,6 +425,9 @@ export function recordNotificationSnapshot(
         ...current.sources,
         [source]: {
           ...current.sources[source],
+          ...(current.sources[source].identityKey !== identityKey
+            ? { identityGeneration: (current.sources[source].identityGeneration ?? 0) + 1 }
+            : {}),
           identityKey,
           unreadCount,
           lastSuccessAt
@@ -416,3 +436,9 @@ export function recordNotificationSnapshot(
     };
   });
 }
+
+export const notificationWorkerStore = {
+  load: loadNotificationState,
+  record: recordNotificationDelivery,
+  clearForContentDisable: clearNotificationSourceForContentDisable
+};

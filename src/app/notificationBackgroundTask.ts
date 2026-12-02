@@ -6,18 +6,8 @@ import { restoreBackgroundNetworkProxy } from '@/platform/network/networkProxyAu
 import { notificationAdapters } from '@/sources/notificationAdapters';
 import { probeBackgroundNotificationAccess } from '@/sources/notificationBackgroundAccess';
 import { notificationSourceLifecycles } from '@/platform/notifications/notificationSourceLifecycle';
-import {
-  clearNotificationSourceForContentDisable,
-  loadNotificationState,
-  recordNotificationDelivery
-} from '@/platform/notifications/notificationStore';
-import {
-  NOTIFICATION_BACKGROUND_TASK,
-  dismissSourceNotificationExact,
-  notificationPermissionGranted,
-  presentSourceNotification,
-  reconcileSourceNotificationSlots
-} from '@/platform/notifications/notificationSystem';
+import { notificationWorkerStore } from '@/platform/notifications/notificationStore';
+import { NOTIFICATION_BACKGROUND_TASK, notificationWorkerSystem } from '@/platform/notifications/notificationSystem';
 import { runNotificationBackgroundWorker } from '@/platform/notifications/notificationWorker';
 import { createNotificationWorkerDeadline } from '@/platform/notifications/notificationWorkerDeadline';
 import { withReaderSettings } from '@/platform/storage/readerDataStore';
@@ -58,20 +48,11 @@ export async function runNotificationBackgroundTask(
         network: {
           restoreProxy: () => restoreBackgroundNetworkProxy(assertActive),
           probeAccess: probeBackgroundNotificationAccess,
-          listPage: (source, access, _signal, cursor) =>
-            notificationAdapters[source].listPage({ ...access, cursor, limit: 60 })
+          listPage: (source, access, _signal, cursor, limit) =>
+            notificationAdapters[source].listPage({ ...access, cursor, limit })
         },
-        store: {
-          clearForContentDisable: clearNotificationSourceForContentDisable,
-          load: loadNotificationState,
-          record: recordNotificationDelivery
-        },
-        system: {
-          permissionGranted: notificationPermissionGranted,
-          reconcileDigests: reconcileSourceNotificationSlots,
-          presentDigest: presentSourceNotification,
-          dismissDigest: (_source, identifier) => dismissSourceNotificationExact(identifier)
-        }
+        store: notificationWorkerStore,
+        system: notificationWorkerSystem
       });
     });
     const result = await deadline.before(work);

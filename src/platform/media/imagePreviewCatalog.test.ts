@@ -27,6 +27,16 @@ function catalog(
 }
 
 describe('image preview catalog', () => {
+  it('matches a tap to the same absolute original when a larger unresolvable relative candidate is present', () => {
+    const source = 'https://img.invalid/thumb.jpg';
+    const original = 'https://img.invalid/detail.jpg';
+    const sourceSet = original + ' 500w, /unresolved.jpg 1000w';
+    const tapped = selectImageOriginalSource({ src: source, srcset: sourceSet });
+    const prepared = catalog([{ source, sourceSet }]);
+    expect(tapped).toBe(original);
+    expect(prepared.items.map((item) => item.originalUri)).toEqual([tapped]);
+    expect(prepared.indexForUrl(source, undefined, tapped)).toBe(0);
+  });
   it('keeps the archived original when a thumbnail also has a lower resolution lazy source', () => {
     const full = 'https://images.invalid/full.webp';
     const lazy = 'https://images.invalid/medium.webp';

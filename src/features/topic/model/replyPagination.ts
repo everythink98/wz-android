@@ -24,6 +24,7 @@ function topicReplyPage(detail: TopicDetail, order: ReplyOrder): ReplyPage {
   const nextOffset = completeNewest ? null : (detail.replyNextOffset ?? null);
   return {
     items: completeNewest ? [...detail.replies].reverse() : detail.replies,
+    ...(detail.nodeSeekReplyPollIds?.length ? { nodeSeekPendingPollIds: detail.nodeSeekReplyPollIds } : {}),
     completeness: detail.replyCompleteness ?? 'partial',
     currentPage: 1,
     currentOffset: 0,
@@ -50,6 +51,16 @@ export function firstReplyData(
   if (detail.replyCompleteness !== 'complete' && detail.replies.length === 0) return undefined;
   if (order === 'newest' && !topicHasCompleteReplies(detail)) return undefined;
   return { pages: [topicReplyPage(detail, order)], pageParams: [{ kind: 'start' }] };
+}
+
+export function cachedReplyPageAt(data: InfiniteData<ReplyPage, ReplyPageParam> | undefined, position: ReplyPageParam) {
+  if (position.kind === 'start') return data?.pageParams[0]?.kind === 'start' ? data.pages[0] : undefined;
+  if (position.kind === 'cursor')
+    return data?.pages.find(
+      (page) =>
+        page.currentPage === position.page && (position.offset === null || position.offset === page.currentOffset)
+    );
+  return undefined;
 }
 
 export function mergedReplyPages(data: InfiniteData<ReplyPage, ReplyPageParam> | undefined) {

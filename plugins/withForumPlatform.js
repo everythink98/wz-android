@@ -1,7 +1,18 @@
-const { AndroidConfig, withGradleProperties, withMainActivity, withMainApplication } = require('@expo/config-plugins');
+const {
+  AndroidConfig,
+  withAppBuildGradle,
+  withGradleProperties,
+  withMainActivity,
+  withMainApplication
+} = require('@expo/config-plugins');
 const { injectMainApplicationPackage } = require('./androidPackageRegistration');
 
 module.exports = function withForumPlatform(config) {
+  config = withAppBuildGradle(config, (mod) => {
+    const rule = "android.androidResources.noCompress.add('ttf')";
+    if (!mod.modResults.contents.includes(rule)) mod.modResults.contents += `\n${rule}\n`;
+    return mod;
+  });
   config = withGradleProperties(config, (config) => {
     AndroidConfig.BuildProperties.updateAndroidBuildProperty(config.modResults, 'expo.webp.animated', 'true');
     return config;

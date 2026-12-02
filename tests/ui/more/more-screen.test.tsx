@@ -552,7 +552,7 @@ function moreProps(overrides: MoreScreenOverrides = {}): MoreScreenProps {
         authorized: false,
         busy: false,
         clear: jest.fn(),
-        save: jest.fn(),
+        save: jest.fn(async () => false),
         saved: false,
         ...overrides.account?.center?.nodeImageKey
       },
@@ -641,6 +641,7 @@ function createMoreRouteRuntime(props = moreProps()): MoreRouteRuntimeValue {
       activeProfile: null,
       applyError: '',
       applyStatus: 'disabled',
+      canResetDamagedConfiguration: false,
       confirmedState: undefined,
       effectiveMode: 'system',
       proxyState: createEmptyNetworkProxyState(),
@@ -679,12 +680,13 @@ function createMoreRouteRuntime(props = moreProps()): MoreRouteRuntimeValue {
 
 const NetworkSettingsStack = createNativeStackNavigator<RootStackParamList>();
 
-function renderNetworkSettings(runtime: MoreRouteRuntimeValue) {
+function renderNetworkSettings(runtime: MoreRouteRuntimeValue, nav?: typeof navigationRef) {
   return (
     <MoreRouteRuntimeProvider value={runtime}>
-      <NavigationContainer>
+      <NavigationContainer ref={nav}>
         <NetworkSettingsStack.Navigator screenOptions={{ headerShown: false }}>
           <NetworkSettingsStack.Screen name="NetworkSettings" component={NetworkSettingsRoute} />
+          <NetworkSettingsStack.Screen name="Topic">{() => <Text>新打开的主题</Text>}</NetworkSettingsStack.Screen>
         </NetworkSettingsStack.Navigator>
       </NavigationContainer>
     </MoreRouteRuntimeProvider>
@@ -692,6 +694,56 @@ function renderNetworkSettings(runtime: MoreRouteRuntimeValue) {
 }
 
 describe('network settings transitions', () => {
+  it('asks before resetting a damaged saved configuration to system networking', async () => {
+    const runtime = createMoreRouteRuntime();
+    runtime.proxy.applyStatus = 'failed';
+    runtime.proxy.canResetDamagedConfiguration = true;
+    const confirm = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+    const view = await render(renderNetworkSettings(runtime));
+    try {
+      await fireEvent.press(view.getByRole('radio', { name: /跟随系统/ }));
+      expect(runtime.proxy.setNetworkMode).not.toHaveBeenCalled();
+      expect(confirm.mock.calls[0]?.[0]).toBe('重置代理配置？');
+      await act(async () => confirm.mock.calls[0]?.[2]?.find((item) => item.text === '重置')?.onPress?.());
+      expect(runtime.proxy.setNetworkMode).toHaveBeenCalledWith('system');
+    } finally {
+      confirm.mockRestore();
+      await view.unmount();
+    }
+  });
+  it('ignores a reset confirmation from a previous visit to network settings', async () => {
+    const runtime = createMoreRouteRuntime();
+    runtime.proxy.applyStatus = 'failed';
+    runtime.proxy.canResetDamagedConfiguration = true;
+    const confirm = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+    const view = await render(renderNetworkSettings(runtime, navigationRef));
+    try {
+      await fireEvent.press(view.getByRole('radio', { name: /跟随系统/ }));
+      const previousConfirm = confirm.mock.calls[0]?.[2]?.find((item) => item.text === '重置')?.onPress;
+      expect(previousConfirm).toBeDefined();
+      await act(async () =>
+        navigationRef.navigate('Topic', {
+          topic: {
+            source: 'v2ex',
+            id: '141',
+            title: 'Example',
+            author: 'Reader',
+            createdAt: '',
+            replyCount: 0,
+            url: 'https://www.v2ex.com/t/141'
+          }
+        })
+      );
+      expect(await view.findByText('新打开的主题')).toBeTruthy();
+      await act(async () => navigationRef.goBack());
+      expect(await view.findByRole('radio', { name: /跟随系统/ })).toBeTruthy();
+      await act(async () => previousConfirm?.());
+      expect(runtime.proxy.setNetworkMode).not.toHaveBeenCalled();
+    } finally {
+      confirm.mockRestore();
+      await view.unmount();
+    }
+  });
   it('selects the saved profile before enabling the application proxy', async () => {
     const runtime = createMoreRouteRuntime();
     const actions: string[] = [];
@@ -714,6 +766,44 @@ describe('network settings transitions', () => {
       await fireEvent.press(view.getByLabelText('确定'));
       expect(actions).toEqual([expect.stringMatching(/^save:.+/), actions[0]!.replace('save:', 'select:'), 'proxy']);
     } finally {
+      await view.unmount();
+    }
+  });
+
+  it('keeps a saved proxy edit but stops automatic activation after leaving the profile page', async () => {
+    const runtime = createMoreRouteRuntime();
+    const save = Promise.withResolvers<void>();
+    const upsert = jest.fn(() => save.promise);
+    runtime.proxy.upsertProxyProfile = upsert;
+    const view = await render(renderNetworkSettings(runtime, navigationRef));
+    try {
+      await fireEvent.press(view.getByRole('radio', { name: /应用代理/ }));
+      await fireEvent.press(await view.findByText('添加代理'));
+      await fireEvent.changeText(view.getByLabelText('名称'), '测试代理');
+      await fireEvent.changeText(view.getByLabelText('服务器'), 'proxy.example.test');
+      await fireEvent.changeText(view.getByLabelText('端口'), '8080');
+      await fireEvent.press(view.getByLabelText('确定'));
+      expect(upsert).toHaveBeenCalledTimes(1);
+      await act(async () =>
+        navigationRef.navigate('Topic', {
+          topic: {
+            source: 'v2ex',
+            id: '142',
+            title: 'Example',
+            author: 'Reader',
+            createdAt: '',
+            replyCount: 0,
+            url: 'https://www.v2ex.com/t/142'
+          }
+        })
+      );
+      expect(await view.findByText('新打开的主题')).toBeTruthy();
+      await act(async () => save.resolve());
+      expect(runtime.proxy.selectProxyProfile).not.toHaveBeenCalled();
+      expect(runtime.proxy.setNetworkMode).not.toHaveBeenCalled();
+      expect(navigationRef.getCurrentRoute()?.name).toBe('Topic');
+    } finally {
+      save.resolve();
       await view.unmount();
     }
   });
@@ -998,15 +1088,22 @@ describe('More screen state and actions', () => {
       expect(exportLog).not.toHaveBeenCalled();
 
       await act(() => navigationRef.goBack());
-      await act(() => {
-        void fireEvent.press(view.getByTestId('more-diagnostics'));
-      });
-      expect(exportLog).toHaveBeenCalledTimes(1);
-      expect(exportLog).toHaveBeenCalledWith({ ...runtime.diagnostics.metadata, currentScreen: 'more' });
+      let exportPress!: Promise<void>;
       await act(async () => {
-        followLink();
-        settled.resolve();
+        exportPress = fireEvent.press(view.getByTestId('more-diagnostics'));
       });
+      try {
+        expect(exportLog).toHaveBeenCalledTimes(1);
+        expect(exportLog).toHaveBeenCalledWith({ ...runtime.diagnostics.metadata, currentScreen: 'more' });
+        await act(async () => followLink());
+        expect(await view.findByText('通过链接打开的主题')).toBeVisible();
+        expect(runtime.notify).not.toHaveBeenCalledWith('诊断日志已生成');
+      } finally {
+        await act(async () => {
+          settled.resolve();
+          await exportPress;
+        });
+      }
       expect(runtime.notify).toHaveBeenCalledWith('诊断日志已生成');
       expect(exportLog).toHaveBeenCalledTimes(1);
     } finally {
@@ -1015,6 +1112,49 @@ describe('More screen state and actions', () => {
       await dispose();
     }
   });
+
+  it.each(['start', 'resume'] as const)(
+    'ignores a queued update %s after leaving More and accepts a fresh one on return',
+    async (action) => {
+      const runtime = createMoreRouteRuntime();
+      const update = {
+        version: '9.0.0',
+        versionName: '9.0.0',
+        versionCode: CURRENT_ANDROID_VERSION_CODE + 1,
+        packageName: 'com.everythink.wzandroid',
+        sha256: 'a'.repeat(64),
+        signerSha256: 'b'.repeat(64),
+        apkUrl: 'https://github.com/everythink98/wz-android/releases/download/v9.0.0/app-arm64-v8a-release.apk',
+        notes: ''
+      };
+      runtime.update = {
+        ...runtime.update,
+        phase: 'idle',
+        appUpdateBusy: false,
+        appUpdateInfo: update,
+        artifact: action === 'resume' ? { kind: 'partial', downloadedBytes: 1, totalBytes: 10, update } : null
+      };
+      const launch =
+        action === 'resume' ? runtime.update.resumeAppUpdateDownload : runtime.update.startAppUpdateDownload;
+      const label = action === 'resume' ? '继续下载' : '下载并安装';
+      const { view, followLink, dispose } = await renderWarmMore(({ children }) => (
+        <MoreRouteRuntimeProvider value={runtime}>{children}</MoreRouteRuntimeProvider>
+      ));
+      try {
+        const button = view.getByLabelText(label);
+        await act(async () => {
+          followLink();
+          await fireEvent.press(button);
+        });
+        expect(launch).not.toHaveBeenCalled();
+        await act(() => navigationRef.goBack());
+        await fireEvent.press(view.getByLabelText(label));
+        expect(launch).toHaveBeenCalledTimes(1);
+      } finally {
+        await dispose();
+      }
+    }
+  );
 
   it('ignores queued install and release-note links after a warm link and permits fresh actions after returning', async () => {
     const installAppUpdate = jest.fn(async () => undefined);
@@ -1224,7 +1364,7 @@ describe('More screen state and actions', () => {
         if (storageKey === NODEIMAGE_API_KEY_STORAGE_KEY) savedKey = null;
       });
       const authorize = jest.fn(async () => undefined);
-      const save = jest.fn(async (_value: string) => undefined);
+      const save = jest.fn(async (_value: string) => true);
       const runtime = createMoreRouteRuntime(
         moreProps({
           account: {
@@ -1609,6 +1749,37 @@ describe('More screen state and actions', () => {
     expect(view.queryByRole('button', { name: '刷新 LDC 余额' })).toBeNull();
     expect(getBalance).toHaveBeenCalledTimes(1);
     expect(getTransactions).not.toHaveBeenCalled();
+  });
+
+  it('refreshes the currently selected account tab after the shared session check settles', async () => {
+    const check = Promise.withResolvers<void>();
+    const props = moreProps({
+      account: { read: { sessions: authorizedLinuxDoSessions }, center: { command: () => check.promise } }
+    });
+    const getBalance = jest.fn<MoreScreenProps['account']['read']['gateway']['getLinuxDoCreditAccount']>(async () => ({
+      userId: '7',
+      username: 'alice',
+      availableBalance: '5.00',
+      pendingBalance: '0'
+    }));
+    props.account.read.gateway = {
+      ...props.account.read.gateway,
+      getReadPlan: (source, operation) => ({
+        source,
+        operation,
+        state: 'ready',
+        lane: 'authenticated',
+        transport: 'managed-session',
+        cacheScope: 'authenticated:tab'
+      }),
+      getLinuxDoCreditAccount: getBalance
+    };
+    const view = await render(<MoreScreen {...props} />);
+    await fireEvent.press(view.getByLabelText('刷新账号'));
+    await fireEvent.press(view.getByTestId('account-site-linuxdo'));
+    await waitFor(() => expect(getBalance).toHaveBeenCalledTimes(1));
+    await act(async () => check.resolve());
+    await waitFor(() => expect(getBalance).toHaveBeenCalledTimes(2));
   });
 
   it('requests background LDC connection and shows loading until that attempt releases the account barrier', async () => {
@@ -2049,6 +2220,11 @@ describe('More screen state and actions', () => {
       expect(slots[index].props.accessibilityState.busy).toBe(false);
     });
     expect(view.queryByText('—')).toBeNull();
+    if (complete.overview?.source === 'yaohuo') {
+      await view.rerender(panel({ ...complete, overview: { ...complete.overview, crystals: -2123, experience: -45 } }));
+      expect(within(view.getByLabelText('妖晶 -2123')).getByText('-2123')).toBeTruthy();
+      expect(within(view.getByLabelText('经验 -45')).getByText('-45')).toBeTruthy();
+    }
     for (const label of ['我的主题', '我的帖子', '我的回复', '鸡腿流水', '星辰流水']) {
       expect(view.queryByLabelText(label)).toBeNull();
     }
@@ -2734,31 +2910,33 @@ describe('More screen state and actions', () => {
       });
     }
     const handle = view.getByLabelText('拖动排序：V2EX，第 1 项，共 4 项');
+    const restingStyle = StyleSheet.flatten(view.getByTestId('content-source-row-v2ex').props.style);
     expect(handle.props.gestureEnabled).toBe(true);
     await act(async () => {
       handle.props.onGestureStart({ translationY: 0 });
       for (let translationY = 1; translationY <= 20; translationY += 1) {
         handle.props.onGestureUpdate({ translationY });
       }
-      handle.props.onGestureUpdate({ translationY: 120 });
+      for (const translationY of [120, 56, 168, 0, 120]) handle.props.onGestureUpdate({ translationY });
     });
     expect(mockDragRunsOnJS).toBe(false);
-    expect(mockScheduleOnRN).toHaveBeenCalledTimes(2);
-    expect(StyleSheet.flatten(view.getByTestId('content-source-row-v2ex').props.style)).toMatchObject({
+    expect(mockScheduleOnRN).toHaveBeenCalledTimes(1);
+    const draggingStyle = StyleSheet.flatten(view.getByTestId('content-source-row-v2ex').props.style);
+    expect(draggingStyle).toMatchObject({
       backgroundColor: createTheme(readerData.settings).surface2,
       borderRadius: readerRadii.control,
-      borderTopWidth: 0,
-      elevation: 2,
-      marginHorizontal: 0,
-      paddingHorizontal: 8
+      elevation: 2
     });
+    expect(draggingStyle.borderTopWidth).toBe(restingStyle.borderTopWidth);
+    expect(draggingStyle.marginHorizontal).toBe(restingStyle.marginHorizontal);
+    expect(draggingStyle.paddingHorizontal).toBe(restingStyle.paddingHorizontal);
     expect(updateSettings).not.toHaveBeenCalled();
 
     await act(async () => {
       handle.props.onGestureFinalize({ canceled: false });
     });
 
-    expect(mockScheduleOnRN).toHaveBeenCalledTimes(3);
+    expect(mockScheduleOnRN).toHaveBeenCalledTimes(2);
     expect(updateSettings).toHaveBeenCalledTimes(1);
     expect(updateSettings).toHaveBeenCalledWith({
       kind: 'drop-source',
@@ -2838,8 +3016,12 @@ describe('More screen state and actions', () => {
     expect(dragTranslation?.value).toBe(56);
 
     mockDeferScheduleOnRN = true;
-    await act(async () => handle.props.onGestureFinalize({ canceled: false }));
+    await act(async () => {
+      handle.props.onGestureFinalize({ canceled: false });
+      handle.props.onGestureFinalize({ canceled: false });
+    });
 
+    expect(mockDeferredRNCalls).toHaveLength(1);
     expect(updateSettings).not.toHaveBeenCalled();
     expect(dragTranslation?.value).toBe(56);
 
@@ -2850,6 +3032,8 @@ describe('More screen state and actions', () => {
     expect(updateSettings).toHaveBeenCalledTimes(1);
     expect(dragTranslation?.value).toBe(56);
     expect(StyleSheet.flatten(v2exHost.props.style).elevation).not.toBe(2);
+    expect(StyleSheet.flatten(v2exHost.props.style).transform).toEqual([{ translateY: 56 }]);
+    expect(StyleSheet.flatten(linuxDoHost.props.style).transform).toEqual([{ translateY: -56 }]);
 
     const reorderedContentSources = [
       { source: 'linuxdo', enabled: true },
@@ -3006,6 +3190,41 @@ describe('More screen state and actions', () => {
     expect(updateSettings).not.toHaveBeenCalled();
   });
 
+  it('can drag unchanged rows after a TalkBack reorder remeasures only the two moved rows', async () => {
+    const update = jest.fn();
+    const order = readerData.settings.contentSources;
+    const renderOrder = (contentSources: typeof order) => (
+      <MoreScreen
+        {...moreProps({ utilities: { settings: { update, value: { ...readerData.settings, contentSources } } } })}
+        contentSourcesExpanded
+      />
+    );
+    const view = await render(renderOrder(order));
+    const measure = async (source: string, index: number) => {
+      await fireEvent(view.getByTestId(`content-source-row-${source}`), 'layout', {
+        nativeEvent: { layout: { height: 56, width: 300, x: 0, y: index * 56 } }
+      });
+    };
+    for (const [index, preference] of order.entries()) await measure(preference.source, index);
+    await act(async () => mockScreenReaderChangeListener?.(true));
+    await view.rerender(renderOrder([order[1]!, order[0]!, ...order.slice(2)]));
+    await measure(order[1]!.source, 0);
+    await measure(order[0]!.source, 1);
+    await act(async () => mockScreenReaderChangeListener?.(false));
+    const handle = view.getByLabelText('拖动排序：NodeSeek，第 3 项，共 4 项');
+    await act(async () => {
+      handle.props.onGestureStart({ translationY: 0 });
+      handle.props.onGestureUpdate({ translationY: 56 });
+      handle.props.onGestureFinalize({ canceled: false });
+    });
+    expect(update).toHaveBeenCalledWith({
+      kind: 'drop-source',
+      source: 'nodeseek',
+      target: 'yaohuo',
+      fromOrder: ['linuxdo', 'v2ex', 'nodeseek', 'yaohuo']
+    });
+  });
+
   it('cancels an unfinished drag when screen-reader mode turns on', async () => {
     mockScreenReaderInitialState = false;
     const updateSettings = jest.fn();
@@ -3123,7 +3342,7 @@ describe('More screen state and actions', () => {
       handle.props.onGestureUpdate({ translationY: 112 });
       handle.props.onGestureFinalize({ canceled: false });
     });
-    expect(mockDeferredRNCalls).toHaveLength(3);
+    expect(mockDeferredRNCalls).toHaveLength(2);
 
     await act(async () => {
       mockScreenReaderChangeListener?.(true);
@@ -3141,6 +3360,40 @@ describe('More screen state and actions', () => {
       )
     }).toEqual({ persistedChanges: 0, transforms: [[], [], [], []] });
   });
+
+  it.each(['recovery', 'restart-required', 'loading'] as const)(
+    'disables source reordering while reader storage is %s',
+    async (readerStatus) => {
+      const update = jest.fn();
+      const screen = (status: typeof readerStatus | 'ready') => (
+        <MoreScreen
+          {...moreProps({ utilities: { backup: { readerStatus: status }, settings: { update } } })}
+          contentSourcesExpanded
+        />
+      );
+      const view = await render(screen('ready'));
+      await act(async () => undefined);
+      for (const [index, source] of ['v2ex', 'linuxdo', 'nodeseek', 'yaohuo'].entries()) {
+        await fireEvent(view.getByTestId(`content-source-row-${source}`), 'layout', {
+          nativeEvent: { layout: { height: 56, width: 300, x: 0, y: index * 56 } }
+        });
+      }
+      const label = '拖动排序：V2EX，第 1 项，共 4 项';
+      const previous = view.getByLabelText(label).props;
+      await act(async () => {
+        previous.onGestureStart({ translationY: 0 });
+        previous.onGestureUpdate({ translationY: 56 });
+      });
+      await view.rerender(screen(readerStatus));
+      expect(view.getByLabelText(label).props.gestureEnabled).toBe(false);
+      await act(async () => {
+        previous.onGestureFinalize({ canceled: false });
+        previous.onAccessibilityAction({ nativeEvent: { actionName: 'moveDown' } });
+      });
+      expect(update).not.toHaveBeenCalled();
+      expect(StyleSheet.flatten(view.getByTestId('content-source-row-v2ex').props.style).transform).toEqual([]);
+    }
+  );
 
   it.each<[string, null | 'reject']>([
     ['screen-reader discovery is pending', null],

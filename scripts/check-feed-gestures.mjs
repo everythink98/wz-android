@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { setTimeout } from 'node:timers/promises';
-import { prepareDeviceEvidence, runAgentDevice } from './agent-device-runtime.mjs';
+import { androidGestureCommands, prepareDeviceEvidence } from './agent-device-runtime.mjs';
 import { compileTouchTrace, touchTraceTimes } from './touch-trace.mjs';
 
 const serial = process.env.ANDROID_SERIAL;
@@ -14,9 +14,7 @@ assert(serial && sdk && evidence, 'Set ANDROID_SERIAL, ANDROID_HOME and pass an 
 assert(['v2ex', 'yaohuo', 'nodeseek', 'linuxdo'].includes(source), 'Select a supported, readable source.');
 prepareDeviceEvidence(evidence);
 const adb = (...args) => execFileSync('adb', ['-s', serial, ...args]);
-const device = (...args) =>
-  runAgentDevice([...args, '--platform', 'android', '--serial', serial], { capture: true, echoCapture: false });
-const snapshot = () => JSON.parse(device('snapshot', '--json')).data.nodes;
+const { run: device, snapshot } = androidGestureCommands(serial);
 const selected = (nodes) =>
   nodes.find((node) => node.identifier?.startsWith('feed-source-') && node.label?.includes('已选择'));
 const bounds = (nodes) => {

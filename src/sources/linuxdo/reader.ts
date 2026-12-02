@@ -1,4 +1,5 @@
 import { positiveNumber } from '@/domain/forum/numericValues';
+import { discourseTopicPath } from '@/domain/forum/topicLinkIdentity.cjs';
 import {
   withBrowserFetchIntent,
   withDefaultBrowserFetchIntent,
@@ -24,7 +25,13 @@ import type {
   Topic,
   TopicDetail
 } from '@/domain/forum/models';
-import { isRecord, parsePositiveInteger, recordText, textContentFromHtml } from '@/domain/forum/html';
+import {
+  hasRenderableHtmlContent,
+  isRecord,
+  parsePositiveInteger,
+  recordText,
+  textContentFromHtml
+} from '@/domain/forum/html';
 import { mergeTopics } from '@/domain/forum/feed';
 import { accessRequirementLevelValue, accessRequirementSpecificity } from '@/domain/forum/presentation';
 import { discoursePostPolicy } from '@/sources/discourse/policy';
@@ -562,9 +569,21 @@ function activateCategoryCacheScope(options: LinuxDoOptions) {
 }
 
 function fetchCategoryData(options: LinuxDoOptions): Promise<Record<string, unknown>> {
+  const readCatalog = async (readOptions: LinuxDoOptions) => {
+    const data = await fetchLinuxDoJson<Record<string, unknown>>('/site.json', undefined, readOptions, {
+      requireObject: true
+    });
+    if (
+      !Array.isArray(data.categories) &&
+      !(isRecord(data.category_list) && Array.isArray(data.category_list.categories))
+    ) {
+      throw Object.assign(new Error('linux.do 分类返回内容无法解析，请重试'), { reason: 'parse_empty' });
+    }
+    return data;
+  };
   const owner = activateCategoryCacheScope(options);
   if (owner.scope === null) {
-    return fetchLinuxDoJson<Record<string, unknown>>('/site.json', undefined, options);
+    return readCatalog(options);
   }
   if (owner.state.kind === 'ready') return Promise.resolve(owner.state.data);
   if (owner.state.kind === 'pending') {
@@ -583,7 +602,7 @@ function fetchCategoryData(options: LinuxDoOptions): Promise<Record<string, unkn
     });
   }
   const request = withAbortableTimeout(
-    (signal) => fetchLinuxDoJson<Record<string, unknown>>('/site.json', undefined, { ...options, signal }),
+    (signal) => readCatalog({ ...options, signal }),
     // The shared catalog owns its deadline; canceling one reader must not cancel the others.
     { timeoutMs: AGGREGATE_SOURCE_BUDGET_MS }
   )
@@ -613,6 +632,7 @@ export async function categoryMapForTopics(
   categoryMap: LinuxDoCategoryMap,
   options: LinuxDoOptions
 ) {
+  if (options.signal?.aborted) throw new RequestCanceledError();
   const cache = activateCategoryCacheScope(options);
   const cachedMap = cache.scope !== null && cache.state.kind === 'ready' ? cache.state.map : [];
   let nextCategoryMap = new Map([...cachedMap, ...categoryMap, ...categoryMapFromData(data)]);
@@ -623,7 +643,8 @@ export async function categoryMapForTopics(
     const siteData = await waitForCategoryData(options);
     nextCategoryMap = new Map([...nextCategoryMap, ...categoryMapFromData(siteData)]);
   } catch (error) {
-    if (error instanceof LinuxDoCloudflareError) {
+    if (options.signal?.aborted) throw new RequestCanceledError();
+    if (error instanceof LinuxDoCloudflareError || error instanceof RequestCanceledError) {
       throw error;
     }
     // A category request can outlive its first reader and serve another reader.
@@ -632,6 +653,7 @@ export async function categoryMapForTopics(
       options.linuxDoAccess?.onAccountFailure?.(reason);
     }
   }
+  if (options.signal?.aborted) throw new RequestCanceledError();
   return nextCategoryMap;
 }
 
@@ -681,7 +703,7 @@ export function normalizeTopic(
     authorAvatar,
     authorUrl: username ? userUrl(username) : undefined,
     category: category?.name || UNCATEGORIZED_CATEGORY_NAME,
-    url: `${BASE_URL}/t/${raw.slug || fields.id}/${fields.id}`,
+    url: BASE_URL + discourseTopicPath(fields.id, raw.slug),
     createdAt,
     lastReplyAt,
     viewCount: fields.viewCount ?? 0,
@@ -1706,7 +1728,7 @@ export async function getLinuxDoCategories(options: LinuxDoOptions = {}): Promis
     candidateCount: categories.length,
     validCount: result.items.length,
     droppedCount: Math.max(0, categories.length - result.items.length),
-    isParseEmpty: categories.length === 0
+    isExpectedEmpty: categories.length === 0
   });
 }
 
@@ -1742,6 +1764,7 @@ export async function getLinuxDoTopic(
         source: 'linuxdo',
         id,
         title: '受限帖子',
+        isSummaryPlaceholder: true,
         author: '',
         url: `${BASE_URL}/t/${id}`,
         createdAt: '',
@@ -1776,7 +1799,7 @@ export async function getLinuxDoTopic(
   const firstPostFields = discoursePostFields(firstPost, {
     allowUserDeletedPlaceholder: preparedDeletedOpening?.hasRenderableContent
   });
-  if (!firstPostFields) {
+  if (!firstPostFields || Number(firstPostRecord?.post_number) !== 1) {
     throw new Error('linux.do 主题正文解析失败');
   }
   const categoryMap = await categoryMapForTopics(data, [data], categoryMapFromData(data), options);
@@ -1809,7 +1832,10 @@ export async function getLinuxDoTopic(
     contentHtml: preparedContent.contentHtml,
     preparedContent,
     replies,
-    replyCompleteness: replies.length === initialReplyPosts.length ? ('complete' as const) : ('partial' as const),
+    replyCompleteness:
+      replies.length === initialReplyPosts.length && (!replyHasMore || initialReplyPosts.length > 0)
+        ? ('complete' as const)
+        : ('partial' as const),
     replyHasMore,
     replyNextPage: replyHasMore ? 2 : null,
     replyNextOffset: replyHasMore ? initialReplyPosts.length : null,
@@ -1900,7 +1926,13 @@ export async function getLinuxDoConversationPage(
     if (!isRecord(raw)) throw new Error('私信历史内容不完整，请重试');
     if (raw.deleted_at) return [];
     const reply = normalizePost(raw, id);
-    if (!reply || String(reply.commentId) !== postId) throw new Error('私信历史内容不完整，请重试');
+    if (!reply && raw.user_deleted === true) return [];
+    if (
+      !reply ||
+      String(reply.commentId) !== postId ||
+      (!reply.systemAction && !reply.actionCode && !reply.polls?.length && !hasRenderableHtmlContent(reply.contentHtml))
+    )
+      throw new Error('私信历史内容不完整，请重试');
     return [reply];
   });
   const topic = normalizeTopic(data, categoryMapFromData(data));
@@ -1944,6 +1976,9 @@ export async function getLinuxDoReplies(
     if (!hasTarget && !options.position.target.readingResume) {
       throw new Error('linux.do 目标楼层未找到');
     }
+    if (!window.posts.length && window.hasMore) {
+      return readLinuxDoStreamReplies(data, id, options, { kind: 'start' }, limit);
+    }
     const { posts, ...windowState } = window;
     const chronological = annotateSourceDiagnosticSummary(
       {
@@ -1964,6 +1999,16 @@ export async function getLinuxDoReplies(
     return orientReplyWindow(chronological, options.order);
   }
   const data = await topicData(id, options);
+  return readLinuxDoStreamReplies(data, id, options, options.position, limit);
+}
+
+async function readLinuxDoStreamReplies(
+  data: Awaited<ReturnType<typeof topicData>>,
+  id: string,
+  options: LinuxDoOptions & { order: ReplyOrder },
+  position: Exclude<ReplyWindowPosition, { kind: 'target' }>,
+  limit: number
+): Promise<RepliesResponse> {
   const reading = discourseReadingFromJson(data);
   const metadata = {
     ...(data.archetype === 'private_message' ? { isPrivateMessage: true } : {}),
@@ -1974,7 +2019,7 @@ export async function getLinuxDoReplies(
   const { postIds, ...windowState } = discourseStreamReplyWindow(stream, {
     limit,
     order: options.order,
-    position: options.position
+    position
   });
   if (!postIds.length) {
     return annotateSourceDiagnosticSummary(
@@ -2017,9 +2062,7 @@ export async function getLinuxDoReplies(
     droppedCount: Math.max(0, postIds.length - items.length),
     missingFloorCount: posts.filter((post) => isRecord(post) && !parsePositiveInteger(post.post_number)).length,
     hasRepeatedCursor:
-      options.position.kind === 'cursor' &&
-      result.nextPage === options.position.page &&
-      result.nextOffset === options.position.offset
+      position.kind === 'cursor' && result.nextPage === position.page && result.nextOffset === position.offset
   });
 }
 

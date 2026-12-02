@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { parseForumTopicLink } from '@/domain/forum/links';
 import type { TopicDraft, TopicSubmissionAttempt } from '@/domain/forum/topicComposer';
 
 const harness = vi.hoisted(() => ({ directory: '', connections: [] as { close(): void }[], fail: '' }));
@@ -87,19 +88,40 @@ describe('topic drafts and publication receipts', () => {
       CREATE TABLE topic_submission_attempts (source TEXT, identity_key TEXT, payload TEXT, PRIMARY KEY(source, identity_key));
       CREATE TABLE topic_creation_preferences (name TEXT PRIMARY KEY, value TEXT NOT NULL);
       PRAGMA user_version=1;`);
-    db.prepare('INSERT INTO topic_drafts VALUES (?, ?, ?)').run('nodeseek', 'nodeseek:42', JSON.stringify(draft()));
-    db.prepare('INSERT INTO topic_submission_attempts VALUES (?, ?, ?)').run(
-      'nodeseek',
-      'nodeseek:42',
-      JSON.stringify(attempt())
-    );
-    db.prepare('INSERT INTO discarded_topic_drafts VALUES (?, ?, ?)').run('nodeseek', 'nodeseek:42', 'discarded');
+    const legacy = [draft(4), draft(9, 'nodeseek:84')].map((saved) => ({
+      saved,
+      receipt: attempt(saved, `legacy-attempt-${saved.revision}`),
+      discardedId: `discarded-${saved.revision}`
+    }));
+    for (const { saved, receipt, discardedId } of legacy) {
+      db.prepare('INSERT INTO topic_drafts VALUES (?, ?, ?)').run(
+        saved.source,
+        saved.identityKey,
+        JSON.stringify(saved)
+      );
+      db.prepare('INSERT INTO topic_submission_attempts VALUES (?, ?, ?)').run(
+        saved.source,
+        saved.identityKey,
+        JSON.stringify(receipt)
+      );
+      db.prepare('INSERT INTO discarded_topic_drafts VALUES (?, ?, ?)').run(
+        saved.source,
+        saved.identityKey,
+        discardedId
+      );
+    }
     const store = await load();
-    expect(await store.loadTopicDraft('nodeseek', 'nodeseek:42')).toEqual(draft());
-    expect(await store.readTopicSubmissionAttempt('nodeseek', 'nodeseek:42')).toHaveProperty('status', 'unknown');
-    expect(await store.saveTopicDraft({ ...draft(), id: 'discarded', revision: 99 })).toBe(false);
+    for (const { saved, receipt, discardedId } of legacy) {
+      expect(await store.loadTopicDraft(saved.source, saved.identityKey)).toEqual(saved);
+      expect(await store.readTopicSubmissionAttempt(saved.source, saved.identityKey)).toMatchObject({
+        ...receipt,
+        status: 'unknown',
+        result: { status: 'unknown' }
+      });
+      expect(await store.saveTopicDraft({ ...saved, id: discardedId, revision: 99 })).toBe(false);
+      expect(await store.acknowledgeTopicSubmissionAttempt(saved.source, saved.identityKey, receipt.id)).toBe(true);
+    }
     expect(db.prepare('PRAGMA user_version').get()).toEqual({ user_version: 2 });
-    expect(db.prepare('SELECT payload FROM topic_drafts').get()).toEqual({ payload: JSON.stringify(draft()) });
   });
 
   it('rolls back an interrupted migration and retains the old database', async () => {
@@ -335,6 +357,28 @@ describe('topic drafts and publication receipts', () => {
     });
     await expect(reopened.beginTopicSubmissionAttempt(attempt(draft(), 'new'))).rejects.toThrow('勿重复发送');
   });
+
+  it.each(['invalid-id', 'wrong-source'] as const)(
+    'allows reconciliation after a %s publishing receipt',
+    async (kind) => {
+      const store = await load();
+      const saved = draft();
+      const sending = attempt(saved);
+      await store.saveTopicDraft(saved);
+      await store.beginTopicSubmissionAttempt(sending);
+      const topic = {
+        ...parseForumTopicLink('https://www.nodeseek.com/post-42-1')!,
+        id: kind === 'invalid-id' ? '7'.repeat(257) : '42',
+        source: kind === 'wrong-source' ? ('linuxdo' as const) : ('nodeseek' as const)
+      };
+      await expect(async () =>
+        store.settleTopicSubmissionAttempt(sending, { status: 'posted', message: '已发布', topic })
+      ).rejects.toThrow();
+      expect((await store.readTopicSubmissionAttempt(saved.source, saved.identityKey))?.status).toBe('unknown');
+      expect(await store.acknowledgeTopicSubmissionAttempt(saved.source, saved.identityKey, sending.id)).toBe(true);
+      expect(await store.loadTopicDraft(saved.source, saved.identityKey)).toEqual(saved);
+    }
+  );
 
   it('allows explicit reconciliation after a receipt write fails without releasing another active send', async () => {
     const store = await load();

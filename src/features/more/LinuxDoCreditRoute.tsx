@@ -46,9 +46,10 @@ export function LinuxDoCreditRoute({ navigation, route }: NativeStackScreenProps
       onLoadMore={controller.loadMore}
       onRefresh={() => void controller.refresh()}
       onConnect={() => {
+        if (!navigation.isFocused()) return;
         if (controller.forumVerificationRequired)
           void runtime.account.center.command({ type: 'open-login', site: 'linuxdo' });
-        else void runtime.account.center.linuxDoCredit.open();
+        else void runtime.account.center.linuxDoCredit.open(navigation.isFocused);
       }}
     />
   );

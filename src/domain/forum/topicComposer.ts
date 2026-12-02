@@ -198,8 +198,13 @@ export const yaohuoFileBytePolicy = {
   }
 } as const;
 
+export function topicAttachmentExtension(name: string) {
+  const dot = name.lastIndexOf('.');
+  return dot > 0 ? name.slice(dot + 1).toLowerCase() : '';
+}
+
 export function yaohuoFileSizeLimit(file: Pick<TopicDraftAttachment, 'name' | 'mimeType'>) {
-  const extension = file.name.split('.').pop()?.toLowerCase() || '';
+  const extension = topicAttachmentExtension(file.name);
   const { maxBytes, alternate } = yaohuoFileBytePolicy;
   const staticImage =
     alternate.mimeTypes.some((mime) => mime === file.mimeType.toLowerCase()) ||
@@ -263,7 +268,7 @@ export function validateTopicDraft(
       if (category?.onlyPostVoting && !draft.postVoting) errors.categoryId = '此版块只允许帖子投票话题';
     }
     for (const file of draft.attachments) {
-      const extension = file.name.split('.').pop()?.toLowerCase() || '';
+      const extension = topicAttachmentExtension(file.name);
       const maximum = file.kind === 'image' ? context.maxImageBytes : context.maxAttachmentBytes;
       if (!context.allowedExtensions.includes(extension) || file.size > maximum || file.size <= 0)
         errors.attachments = '附件格式或大小不符合当前站点限制';
@@ -316,7 +321,7 @@ export function validateTopicDraft(
       const files = draft.attachments.filter((file) => file.kind === 'yaohuo-file');
       if (files.length < 1 || files.length > 9) errors.attachments = '请选择 1–9 个本地文件';
       for (const file of files) {
-        const extension = file.name.split('.').pop()?.toLowerCase() || '';
+        const extension = topicAttachmentExtension(file.name);
         const maximum = yaohuoFileSizeLimit(file);
         if (!file.uri || file.size <= 0 || !context.allowedFileExtensions.includes(extension) || file.size > maximum)
           errors.attachments = `文件格式不支持，或文件超过 ${maximum / 1024 / 1024} MiB`;
@@ -331,7 +336,7 @@ export function validateTopicDraft(
 export function applyTopicCategory(draft: TopicDraft, categoryId: string, context: TopicCreationContext): TopicDraft {
   if (draft.source !== context.source) return draft;
   const category = context.categories.find((item) => item.id === categoryId);
-  if (draft.source !== 'linuxdo') return { ...draft, categoryId };
+  if (draft.source !== 'linuxdo' || context.source !== 'linuxdo') return { ...draft, categoryId };
   const template = category?.template || '';
   const canReplaceTemplate = !draft.body.trim() || draft.body === draft.appliedTemplate;
   return {
@@ -341,8 +346,9 @@ export function applyTopicCategory(draft: TopicDraft, categoryId: string, contex
     appliedTemplate: canReplaceTemplate ? template : draft.appliedTemplate,
     onlyPostVoting: Boolean(category?.onlyPostVoting),
     postVoting:
-      category?.onlyPostVoting ||
-      (categoryId !== draft.categoryId ? Boolean(category?.defaultPostVoting) : draft.postVoting)
+      context.postVotingEnabled &&
+      (Boolean(category?.onlyPostVoting) ||
+        (categoryId !== draft.categoryId ? Boolean(category?.defaultPostVoting) : draft.postVoting))
   };
 }
 
@@ -391,12 +397,16 @@ export function editableTopicFields(draft: TopicDraft): TopicEditableFields {
 
 export function sameTopicField(a: unknown, b: unknown) {
   if (Array.isArray(a) && Array.isArray(b)) {
-    const names = (tags: TopicTag[]) =>
-      tags
-        .map((tag) => tag.id ?? tag.name)
-        .sort()
-        .join('\u0000');
-    return names(a) === names(b);
+    if (a.length !== b.length) return false;
+    const remaining: TopicTag[] = [...b];
+    return (a as TopicTag[]).every((tag) => {
+      const index = remaining.findIndex((other) =>
+        tag.id !== undefined && other.id !== undefined ? tag.id === other.id : tag.name === other.name
+      );
+      if (index < 0) return false;
+      remaining.splice(index, 1);
+      return true;
+    });
   }
   return a === b;
 }

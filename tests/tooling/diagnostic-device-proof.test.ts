@@ -5,6 +5,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { selectDiagnosticProofSerial, verifyDiagnosticProof } from '../../scripts/run-diagnostic-device-proof.mjs';
+import { readProofAvd } from '../../scripts/isolated-proof-avd.mjs';
 
 import { deviceProofFixture } from '../../scripts/device-proof-build.mjs';
 
@@ -103,6 +104,20 @@ describe('isolated diagnostic device proof', () => {
     expect(selectDiagnosticProofSerial(devices, (serial: keyof typeof names) => names[serial])).toBe('emulator-5556');
     expect(() => selectDiagnosticProofSerial(devices, () => 'User_Main_API35')).toThrow(/exactly one/);
     expect(() => selectDiagnosticProofSerial(devices, () => 'WZ_ImageRuntime_Test_API35')).toThrow(/exactly one/);
+    const shared = 'WZ_Performance_Isolated_20261201';
+    const both = (serial: string) => (serial === 'emulator-5556' ? shared : 'WZ_ImageRuntime_Test_API35');
+    expect(() => selectDiagnosticProofSerial(devices, both)).toThrow(/exactly one/);
+    expect(selectDiagnosticProofSerial(devices, both, 'emulator-5556')).toBe('emulator-5556');
+    expect(() => selectDiagnosticProofSerial(devices, both, 'emulator-5558')).toThrow(/exactly one/);
+  });
+
+  it('verifies the shared AVD API before running a workload', () => {
+    const adb =
+      (sdk: string) =>
+      (...args: string[]) =>
+        args[0] === 'emu' ? 'WZ_Performance_Isolated_20261201\r\nOK\r\n' : sdk;
+    expect(readProofAvd(adb('35'))).toBe('WZ_Performance_Isolated_20261201');
+    expect(() => readProofAvd(adb('30'))).toThrow('API 35');
   });
 
   it('confines the alternate entry, debuggable manifest and Java crash activity to a temporary release overlay', () => {

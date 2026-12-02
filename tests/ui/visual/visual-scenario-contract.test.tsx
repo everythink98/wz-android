@@ -1,8 +1,11 @@
 import type { ForwardedRef } from 'react';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
-import { fireEvent, render, within } from '@testing-library/react-native';
+import { fireEvent, render, waitFor, within } from '@testing-library/react-native';
+import { StyleSheet } from 'react-native';
+import type { TestInstance } from 'test-renderer';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
+import { getAnimatedStyle } from 'react-native-reanimated';
 import { SafeAreaFrameContext, SafeAreaInsetsContext } from 'react-native-safe-area-context';
 
 jest.mock('@shopify/flash-list', () => {
@@ -45,6 +48,27 @@ import { visualScenarioCatalog, VisualScenarioView } from './catalog';
 import { VisualGalleryApp } from '../../../dev/visual-gallery/VisualGalleryApp';
 
 describe('visual scenario catalog', () => {
+  it('changes the recent search text size when the Gallery font preset changes', async () => {
+    const view = await render(
+      <SafeAreaFrameContext.Provider value={{ x: 0, y: 0, width: 390, height: 844 }}>
+        <SafeAreaInsetsContext.Provider value={{ top: 0, right: 0, bottom: 0, left: 0 }}>
+          <VisualGalleryApp />
+        </SafeAreaInsetsContext.Provider>
+      </SafeAreaFrameContext.Provider>
+    );
+    await fireEvent.changeText(view.getByLabelText('搜索视觉场景'), 'search.idle.recent');
+    await fireEvent(view.getByTestId('search-screen'), 'layout', {
+      nativeEvent: { layout: { x: 0, y: 0, width: 390, height: 700 } }
+    });
+    const recentTextSize = () => StyleSheet.flatten(view.getByText('Android 大字号').props.style).fontSize;
+    const ordinary = recentTextSize();
+    expect(ordinary).toBeGreaterThan(0);
+    await fireEvent.press(view.getByRole('button', { name: '140%' }));
+    expect(recentTextSize()).toBe(Math.round(ordinary * 1.4));
+    await fireEvent.press(view.getByRole('button', { name: '100%' }));
+    expect(recentTextSize()).toBe(ordinary);
+  });
+
   it('restores the last explicitly selected scenario when a temporary filter is cleared', async () => {
     const view = await render(
       <SafeAreaFrameContext.Provider value={{ x: 0, y: 0, width: 390, height: 844 }}>
@@ -125,8 +149,24 @@ describe('visual scenario catalog', () => {
       </GestureHandlerRootView>
     );
     if (id.startsWith('write.composer.')) {
+      const panel = view.getByTestId('composer-bottom-sheet');
+      if (id.includes('.yaohuo.')) {
+        await fireEvent(view.getByTestId('composer-bottom-sheet-content'), 'layout', {
+          nativeEvent: { layout: { x: 0, y: 0, width: 390, height: 320 } }
+        });
+      }
+      await waitFor(() => expect(getAnimatedStyle(panel).opacity).toBe(1));
       const editor = id.includes('.yaohuo.') ? 'yaohuo-reply-composer-toolbar' : 'structured-composer-webview';
-      expect(view.getByTestId(editor, { includeHiddenElements: true })).toBeTruthy();
+      expect(within(panel).getByTestId(editor)).toBeOnTheScreen();
+    } else {
+      // This gallery wrapper has no text of its own. Portal content also belongs to the scenario.
+      const visibleText = view.queryAllByText(/\S/).find((text) => {
+        for (let node: TestInstance | null = text; node; node = node.parent) {
+          if (StyleSheet.flatten(node.props.style)?.opacity === 0) return false;
+        }
+        return true;
+      });
+      expect(visibleText).toBeVisible();
     }
     await view.unmount();
   });

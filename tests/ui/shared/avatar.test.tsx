@@ -191,6 +191,7 @@ describe('Avatar request ownership', () => {
     expect(view.getByTestId('svg-avatar', includeHidden)).toBeTruthy();
     expect(view.getByLabelText('<svg aria-label="current" />', includeHidden)).toBeTruthy();
     expect(mockLoadRemoteAvatarSvgText).toHaveBeenCalledWith(firstUri, undefined, {
+      signal: expect.any(AbortSignal),
       mediaContext: {
         contentSource: 'nodeseek',
         sessionIdentity: mediaSessionIdentityForSource('nodeseek', initialForumSessionEpochs)

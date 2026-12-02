@@ -8,7 +8,8 @@ import {
 import { isCloudflareChallengeResponse, LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
 import { acceptForumReadResponse } from '@/sources/forumSourceReadAttempt';
 import { fetchWithTimeout, RequestCanceledError, type Fetcher } from '@/platform/network/request';
-import { LINUXDO_BASE_URL, linuxDoRequestError } from './protocol';
+import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
+import { assertLinuxDoCurrentSession, LINUXDO_BASE_URL } from './protocol';
 
 export const LINUXDO_CREDIT_URL = 'https://credit.linux.do';
 const PAGE_SIZE = 20;
@@ -59,7 +60,7 @@ async function readCreditJson(
           Accept: 'application/json',
           'X-Requested-With': 'XMLHttpRequest',
           ...(body ? { 'Content-Type': 'application/json' } : {}),
-          ...(options.userAgent ? { 'User-Agent': options.userAgent } : {})
+          'User-Agent': await resolveWebViewUserAgent(options.userAgent, options.signal)
         },
         ...(body ? { body: JSON.stringify(body) } : {})
       },
@@ -103,7 +104,7 @@ async function readForumIdentity(options: LinuxDoCreditOptions): Promise<{ userI
       headers: {
         Accept: 'application/json',
         'X-Requested-With': 'XMLHttpRequest',
-        ...(options.userAgent ? { 'User-Agent': options.userAgent } : {})
+        'User-Agent': await resolveWebViewUserAgent(options.userAgent, options.signal)
       }
     },
     options
@@ -113,13 +114,15 @@ async function readForumIdentity(options: LinuxDoCreditOptions): Promise<{ userI
   if (isCloudflareChallengeResponse({ status: response.status, headers: response.headers, bodyText })) {
     throw new LinuxDoCloudflareError(response);
   }
-  if (!response.ok) throw linuxDoRequestError(`L 站账号核对失败：HTTP ${response.status}`, response.status);
+  if (response.url && response.url.split(/[?#]/, 1)[0] !== `${LINUXDO_BASE_URL}/session/current.json`)
+    return invalidResponse();
   let data: unknown;
   try {
     data = JSON.parse(bodyText);
   } catch {
-    return invalidResponse();
+    // Explicit logout headers and empty session responses can have no JSON body.
   }
+  assertLinuxDoCurrentSession(response, bodyText, data);
   if (!isRecord(data) || !isRecord(data.current_user)) return invalidResponse();
   const currentUser = data.current_user;
   if (typeof currentUser.id === 'number' && !Number.isSafeInteger(currentUser.id)) return invalidResponse();

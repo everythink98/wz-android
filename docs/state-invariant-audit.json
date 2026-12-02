@@ -196,7 +196,7 @@
     {
       "id": "PL-JS-opaque-reference-cache",
       "owner": "src/platform/diagnostics/diagnosticPolicy.ts",
-      "symbol": "referenceFor/linkDiagnosticRefs/safeReference",
+      "symbol": "diagnosticRef/linkDiagnosticRefs/safeReference",
       "status": "conditional",
       "property": "同类有界缓存内的命中复用令牌，驱逐不会回收编号，只有独立登记的令牌能写入诊断。",
       "argument": "初始每类 sequence=0。miss 加一生成，hit 仅刷新集合顺序。原始映射和已颁发集合分别按 4096/8192 淘汰最老项。safeReference 只检查对应 issued。link 使用仍在映射中的令牌或增加同一 sequence。",
@@ -961,11 +961,11 @@
     {
       "id": "ui.source-drag",
       "owner": "src/features/more/components/ContentSourcesPanel.tsx",
-      "symbol": "src/features/more/components/ContentSourcesPanel.tsx#ContentSourcesPanel",
+      "symbol": "DragPosition / hasValidRowCenters / ContentSourcesPanel.finishDrag",
       "status": "conditional",
-      "property": "拖动只能基于当前来源顺序、完整行坐标及非读屏环境。取消和布局变更令旧gesture失效。",
-      "argument": "读屏状态未明确为 false 时禁手势。只有全部当前行具备有效坐标及可用顺序时才能开始。finalize 校验活动手势/布局及当前来源顺序，取消或不匹配就不提交有序列表。",
-      "boundary": "前提是 Native layout 度量、GestureHandler 和读屏状态通知真实反映同一窗口。",
+      "property": "面板展开且读屏已关闭时，拖动可预览来源顺序。只有当前手势的有效落点可以提交排序。",
+      "argument": "UI 线程只接收完整、有限且递增的行中心坐标。拖动更新只移动预览，正常落在不同位置时从 dragging 转入 awaiting-commit。finishDrag 核对面板、读屏、手势代次、来源偏好及起点后才提交 drop-source。取消、折叠或偏好变更使旧提交失效。",
+      "boundary": "布局变化后采用重新测得的坐标。读屏启用时由原生行顺序和上移、下移动作表达排序。触摸及读屏实测待补。",
       "tests": ["tests/ui/more/more-screen.test.tsx"]
     },
     {
@@ -1065,7 +1065,7 @@
       "owner": "src/features/topic/useTopicRouteBeforeRemove.ts",
       "symbol": "src/features/topic/useTopicRouteBeforeRemove.ts#useTopicRouteBeforeRemove, TopicRouteBackBoundary",
       "status": "inductive",
-      "property": "Back按图片预览、回复面板、原生文本选择、正常导航的既有优先级处理，当前选择取消函数可被替换。",
+      "property": "返回依次处理图片预览、回复面板、交互面板和原生文本选择。均未打开时允许正常导航。",
       "argument": "按回调分支列举全部取值组合。图片预览优先，其次回复面板，再次交互面板，其次文本选择。均空则 usePreventRemove 放行默认导航。上报的新函数替换旧取消函数。",
       "boundary": "历史文档少列交互面板这一分支，当前调用明确位于回复面板和原生选择之间。",
       "tests": ["tests/ui/app/app-navigator.test.tsx", "tests/ui/topic/topic-rich-text-selection.test.tsx"]
@@ -1159,21 +1159,21 @@
     {
       "id": "ui.composer-sheet-focus",
       "owner": "src/ui/sheets/ComposerBottomSheet.tsx",
-      "symbol": "const handleSheetChange",
+      "symbol": "ComposerBottomSheet.handleSheetChange / initialFocusPending / surface",
       "status": "conditional",
       "property": "sheet首次展示和每次可见打开只在本次实际index=0到位后发一次焦点请求。",
-      "argument": "可见 opening 提交时 initialFocusPending=true，第一个当前可见且 index=0 的回执置 false 再递增焦点信号。FixedComposerPanel 另以 animationGeneration 拒绝旧轮完成通知。",
-      "boundary": "onOpenReady 依赖真实 panel 实际到位。焦点最终是否被 IME 接受未证明。",
+      "argument": "visible 且未请求收起时登记待聚焦。只有当前页面活动、面板仍应展示并收到 index=0 回执时才消费一次。开始收起后焦点资格撤销，surface 的退场回执与调用方提交草稿后的 visible 分开处理。",
+      "boundary": "焦点回执由当前面板动画交付。编辑器最终取得焦点和输入法实际出现的时间待实测。",
       "tests": ["tests/ui/topic/composer-keyboard-viewport.test.tsx"]
     },
     {
       "id": "ui.sheet-transition",
       "owner": "src/ui/sheets/FixedComposerPanel.tsx",
-      "symbol": "const animationGeneration",
+      "symbol": "FixedComposerPanel.finish / animationGeneration / useComposerKeyboardAdmission",
       "status": "conditional",
       "property": "旧动画结束回调不能修改新一轮panel过渡。前后台和IME跟随由现有UI线程值驱动。",
-      "argument": "启动/清理均推进 generation，动画完成时先检测 finished 再传原 generation 到 JS。finish 只有等于当前值才触发 open/close。progress 仍为 UI 线程共享值。",
-      "boundary": "Reanimated 发出的 finished 和 UI 值反映真实动画的程度由平台决定。",
+      "argument": "键盘数据源就绪后启动动画，展开动态高度面板还需有效的内容高度。启动和清理推进 animationGeneration，finished 回执只有通过当前代次检查才通知打开或关闭。位移由 UI 线程计算，Android 窗口的旧焦点代次不能覆盖新的键盘高度。",
+      "boundary": "Android 11 起可使用窗口 Insets 事件，旧版 Android 和 iOS 使用键盘事件。实际呈现时间和切后台后的输入法行为待实测。",
       "tests": ["tests/ui/topic/composer-keyboard-viewport.test.tsx"]
     },
     {
@@ -1655,11 +1655,11 @@
     {
       "id": "ui.sheet-snapshot-gate",
       "owner": "src/features/topic/components/ReplyComposerSheet.tsx",
-      "symbol": "lastVisibleWasEditRef",
+      "symbol": "ReplyComposerSheet.handleSnapshot / lastVisibleWasEditRef / useComposerDismissal",
       "status": "conditional",
       "property": "关闭后仍按最近可见意图拒绝编辑旧稿快照，普通回复重开可接收合法快照。",
-      "argument": "最近可见时记录 edit/reply 意图。关闭后 edit 快照及 recoveryContent 期间快照被拒绝，重新可见且为普通回复时可接纳。上游 StructuredReplyComposer 另守 epoch/revision。",
-      "boundary": "历史意图由 React effect 提交。物理面板跨 Native 去返程的时序未形式化。",
+      "argument": "关闭请求交给 useComposerDismissal，组件继续按最后可见的 edit/reply 意图接收草稿。关闭后的编辑快照和 recoveryContent 期间的快照被拒绝，重新可见的普通回复可接纳快照。上游 StructuredReplyComposer 另守文档代次与修订。",
+      "boundary": "最近可见意图由 React effect 更新。面板动画结束、快照回执和快速重开交错时的表现待回归。",
       "tests": ["tests/ui/topic/topic-components.test.tsx", "tests/ui/topic/topic-reply-filters.test.tsx"]
     },
     {
@@ -1981,11 +1981,11 @@
     {
       "id": "PL-N-region-decode-generation",
       "owner": "modules/forum-platform/android/src/main/java/com/wz/reader/media/PreviewRegionImageView.kt",
-      "symbol": "PreviewRegionImageView.scheduleDecode / PreviewRegionGeneration.runIfCurrent",
+      "symbol": "PreviewRegionImageView.startDecode / dispose / RegionSource.open / RegionSource.close",
       "status": "conditional",
-      "property": "换源、缩放、暂停、detach后旧decode只回收自己的bitmap，不替换新区域。",
-      "argument": "换地址、边界变化和 detach 使旧 ticket 失效。后台解码前验订立的 ticket。回主线程又验 generation、attached 与 suspended，失败只 recycle 本次 bitmap，成功交换绘制对象后才回收前一张。",
-      "boundary": "单调代际未溢出且 Looper 接受投递。物理 bitmap、显示矩阵和具体帧不在本轮证明内。",
+      "property": "换源、视口变化、暂停或解绑后，旧解码结果不能替换当前区域。换源和解绑时，旧图源在解码队列中释放资源。",
+      "argument": "后台解码前后检查 generation，主线程发布前还检查挂载及暂停状态。失效或投递失败只回收此次位图。单线程执行器按顺序打开、使用及关闭 RegionSource，同路径文件的设备号、inode、大小或修改与状态变更时间发生变化时重新打开。close 先移除引用，再回收解码器，并在 finally 关闭描述符。",
+      "boundary": "暂停清除当前位图，解码器可保留至换源、解码失败或 dispose。关闭只读描述符时的 IOException 被忽略，实际句柄释放和真机呈现仍待验证。",
       "tests": ["modules/forum-platform/android/src/test/java/com/wz/reader/media/PreviewRegionImageMathTest.kt"]
     },
     {
@@ -2395,7 +2395,7 @@
       "symbol": "loadRemoteAvatarSvgText / rememberAvatarSvgTextRequest",
       "status": "inductive",
       "property": "同session+URL复用当前Promise。逐出后旧Promise失败不得删同键新Promise。",
-      "argument": "初态 Map 为空。无 signal 的未命中路径在首次异步读之前登记 Promise，命中返回其工作。失败或可重试结果仅在 Map[k] === request 时删除。插入满 200 项先逐出最旧键，旧任务无论何时失败均不能删除后来同键任务。",
+      "argument": "无 signal 的未命中请求在首次异步读取前登记 Promise。LRUCache 限制 200 项，peek 命中保留原插入顺序。失败或可重试结果仅在 peek(key) === request 时删除，因此已逐出的旧任务无法删除后来登记的同键请求。",
       "boundary": "有 signal 的调用按设计独自请求，性质只涉及同进程、同 sessionIdentity 和规范化 URL 的无 signal 路径。",
       "tests": ["src/platform/media/avatarImages.test.ts"]
     },
@@ -2452,41 +2452,41 @@
     {
       "id": "ui.preview-gesture",
       "owner": "src/ui/media/ImagePreviewModal.tsx",
-      "symbol": "ImagePreviewModal gestureAxis / closing / PreviewRingController",
+      "symbol": "ImagePreviewModalContent.previewGesture / PreviewPan / PreviewPageMotion / handleVerticalPull",
       "status": "conditional",
-      "property": "手势轴互斥，缩放不翻页，关闭只执行一次，动画中不重复排转场。",
-      "argument": "手势起点清除旧轴，识别后只取得单个方向。缩放共享值控制横翻资格，动画和 transition 护栏拒绝重入。垂直关闭在 scheduleOnRN 之前同步置 closing，重复结束事件不能再次发出手势关闭。",
-      "boundary": "该结论针对同一手势序列。系统 Back、顶部关闭按钮等独立入口和 RN/UI 消息调度不保证全局 exactly-once。",
+      "property": "同一单指手势只选一个轴。缩放时禁止横向翻页，未完成的翻页动画可以由新拖动接手。同一轮纵向下拉最多请求一次关闭。",
+      "argument": "PreviewPan 保存触点起始位置和图库代次。单指、原始缩放比例且无缩放手势时才接收翻页触点。新按压可从 settling 接手当前位移，缩放、多指或旧代次使手势退出。只有 vertical 结束且达到距离或速度阈值时，才先置 closing 再通知 RN。",
+      "boundary": "手势关闭与系统返回、顶部按钮有各自的入口。真机连续拨动、反向接手和缩放时的画面待实测。",
       "tests": ["tests/ui/topic/image-preview.test.tsx"]
     },
     {
       "id": "ui.preview-load",
       "owner": "src/ui/media/ImagePreviewModal.tsx",
-      "symbol": "PreviewLoadOwner / settleLoaded / recoverSvgArtifact / waitForSvgPoster",
-      "status": "fixed",
-      "property": "request/source owner单次结算，旧Native错误、fallback、超时不覆盖新源。",
-      "argument": "补充反例是 ExpoImageViewWrapper 调整尺寸可对同一 logical source 重开 Glide 读取，每个 ProgressResponseBody 独立计数。真实组件在 3072→loadStart→1024→3072 时重复续期。修后设 h 初态为 0，对每次有效字节数 b 取 max(h,b)，只在 b>h 更新截止时间。归纳可得同一加载阶段只有首次超过历史上界的字节数才续 30 秒，诊断保持记录最后实际样本。退役 owner 的 sourceIdentity 变为空，旧恢复代际失效并 abort 消费者。新源回执须匹配当前 sourceIdentity、挂载/激活状态，成功还必须未 settled。过期超时与恢复不能结算新源。",
-      "boundary": "历史“每 owner 只结算一次”对整个展示期过强。已显示 SVG 在 renderer 退场后可以 reopenSettled，重建底图后再次成功或终结失败。这是产品恢复语义。一次性指当前加载阶段，非重建/真实错误后的整个生命期。",
+      "symbol": "PreviewLoadOwner.getStatus / settleLoaded / settleFailure / recoverSvgArtifact / waitForSvgPoster",
+      "status": "conditional",
+      "property": "预览显示当前图片请求的加载阶段。旧请求的成功、错误、恢复和超时回执不能结算新源。",
+      "argument": "每个请求由 PreviewLoadOwner 持有 pending、recovering、loaded、failed 或 retired。成功回执须来自已挂载且仍未结算的当前源。失败回执核对当前源、挂载及页面活动。恢复按代次核对，退役时撤销消费者并清除对外身份。历史回归覆盖重复进度 3072→loadStart→1024→3072，当前实现仍只在字节数超过历史最大值时延长 30 秒时限。",
+      "boundary": "已显示的 SVG 在渲染器退出后可以重新等待海报，真实错误也可能终止已显示内容。现行阶段实现的加载、重试和超时路径待回归。",
       "tests": ["tests/ui/topic/image-preview.test.tsx"]
     },
     {
       "id": "ui.preview-region",
       "owner": "src/ui/media/ImagePreviewModal.tsx",
-      "symbol": "ImagePreviewModal region lookup / PreviewRegionImage / PreviewRegionGeneration",
+      "symbol": "PreviewPage.syncPreviewRegion / ExpoImage.getCachePathAsync / PreviewRegionImage",
       "status": "conditional",
       "property": "区域按当前source/viewport投影，暂停不启动新decode，旧cache查找回执不供新source。",
-      "argument": "仅对当前 sourceIdentity 且加载完成、静态可分区的图片查本地原图。查询返回要同时通过 cancelled、挂载、active 及 identity 检查。区域状态缺少当前 identity 时回落全图。原生 suspended 和 generation 检查阻止新工作、丢弃旧结果。",
-      "boundary": "已交给原生的 decode 可能先物理完成，但丢弃后不能发布。线程和解码器最终完成依赖 Android。",
+      "argument": "当前活动页加载完成、允许分区且有缓存键时才查询原图路径。异步回执核对取消标记、挂载、活动页和 sourceIdentity。缩放开始时暂停区域显示，结束时按当前可视矩形更新；缺少匹配源的区域时显示全图。",
+      "boundary": "已开始的原生解码可以先完成，发布由原生代次检查约束。真机缩放、文件替换和解码结果的呈现待实测。",
       "tests": ["tests/ui/topic/image-preview.test.tsx"]
     },
     {
       "id": "ui.preview-ring",
       "owner": "src/ui/media/ImagePreviewModal.tsx",
-      "symbol": "PreviewRingController.observeCatalog / beginStep / commitStep / deactivate",
+      "symbol": "PreviewRingController.requestExternal / beginStep / cancelStep / commitStep / commitPublished",
       "status": "conditional",
-      "property": "三槽在RN提交后才释放transition，动画中父定位排队，同目标新外部请求仍可处理。",
-      "argument": "每次开关或重建分配 epoch，开始翻页时最多保存一条 transition，完成须匹配 stepId、epoch 和对应目标。三槽角色只在确认当前步时轮换，React 提交回执后再释放。期间外部定位保留最新请求并在空闲时处理。",
-      "boundary": "宿主必须交付 UI 动画及 React 提交。相同数值的 index 如无新 epoch/目录/请求变化在 props 中不可区分，不构成一个新的可观察事件。",
+      "property": "拖动可以先移动三槽窗口，只有选择完成才更新选中图片。步骤等 React 提交后释放，同一目录的外部定位在忙时排队。",
+      "argument": "控制器用 idle、animating、committing 记录当前一步。commitStep 核对图库代次、步骤编号、窗口中心和目标槽位。prepare 可移动窗口中心并保留 selectedIndex，select 才更新选中项。commitPublished 只接受 React 已提交的同一个 ring。相同目录内保留最后一个外部定位，目录更新或重新打开可重建图库。",
+      "boundary": "宿主须交付 UI 动画完成及 React 提交，同一目录和同一外部 index 的重复赋值本身不可区分。连续换向时的真实帧顺序待实测。",
       "tests": ["tests/ui/topic/image-preview.test.tsx"]
     },
     {
@@ -2561,13 +2561,16 @@
     },
     {
       "id": "ui.message-close",
-      "owner": "src/features/notifications/messageComposerClose.ts",
-      "symbol": "createMessageComposerClose",
-      "status": "inductive",
-      "property": "关闭结构化私信编辑器前只请求一次快照，route blur与用户关闭并发不会重复onClose，失败也执行原关闭路径。",
-      "argument": "只要 opening key 变或由不可见重开就创建新对象并回 idle。仅 attached+相同 opening+idle 可 claim。settled 只消费 snapshotting 中的同一 request，一次转 closed。",
-      "boundary": "物理面板关闭像素由 sheet/Native 负责。",
-      "tests": ["tests/ui/notifications/notifications-screen.test.tsx"]
+      "owner": "src/ui/sheets/composerDismissal.ts",
+      "symbol": "createComposerDismissal / useComposerDismissal / MessageReplyComposerSheet / ReplyComposerSheet",
+      "status": "conditional",
+      "property": "结构化私信和主题回复面板一次只保存一个关闭快照。保存失败时保留草稿，用户可以重试或显式选择按上次确认的草稿收起。",
+      "argument": "close 先登记 saving，请求在 saving 或 saved 时复用已有关闭意图。只有当前请求可进入 saved 并提交关闭。文档切换、重新打开和卸载会撤销旧请求。保存期间可登记一个后续动作，失焦清除该动作，committedClosed 只在已保存并提交不可见后执行。失败后的直接收起只接受用户所见的当前失败。",
+      "boundary": "本条按现行关闭逻辑核对。系统返回、快速重开和快照失败时的设备表现待回归；按上次确认草稿收起可能舍弃尚未取得快照的输入。",
+      "tests": [
+        "tests/ui/notifications/notifications-screen.test.tsx",
+        "tests/ui/topic/topic-session-controller.test.tsx"
+      ]
     },
     {
       "id": "ui.notify-detail-read",
@@ -2760,12 +2763,16 @@
     {
       "id": "ui.copy-gesture",
       "owner": "src/features/topic/components/TopicCopySurface.tsx",
-      "symbol": "TopicCopySurface touch origin / onLongPress",
+      "symbol": "TopicCopySurface / pressedReply / useLongPressGesture",
       "status": "conditional",
-      "property": "单指触下捕获坐标与当前onCopy，移动过远、多指或回收后回调改变时拒绝旧长按复制。",
-      "argument": "无起点不能复制。单指 touchStart 把坐标和当时的 onCopy 放在一个 ref。距离越界、多指、touchEnd 或 cancel 清空。长按只有起点存在并且其函数仍等于当前 onCopy 才调用。",
-      "boundary": "依赖 RN 按序交付真实触摸事件，且产品调用方为不同内容提供反映其身份的回调。",
-      "tests": ["tests/ui/topic/topic-components.test.tsx"]
+      "property": "单指在 4 dp 内保持 450 ms 且回复拥有本次按压时才复制。内层按钮或已经换绑的回复拥有独立的按压。",
+      "argument": "Gesture Handler 在原生端识别持续时间、位移、指针和取消。Pressable 获得按压时保存当前 onCopy，释放、卸载或 onCopy 换绑时清空。只有原生长按激活才调用仍保留的回调。",
+      "boundary": "依赖原生手势事件和 React 按压回调的交付顺序。调用方为不同回复提供反映其身份的回调。",
+      "tests": [
+        "tests/ui/topic/topic-components.test.tsx",
+        "tests/ui/topic/topic-reply-filters.test.tsx",
+        "scripts/check-topic-table-gestures.mjs"
+      ]
     },
     {
       "id": "UI-NEW-024",
@@ -2832,12 +2839,16 @@
     {
       "id": "PL-X-digest-pagination",
       "owner": "src/platform/notifications/notificationWorker.ts",
-      "symbol": "runNotificationBackgroundWorker/rawScannedCount/seenCursors；docs/product-map.md#notify统一消息与-android-通知",
+      "symbol": "runNotificationBackgroundWorker/NOTIFICATION_DELIVERY_ROW_LIMIT/seenCursors；yaohuoNotificationAdapter.readUnreadSnapshot",
       "status": "superseded",
       "property": "当前契约是按原始条目最多扫描 60、仅跟随新非空游标，重复/缺失游标整轮不提交。旧台账的遇已读/旧 ID 即停不属于现行契约。",
-      "argument": "每轮 slice(0,60−n) 后以实际 slice.length 更新 n，归纳 n≤60。去重 Map 只决定输出集合。已读/已知 ID 在分页完成后筛除，不能作为提前停止条件。相同游标或损坏页在写状态之前 throw。完整预算由真实 worker 用例覆盖。",
+      "argument": "后台每页只取剩余行数。妖火前台同轮计算精确未读总数，同时按原始顺序保留前 60 行的摘要字段。worker 在同一账号、投递设置和生命周期下消费已读到的行，并在 60 行范围内按首次出现的 ID 去重后筛选未读。游标重复或分页损坏时整轮结果不能提交。",
       "boundary": "每页没有原始项且持续给新的非空游标时，单靠条目预算不能证明终止。worker 依靠 deadline。需来源遵循产品声明的游标协议。",
-      "tests": ["src/platform/notifications/notificationWorker.test.ts"]
+      "tests": [
+        "src/platform/notifications/notificationWorker.test.ts",
+        "src/sources/yaohuo/notifications.test.ts",
+        "tests/ui/notifications/notifications-runtime.test.tsx"
+      ]
     },
     {
       "id": "DEV-01",
@@ -3424,7 +3435,7 @@
       "batch": 2,
       "status": "inductive",
       "property": "合法文档与区间共同决定选区，文档更换或选择失效时不能发布旧范围。",
-      "argument": "初态无可选文档。登记文档要求有效 revision、唯一行/原生 ID 和可解析 token，失败 reset。不同合法文档生成 Ready+Empty，同一 revision 被重用为不同内容时失效。select 要求两端 revision、documentId、rowKey、ownerOrdinal、UTF-16 偏移均有效且同文档。extend 复用 select，cancel 清空。",
+      "argument": "初态无可选文档。登记文档要求有效 revision、唯一行/原生 ID 和可解析 token，失败 reset。不同合法文档生成 Ready+Empty，同一 revision 被重用为不同内容时失效。select 要求两端 revision、documentId、rowKey、ownerOrdinal、UTF-16 偏移均有效且同文档。cancel 清空选区。",
       "boundary": "性质约束逻辑区间的合法性。视图命中、手势位置的物理精度另属 UI。"
     },
     {
@@ -3947,12 +3958,12 @@
     {
       "id": "ui.search-page",
       "owner": "src/features/search/SearchScreen.tsx",
-      "symbol": "SearchPage",
+      "symbol": "SearchScreen.handleSearchViewableItemsChanged / pageAuthority / completedPagination",
       "historicalDisposition": "validated",
       "batch": 10,
       "status": "inductive",
       "property": "搜索页的分页许可、请求和反馈绑定同一查询与页。旧完成不得消费另一页的许可。",
-      "argument": "SearchScreen 从 empty/unarmed 开始。readScope、提交、源或筛选切换清空授权，输入变化撤销手势许可。拖动才能 armed。可见分页行源和 nextPage 必须匹配当前 group，开始前消费许可，安装专属 awaiting 对象。Promise 成败都只改捕获对象 phase。提交的 group 推进/用尽才生成带 readScope 的反馈，老对象的 settle 不碰当前页。",
+      "argument": "SearchScreen 从 empty/unarmed 开始。readScope、提交、源或筛选切换清空授权，输入变化撤销手势许可。拖动才能 armed。按可见索引取第一个与当前来源和 nextPage 匹配的可用分页行，发起请求前消费许可。完成回执只更新本次 awaiting 对象，来源页推进或用尽才插入绑定 readScope 的反馈。",
       "boundary": "以已提交的 readScope 和当前 groups 为查询身份。FlashList 的行只是候选，触发还要复核。请求函数在真实入口返回 Promise，客户端不能决定原站是否已完成分页。"
     },
     {
@@ -4210,14 +4221,14 @@
     },
     {
       "id": "PL-PATCH-animated-props-settlement",
-      "owner": "patches/react-native-reanimated+4.5.1.patch",
+      "owner": "patches/react-native-reanimated+4.5.5.patch",
       "symbol": "AnimatedPropsRegistry",
       "historicalDisposition": "validated",
       "batch": 26,
       "status": "conditional",
       "property": "Reanimated 属性按视图 tag 管理结算权限，交接后的元数据不再被旧注册表重复消费。",
       "argument": "固定版本 AnimatedPropsRegistry 从空集合开始，同一 viewTag 的 hash/equality 仅依赖不可变 tag。update 写时间并将已同步标记改 Invalidated。持锁 collect 对到期项改 Synced，下一次清已交接 props。新更新使其再失效，一次未到期的失效回传后回到 Animating。removeTag 同时擦除 props 和元数据，重用 tag 不继承旧记录。使用 animation backend 时不建立这份元数据。",
-      "boundary": "以安装的 4.5.1 补丁、同一 registry 的更新锁、正常卸载 removeTag 及匹配的 RN feature flags 为前提。JS 侧把结果同步给当前 viewTag。实际 React 提交与绘制时点由 Fabric 调度。"
+      "boundary": "以安装的 4.5.5 补丁、同一 registry 的更新锁、正常卸载 removeTag 及匹配的 RN feature flags 为前提。JS 侧把结果同步给当前 viewTag。实际 React 提交与绘制时点由 Fabric 调度。"
     },
     {
       "id": "SRCX-01",
@@ -4454,10 +4465,10 @@
       {
         "id": "message-compose",
         "oldRows": ["ui.message-close", "ui.notify-message-write", "ui.notify-message-upload"],
-        "invariant": "同一 opening 只接受一次关闭快照。旧会话的写完成不能提交到新会话。",
-        "argument": "重开/换 key 创建新 opening，claim、settled 比较 opening/request 与 attached。回复操作按 controller、来源、身份、item 和 replySessionEpoch 核对，发出后不确定的内容另行记录。",
-        "boundary": "服务端动作不可由 JS 回滚，结果分类见 replyReceipt。",
-        "method": "代码归纳，原台账展开"
+        "invariant": "同一文档最多一个关闭快照在途。回复写入只允许当前会话接收结果。",
+        "argument": "私信和主题回复共用 createComposerDismissal，关闭回执检查当前请求对象。useComposerDismissal 在文档更换、重开或卸载时撤销旧请求。回复操作继续按 controller、来源、身份、item 和 replySessionEpoch 核对，发出后不确定的内容另行记录。",
+        "boundary": "路径表沿用原私信模块进入清单的历史阶段，现行共享实现的设备回归待补。服务端写入结果分类见 replyReceipt。",
+        "method": "关闭流程按当前源码核对，回复写入沿用原台账"
       },
       {
         "id": "topic-compose",
@@ -4730,10 +4741,14 @@
         ]
       },
       {
-        "path": "src/features/notifications/messageComposerClose.ts",
+        "path": "src/ui/sheets/composerDismissal.ts",
         "stage": "beff077f..9a92d686",
         "property": "message-compose",
-        "entry": ["src/features/notifications/MessageReplyComposerSheet.tsx"]
+        "entry": [
+          "src/ui/sheets/useComposerDismissal.ts",
+          "src/features/notifications/MessageReplyComposerSheet.tsx",
+          "src/features/topic/components/ReplyComposerSheet.tsx"
+        ]
       },
       {
         "path": "src/features/notifications/notificationBootstrap.ts",
@@ -6628,7 +6643,7 @@
       {
         "path": "src/features/notifications/MessageReplyComposerSheet.tsx",
         "group": "topic-editor",
-        "change": "关闭快照由 source/conversation/format 的 opening 持有，detach 和重开取消旧归属。",
+        "change": "用 source、conversationId 和 format 标识当前私信文档，通过 useComposerDismissal 保存关闭快照。重新打开、更换文档或卸载会撤销旧请求。",
         "changedSymbols": ["MessageReplyComposerSheet"]
       },
       {

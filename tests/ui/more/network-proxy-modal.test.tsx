@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import { act, fireEvent, render, waitFor } from '../render';
 import React from 'react';
-import { Alert, Keyboard, StyleSheet } from 'react-native';
+import { Alert, StyleSheet } from 'react-native';
+import * as KeyboardController from 'react-native-keyboard-controller';
 import { createEmptyNetworkProxyState, type NetworkProxyProfile } from '@/platform/network/networkProxy';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { NetworkProxyScreen } from '@/features/more/components/NetworkProxyScreen';
@@ -274,24 +275,21 @@ describe('Network proxy settings', () => {
     'uses Android keyboard height once and releases it with a %s dp system bottom inset',
     async (bottom) => {
       mockBottomInset = bottom;
-      let showKeyboard: ((event: { endCoordinates: { height: number } }) => void) | undefined;
-      let hideKeyboard: (() => void) | undefined;
-      jest.spyOn(Keyboard, 'addListener').mockImplementation((event, listener) => {
-        if (event === 'keyboardDidShow') showKeyboard = listener as typeof showKeyboard;
-        if (event === 'keyboardDidHide') hideKeyboard = listener as typeof hideKeyboard;
-        return { remove: jest.fn() } as never;
-      });
+      const keyboard = { ...KeyboardController.KeyboardController.state(), height: 0, isVisible: false };
+      jest.spyOn(KeyboardController, 'useKeyboardState').mockImplementation((select) => select?.(keyboard));
       const view = await render(proxyScreen());
 
       await fireEvent.press(view.getByText('添加代理'));
-      await act(async () => {
-        showKeyboard?.({ endCoordinates: { height: 240 } });
+      keyboard.height = 240 + bottom;
+      keyboard.isVisible = true;
+      await view.rerender(proxyScreen());
+      expect(StyleSheet.flatten(view.getByTestId('modal-sheet').props.style)).toMatchObject({
+        marginBottom: 240,
+        flexShrink: 1
       });
-      expect(StyleSheet.flatten(view.getByTestId('modal-sheet').props.style).marginBottom).toBe(240);
 
-      await act(async () => {
-        hideKeyboard?.();
-      });
+      keyboard.isVisible = false;
+      await view.rerender(proxyScreen());
       expect(StyleSheet.flatten(view.getByTestId('modal-sheet').props.style).marginBottom).toBeUndefined();
     }
   );

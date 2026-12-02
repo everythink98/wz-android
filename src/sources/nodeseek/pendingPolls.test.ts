@@ -3,8 +3,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { openFileBackedSqlite } from '../../../tests/helpers/fileBackedSqlite';
 import { observePendingPollText } from '../../../tests/helpers/pendingPollTextWork';
-import { sqliteParameters } from '../../../tests/helpers/sqliteParameters';
 import {
   MAX_COMPOSER_MARKDOWN_LENGTH,
   MAX_COMPOSER_POLL_COUNT,
@@ -62,6 +62,41 @@ const context = () => ({
 });
 beforeEach(() => journal.clear());
 
+function durablePollJournal(beforeStatement?: Parameters<typeof openFileBackedSqlite>[2]) {
+  const directory = mkdtempSync(join(tmpdir(), 'wz-pending-poll-'));
+  const connections: DatabaseSync[] = [];
+  const outsideNetwork = vi.fn(() => {
+    throw new Error('External transport is disabled');
+  });
+  vi.stubGlobal('fetch', outsideNetwork);
+  vi.doMock('expo-sqlite', () => ({
+    openDatabaseAsync: async (name: string) => openFileBackedSqlite(join(directory, name), connections, beforeStatement)
+  }));
+  vi.doMock('@react-native-async-storage/async-storage', () => ({
+    default: { getItem: async () => null, removeItem: async () => {} }
+  }));
+  vi.doUnmock('@/platform/persistence/nodeSeekPollJournal');
+  const closeConnections = () => connections.splice(0).forEach((db) => db.close());
+  return {
+    directory,
+    outsideNetwork,
+    reopen() {
+      closeConnections();
+      vi.resetModules();
+      return import('./pendingPolls');
+    },
+    dispose() {
+      closeConnections();
+      vi.doMock('@/platform/persistence/nodeSeekPollJournal', () => journalMock);
+      vi.doUnmock('expo-sqlite');
+      vi.doUnmock('@react-native-async-storage/async-storage');
+      vi.resetModules();
+      vi.unstubAllGlobals();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  };
+}
+
 describe('shared pending NodeSeek poll preparation', () => {
   it('keeps dispatch evidence independent of an already persisted remote result', async () => {
     const failure = new Error('late transport failure');
@@ -110,44 +145,54 @@ describe('shared pending NodeSeek poll preparation', () => {
     }
   });
 
-  it('retains a confirmed poll claim after completion persistence fails and a fresh module reopens it', async () => {
-    const directory = mkdtempSync(join(tmpdir(), 'wz-pending-poll-'));
-    const connections: DatabaseSync[] = [];
-    let failCompletion = true;
-    const outsideNetwork = vi.fn(() => {
-      throw new Error('External transport is disabled');
-    });
-    vi.stubGlobal('fetch', outsideNetwork);
-    vi.doMock('expo-sqlite', () => ({
-      openDatabaseAsync: async (name: string) => {
-        const db = new DatabaseSync(join(directory, name));
-        connections.push(db);
-        return {
-          execAsync: async (sql: string) => db.exec(sql),
-          runAsync: async (sql: string, ...args: unknown[]) => {
-            if (failCompletion && sql.includes('ON CONFLICT')) {
-              failCompletion = false;
-              throw new Error('injected completion failure');
-            }
-            return db.prepare(sql).run(...sqliteParameters(args));
-          },
-          getFirstAsync: async (sql: string, ...args: unknown[]) =>
-            db.prepare(sql).get(...sqliteParameters(args)) ?? null,
-          getAllAsync: async (sql: string, ...args: unknown[]) => db.prepare(sql).all(...sqliteParameters(args)),
-          closeAsync: async () => {
-            db.close();
-            connections.splice(connections.indexOf(db), 1);
-          }
-        };
-      }
-    }));
-    vi.doMock('@react-native-async-storage/async-storage', () => ({
-      default: { getItem: async () => null, removeItem: async () => {} }
-    }));
-    vi.doUnmock('@/platform/persistence/nodeSeekPollJournal');
-    vi.resetModules();
+  it('reuses a confirmed poll after reopening and requires confirmation when its visibility changes', async () => {
+    const storage = durablePollJournal();
     try {
-      const durable = await import('./pendingPolls');
+      const initial = await storage.reopen();
+      await expect(
+        initial.materializePendingNodeSeekPolls({ ...context(), createPoll: async () => ({ id: 301 }) })
+      ).resolves.toBe('nsapp://vote?id=301');
+
+      const reopened = await storage.reopen();
+      const options = {
+        ...context(),
+        confirmReplacement: vi.fn(async () => false),
+        createPoll: vi.fn(async () => ({ id: 302 }))
+      };
+      const unchanged = normalizePendingNodeSeekPoll({ ...poll, title: ' 投票 ', options: [' A ', 'B '] });
+      await expect(reopened.materializePendingNodeSeekPolls({ ...options, polls: [unchanged] })).resolves.toBe(
+        'nsapp://vote?id=301'
+      );
+      expect(options.confirmReplacement).not.toHaveBeenCalled();
+      expect(options.createPoll).not.toHaveBeenCalled();
+
+      const edited = normalizePendingNodeSeekPoll({ ...poll, isPublic: true });
+      const replacement = { ...options, polls: [edited] };
+      await expect(reopened.materializePendingNodeSeekPolls(replacement)).rejects.toThrow('已取消创建新投票');
+      expect(options.confirmReplacement).toHaveBeenCalledExactlyOnceWith(edited);
+      expect(options.createPoll).not.toHaveBeenCalled();
+      options.confirmReplacement.mockResolvedValueOnce(true);
+      await expect(reopened.materializePendingNodeSeekPolls(replacement)).resolves.toBe('nsapp://vote?id=302');
+      const nextSession = await storage.reopen();
+      await expect(nextSession.materializePendingNodeSeekPolls(replacement)).resolves.toBe('nsapp://vote?id=302');
+      expect(options.confirmReplacement).toHaveBeenCalledTimes(2);
+      expect(options.createPoll).toHaveBeenCalledTimes(1);
+      expect(storage.outsideNetwork).not.toHaveBeenCalled();
+    } finally {
+      storage.dispose();
+    }
+  });
+
+  it('retains a confirmed poll claim after completion persistence fails and a fresh module reopens it', async () => {
+    let failCompletion = true;
+    const storage = durablePollJournal((sql, operation) => {
+      if (operation === 'run' && failCompletion && sql.includes('ON CONFLICT')) {
+        failCompletion = false;
+        throw new Error('injected completion failure');
+      }
+    });
+    try {
+      const durable = await storage.reopen();
       const { runNodeSeekAction } = await import('./actionClient');
       const transport = vi.fn(async (_input: string, init?: RequestInit) => {
         prepareRequestToSend(init);
@@ -169,28 +214,20 @@ describe('shared pending NodeSeek poll preparation', () => {
       };
 
       await expect(durable.materializePendingNodeSeekPolls(options)).rejects.toThrow('injected completion failure');
-      const inspection = new DatabaseSync(join(directory, 'composer-journal.db'));
+      const inspection = new DatabaseSync(join(storage.directory, 'composer-journal.db'));
       try {
         expect(inspection.prepare('SELECT remote_id FROM nodeseek_poll_journal').get()).toEqual({ remote_id: null });
       } finally {
         inspection.close();
       }
-      connections.splice(0).forEach((db) => db.close());
-      vi.resetModules();
-      const reopened = await import('./pendingPolls');
+      const reopened = await storage.reopen();
       await expect(reopened.materializePendingNodeSeekPolls(options)).rejects.toThrow('上次创建结果未知');
 
       expect(transport).toHaveBeenCalledTimes(1);
       expect(options.createPoll).toHaveBeenCalledTimes(1);
-      expect(outsideNetwork).not.toHaveBeenCalled();
+      expect(storage.outsideNetwork).not.toHaveBeenCalled();
     } finally {
-      connections.splice(0).forEach((db) => db.close());
-      vi.doMock('@/platform/persistence/nodeSeekPollJournal', () => journalMock);
-      vi.doUnmock('expo-sqlite');
-      vi.doUnmock('@react-native-async-storage/async-storage');
-      vi.resetModules();
-      vi.unstubAllGlobals();
-      rmSync(directory, { recursive: true, force: true });
+      storage.dispose();
     }
   });
 
@@ -383,34 +420,7 @@ describe('shared pending NodeSeek poll preparation', () => {
 });
 
 it('preserves an unknown dispatched poll across nested transport observers and a SQLite reopen', async () => {
-  const directory = mkdtempSync(join(tmpdir(), 'wz-nested-poll-proof-'));
-  const connections: DatabaseSync[] = [];
-  const outsideNetwork = vi.fn(() => {
-    throw new Error('External transport disabled');
-  });
-  vi.stubGlobal('fetch', outsideNetwork);
-  vi.doMock('expo-sqlite', () => ({
-    openDatabaseAsync: async (name: string) => {
-      const db = new DatabaseSync(join(directory, name));
-      connections.push(db);
-      return {
-        execAsync: async (sql: string) => db.exec(sql),
-        runAsync: async (sql: string, ...args: unknown[]) => db.prepare(sql).run(...sqliteParameters(args)),
-        getFirstAsync: async (sql: string, ...args: unknown[]) =>
-          db.prepare(sql).get(...sqliteParameters(args)) ?? null,
-        getAllAsync: async (sql: string, ...args: unknown[]) => db.prepare(sql).all(...sqliteParameters(args)),
-        closeAsync: async () => {
-          db.close();
-          connections.splice(connections.indexOf(db), 1);
-        }
-      };
-    }
-  }));
-  vi.doMock('@react-native-async-storage/async-storage', () => ({
-    default: { getItem: async () => null, removeItem: async () => {} }
-  }));
-  vi.doUnmock('@/platform/persistence/nodeSeekPollJournal');
-  vi.resetModules();
+  const storage = durablePollJournal();
   const outer = { mayHaveSent: false };
   const childStates: { mayHaveSent: boolean }[] = [];
   const failure = new Error('connection lost after synthetic dispatch');
@@ -419,7 +429,7 @@ it('preserves an unknown dispatched poll across nested transport observers and a
     throw failure;
   });
   const rows = () => {
-    const inspection = new DatabaseSync(join(directory, 'composer-journal.db'));
+    const inspection = new DatabaseSync(join(storage.directory, 'composer-journal.db'));
     try {
       return inspection.prepare('SELECT local_id, remote_id FROM nodeseek_poll_journal').all();
     } finally {
@@ -427,7 +437,7 @@ it('preserves an unknown dispatched poll across nested transport observers and a
     }
   };
   try {
-    const durable = await import('./pendingPolls');
+    const durable = await storage.reopen();
     const { runNodeSeekAction } = await import('./actionClient');
     const options: Parameters<typeof durable.materializePendingNodeSeekPolls>[0] = {
       ...context(),
@@ -443,9 +453,7 @@ it('preserves an unknown dispatched poll across nested transport observers and a
     };
     const first = await durable.materializePendingNodeSeekPolls(options).catch((error: unknown) => error);
     const afterFirst = rows();
-    connections.splice(0).forEach((db) => db.close());
-    vi.resetModules();
-    const reopened = await import('./pendingPolls');
+    const reopened = await storage.reopen();
     const second = await reopened.materializePendingNodeSeekPolls(options).catch((error: unknown) => error);
     expect(first).toBe(failure);
     expect(afterFirst).toEqual([{ local_id: poll.localId, remote_id: null }]);
@@ -454,14 +462,8 @@ it('preserves an unknown dispatched poll across nested transport observers and a
     expect((second as Error).message).toContain('上次创建结果未知');
     expect(transport).toHaveBeenCalledTimes(1);
     expect(childStates[0]?.mayHaveSent).toBe(true);
-    expect(outsideNetwork).not.toHaveBeenCalled();
+    expect(storage.outsideNetwork).not.toHaveBeenCalled();
   } finally {
-    connections.splice(0).forEach((db) => db.close());
-    vi.doMock('@/platform/persistence/nodeSeekPollJournal', () => journalMock);
-    vi.doUnmock('expo-sqlite');
-    vi.doUnmock('@react-native-async-storage/async-storage');
-    vi.resetModules();
-    vi.unstubAllGlobals();
-    rmSync(directory, { recursive: true, force: true });
+    storage.dispose();
   }
 });

@@ -219,6 +219,30 @@ describe('browser fetch queue', () => {
     expect(queue.active).toBeNull();
   });
 
+  it('gives only the active successfully loaded document one bounded result window', () => {
+    const queue = createQueue({ timeoutMs: 100, documentTimeoutMs: 120 });
+    const document = createRequest(1);
+    const noDocument = createRequest(2);
+    const httpError = createRequest(3);
+    for (const request of [document, noDocument, httpError]) queue.enqueue(request);
+    vi.advanceTimersByTime(90);
+    queue.documentLoaded(1);
+    vi.advanceTimersByTime(110);
+    queue.documentLoaded(1);
+    expect(document.reject).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(10);
+    expect(document.reject).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ message: 'timeout' }));
+    queue.documentLoaded(1);
+    vi.advanceTimersByTime(100);
+    expect(noDocument.reject).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ message: 'timeout' }));
+    queue.markHttpError(3, 403);
+    vi.advanceTimersByTime(90);
+    queue.documentLoaded(3);
+    vi.advanceTimersByTime(10);
+    expect(httpError.reject).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ message: 'timeout' }));
+    expect(queue.active).toBeNull();
+  });
+
   it('skips an aborted queued request and starts the next eligible one', () => {
     const signal = new AbortController();
     const canceled = createRequest(2, { abortSignal: signal.signal });

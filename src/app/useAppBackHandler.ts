@@ -3,7 +3,7 @@ import { BackHandler } from 'react-native';
 import type { Screen } from '@/ui/navigation/types';
 import { beginDiagnosticTrace, finishDiagnosticTrace, markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
 import type { DiagnosticFields } from '@/platform/diagnostics/diagnosticPolicy';
-import { currentAppRoute, isNativeStackScreen, navigateMainTab } from './appNavigation';
+import { currentAppRoute, isNativeStackScreen, navigateMainTab, navigationRef } from './appNavigation';
 
 export function useAppBackHandler({
   closeTopmostAccountSurface,
@@ -26,7 +26,7 @@ export function useAppBackHandler({
         finishDiagnosticTrace(trace, 'noop', { state: 'native-stack-back' });
         return false;
       }
-      if (currentScreen !== 'feed') {
+      if (currentScreen !== 'feed' && navigationRef.isReady()) {
         if (currentAppRoute().screen !== 'feed') navigateMainTab('feed');
         markDiagnosticStage(trace, 'guard', { state: 'feed-return' });
         finishDiagnosticTrace(trace, 'success', { state: 'feed-return' });

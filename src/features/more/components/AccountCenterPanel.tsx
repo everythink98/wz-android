@@ -6,7 +6,7 @@ import { Alert, Keyboard, Pressable, ScrollView, StyleSheet, Text, useWindowDime
 import { ChevronRight, RefreshCw, Settings2 } from 'lucide-react-native';
 import { List } from 'react-native-paper';
 import { AppTextInput as TextInput } from '@/ui/controls/InputControls';
-import { CredentialVaultError } from '@/platform/storage/credentialVault';
+import { CredentialVaultError, type CredentialSummaries } from '@/platform/storage/credentialVault';
 import type { CredentialSite } from '@/domain/session/sessionContracts';
 import type { AccountCenterCommand } from '@/domain/session/accountCenter';
 import type { UserDetails } from '@/domain/forum/models';
@@ -25,12 +25,7 @@ import { DisclosureChevron, ExpandableContent } from '@/ui/controls/ExpandableCo
 import { ModalSheetFrame, ModalSheetHeader } from '@/ui/controls/ModalSheetFrame';
 import { Portal } from '@gorhom/portal';
 import { createMoreSiteSettingStyles } from '../accountStyles';
-import {
-  accountCenterSummary,
-  createSiteAccountViews,
-  type CredentialSummaries,
-  type SiteAccountView
-} from '../accountCenter';
+import { accountCenterSummary, createSiteAccountViews, type SiteAccountView } from '../accountCenter';
 
 type CommandHandler = (command: AccountCenterCommand) => void | Promise<void>;
 type AccountCenterStyles = ReturnType<typeof createAccountCenterStyles>;
@@ -483,19 +478,6 @@ function CredentialEditor({
   );
 }
 
-function primaryCommand(view: SiteAccountView): AccountCenterCommand | null {
-  if (view.primaryAction === 'open-user' && view.user) {
-    return { type: 'open-user', user: view.user };
-  }
-  if (view.primaryAction === 'open-login') {
-    return { type: 'open-login', site: view.site };
-  }
-  if (view.primaryAction === 'open-login-with-fill') {
-    return { type: 'open-login-with-fill', site: view.site };
-  }
-  return null;
-}
-
 export function AccountCenterPanel({
   credentials,
   enabledSessionSources,
@@ -605,15 +587,16 @@ export function AccountCenterPanel({
     );
   }
 
-  const primary = primaryCommand(selectedView);
+  const primary = selectedView.primaryCommand;
   const waitingForForm = pendingFillSite === selectedView.site;
+  const primaryDisabled = !primary || waitingForForm;
   const loggedIn = selectedView.isLoggedIn;
   const levelLabel = profile?.levelLabel || selectedView.user?.levelLabel;
   const identityStatus = levelLabel ? `${selectedView.statusLabel} · ${levelLabel}` : selectedView.statusLabel;
   const renderSettings = siteSettings?.[selectedView.site];
   const primaryLabel = waitingForForm
     ? '等待登录表单'
-    : selectedView.primaryAction === 'open-user'
+    : primary?.type === 'open-user'
       ? '查看主页'
       : selectedView.primaryLabel;
   const settingsAction = (
@@ -674,8 +657,8 @@ export function AccountCenterPanel({
         accessibilityRole={primary ? 'button' : undefined}
         accessibilityLabel={primary ? primaryLabel : undefined}
         accessibilityHint={primary ? `${selectedView.identityLabel}，${identityStatus}` : undefined}
-        accessibilityState={{ disabled: !primary || selectedView.primaryDisabled || waitingForForm }}
-        disabled={!primary || selectedView.primaryDisabled || waitingForForm}
+        accessibilityState={{ disabled: primaryDisabled }}
+        disabled={primaryDisabled}
         style={[accountStyles.siteOverview, styles.morePageInset]}
         onPress={() => {
           if (primary) void onCommand(primary);
@@ -696,7 +679,7 @@ export function AccountCenterPanel({
             {primary ? <ChevronRight size={15} color={theme.muted} strokeWidth={1.8} /> : null}
           </View>
           <Text style={[styles.meta, accountStyles.identityMeta]}>{identityStatus}</Text>
-          {primary && selectedView.primaryAction !== 'open-user' ? (
+          {primary && primary.type !== 'open-user' ? (
             <Text style={[styles.buttonText, accountStyles.actionTextQuiet]}>{primaryLabel}</Text>
           ) : null}
         </View>

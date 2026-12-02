@@ -412,17 +412,14 @@ describe('NodeImage credential persistence', () => {
     ['nodeseek:anonymous', 'nodeseek:anonymous'],
     ['nodeseek:alice', 'nodeseek:anonymous'],
     ['nodeseek:alice', undefined as unknown as string]
-  ])(
-    'writes nothing unless authorization and settled owners are the same confirmed identity',
-    async (authorizationOwner, settledOwner) => {
-      const generation = beginNodeImageApiKeyAuthorization();
+  ])('writes nothing for authorization owner %s and settled owner %s', async (authorizationOwner, settledOwner) => {
+    const generation = beginNodeImageApiKeyAuthorization();
 
-      await expect(
-        saveNodeImageApiKeyForGeneration(generation, 'must-not-be-written', authorizationOwner, settledOwner)
-      ).resolves.toBeUndefined();
+    await expect(
+      saveNodeImageApiKeyForGeneration(generation, 'must-not-be-written', authorizationOwner, settledOwner)
+    ).resolves.toBeUndefined();
 
-      expect(SecureStore.setItemAsync).not.toHaveBeenCalled();
-      expect(SecureStore.deleteItemAsync).not.toHaveBeenCalled();
-    }
-  );
+    expect(SecureStore.setItemAsync).not.toHaveBeenCalled();
+    expect(SecureStore.deleteItemAsync).not.toHaveBeenCalled();
+  });
 });

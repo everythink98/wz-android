@@ -1,5 +1,6 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { installDeviceApk, readIsolatedDeviceApk } from './device-apk-install.mjs';
+import { readProofAvd, selectConnectedProofDevice } from './isolated-proof-avd.mjs';
 import { deviceProofFixture } from './device-proof-build.mjs';
 import { randomUUID } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -16,19 +17,9 @@ const expectedAvd = 'WZ_ImageRuntime_Test_API35';
 const packageName = 'com.wz.reader';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-export function selectDiagnosticProofSerial(devices, avdName) {
-  const matches = devices
-    .split(/\r?\n/u)
-    .map((line) => line.trim().split(/\s+/u))
-    .filter(([serial, state]) => /^emulator-\d+$/u.test(serial) && state === 'device')
-    .map(([serial]) => serial)
-    .filter((serial) =>
-      avdName(serial)
-        .split(/\r?\n/u)
-        .some((name) => name.trim() === expectedAvd)
-    );
-  if (matches.length !== 1) throw new Error(`Expected exactly one connected ${expectedAvd}; found ${matches.length}.`);
-  return matches[0];
+/** @param {string} [requestedSerial] */
+export function selectDiagnosticProofSerial(devices, avdName, requestedSerial) {
+  return selectConnectedProofDevice(devices, avdName, expectedAvd, requestedSerial).serial;
 }
 
 export function verifyDiagnosticProof({ mode, ready, after, symbolsDirectory }) {
@@ -158,8 +149,10 @@ export async function runDiagnosticDeviceProof() {
       timeout: 60000,
       maxBuffer: 128 * 1024 * 1024
     });
-  const serial = selectDiagnosticProofSerial(execute(['devices']), (device) =>
-    execute(['-s', device, 'emu', 'avd', 'name'])
+  const serial = selectDiagnosticProofSerial(
+    execute(['devices']),
+    (device) => readProofAvd((...args) => execute(['-s', device, ...args])),
+    process.env.ANDROID_SERIAL
   );
   const adb = (...args) => execute(['-s', serial, ...args]);
   const pid = () => {
@@ -358,9 +351,11 @@ export async function runDiagnosticDeviceProof() {
   return { reportPath, scenarios: results };
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (import.meta.main) {
   if (process.argv.length > 2) {
-    process.stderr.write('This runner takes no arguments; only the dedicated AVD is supported.\n');
+    process.stderr.write(
+      'This runner takes no arguments. Set ANDROID_SERIAL to select a connected diagnostic proof AVD.\n'
+    );
     process.exitCode = 1;
   } else
     runDiagnosticDeviceProof().catch((error) => {

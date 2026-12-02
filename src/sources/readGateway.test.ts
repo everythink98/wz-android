@@ -1,6 +1,7 @@
+import { captureDiagnosticEvents } from '../../tests/helpers/diagnosticEvents';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
-import type { DiagnosticEvent } from '@/platform/diagnostics/diagnosticPolicy';
+import { sourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 
 vi.mock('expo-secure-store', () => ({
   getItemAsync: vi.fn(async () => null),
@@ -359,10 +360,7 @@ describe('bounded source preparation', () => {
 
 describe('source gateway reads', () => {
   it('reads interaction settings through the managed topic lane and discards unrelated bootstrap data', async () => {
-    const events: DiagnosticEvent[] = [];
-    setDiagnosticWriter((line) => {
-      events.push(JSON.parse(line));
-    });
+    const events = captureDiagnosticEvents();
     const signal = new AbortController().signal;
     const fetcher = vi.fn(
       async (_url: string, _init?: RequestInit) =>
@@ -696,6 +694,7 @@ describe('source gateway reads', () => {
         position: kind === 'target' ? { kind, target: { floor: 3 } } : { kind }
       };
       const response = await gateway.getReplies(request);
+      expect(sourceDiagnosticSummary(response)).toMatchObject({ candidateCount: 2, validCount: 2 });
       expect(response.reading).toMatchObject({
         lastReadPostNumber: 9,
         highestPostNumber: 10,
@@ -716,6 +715,7 @@ describe('source gateway reads', () => {
       ]);
       privateMessage = true;
       const privateResponse = await gateway.getReplies(request);
+      expect(sourceDiagnosticSummary(privateResponse)).toMatchObject({ candidateCount: 2, validCount: 2 });
       expect(privateResponse.reading).toBeUndefined();
       expect(reading.state()['1'].server.lastReadPostNumber).toBe(9);
       reading.dispose();
@@ -931,10 +931,7 @@ describe('source gateway reads', () => {
 
   it('aborts only after the last reading waiter leaves and keeps a replacement job registered', async () => {
     const { reading, gateway, requests, fetcher } = sharedReadingFixture();
-    const events: unknown[] = [];
-    setDiagnosticWriter((line) => {
-      events.push(JSON.parse(line));
-    });
+    const events = captureDiagnosticEvents();
     const firstController = new AbortController();
     const secondController = new AbortController();
     const first = gateway.getReadingBatch(['2'], firstController.signal).catch((error: unknown) => error);
@@ -1259,7 +1256,7 @@ describe('read authentication failures through the production gateway', () => {
       else if (change === 'disabled') enabled = false;
       else surface = true;
       complete(new Response('expired', { status: 401 }));
-      if (change === 'cancel') expect(await result).toMatchObject({ items: [{ title: 'readable' }] });
+      if (change === 'cancel') expect(await result).toBeInstanceOf(RequestCanceledError);
       else expect(await result).toBeInstanceOf(Error);
       expect(onSessionExpired).not.toHaveBeenCalled();
       expect(requestAccountRecheck).not.toHaveBeenCalled();
@@ -1290,7 +1287,7 @@ describe('read authentication failures through the production gateway', () => {
     });
     canceled.abort();
     complete(new Response('expired', { status: 401 }));
-    await expect(first).resolves.toMatchObject({ items: [{ title: 'readable' }] });
+    await expect(first).resolves.toBeInstanceOf(RequestCanceledError);
     await expect(second).resolves.toMatchObject({ items: [{ title: 'readable' }] });
     expect(onSessionExpired).not.toHaveBeenCalled();
     expect(requestAccountRecheck).toHaveBeenCalledOnce();

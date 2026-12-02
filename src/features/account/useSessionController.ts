@@ -44,12 +44,13 @@ import type { ScopedSiteSessionEvent, SessionSite, SiteSessionEvent } from '@/do
 import {
   createBrowserFetchQueue,
   forumBrowserResponse,
+  NODESEEK_ACCOUNT_DOCUMENT_TIMEOUT_MS,
+  NODESEEK_BROWSER_FETCH_TIMEOUT_MS,
   requestHeaderValue,
   type BrowserFetchQueueRequest
 } from './browserFetchQueue';
 import { forumSessionEpochsAfterSourceChange, resetForumSourceQueries } from './sessionQueryOwnership';
 
-const NODESEEK_BROWSER_FETCH_TIMEOUT_MS = 15000;
 const LINUXDO_BROWSER_FETCH_TIMEOUT_MS = 15000;
 
 export type NodeSeekBrowserFetchRequest = {
@@ -189,6 +190,7 @@ export function useSessionController({
             queueLength
           }),
         stopLoading: () => browserWebViewRefs.current.nodeSeek.current?.stopLoading(),
+        documentTimeoutMs: NODESEEK_ACCOUNT_DOCUMENT_TIMEOUT_MS,
         timeoutMs: NODESEEK_BROWSER_FETCH_TIMEOUT_MS,
         timeoutMessage: 'NodeSeek 页面读取超时'
       }),
@@ -388,6 +390,10 @@ export function useSessionController({
 
   const markNodeSeekBrowserFetchHttpError = useCallback((requestId: number, statusCode?: number) => {
     browserQueuesRef.current.nodeSeek.markHttpError(requestId, statusCode);
+  }, []);
+
+  const markNodeSeekAccountHomeLoaded = useCallback((requestId: number) => {
+    browserQueuesRef.current.nodeSeek.documentLoaded(requestId);
   }, []);
 
   const cancelLinuxDoBrowserHandoff = useCallback(() => {
@@ -614,6 +620,7 @@ export function useSessionController({
     },
     markLinuxDoBrowserFetchHttpError,
     markNodeSeekBrowserFetchHttpError,
+    markNodeSeekAccountHomeLoaded,
     updateLinuxDoSession,
     updateNodeSeekSession,
     updateYaohuoSession

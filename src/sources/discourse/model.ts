@@ -349,11 +349,10 @@ function discoursePoll(
     .flatMap((option): TopicPollOption[] => {
       const id = String(option.id || '').trim();
       const label =
-        typeof option.html === 'string' && option.html.trim()
-          ? textContentFromHtml(option.html).trim()
-          : String(option.label || '')
-              .replace(/\s+/g, ' ')
-              .trim();
+        (typeof option.html === 'string' && textContentFromHtml(option.html, { includeImageAlt: true }).trim()) ||
+        String(option.label || '')
+          .replace(/\s+/g, ' ')
+          .trim();
       if (!id || !label) return [];
       const count = nonNegativeNumber(option.votes);
       return [{ id, label, ...(count !== undefined ? { count } : {}), selected: selectedIds.has(id) }];

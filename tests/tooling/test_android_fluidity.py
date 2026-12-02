@@ -12,6 +12,7 @@ from unittest.mock import patch
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts" / "performance"))
+import android_fluidity
 from android_fluidity import analyze_scroll, deadline_windows, gesture_events, phase_boundaries, return_round, target_cadence
 from android_baseline_frames import hardware_vsync, search_summary
 from android_return_pixels import first_feed_frame, frame_times_ns
@@ -28,6 +29,76 @@ def frame(token, start, expected, shown, app_type="Late Present"):
 
 
 class FluidityTests(unittest.TestCase):
+    def test_window_frames_use_unique_presentations_for_the_exact_producer_and_layer(self):
+        ms = 1_000_000
+        layer = "TX - InputMethod's overlay_%#9"
+        with sqlite3.connect(":memory:") as db:
+            db.row_factory = sqlite3.Row
+            db.executescript("""
+                CREATE TABLE process(upid, pid, name);
+                CREATE TABLE actual_frame_timeline_slice(
+                    id INTEGER PRIMARY KEY, upid, layer_name, surface_frame_token, display_frame_token, ts, dur, present_type
+                );
+                CREATE TABLE trace_bounds(start_ts, end_ts);
+                CREATE TABLE stats(name, severity, value);
+                INSERT INTO trace_bounds VALUES (0, 200000000);
+                INSERT INTO process VALUES (1, 10, 'ime'), (2, 20, 'app'), (3, 30, '/system/bin/surfaceflinger');
+            """)
+
+            def add(upid, name, token, display_token, start, duration=1, present="On-time Present"):
+                db.execute("""INSERT INTO actual_frame_timeline_slice
+                    (upid,layer_name,surface_frame_token,display_frame_token,ts,dur,present_type) VALUES(?,?,?,?,?,?,?)""",
+                           (upid, name, token, display_token, start * ms, duration * ms, present))
+
+            def display(token, at, present="On-time Present"):
+                add(3, None, None, token, at - 1, present=present)
+
+            def measure(start=20, end=70, pid=10, name=layer):
+                record = {"name": "keyboard", "startNs": start * ms, "endNs": end * ms, "pid": pid, "layerName": name}
+                with patch("android_fluidity.query", side_effect=lambda _p, _t, sql: db.execute(sql).fetchall()):
+                    return android_fluidity.analyze_windows({"records": [record]}, None, None)["windows"][0]
+
+            add(1, layer, 1, 101, 18)
+            display(101, 22)  # Started before the action, visible inside it.
+            add(1, layer, 2, 102, 30)
+            add(1, layer, 3, 102, 31)
+            display(102, 40)  # Two submissions, one visible display update.
+            add(1, layer, 4, 103, 48, present="Dropped Frame")
+            add(1, layer, 5, 104, 55)
+            display(104, 60, "Dropped Frame")
+            add(1, layer, 6, 105, 62)
+            display(105, 70)  # The end of the action is excluded.
+            add(1, "another layer", 2, 106, 25)
+            add(2, layer, 2, 106, 25)
+            display(106, 28)
+
+            result = measure()
+            self.assertEqual((result["status"], result["confirmedPresentations"], result["droppedFrames"],
+                              result["firstPresentationOffsetMs"], result["maxPresentationGapMs"]),
+                             ("complete", 2, 2, 2, 18))
+            self.assertEqual(measure(pid=20)["confirmedPresentations"], 1)
+            for missing in (measure(end=201), measure(name="TX - InputMethod*"), measure(100, 110), measure(pid=99)):
+                self.assertEqual(missing["status"], "unknown")
+                self.assertIsNone(missing["droppedFrames"])
+                self.assertIsNone(missing["maxPresentationGapMs"])
+
+            add(1, layer, 7, 107, 44)
+            display(107, 50)
+            display(107, 51)
+            add(1, layer, 8, 108, 52)
+            add(1, layer, 9, 109, 53, duration=-1)
+            add(1, layer, 10, 110, 54, present="Unspecified Present")
+            display(110, 59)
+            partial = measure()
+            self.assertEqual((partial["status"], partial["unresolvedFrames"], partial["confirmedDroppedFrames"],
+                              partial["confirmedPresentations"]), ("partial", 4, 2, 2))
+            self.assertIsNone(partial["droppedFrames"])
+            self.assertIsNone(partial["maxPresentationGapMs"])
+            add(1, layer, 1, 111, 57)
+            self.assertEqual(measure()["status"], "unknown")
+            db.execute("INSERT INTO stats VALUES ('traced_buf_trace_writer_packet_loss', 'data_loss', 1)")
+            self.assertEqual(measure(pid=20)["status"], "unknown")
+
     def test_sparse_search_cadence_requires_hardware_anchors_and_live_dispatch(self):
         period = 8_333_333
         up = 5_000_000_000
@@ -49,9 +120,9 @@ class FluidityTests(unittest.TestCase):
         )
         for rows, expected in cases:
             with self.subTest(expected=expected, rows=len(rows)), patch("android_baseline_frames.query", return_value=rows):
-                self.assertEqual(hardware_vsync(None, None, up, period, last_present=present)["fixedPeriodVerified"], expected)
+                self.assertEqual(hardware_vsync(None, None, up, period, window_end=present)["fixedPeriodVerified"], expected)
 
-    def test_return_pairs_back_and_touch_on_both_android_input_channel_formats(self):
+    def test_return_matches_app_input_and_frame_identity_on_both_android_channel_formats(self):
         sql_file = Path(__file__).resolve().parents[2] / "scripts/performance/android_return_frames.sql"
         sql = sql_file.read_text(encoding="utf-8").format(markers="(1,100,7)")
         windows = (("com.wz.reader.MainActivity (server)", ""),
@@ -62,7 +133,7 @@ class FluidityTests(unittest.TestCase):
                     CREATE TABLE slice(id, ts, track_id, name);
                     CREATE TABLE thread_track(id, utid);
                     CREATE TABLE thread(utid, tid, upid);
-                    CREATE TABLE process(upid, pid, name);
+                    CREATE TABLE process(upid, pid, name, uid);
                     CREATE TABLE actual_frame_timeline_slice(
                         upid, layer_name, display_frame_token, surface_frame_token,
                         ts, dur, present_type, jank_type
@@ -90,6 +161,18 @@ class FluidityTests(unittest.TestCase):
                 with patch("android_fluidity.query", side_effect=lambda _processor, _trace, query: database.execute(query).fetchall()):
                     observed = gesture_events(None, None, 7)
                 self.assertEqual((observed["down"], observed["up"], observed["cancel"]), ([140], [142], [146]))
+
+                # Instrumentation forks after collection starts and can retain the zygote name.
+                database.executemany("INSERT INTO process VALUES (?,?,?,?)", [
+                    (1, 6, 'com.wz.reader', 10209), (2, 7, 'zygote64', 10209)])
+                layer = 'TX - com.wz.reader/com.wz.reader.MainActivity#148'
+                database.execute("INSERT INTO actual_frame_timeline_slice VALUES (2,?,2,13,150,40,'On-time Present','None')", (layer,))
+                self.assertEqual(database.execute(sql).fetchone()['token'], 13)
+                database.execute("UPDATE process SET uid=10123 WHERE pid=7")
+                self.assertIsNone(database.execute(sql).fetchone()['token'])
+                database.execute("UPDATE process SET uid=10209 WHERE pid=7")
+                database.execute("UPDATE actual_frame_timeline_slice SET layer_name='TX - other.app/other.app.MainActivity#148'")
+                self.assertIsNone(database.execute(sql).fetchone()['token'])
 
     def test_long_scroll_frames_identify_the_gesture_even_with_a_later_deadline(self):
         ms = 1_000_000
@@ -341,6 +424,24 @@ class FluidityTests(unittest.TestCase):
             self.assertIn("classes.dex", code)
             self.assertIn(verify_profile.BUNDLE, code)
             self.assertEqual(decoded, {"Lcom/wz/reader/MainActivity;->onCreate()V"})
+
+    def test_reader_font_check_finds_renamed_bytes_and_rejects_compressed_or_missing_resources(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "noto_sans_sc.ttf"
+            source.write_bytes(b"reader font")
+            for kind in ("stored", "compressed", "missing"):
+                apk = root / (kind + ".apk")
+                with zipfile.ZipFile(apk, "w") as archive:
+                    archive.writestr("res/a.ttf", b"other bytes")
+                    if kind != "missing":
+                        method = zipfile.ZIP_STORED if kind == "stored" else zipfile.ZIP_DEFLATED
+                        archive.writestr("res/Q9.ttf", source.read_bytes(), compress_type=method)
+                if kind == "stored":
+                    self.assertEqual(verify_profile.stored_reader_font(apk, source), "res/Q9.ttf")
+                else:
+                    with self.assertRaises(ValueError):
+                        verify_profile.stored_reader_font(apk, source)
 
 
 if __name__ == "__main__":

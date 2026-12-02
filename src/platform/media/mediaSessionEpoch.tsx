@@ -1,10 +1,12 @@
 import { createContext, useContext, useMemo, type ReactNode } from 'react';
 import type { Source } from '@/domain/forum/models';
 import { initialForumSessionEpochs, type ForumSessionEpochs } from '@/platform/query/sessionEpochs';
+import type { MediaReadLane } from './mediaRequestContext';
 
 type ForumMediaEpochContext = {
   sessionEpochs: ForumSessionEpochs;
   transportIdentity: string;
+  readLanes?: Readonly<Record<keyof ForumSessionEpochs, MediaReadLane>>;
 };
 
 const ForumSessionEpochContext = createContext<ForumMediaEpochContext>({
@@ -16,39 +18,46 @@ const mediaProcessIdentity = `${Date.now().toString(36)}-${Math.random().toStrin
 export function mediaSessionIdentityForSource(
   source: Source | null | undefined,
   sessionEpochs: ForumSessionEpochs,
-  transportIdentity = 'ready'
+  transportIdentity = 'ready',
+  readLane?: MediaReadLane
 ) {
   return source && source !== 'v2ex'
-    ? `${source}:${mediaProcessIdentity}:${sessionEpochs[source]}:${transportIdentity}`
+    ? `${source}:${mediaProcessIdentity}:${sessionEpochs[source]}:${transportIdentity}${readLane ? ':' + readLane : ''}`
     : `public:0:${transportIdentity}`;
 }
 
 export function ForumSessionEpochProvider({
   children,
   sessionEpochs,
+  readLanes,
   transportIdentity = 'ready'
 }: {
   children: ReactNode;
   sessionEpochs: ForumSessionEpochs;
+  readLanes?: ForumMediaEpochContext['readLanes'];
   transportIdentity?: string;
 }) {
-  const value = useMemo(() => ({ sessionEpochs, transportIdentity }), [sessionEpochs, transportIdentity]);
+  const value = useMemo(
+    () => ({ sessionEpochs, transportIdentity, readLanes }),
+    [sessionEpochs, transportIdentity, readLanes]
+  );
   return <ForumSessionEpochContext.Provider value={value}>{children}</ForumSessionEpochContext.Provider>;
 }
 
 export function useForumMediaSessionIdentity(source?: Source | null) {
-  const { sessionEpochs, transportIdentity } = useContext(ForumSessionEpochContext);
-  return mediaSessionIdentityForSource(source, sessionEpochs, transportIdentity);
+  return useForumMediaRequestContext(source).sessionIdentity;
 }
 
 export function useForumMediaRequestContext(source?: Source | null) {
-  const { sessionEpochs, transportIdentity } = useContext(ForumSessionEpochContext);
-  const sessionIdentity = mediaSessionIdentityForSource(source, sessionEpochs, transportIdentity);
+  const { sessionEpochs, transportIdentity, readLanes } = useContext(ForumSessionEpochContext);
+  const readLane = source && source !== 'v2ex' ? readLanes?.[source] : undefined;
+  const sessionIdentity = mediaSessionIdentityForSource(source, sessionEpochs, transportIdentity, readLane);
   return useMemo(
     () => ({
       contentSource: source || null,
+      ...(readLane ? { readLane } : {}),
       sessionIdentity
     }),
-    [sessionIdentity, source]
+    [readLane, sessionIdentity, source]
   );
 }

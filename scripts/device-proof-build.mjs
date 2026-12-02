@@ -7,11 +7,18 @@ import { unsignedReleaseChildEnv } from './release-environment.mjs';
 export function deviceProofFixture(android, fixture, { entryFile, scheme, javaFault = false }) {
   const relative = path.relative(android, fixture).replaceAll('\\', '/').replaceAll("'", "\\'");
   const buildId = randomUUID().replaceAll('-', '');
+  const privateStorage = [
+    'dev/reader-storage-proof/index.tsx',
+    'dev/review-remediation-proof/index.tsx',
+    'dev/visual-gallery/index.ts'
+  ].includes(entryFile);
   return {
     buildId,
+    privateStorage,
     manifest:
       '<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">' +
       '<application android:debuggable="true" tools:replace="android:debuggable" tools:ignore="HardcodedDebugMode">' +
+      (privateStorage ? '<meta-data android:name="com.wz.reader.PRIVATE_STORAGE_PROOF" android:value="true"/>' : '') +
       (javaFault
         ? '<activity android:name="com.wz.reader.DiagnosticsProofFaultActivity" android:exported="true"/>'
         : '') +
@@ -67,7 +74,12 @@ export function buildDeviceProof(root, { name, entryFile, scheme }) {
     ],
     {
       cwd: android,
-      env: unsignedReleaseChildEnv(process.env, { NODE_ENV: 'production' }),
+      env: unsignedReleaseChildEnv(process.env, {
+        NODE_ENV: 'production',
+        ...(config.privateStorage
+          ? { EXPO_OVERRIDE_METRO_CONFIG: path.join(root, 'dev/reader-storage-proof/metro.config.cjs') }
+          : {})
+      }),
       stdio: 'inherit',
       windowsHide: true
     }

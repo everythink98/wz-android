@@ -355,14 +355,14 @@ export function useTopicDraftHydration(input: {
             ? attempt
             : null;
       const untouchedEditBaseline: UntouchedEditBaseline | null =
-        !editing && stored && isUntouchedEdit(stored, attempt) && restored.revision === stored.revision
+        stored && isUntouchedEdit(stored, attempt) && restored.revision === stored.revision
           ? {
               draftId: stored.id,
               revision: stored.revision,
               source,
               account: identityKey,
               target,
-              inputSnapshot: serializeTopicDraftInputSnapshot(restored)
+              inputSnapshot: serializeTopicDraftInputSnapshot(stored)
             }
           : null;
       inputRef.current.restored({

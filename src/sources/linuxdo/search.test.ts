@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { searchLinuxDo } from './search';
+import { searchLinuxDo, searchLinuxDoSemantic } from './search';
 
 function searchResponse() {
   return new Response(JSON.stringify({ topics: [], posts: [], users: [], grouped_search_result: {} }), {
@@ -45,6 +45,34 @@ function pagedSearch(dropped: ReadonlySet<number> = new Set()) {
 }
 
 describe('linux.do search', () => {
+  it('propagates rate limiting during the optional CSRF read and stops an empty server page', async () => {
+    const limited = vi.fn(async (url: string) =>
+      url.endsWith('/session/csrf.json') ? new Response('', { status: 429 }) : Response.json({ topics: [] })
+    );
+    const access = { linuxDoAccess: { authenticated: true, userAgent: 'fixture' } };
+    await expect(searchLinuxDo('test', { ...access, fetcher: limited })).rejects.toMatchObject({ status: 429 });
+    expect(limited).toHaveBeenCalledTimes(1);
+    const empty = await searchLinuxDo('test', {
+      ...access,
+      fetcher: async () => Response.json({ topics: [], grouped_search_result: { more_full_page_results: true } })
+    });
+    expect(empty).toMatchObject({ hasMore: false, nextPage: null });
+  });
+  it.each([
+    ['standard', searchLinuxDo],
+    ['semantic', searchLinuxDoSemantic]
+  ] as const)('requires a topics array for %s, including empty searches', async (_name, search) => {
+    const read = (body: string) =>
+      search('android', {
+        linuxDoAccess: { authenticated: true, userAgent: 'search-test' },
+        fetcher: async (url: string) => (url.endsWith('/session/csrf.json') ? Response.json({}) : new Response(body))
+      });
+    for (const body of ['', '{}', '{"errors":["unavailable"]}', '{"topics":null}']) {
+      await expect(read(body)).rejects.toThrow();
+    }
+    await expect(read('{"topics":[]}')).resolves.toMatchObject({ items: [], hasMore: false });
+  });
+
   it.each([undefined, {}, { authenticated: false }])(
     'refuses search without authenticated proof %j before transport',
     async (linuxDoAccess) => {

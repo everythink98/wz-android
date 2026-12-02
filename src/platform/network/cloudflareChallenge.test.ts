@@ -1,6 +1,26 @@
 import { expect, it } from 'vitest';
 import { isCloudflareChallengeResponse } from './cloudflareChallenge';
 
+it('does not classify ordinary articles by a waiting title or a passive detection script', () => {
+  const headers = new Headers({ 'content-type': 'text/html' });
+  for (const title of ['请稍候', 'Just a moment', '正在检查上次的结果']) {
+    expect(
+      isCloudflareChallengeResponse({
+        status: 200,
+        headers,
+        bodyText: `<title>${title}</title><article>正常文章</article><script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script>`
+      })
+    ).toBe(false);
+  }
+  expect(
+    isCloudflareChallengeResponse({
+      status: 200,
+      headers,
+      bodyText: '<form id="challenge-form" action="/cdn-cgi/challenge"></form>'
+    })
+  ).toBe(true);
+});
+
 it('keeps article text between two ordinary scripts out of challenge recognition', () => {
   const response = { status: 200, headers: new Headers({ 'Content-Type': 'text/html' }) };
   expect(
@@ -12,4 +32,22 @@ it('keeps article text between two ordinary scripts out of challenge recognition
   expect(isCloudflareChallengeResponse({ ...response, bodyText: '<script>window._cf_chl_opt = {}</script>' })).toBe(
     true
   );
+});
+
+it('reads inert JSON preload text as article data and keeps executable challenge scripts detectable', () => {
+  const response = { status: 200, headers: new Headers({ 'content-type': 'text/html' }) };
+  const page =
+    '<script id="data-preloaded" type="application/json">{"title":"cf_chl_ documentation"}</script><p>Article</p>';
+  expect(isCloudflareChallengeResponse({ ...response, bodyText: page })).toBe(false);
+  const renderedExample =
+    '<script type="application/json">' +
+    JSON.stringify({ example: "<div class='challenge-form'>HTML example</div>" }) +
+    '</script>';
+  expect(isCloudflareChallengeResponse({ ...response, bodyText: renderedExample })).toBe(false);
+  expect(
+    isCloudflareChallengeResponse({
+      ...response,
+      bodyText: page + '<script type="module">window._cf_chl_opt={}</script>'
+    })
+  ).toBe(true);
 });

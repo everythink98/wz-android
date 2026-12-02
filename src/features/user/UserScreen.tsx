@@ -4,7 +4,7 @@ import { createUserStyles, type UserStyles } from './styles';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FlatList, Platform, Pressable, Text, View, useWindowDimensions, type ListRenderItem } from 'react-native';
 import { ChevronLeft, ExternalLink, RefreshCw } from 'lucide-react-native';
-import type { SourceErrorInfo, Topic, UserReference, UserReplyActivity } from '@/domain/forum/models';
+import type { SourceErrorInfo, Topic, UserActivityTab, UserReference, UserReplyActivity } from '@/domain/forum/models';
 import { formatDateTime, sourceLabel } from '@/domain/forum/presentation';
 import type { TopicListItemStateSource } from '@/domain/forum/topicListItemState';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
@@ -18,13 +18,7 @@ import { NavigationBackdropProvider, NavigationBackdropTarget } from '@/ui/navig
 import { Avatar } from '@/ui/avatar/Avatar';
 import { TopicListCard, TopicListPlaceholder } from '@/ui/topic/TopicCard';
 import { authNoticeForSourceError } from '@/domain/session/siteSessionPrompts';
-import {
-  createUserListItems,
-  userListItemKey,
-  type UserActivityTab,
-  type UserListItem,
-  type UserProfileView
-} from './userScreenItems';
+import { createUserListItems, userListItemKey, type UserListItem, type UserProfileView } from './userScreenItems';
 
 // The profile is child 0. Keep the activity rail itself mounted and translated
 // by the native scroll animation, without handing off to a JS-selected copy.
@@ -147,8 +141,7 @@ export const UserScreen = memo(function UserScreen({
   loadingMoreReplies,
   loadingMoreTopics,
   onBack,
-  onLoadMoreReplies,
-  onLoadMoreTopics,
+  onLoadMoreActivity,
   onOpenOriginal,
   onOpenTopic,
   onPrivateMessage,
@@ -173,8 +166,7 @@ export const UserScreen = memo(function UserScreen({
   loadingMoreReplies: boolean;
   loadingMoreTopics: boolean;
   onBack: () => void;
-  onLoadMoreReplies: () => void;
-  onLoadMoreTopics: () => void;
+  onLoadMoreActivity: (tab: UserActivityTab) => void;
   onOpenOriginal: (url: string) => void;
   onOpenTopic: (topic: Topic) => void;
   onPrivateMessage?: () => void;
@@ -271,30 +263,21 @@ export const UserScreen = memo(function UserScreen({
       return;
     }
     if (!listInteraction.consumePage()) return;
-    if (userTab === 'replies') {
-      onLoadMoreReplies();
-    } else {
-      onLoadMoreTopics();
-    }
+    onLoadMoreActivity(userTab);
   }, [
     activityBusy,
     activityError,
     activityHasMore,
     busy,
     loadingMoreActivity,
-    onLoadMoreReplies,
-    onLoadMoreTopics,
+    onLoadMoreActivity,
     userTab,
     listInteraction
   ]);
-  const requestUserTopicLoadMore = useCallback(() => {
+  const requestMoreActivity = useCallback(() => {
     listInteraction.disarm();
-    if (userTab === 'replies') {
-      onLoadMoreReplies();
-    } else {
-      onLoadMoreTopics();
-    }
-  }, [onLoadMoreReplies, onLoadMoreTopics, userTab, listInteraction]);
+    onLoadMoreActivity(userTab);
+  }, [onLoadMoreActivity, userTab, listInteraction]);
   const profileHeader = useMemo(() => {
     const isNodeSeek = user?.source === 'nodeseek';
     const actionMinWidth = Math.round((isNodeSeek ? 72 : 88) * settings.uiFontScale * fontScale);
@@ -549,7 +532,7 @@ export const UserScreen = memo(function UserScreen({
                       loading={loadingMoreActivity}
                       label={loadingMoreActivity ? '加载中' : userTab === 'replies' ? '加载更多回复' : '加载更多主题'}
                       disabled={busy || activityBusy || loadingMoreActivity}
-                      onPress={requestUserTopicLoadMore}
+                      onPress={requestMoreActivity}
                     />
                   </View>
                 ) : null}

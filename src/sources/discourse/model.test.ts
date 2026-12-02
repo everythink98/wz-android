@@ -5,6 +5,7 @@ import {
   discourseOriginalPoster,
   discoursePostFields,
   discoursePolls,
+  discourseVoteReceipt,
   discourseReplyWindow,
   discourseRepliesInStreamOrder,
   discourseStreamReplyWindow,
@@ -14,6 +15,23 @@ import {
 } from './model';
 
 describe('portable Discourse fields', () => {
+  it('keeps emoji-only poll choices and the returned vote when the image has alternative text', () => {
+    const poll = {
+      id: 4,
+      name: 'choice',
+      options: [
+        { id: 'a', html: '<img alt=":yes:" src="/emoji/yes.png">' },
+        { id: 'b', html: '<img src="/icon.png">', label: 'Other' }
+      ]
+    };
+    expect(discoursePolls({ id: 12, polls: [poll] })?.[0]?.options.map((option) => option.label)).toEqual([
+      ':yes:',
+      'Other'
+    ]);
+    expect(discourseVoteReceipt({ poll, vote: ['a'] }, { postId: '12', pollName: 'choice' })?.options[0]).toMatchObject(
+      { id: 'a', selected: true }
+    );
+  });
   it('keeps the first reply available after an anchor response includes only the opening post', () => {
     const post_stream = { stream: [10, 20], posts: [{ id: 10, post_number: 1 }] };
     expect(discourseReplyWindow({ post_stream }, 30)).toMatchObject({ totalCount: 1, hasMore: true, nextOffset: 0 });

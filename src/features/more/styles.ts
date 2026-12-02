@@ -521,10 +521,8 @@ export function createMoreStyles(theme: ReaderTheme, settings: ReaderStyleSettin
     contentSourceRowDragging: {
       backgroundColor: theme.surface2,
       borderRadius: readerRadii.control,
-      borderTopWidth: 0,
+      borderTopColor: 'transparent',
       elevation: 2,
-      marginHorizontal: 0,
-      paddingHorizontal: 8,
       zIndex: 2
     },
     appearanceSlider: {

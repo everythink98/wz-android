@@ -1,5 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
 
+it.each([401, 409, 429])('preserves HTTP %s when the write response is JSON null', async (status) => {
+  const request = { method: 'POST' as const, path: '/posts.json', headers: {} };
+  await expect(
+    runLinuxDoAction({ request, csrfToken: 'fixture', fetcher: async () => Response.json(null, { status }) })
+  ).rejects.toMatchObject({ status });
+});
+
 vi.mock('expo-secure-store', () => ({
   getItemAsync: vi.fn(async () => null),
   setItemAsync: vi.fn(async () => undefined),
@@ -134,7 +141,8 @@ describe('linux.do action client', () => {
       })
     ).rejects.toMatchObject({
       source: 'linuxdo',
-      loginRequired: true
+      loginRequired: true,
+      serverRejected: true
     });
     expect(fetcher).toHaveBeenCalledTimes(1);
   });

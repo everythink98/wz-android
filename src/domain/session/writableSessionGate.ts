@@ -78,9 +78,11 @@ export async function ensureWritableSessionTicket(
   }
 
   const result = await reconcile();
-  assertWritableSessionReconciled(result);
-
   const after = readSnapshot();
+  if (after.sourceEnabled === false) {
+    throw new WritableSessionBlockedError('当前来源已停用', 'source-disabled');
+  }
+  assertWritableSessionReconciled(result);
   if (!after.authenticated && after.identityTrust === 'none') {
     throw new WritableSessionBlockedError('当前账号未登录', 'login_required');
   }
@@ -96,9 +98,6 @@ export async function ensureWritableSessionTicket(
     after.sessionEpoch !== before.sessionEpoch
   ) {
     throw new WritableSessionBlockedError('登录状态已变化，请重试', 'identity_changed');
-  }
-  if (after.sourceEnabled === false) {
-    throw new WritableSessionBlockedError('当前来源已停用', 'source-disabled');
   }
   return ticketFromSnapshot(after);
 }

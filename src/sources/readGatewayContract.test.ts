@@ -1,4 +1,7 @@
+import { captureDiagnosticEvents } from '../../tests/helpers/diagnosticEvents';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { QueryClient } from '@tanstack/react-query';
+import { createDiscourseReadingRuntime } from '@/platform/query/discourseReadingRuntime';
 import type {
   Category,
   DiscourseTagOption,
@@ -18,7 +21,7 @@ import {
   setDiagnosticWriter
 } from '@/platform/diagnostics/diagnostics';
 import { browserFetchIntentFromInit, withBrowserFetchIntent } from '@/platform/network/browserFetchIntent';
-import { RequestCanceledError, RequestTimeoutError, type Fetcher } from '@/platform/network/request';
+import { fetchWithTimeout, RequestCanceledError, RequestTimeoutError, type Fetcher } from '@/platform/network/request';
 import type { SessionRuntimeSnapshot } from '@/domain/session/writableSessionGate';
 import type { SessionSource } from '@/domain/forum/sourceCatalog';
 import { annotateSourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
@@ -675,10 +678,7 @@ describe('source gateway read contract', () => {
   });
 
   it('terminates an owned disabled-source trace as blocked', async () => {
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const recordedEvents = captureDiagnosticEvents();
     const gateway = createReadGateway({
       fetcher: vi.fn(),
       getEnabledSources: () => ['v2ex'] as const,
@@ -690,7 +690,7 @@ describe('source gateway read contract', () => {
       source: 'nodeseek'
     });
 
-    expect(lines.map((line) => JSON.parse(line))).toEqual([
+    expect(recordedEvents).toEqual([
       expect.objectContaining({ phase: 'intent', source: 'nodeseek' }),
       expect.objectContaining({
         phase: 'finish',
@@ -743,10 +743,7 @@ describe('source gateway read contract', () => {
   });
 
   it('records safe diagnostics for NodeSeek username resolution', async () => {
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const recordedEvents = captureDiagnosticEvents();
     const privateUsername = 'private-resolver-user';
     const fetcher = vi.fn(
       async () =>
@@ -773,8 +770,8 @@ describe('source gateway read contract', () => {
 
     await gateway.resolveNodeSeekUser({ username: privateUsername });
 
-    const serialized = lines.join('');
-    expect(lines.map((line) => JSON.parse(line).operation)).toEqual(expect.arrayContaining(['resolveUser']));
+    const serialized = JSON.stringify(recordedEvents);
+    expect(recordedEvents.map((event) => event.operation)).toEqual(expect.arrayContaining(['resolveUser']));
     expect(serialized).not.toMatch(/private-resolver-user|account\/find|memberList/i);
   });
 
@@ -808,10 +805,7 @@ describe('source gateway read contract', () => {
   });
 
   it('routes emoji reads through managed credentials, fetcher, diagnostics, and cancellation', async () => {
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const recordedEvents = captureDiagnosticEvents();
     const signal = new AbortController().signal;
     const fetcher = vi.fn(async () => new Response('{}'));
     linuxDoMocks.getLinuxDoEmojiUrls.mockImplementationOnce(async (options) => {
@@ -841,7 +835,7 @@ describe('source gateway read contract', () => {
       })
     );
     expect(fetcher).toHaveBeenCalledWith('https://linux.do/emojis.json', expect.objectContaining({ signal }));
-    expect(lines.map((line) => JSON.parse(line).operation)).toEqual(expect.arrayContaining(['getEmojiUrls']));
+    expect(recordedEvents.map((event) => event.operation)).toEqual(expect.arrayContaining(['getEmojiUrls']));
   });
 
   it.each(['http-first', 'recheck-first'] as const)(
@@ -871,10 +865,7 @@ describe('source gateway read contract', () => {
   );
 
   it('records one safe partial diagnostic trace for an owned feed read', async () => {
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const events = captureDiagnosticEvents();
     const gateway = createReadGateway({
       fetcher: vi.fn(),
       isSourceAuthenticated: (source) => source === 'nodeseek',
@@ -899,8 +890,7 @@ describe('source gateway read contract', () => {
 
     await gateway.getFeed({ source: 'nodeseek' });
 
-    const serialized = lines.join('');
-    const events = lines.map((line) => JSON.parse(line));
+    const serialized = JSON.stringify(events);
     expect(events.map(({ phase }) => phase)).toEqual(['intent', 'credential', 'transport', 'parse', 'finish']);
     expect(events.at(-2)).toMatchObject({
       phase: 'parse',
@@ -922,10 +912,7 @@ describe('source gateway read contract', () => {
   });
 
   it('records LinuxDo credential presence without exposing credential contents', async () => {
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const events = captureDiagnosticEvents();
     const gateway = createReadGateway({
       fetcher: vi.fn(),
       isSourceAuthenticated: (source) => source === 'linuxdo',
@@ -935,12 +922,11 @@ describe('source gateway read contract', () => {
 
     await gateway.searchTagOptions({ source: 'linuxdo' });
 
-    const events = lines.map((line) => JSON.parse(line));
     expect(events.find(({ phase }) => phase === 'credential')).toMatchObject({
       source: 'linuxdo',
       hasCredential: true
     });
-    expect(lines.join('')).not.toMatch(/cookie|token|LinuxDo UA/i);
+    expect(JSON.stringify(events)).not.toMatch(/cookie|token|LinuxDo UA/i);
   });
 
   it('loads linux.do level access and enforces its session epoch inside the gateway', async () => {
@@ -971,10 +957,7 @@ describe('source gateway read contract', () => {
   });
 
   it('does not probe credentials before a public all-source read', async () => {
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const recordedEvents = captureDiagnosticEvents();
     const gateway = createReadGateway({
       fetcher: vi.fn(),
       nodeSeekUserAgent: () => ''
@@ -986,9 +969,7 @@ describe('source gateway read contract', () => {
     });
 
     expect(forumMocks.getFeed).toHaveBeenCalledWith(expect.objectContaining({ source: 'all' }));
-    expect(
-      lines.map((line) => JSON.parse(line)).find(({ phase, source }) => phase === 'credential' && source === 'all')
-    ).toMatchObject({
+    expect(recordedEvents.find(({ phase, source }) => phase === 'credential' && source === 'all')).toMatchObject({
       source: 'all',
       hasCredential: false,
       isCredentialKnown: false
@@ -1035,10 +1016,7 @@ describe('source gateway read contract', () => {
   });
 
   it('adds gateway stages without finishing a caller-owned trace', async () => {
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const recordedEvents = captureDiagnosticEvents();
     const trace = beginDiagnosticTrace('feed', 'refresh', { source: 'v2ex' });
     const gateway = createReadGateway({
       fetcher: vi.fn(),
@@ -1047,16 +1025,13 @@ describe('source gateway read contract', () => {
 
     await gateway.getFeed({ source: 'v2ex' }, { trace });
 
-    expect(lines.map((line) => JSON.parse(line).phase)).toEqual(['intent', 'credential', 'transport', 'parse']);
+    expect(recordedEvents.map((event) => event.phase)).toEqual(['intent', 'credential', 'transport', 'parse']);
     finishDiagnosticTrace(trace, 'success');
-    expect(lines.map((line) => JSON.parse(line).phase).filter((phase) => phase === 'finish')).toHaveLength(1);
+    expect(recordedEvents.map((event) => event.phase).filter((phase) => phase === 'finish')).toHaveLength(1);
   });
 
   it('rebuilds the shared read runtime and settles a V2EX feed after one direct timeout', async () => {
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const events = captureDiagnosticEvents();
     const fetcher = vi
       .fn<Fetcher>()
       .mockRejectedValueOnce(new RequestTimeoutError())
@@ -1077,7 +1052,6 @@ describe('source gateway read contract', () => {
       expect.objectContaining({ trace: expect.any(Object) })
     );
     expect(browserFetchIntentFromInit(fetcher.mock.calls[0]?.[1])).toEqual({ owner: 'feed', priority: 'foreground' });
-    const events = lines.map((line) => JSON.parse(line));
     expect(events).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
@@ -1101,6 +1075,7 @@ describe('source gateway read contract', () => {
 
   it.each([
     ['typed cancellation', () => new RequestCanceledError(), false],
+    ['native abort normalized by the timeout wrapper', () => new DOMException('Read interrupted', 'AbortError'), false],
     ['native network cancellation', () => new TypeError('Network request failed'), false],
     ['cancellation delivered after a later source rotates', () => new RequestCanceledError(), true]
   ] as const)(
@@ -1115,7 +1090,7 @@ describe('source gateway read contract', () => {
         })
         .mockResolvedValueOnce(new Response('{}'));
       const readFeed = async ({ fetcher: scopedFetcher }: { fetcher: Fetcher }) => {
-        await scopedFetcher('https://www.v2ex.com/?tab=all');
+        await fetchWithTimeout('https://www.v2ex.com/?tab=all', {}, { fetcher: scopedFetcher });
         return { items: [], errors: {}, hasMore: false, nextPage: null };
       };
       forumMocks.getFeed.mockImplementationOnce(readFeed).mockImplementationOnce(readFeed);
@@ -1127,6 +1102,38 @@ describe('source gateway read contract', () => {
       expect(readNetworkRuntimeMocks.recoverReadNetworkRuntime).not.toHaveBeenCalled();
     }
   );
+
+  it('stops waiting on an account recheck when a LinuxDo read is canceled', async () => {
+    const recheck = Promise.withResolvers<boolean>();
+    const requestAccountRecheck = vi.fn(() => recheck.promise);
+    const fetcher = vi.fn(async () => new Response('unauthorized', { status: 401 }));
+    forumMocks.getFeed.mockImplementationOnce(async ({ fetcher: transport }) => {
+      await transport('https://linux.do/latest.json');
+      return { items: [], errors: {}, hasMore: false, nextPage: null };
+    });
+    const gateway = createReadGateway({
+      fetcher,
+      nodeSeekUserAgent: () => 'saved',
+      linuxDoUserAgent: () => 'saved',
+      isSourceAuthenticated: () => true,
+      requestAccountRecheck
+    });
+    const controller = new AbortController();
+    const read = gateway.getFeed({ source: 'linuxdo', signal: controller.signal });
+    let canceled = false;
+    void read.catch(() => {
+      canceled = true;
+    });
+    try {
+      await vi.waitFor(() => expect(requestAccountRecheck).toHaveBeenCalledOnce());
+      controller.abort();
+      await vi.waitFor(() => expect(canceled).toBe(true), { timeout: 200 });
+      expect(fetcher).toHaveBeenCalledOnce();
+    } finally {
+      recheck.resolve(true);
+      await read.catch(() => undefined);
+    }
+  });
 
   it('does not replay a cancellation caused by another source rotation', async () => {
     const fetcher = vi.fn<Fetcher>().mockImplementationOnce(async () => {
@@ -1143,6 +1150,26 @@ describe('source gateway read contract', () => {
     expect(fetcher).toHaveBeenCalledTimes(1);
     expect(readNetworkRuntimeMocks.recoverReadNetworkRuntime).not.toHaveBeenCalled();
   });
+
+  it.each([403, 429, 200])(
+    'does not replay a completed business response after a same-site rotation (%s)',
+    async (status) => {
+      const fetcher = vi.fn<Fetcher>(async () => {
+        publishReadRotation(8, 'v2ex');
+        return new Response('fixture', { status });
+      });
+      const read = async ({ fetcher: scoped }: { fetcher: Fetcher }) => {
+        const response = await scoped('https://www.v2ex.com/?tab=all');
+        throw new Error(response.ok ? 'invalid listing' : `HTTP ${response.status}`);
+      };
+      forumMocks.getFeed.mockImplementationOnce(read);
+      const gateway = createReadGateway({ fetcher, nodeSeekUserAgent: () => '' });
+      await expect(gateway.getFeed({ source: 'v2ex' })).rejects.toThrow(
+        status === 200 ? 'invalid listing' : `HTTP ${status}`
+      );
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    }
+  );
 
   it('reuses the shared runtime recovery for one Yaohuo feed timeout', async () => {
     const fetcher = vi
@@ -1238,10 +1265,7 @@ describe('source gateway read contract', () => {
   ] as const)(
     'preserves dispatch evidence and recovery eligibility for %s',
     async (_name, requests, content, replayable) => {
-      const lines: string[] = [];
-      setDiagnosticWriter((line) => {
-        lines.push(line);
-      });
+      const recordedEvents = captureDiagnosticEvents();
       const timeout = new RequestTimeoutError();
       const fetcher = vi.fn<Fetcher>(async () => new Response('{}'));
       forumMocks.getFeed.mockImplementationOnce(async ({ fetcher: scopedFetcher }) => {
@@ -1261,7 +1285,7 @@ describe('source gateway read contract', () => {
 
       expect(readNetworkRuntimeMocks.recoverReadNetworkRuntime).toHaveBeenCalledTimes(content && replayable ? 1 : 0);
       expect(forumMocks.getFeed).toHaveBeenCalledTimes(content && replayable ? 2 : 1);
-      expect(lines.map((line) => JSON.parse(line))).toEqual(
+      expect(recordedEvents).toEqual(
         expect.arrayContaining([
           expect.objectContaining({
             phase: 'guard',
@@ -1365,10 +1389,7 @@ describe('source gateway read contract', () => {
   });
 
   it('classifies an unexpected HTTP-success parse-empty adapter result as a failure', async () => {
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const events = captureDiagnosticEvents();
     const gateway = createReadGateway({
       fetcher: vi.fn(),
       nodeSeekUserAgent: () => ''
@@ -1393,7 +1414,6 @@ describe('source gateway read contract', () => {
 
     await gateway.getFeed({ source: 'nodeseek' });
 
-    const events = lines.map((line) => JSON.parse(line));
     expect(events.at(-2)).toMatchObject({
       phase: 'parse',
       parserVariant: 'rendered-list',
@@ -1406,10 +1426,7 @@ describe('source gateway read contract', () => {
   });
 
   it('does not report a legal empty search page as parse-empty', async () => {
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const events = captureDiagnosticEvents();
     const gateway = createReadGateway({
       fetcher: vi.fn(),
       nodeSeekUserAgent: () => ''
@@ -1434,17 +1451,14 @@ describe('source gateway read contract', () => {
 
     await gateway.searchTopics({ source: 'v2ex', query: 'no-result' });
 
-    const events = lines.map((line) => JSON.parse(line));
-    expect(events.at(-2)).toMatchObject({ phase: 'parse', isExpectedEmpty: true });
-    expect(events.at(-2).isParseEmpty).not.toBe(true);
+    const parse = events.at(-2);
+    expect(parse).toMatchObject({ phase: 'parse', isExpectedEmpty: true });
+    expect(parse).not.toHaveProperty('isParseEmpty', true);
     expect(events.at(-1)).toMatchObject({ phase: 'finish', outcome: 'success' });
   });
 
   it('defers a caller-owned parse-empty terminal until controller apply and upgrades success to failure', async () => {
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const events = captureDiagnosticEvents();
     const trace = beginDiagnosticTrace('feed', 'load', { source: 'nodeseek' });
     const gateway = createReadGateway({
       fetcher: vi.fn(),
@@ -1469,12 +1483,11 @@ describe('source gateway read contract', () => {
     );
 
     await gateway.getFeed({ source: 'nodeseek' }, { trace });
-    expect(lines.map((line) => JSON.parse(line).phase)).not.toContain('finish');
+    expect(events.map((event) => event.phase)).not.toContain('finish');
 
     markDiagnosticStage(trace, 'apply', { itemCount: 0 });
     finishDiagnosticTrace(trace, 'success');
 
-    const events = lines.map((line) => JSON.parse(line));
     expect(events.map(({ phase }) => phase)).toContain('apply');
     expect(events.filter(({ phase }) => phase === 'finish')).toEqual([
       expect.objectContaining({ outcome: 'failure', reason: 'parse_empty' })
@@ -1482,10 +1495,7 @@ describe('source gateway read contract', () => {
   });
 
   it('upgrades a caller-owned successful valid result with adapter degradation to partial', async () => {
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const recordedEvents = captureDiagnosticEvents();
     const trace = beginDiagnosticTrace('user', 'open', { source: 'v2ex' });
     const gateway = createReadGateway({
       fetcher: vi.fn(),
@@ -1516,15 +1526,12 @@ describe('source gateway read contract', () => {
     markDiagnosticStage(trace, 'apply', { itemCount: 1 });
     finishDiagnosticTrace(trace, 'success');
 
-    const terminal = lines.map((line) => JSON.parse(line)).filter(({ phase }) => phase === 'finish');
+    const terminal = recordedEvents.filter(({ phase }) => phase === 'finish');
     expect(terminal).toEqual([expect.objectContaining({ outcome: 'partial' })]);
   });
 
   it('marks a Yaohuo topic trace partial when optional favorite state is unavailable', async () => {
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const recordedEvents = captureDiagnosticEvents();
     const trace = beginDiagnosticTrace('topic', 'open', { source: 'yaohuo' });
     const topic: Topic = {
       source: 'yaohuo',
@@ -1562,12 +1569,9 @@ describe('source gateway read contract', () => {
     markDiagnosticStage(trace, 'apply', { itemCount: 1 });
     finishDiagnosticTrace(trace, 'success');
 
-    const serialized = lines.join('');
-    const parseStates = lines
-      .map((line) => JSON.parse(line))
-      .filter(({ phase }) => phase === 'parse')
-      .map(({ state }) => state);
-    const terminal = lines.map((line) => JSON.parse(line)).filter(({ phase }) => phase === 'finish');
+    const serialized = JSON.stringify(recordedEvents);
+    const parseStates = recordedEvents.filter(({ phase }) => phase === 'parse').map(({ state }) => state);
+    const terminal = recordedEvents.filter(({ phase }) => phase === 'finish');
     expect(parseStates).toEqual(['source-parsed', 'content-plan-ready', undefined]);
     expect(terminal).toEqual([expect.objectContaining({ outcome: 'partial' })]);
     expect(serialized).not.toMatch(
@@ -1600,10 +1604,7 @@ describe('source gateway read contract', () => {
   );
 
   it('records order, position kind, and resolved page without reply content', async () => {
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const events = captureDiagnosticEvents();
     forumMocks.getReplies.mockResolvedValueOnce({
       items: [{ author: 'private-author', floor: 45, contentHtml: '<p>private-body</p>', createdAt: '' }],
       currentPage: 5,
@@ -1621,13 +1622,12 @@ describe('source gateway read contract', () => {
       replyCount: 45
     });
 
-    const events = lines.map((line) => JSON.parse(line));
     expect(events.find(({ phase }) => phase === 'intent')).toMatchObject({
       replyOrder: 'newest',
       positionKind: 'start'
     });
     expect(events.find(({ resolvedPage }) => resolvedPage === 5)).toMatchObject({ phase: 'parse' });
-    expect(lines.join('')).not.toMatch(/private-topic-id|private-author|private-body/);
+    expect(JSON.stringify(events)).not.toMatch(/private-topic-id|private-author|private-body/);
   });
 
   it('preserves the confirmed-auth decision through the managed gateway', async () => {
@@ -1658,10 +1658,7 @@ describe('source gateway read contract', () => {
   });
 
   it('keeps linux.do search candidates and AI reads behind the managed gateway', async () => {
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const recordedEvents = captureDiagnosticEvents();
     const fetcher = vi.fn();
     const gateway = createReadGateway({
       fetcher,
@@ -1695,7 +1692,7 @@ describe('source gateway read contract', () => {
       'AI tags:人工智能',
       expect.objectContaining({ fetcher: expect.any(Function) })
     );
-    const tagEvents = lines.map((line) => JSON.parse(line)).filter(({ traceId }) => traceId === tagTrace.traceId);
+    const tagEvents = recordedEvents.filter(({ traceId }) => traceId === tagTrace.traceId);
     expect(tagEvents.map(({ phase }) => phase)).toEqual([
       'intent',
       'credential',
@@ -1706,8 +1703,8 @@ describe('source gateway read contract', () => {
     ]);
     expect(tagEvents.find(({ phase }) => phase === 'parse')).toMatchObject({ itemCount: 1 });
     expect(new Set(tagEvents.map(({ traceId }) => traceId))).toHaveProperty('size', 1);
-    expect(lines.join('')).not.toContain('快问快答');
-    expect(lines.join('')).not.toContain('AI tags:人工智能');
+    expect(JSON.stringify(recordedEvents)).not.toContain('快问快答');
+    expect(JSON.stringify(recordedEvents)).not.toContain('AI tags:人工智能');
   });
 
   it('owns NodeSeek identity, session epoch, user agent, and transport for every read path', async () => {
@@ -1868,6 +1865,40 @@ describe('source gateway read contract', () => {
 
     await expect(read).resolves.toMatchObject({ items: [] });
     expect(recoverReadChannel).not.toHaveBeenCalled();
+  });
+
+  it('discards a canceled LinuxDo account reading observation even when the adapter completed', async () => {
+    const controller = new AbortController();
+    const ready = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const reading = createDiscourseReadingRuntime({
+      queryClient: new QueryClient(),
+      scope: () => 'reader',
+      send: async () => undefined
+    });
+    const observe = vi.spyOn(reading, 'observe');
+    forumMocks.getFeed.mockImplementationOnce(async () => {
+      ready.resolve();
+      await resume.promise;
+      return { items: [], errors: {}, hasMore: false, nextPage: null };
+    });
+    const gateway = createReadGateway({
+      reading,
+      isSourceAuthenticated: (source) => source === 'linuxdo',
+      fetcher: vi.fn<Fetcher>(),
+      nodeSeekUserAgent: () => 'fixture'
+    });
+    try {
+      const read = gateway.getFeed({ source: 'linuxdo', signal: controller.signal });
+      await ready.promise;
+      controller.abort();
+      resume.resolve();
+      await expect(read).rejects.toBeInstanceOf(RequestCanceledError);
+      expect(observe).not.toHaveBeenCalled();
+    } finally {
+      resume.resolve();
+      reading.dispose();
+    }
   });
 
   it('stops committing response evidence when eligibility changes between commits', async () => {

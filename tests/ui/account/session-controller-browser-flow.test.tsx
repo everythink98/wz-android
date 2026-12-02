@@ -1,3 +1,4 @@
+import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { act, fireEvent, render, renderHook, waitFor } from '@testing-library/react-native';
 import React, { createRef } from 'react';
@@ -7,7 +8,6 @@ import type { WebView } from 'react-native-webview';
 import * as SecureStore from 'expo-secure-store';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
-import type { DiagnosticEvent } from '@/platform/diagnostics/diagnosticPolicy';
 import { useSessionController } from '@/features/account/useSessionController';
 import { HiddenBrowserHost } from '@/features/account/HiddenBrowserHost';
 import { useHiddenBrowserFetchController } from '@/features/account/useHiddenBrowserFetchController';
@@ -89,6 +89,13 @@ describe('session controller browser flow', () => {
   let originalNetworkProxy: PropertyDescriptor | undefined;
   beforeEach(() => {
     originalNetworkProxy = Object.getOwnPropertyDescriptor(NativeModules, 'NetworkProxyModule');
+    // React Native's lazy setter caches any module assigned through it.
+    Object.defineProperty(NativeModules, 'NetworkProxyModule', {
+      configurable: true,
+      enumerable: originalNetworkProxy?.enumerable ?? true,
+      writable: true,
+      value: NativeModules.NetworkProxyModule
+    });
     jest.mocked(SecureStore.deleteItemAsync).mockReset().mockResolvedValue(undefined);
   });
   afterEach(() => {
@@ -321,10 +328,7 @@ describe('session controller browser flow', () => {
       const root = createRoot({ isStrictMode: true });
       await act(async () => root.render(<Session />));
       try {
-        const events: DiagnosticEvent[] = [];
-        setDiagnosticWriter((line) => {
-          events.push(JSON.parse(line));
-        });
+        const events = captureDiagnosticEvents();
         expect(effectRuns).toBe(2);
         const session = latest.current;
         if (!session) throw new Error('Session did not mount');
@@ -524,6 +528,7 @@ describe('session controller browser flow', () => {
           nodeSeekBrowserWebViewRef={createRef<WebView>()}
           onLinuxDoHttpErrorStatus={hook.result.current.markLinuxDoBrowserFetchHttpError}
           onNodeSeekHttpErrorStatus={hook.result.current.markNodeSeekBrowserFetchHttpError}
+          onNodeSeekAccountHomeLoaded={hook.result.current.markNodeSeekAccountHomeLoaded}
           state={{
             linuxDo: { request: null, userAgent: '' },
             nodeSeek: { request: hook.result.current.hiddenBrowserFetchRequests.nodeSeek, userAgent: '' }
@@ -876,6 +881,39 @@ describe('session controller browser flow', () => {
     expect(onSiteSessionEvent).not.toHaveBeenCalledWith(
       expect.objectContaining({ site: source, type: expect.stringMatching(/^(?:cleared|login-expired)$/) })
     );
+  });
+
+  it('rejects an old NodeSeek document result after a local clear and keeps the anonymous account event', async () => {
+    NativeModules.NetworkProxyModule = {
+      ...NativeModules.NetworkProxyModule,
+      clearManagedLoginCookies: jest.fn(async () => true)
+    };
+    const events = jest.fn<(event: ScopedSiteSessionEvent) => void>();
+    const hook = await renderSessionController(
+      jest.fn(async () => {
+        throw new TypeError('Network request failed');
+      }),
+      events
+    );
+    const url = 'https://www.nodeseek.com/';
+    let read!: Promise<Response | Error>;
+    try {
+      await act(async () => {
+        read = hook.result.current.nodeSeekFetchWithWebViewFallback(url).catch((error: Error) => error);
+      });
+      await waitFor(() => expect(hook.result.current.hiddenBrowserFetchRequests.nodeSeek?.url).toBe(url));
+      const documentId = hook.result.current.hiddenBrowserFetchRequests.nodeSeek!.id;
+      await act(async () => {
+        await hook.result.current.clearNodeSeekLoginState();
+      });
+      await act(async () => {
+        await hook.result.current.completeNodeSeekBrowserFetch({ id: documentId, url, html: '<main>fixture</main>' });
+      });
+      expect(await read).toBeInstanceOf(Error);
+      expect(events.mock.calls.map(([event]) => event.type)).toEqual(['cleared']);
+    } finally {
+      await hook.unmount();
+    }
   });
 
   it('publishes no terminal event for a stale clear', async () => {

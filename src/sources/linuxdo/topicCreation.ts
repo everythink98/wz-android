@@ -183,6 +183,7 @@ export async function searchLinuxDoTopicTags({
     ...options,
     request: { path: `/tags/filter/search?${params}`, method: 'GET', headers: {} }
   });
+  if (!isRecord(data)) throw new Error('linux.do 未返回标签搜索结果');
   const results = Array.isArray(data.results) ? data.results : Array.isArray(data.tags) ? data.tags : [];
   const required = parseLinuxDoRecord(data.required_tag_group);
   const groupName =
@@ -211,7 +212,7 @@ export async function createLinuxDoTopic({
   const { draft, body } = input;
   if (draft.source !== 'linuxdo' || !draft.title.trim() || !body.trim() || !/^\d+$/.test(draft.categoryId))
     throw new Error('linux.do 发帖内容或版块不正确');
-  let data: Record<string, unknown>;
+  let data: unknown;
   const submission: { receiptPolicy: TopicCreationReceiptPolicy; postStarted: boolean } = {
     receiptPolicy: 'ordinary-errors',
     postStarted: false
@@ -265,6 +266,12 @@ export async function createLinuxDoTopic({
         verificationRequired: true
       };
     }
+    if (
+      !submission.postStarted &&
+      error instanceof Error &&
+      (error.message === 'linux.do 返回内容格式不正确' || error.message === 'linux.do CSRF 信息不完整')
+    )
+      return { status: 'rejected', message: 'linux.do 发帖预检失败，请刷新后重试' };
     if (submission.receiptPolicy === 'uncertain-response')
       return { status: 'unknown', message: 'linux.do 未确认是否已发布，请到原站核对，勿直接重发' };
     if (isRecord(error) && typeof error.status === 'number' && error.status >= 400 && error.status < 500)

@@ -61,8 +61,9 @@ function nodeSeekPostLocationFromHref(href: string | undefined) {
     return null;
   }
   try {
-    const pathname = new URL(href, NODESEEK_BASE_URL).pathname;
-    const match = pathname.match(/^\/post-(\d+)-(\d+)\/?$/);
+    const url = new URL(href, NODESEEK_BASE_URL);
+    if (url.protocol !== 'https:' || !isNodeSeekHost(url.hostname)) return null;
+    const match = url.pathname.match(/^\/post-(\d+)-(\d+)\/?$/);
     const page = parsePositiveInteger(match?.[2]);
     return match?.[1] && page ? { id: match[1], page } : null;
   } catch {
@@ -144,8 +145,9 @@ export function nextNodeSeekListPage(document: NodeSeekPageDocument, currentPage
   let nextPage: number | null = null;
   for (const link of document.root.querySelectorAll('a[href]')) {
     try {
-      const pathname = new URL(link.getAttribute('href') || '', NODESEEK_BASE_URL).pathname;
-      const page = parsePositiveInteger(pathname.match(/(?:^|\/)page-(\d+)$/)?.[1]);
+      const url = new URL(link.getAttribute('href') || '', NODESEEK_BASE_URL);
+      if (url.origin !== NODESEEK_BASE_URL) continue;
+      const page = parsePositiveInteger(url.pathname.match(/^\/(?:categories\/[^/]+\/)?page-(\d+)\/?$/i)?.[1]);
       if (page && page > currentPage && (!nextPage || page < nextPage)) {
         nextPage = page;
       }
@@ -332,6 +334,14 @@ export function isNodeSeekChallengeResponse(
   if (hasReadableNodeSeekHtml(html, url, document)) {
     return false;
   }
+  if (html.includes('/cdn-cgi/challenge-platform/')) {
+    const root = document?.root ?? parseHtml(html);
+    if (
+      root.querySelector('script[src*="/cdn-cgi/challenge-platform/"]') &&
+      !elementText(root.querySelector('body') || root)
+    )
+      return true;
+  }
   if (
     response.status === 403 &&
     /^\s*NodeSeek\s*\|\s*security check\s*$/i.test(
@@ -376,7 +386,10 @@ export function optionalInteger(value: unknown) {
   if (typeof value === 'number' && Number.isFinite(value)) {
     return Math.trunc(value);
   }
-  const match = String(value).replace(/,/g, '').match(/\d+/);
+  const match = String(value)
+    .replace(/,/g, '')
+    .trim()
+    .match(/^[+-]?\d+$/);
   return match ? Number(match[0]) : undefined;
 }
 
@@ -386,6 +399,12 @@ export function optionalNonNegativeInteger(value: unknown) {
   }
   const text = typeof value === 'string' ? value.replace(/,/g, '').trim() : '';
   return /^\d+$/.test(text) ? Number(text) : undefined;
+}
+
+export function nodeSeekEditableUserRank(value: unknown) {
+  const rank =
+    typeof value === 'number' || (typeof value === 'string' && /^\d+$/.test(value.trim())) ? Number(value) : NaN;
+  return Number.isSafeInteger(rank) && rank >= 0 && rank < 255 ? rank : undefined;
 }
 
 export function optionalBoolean(value: unknown) {

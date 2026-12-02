@@ -21,7 +21,7 @@
 | `src/platform/` | Query、网络、存储、诊断、媒体、更新和 Android bridge |
 | `src/ui/` | 跨旅程复用的 UI primitive、TopicCard、Avatar、导航控件和主题 token |
 
-仓库根 `App.tsx` 是真实 Expo bootstrap，保留 `QueryClientProvider` 与 `AppRoot` 装配；它不是内部兼容壳。
+仓库根 `App.tsx` 是 Expo 入口，在唯一的 `QueryClientProvider` 中直接挂载 `AppComposition`。
 
 ## Import 与依赖方向
 
@@ -41,7 +41,7 @@
 - source 不得依赖 UI 或 feature。具体 provider 不得横向依赖另一个 provider；`src/sources/feedRead.ts`、`src/sources/searchRead.ts`、`src/sources/sourceRead.ts`、`src/sources/accountRead.ts`、`src/sources/readGateway.ts`、`src/sources/discourseNotifications.ts`、`src/sources/notificationAdapter.ts`、`src/sources/notificationAdapters.ts`、`src/sources/notificationForegroundAccess.ts`、`src/sources/notificationBackgroundAccess.ts` 与 `src/sources/notificationGateway.ts` 是允许承担来源组合的根模块。
 - `src/sources/readGateway.ts` 是论坛读取统一入口，`src/sources/notificationGateway.ts` 是消息读取与已读协议的独立统一入口。写操作继续复用现有 action client；不为目录整洁另造 service、factory 或 provider registry。
 - 禁止新增 barrel `index.ts`、旧内部路径 re-export 和纯转发 facade。移动内部模块时一次性更新调用方、测试与文档。
-- App 组合链固定为 `AppRoot → AppComposition → AppRoutes → AppNavigator`：`AppRoot` 只能依赖 `AppComposition`；`useAppRuntime` 只能组合深 runtime、用 `useMemo` 投影 route capability，不得持有 `useState/useRef/useEffect/useCallback` 或导入 Screen/component；`AppComposition` 只依赖深 runtime、全局 provider 与 `AppRoutes`；`AppRoutes` 只映射八个 feature route entry；`AppNavigator` 不得依赖 feature。
+- App 组合链固定为 `App.tsx → AppComposition → AppRoutes → AppNavigator`。`App.tsx` 的仓库内依赖仅限 `AppComposition` 和 Query 客户端。`useAppRuntime` 只组合深 runtime、用 `useMemo` 投影 route capability，不得持有 `useState/useRef/useEffect/useCallback` 或导入 Screen/component。`AppComposition` 只依赖深 runtime、全局 provider 与 `AppRoutes`。`AppRoutes` 只映射八个 feature route entry。`AppNavigator` 不得依赖 feature。
 - Feed、Search、Notifications、More 四个 tab 长期挂载，以 `active` 控制 Query 和副作用。Library 是栈内页面。Topic/User 的 controller、list ref、草稿、筛选和滚动状态归各自 native route。禁止恢复 Topic presentation cache、route snapshot、手工 back stack、全局 openTopic/openUser ref 或 deferred navigation registry。
 
 ## 模块与文件拆分
@@ -72,7 +72,7 @@
 - TypeScript/JavaScript 使用单引号、分号、无尾逗号和 120 列；全部受管文本使用 LF，JSON/YAML 遵循 Prettier 的合法语法。Markdown、`package-lock.json`、生成目录与产物不做批量格式化。
 - 具体质量命令和组合只以 `package.json` 为准；验证强度按 `docs/testing-standard.md` 选择，不在本文复制 script 字符串。
 - `npm run verify` 是最终随机顺序质量门禁；Vitest/Jest 失败必须保留并重放输出 seed。
-- `scripts/check-architecture.mjs` 使用仓库已安装的 TypeScript AST 检查六类根目录、依赖矩阵、跨 feature/provider、domain 网络 I/O 全局、组合链 allowlist、AppRoot/`useAppRuntime` 状态 hook、route 的 Screen props 投影、Account raw session/host 能力逃逸、全局 WebView 状态 owner、AppNavigator feature 隔离、行为测试读取生产源码字符串、旧路径、barrel 和依赖环；同时递归检查 tracked plugin 的进程级 WebView 清理调用。合法/非法 fixture 由 `npm run test:architecture` 固定。规则失败应修正 ownership，不得用文件级豁免绕过，也不得新增 LOC、文件数或 props 数量门禁。
+- `scripts/check-architecture.mjs` 使用仓库已安装的 TypeScript AST 检查六类根目录、依赖矩阵、跨 feature/provider、domain 网络 I/O 全局、组合链 allowlist、`App.tsx` 和 `useAppRuntime` 的状态 hook、route 的 Screen props 投影、Account raw session/host 能力逃逸、全局 WebView 状态 owner、AppNavigator feature 隔离、行为测试读取生产源码字符串、旧路径、barrel 和依赖环。它还递归检查 tracked plugin 的进程级 WebView 清理调用。合法/非法 fixture 由 `npm run test:architecture` 固定。规则失败应修正 ownership，不得用文件级豁免绕过，也不得新增 LOC、文件数或 props 数量门禁。
 
 ## 改动边界
 

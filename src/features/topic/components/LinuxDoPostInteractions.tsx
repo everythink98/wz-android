@@ -627,6 +627,9 @@ export function LinuxDoPostInteractionsProvider({
     if (boostVisible && !inputRef.current?.isFocused()) inputRef.current?.focus();
   }, [boostVisible]);
   const currentPost = picker ? posts.get(picker.postId) : undefined;
+  useLayoutEffect(() => {
+    if (picker && !currentPost) closeReactionPicker();
+  }, [closeReactionPicker, currentPost, picker]);
   const boostTargetLabel =
     boostTarget?.commentId === topic?.commentId
       ? '主帖'
@@ -727,7 +730,7 @@ export function LinuxDoPostInteractionsProvider({
     <Context.Provider value={topic?.source === 'linuxdo' ? context : null}>
       {children}
       <PopupMenu
-        visible={active && !!picker}
+        visible={reactionVisible}
         scrollable
         accessibilityLabel="关闭表情反应"
         onRequestClose={() => closeReactionPicker()}

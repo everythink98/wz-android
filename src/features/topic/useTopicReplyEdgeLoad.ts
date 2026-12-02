@@ -1,6 +1,6 @@
 import { useCallback, useRef, type RefObject } from 'react';
 import { PixelRatio, type NativeScrollEvent } from 'react-native';
-import type { FlashListRef } from '@shopify/flash-list';
+import type { FlashListRef, ScrollPositionSync } from '@shopify/flash-list';
 import type { TopicListItem } from './model/topicListModel';
 import type { useTopicController } from './useTopicController';
 
@@ -18,7 +18,7 @@ type EdgeRead = Pick<
   | 'replyStartError'
   | 'replyEndError'
 >;
-type ScrollSample = NativeScrollEvent & { contentOffsetCorrection?: { y: number } };
+type ScrollSample = NativeScrollEvent & { contentOffsetCorrection?: { y: number }; scrollCorrectionCycle?: number };
 type Gesture = 'idle' | 'drag' | 'awaiting-momentum' | 'momentum';
 const START_THRESHOLD = 3;
 const END_THRESHOLD = 0.55;
@@ -34,7 +34,7 @@ export function useTopicReplyEdgeLoad({
   startIndex: number;
   list: RefObject<FlashListRef<TopicListItem> | null>;
 }) {
-  const scroll = useRef({ gesture: 'idle' as Gesture, offset: 0, correction: 0, start: '', end: '' });
+  const scroll = useRef({ gesture: 'idle' as Gesture, offset: 0, correction: 0, cycleId: 0, start: '', end: '' });
   const loadOwner = useRef<object | null>(null);
   const stop = useCallback(() => {
     scroll.current.gesture = 'idle';
@@ -44,6 +44,7 @@ export function useTopicReplyEdgeLoad({
       gesture: 'drag',
       offset: event.contentOffset.y,
       correction: event.contentOffsetCorrection?.y || 0,
+      cycleId: event.scrollCorrectionCycle ?? 0,
       start: '',
       end: ''
     };
@@ -58,15 +59,21 @@ export function useTopicReplyEdgeLoad({
     if (scroll.current.gesture !== 'drag') return;
     scroll.current.gesture = event.velocity?.y ? 'awaiting-momentum' : 'idle';
   }, []);
+  const synchronize = useCallback(({ offset, correction, cycleId, newCycle }: ScrollPositionSync) => {
+    if (newCycle) Object.assign(scroll.current, { offset, correction, cycleId });
+  }, []);
   const advance = useCallback(
     (event: ScrollSample) => {
       const current = scroll.current;
       const correction = event.contentOffsetCorrection?.y || 0;
-      const movement = Math.round(
-        (event.contentOffset.y - current.offset - (correction - current.correction)) * PixelRatio.get()
-      );
+      const cycleId = event.scrollCorrectionCycle ?? 0;
+      const movement =
+        cycleId === current.cycleId
+          ? Math.round((event.contentOffset.y - current.offset - (correction - current.correction)) * PixelRatio.get())
+          : 0;
       current.offset = event.contentOffset.y;
       current.correction = correction;
+      current.cycleId = cycleId;
       if (
         !active ||
         (current.gesture !== 'drag' && current.gesture !== 'momentum') ||
@@ -130,5 +137,5 @@ export function useTopicReplyEdgeLoad({
     () => (scroll.current.gesture === 'awaiting-momentum' ? 'idle' : scroll.current.gesture),
     []
   );
-  return { stop, begin, momentumBegin, momentumEnd, dragEnd, advance, phase };
+  return { stop, begin, momentumBegin, momentumEnd, dragEnd, synchronize, advance, phase };
 }

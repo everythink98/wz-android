@@ -13,18 +13,7 @@ jest.mock('lucide-react-native', () => {
   const Icon = () => null;
   return { ChevronDown: Icon, ChevronLeft: Icon, ExternalLink: Icon, RefreshCw: Icon, Star: Icon };
 });
-jest.mock('@/ui/avatar/Avatar', () => {
-  const ReactModule = require('react') as typeof React;
-  const { Text: NativeText } = require('react-native') as typeof import('react-native');
-  return {
-    Avatar: ({ contentSource }: { contentSource?: string }) =>
-      ReactModule.createElement(
-        NativeText,
-        { accessibilityLabel: `avatar source ${contentSource || 'missing'}` },
-        '头像'
-      )
-  };
-});
+jest.mock('@/ui/avatar/Avatar', () => require('../avatarSourceFixture'));
 jest.mock('@/ui/topic/TopicCard', () => {
   const ReactModule = require('react') as typeof React;
   const { Pressable: NativePressable, Text: NativeText } = require('react-native') as typeof import('react-native');
@@ -101,8 +90,7 @@ function userScreen(overrides: Partial<React.ComponentProps<typeof UserScreen>> 
     requestedUser: profile,
     topicStateIndex,
     onBack: jest.fn(),
-    onLoadMoreReplies: jest.fn(),
-    onLoadMoreTopics: jest.fn(),
+    onLoadMoreActivity: jest.fn(),
     onOpenOriginal: jest.fn(),
     onOpenTopic: jest.fn(),
     onRefresh: jest.fn(),
@@ -155,8 +143,8 @@ describe('User screen behavior', () => {
 
   it('lets a new drag supersede a tab reset before its first frame', async () => {
     jest.useFakeTimers();
-    const onLoadMoreReplies = jest.fn();
-    const view = await render(userScreen({ onLoadMoreReplies }));
+    const onLoadMoreActivity = jest.fn();
+    const view = await render(userScreen({ onLoadMoreActivity }));
     try {
       await act(async () => jest.advanceTimersByTime(100));
       await fireEvent.press(view.getByLabelText('回复'));
@@ -167,7 +155,7 @@ describe('User screen behavior', () => {
       expect(mockListOffset).toBe(240);
       await fireEvent(view.getByTestId('user-screen-loaded'), 'endReached');
       await fireEvent(view.getByTestId('user-screen-loaded'), 'endReached');
-      expect(onLoadMoreReplies).toHaveBeenCalledTimes(1);
+      expect(onLoadMoreActivity.mock.calls).toEqual([['replies']]);
     } finally {
       await view.unmount();
       jest.useRealTimers();
@@ -319,26 +307,25 @@ describe('User screen behavior', () => {
   });
 
   it('keeps topic and reply pagination busy states independent', async () => {
-    const onLoadMoreReplies = jest.fn<() => void>();
-    const view = await render(userScreen({ loadingMoreTopics: true, onLoadMoreReplies }));
+    const onLoadMoreActivity = jest.fn();
+    const view = await render(userScreen({ loadingMoreTopics: true, onLoadMoreActivity }));
 
     expect(view.getByLabelText('加载中').props.accessibilityState.disabled).toBe(true);
     expect(view.getByLabelText('刷新').props.accessibilityState.busy).toBe(false);
     await fireEvent.press(view.getByLabelText('回复'));
     expect(view.getByLabelText('加载更多回复').props.accessibilityState.disabled).toBe(false);
     await fireEvent.press(view.getByLabelText('加载更多回复'));
-    expect(onLoadMoreReplies).toHaveBeenCalledTimes(1);
+    expect(onLoadMoreActivity.mock.calls).toEqual([['replies']]);
 
-    await view.rerender(userScreen({ loadingMoreReplies: true, onLoadMoreReplies }));
+    await view.rerender(userScreen({ loadingMoreReplies: true, onLoadMoreActivity }));
     expect(view.getByLabelText('加载中').props.accessibilityState.disabled).toBe(true);
     await fireEvent.press(view.getByLabelText('加载中'));
-    expect(onLoadMoreReplies).toHaveBeenCalledTimes(1);
+    expect(onLoadMoreActivity.mock.calls).toEqual([['replies']]);
   });
 
   it('loads the selected activity once when a user scroll reaches the end', async () => {
-    const onLoadMoreTopics = jest.fn<() => void>();
-    const onLoadMoreReplies = jest.fn<() => void>();
-    const view = await render(userScreen({ onLoadMoreTopics, onLoadMoreReplies }));
+    const onLoadMoreActivity = jest.fn();
+    const view = await render(userScreen({ onLoadMoreActivity }));
     const list = view.getByTestId('user-screen-loaded');
     const scrollTo = (y: number) =>
       fireEvent.scroll(list, {
@@ -350,22 +337,19 @@ describe('User screen behavior', () => {
       });
     await fireEvent(list, 'layout', { nativeEvent: { layout: { x: 0, y: 0, width: 360, height: 640 } } });
     await fireEvent(list, 'contentSizeChange', 360, 1800);
-    expect(onLoadMoreTopics).not.toHaveBeenCalled();
-    expect(onLoadMoreReplies).not.toHaveBeenCalled();
+    expect(onLoadMoreActivity).not.toHaveBeenCalled();
 
     await fireEvent(list, 'scrollBeginDrag');
     await scrollTo(1200);
     await scrollTo(1200);
-    expect(onLoadMoreTopics).toHaveBeenCalledTimes(1);
-    expect(onLoadMoreReplies).not.toHaveBeenCalled();
+    expect(onLoadMoreActivity.mock.calls).toEqual([['topics']]);
 
     await fireEvent.press(view.getByLabelText('回复'));
     await scrollTo(0);
-    expect(onLoadMoreReplies).not.toHaveBeenCalled();
+    expect(onLoadMoreActivity.mock.calls).toEqual([['topics']]);
     await fireEvent(list, 'scrollBeginDrag');
     await scrollTo(1200);
-    expect(onLoadMoreTopics).toHaveBeenCalledTimes(1);
-    expect(onLoadMoreReplies).toHaveBeenCalledTimes(1);
+    expect(onLoadMoreActivity.mock.calls).toEqual([['topics'], ['replies']]);
   });
 
   it('keeps the profile avatar bound to the profile source', async () => {
@@ -439,8 +423,7 @@ describe('User screen behavior', () => {
   });
 
   it('keeps topic and reply actions connected to the selected user', async () => {
-    const onLoadMoreReplies = jest.fn();
-    const onLoadMoreTopics = jest.fn();
+    const onLoadMoreActivity = jest.fn();
     const onOpenOriginal = jest.fn();
     const onOpenTopic = jest.fn();
     const onToggleFollow = jest.fn();
@@ -455,8 +438,7 @@ describe('User screen behavior', () => {
         requestedUser={profile}
         topicStateIndex={topicStateIndex}
         onBack={jest.fn()}
-        onLoadMoreReplies={onLoadMoreReplies}
-        onLoadMoreTopics={onLoadMoreTopics}
+        onLoadMoreActivity={onLoadMoreActivity}
         onOpenOriginal={onOpenOriginal}
         onOpenTopic={onOpenTopic}
         onRefresh={jest.fn()}
@@ -469,7 +451,7 @@ describe('User screen behavior', () => {
     expect(view.getByText('用户主题')).toBeTruthy();
     expect(view.getByTestId('user-topic-first')).toBeTruthy();
     await fireEvent.press(view.getByLabelText('加载更多主题'));
-    expect(onLoadMoreTopics).toHaveBeenCalledTimes(1);
+    expect(onLoadMoreActivity.mock.calls).toEqual([['topics']]);
     const followActions = view.getAllByLabelText('关注');
     expect(followActions).toHaveLength(1);
     await fireEvent.press(followActions[0]);
@@ -493,7 +475,7 @@ describe('User screen behavior', () => {
       url: 'https://linux.do/t/reply-topic'
     });
     await fireEvent.press(view.getByLabelText('加载更多回复'));
-    expect(onLoadMoreReplies).toHaveBeenCalledTimes(1);
+    expect(onLoadMoreActivity.mock.calls).toEqual([['topics'], ['replies']]);
   });
 
   it('keeps the follow action in the same bounds and exposes its selected state', async () => {

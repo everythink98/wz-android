@@ -1,12 +1,89 @@
 // @vitest-environment node
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, utimesSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, utimesSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it, vi } from 'vitest';
-import { nativeTestTasks, relatedNativeTasks, verifyNativeTestReports } from '../../scripts/native-test-plan.mjs';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  androidInstrumentationCases,
+  beginNativeTestReportRun,
+  nativeTestTasks,
+  relatedNativeTasks,
+  verifyNativeTestReports
+} from '../../scripts/native-test-plan.mjs';
 
 const sdkBuildTools = [{ name: '35.0.0', isDirectory: () => true }];
+const hostInstrumentation = [
+  ...androidInstrumentationCases(join(process.cwd(), 'modules/forum-platform/android/src/hostTest/java')),
+  ...androidInstrumentationCases(join(process.cwd(), 'tests/native/reanimated-settlement/androidTest'))
+];
+
+function instrumentationReceipt(selectors: string, failure?: string) {
+  const selected = selectors.split(',');
+  const methods = hostInstrumentation.filter((id) => selected.includes(id) || selected.includes(id.split('#')[0]));
+  if (!methods.length) throw Error('Expected an Android test source for the fixture');
+  if (failure === 'missing') methods.pop();
+  if (failure === 'duplicate') methods.push(methods[0]);
+  if (failure === 'wrong-owner') methods[methods.length - 1] = 'com.wz.reader.NeighborTest#other';
+  const statuses =
+    failure === 'summary-only'
+      ? ''
+      : methods
+          .map((id, i) => {
+            const [owner, method] = id.split('#');
+            const fields = `INSTRUMENTATION_STATUS: class=${owner}\r\nINSTRUMENTATION_STATUS: test=${method}\r\n`;
+            const start = fields + 'INSTRUMENTATION_STATUS_CODE: 1\r\n';
+            const progress = [
+              'INSTRUMENTATION_STATUS: stream=\r\nfixture progress\r\nINSTRUMENTATION_STATUS_CODE: 0\r\n',
+              'INSTRUMENTATION_STATUS: cookieProofCurrentPid=11\r\nINSTRUMENTATION_STATUS: cookieProofPreviousPid=10\r\nINSTRUMENTATION_STATUS: sessionCookieRetained=true\r\nINSTRUMENTATION_STATUS_CODE: 0\r\n'
+            ].join('');
+            if (failure === 'started' && i === methods.length - 1) return start + progress;
+            if (failure === 'partial-identity' && i === methods.length - 1)
+              return (
+                start +
+                progress +
+                'INSTRUMENTATION_STATUS: id=AndroidJUnitRunner\r\nINSTRUMENTATION_STATUS: current=1\r\nINSTRUMENTATION_STATUS_CODE: 0\r\n' +
+                fields +
+                'INSTRUMENTATION_STATUS_CODE: 0\r\n'
+              );
+            const status =
+              i !== methods.length - 1
+                ? 0
+                : failure === 'assumption'
+                  ? -4
+                  : failure === 'skipped'
+                    ? -3
+                    : failure === 'failed'
+                      ? -2
+                      : 0;
+            return start + progress + fields + `INSTRUMENTATION_STATUS_CODE: ${status}\r\n`;
+          })
+          .join('');
+  const final =
+    failure === 'missing-final-code' ? '' : `INSTRUMENTATION_CODE: ${failure === 'failed-final-code' ? -2 : -1}\n`;
+  return (
+    statuses +
+    `OK (${methods.length} tests)\n` +
+    final +
+    (failure === 'duplicate-final-code' ? final : '') +
+    (failure === 'instrumentation-failed' ? 'INSTRUMENTATION_FAILED: failed to launch\n' : '')
+  );
+}
+
+const sourceReads = {
+  readdirSync: (directory: string) =>
+    directory.endsWith('build-tools') ? sdkBuildTools : readdirSync(directory, { recursive: true }),
+  readFileSync: (file: string) => {
+    if (file.endsWith('BuildConfig.java')) return 'fixturebuildid';
+    return /\.(kt|java)$/.test(file) ? readFileSync(file, 'utf8') : Buffer.from('fixture-apk');
+  }
+};
+beforeEach(() => {
+  vi.stubEnv('ANDROID_SERIAL', 'emulator-5556');
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
 
 function instrumentationInstallTransport(permissionGranted = false) {
   const installed = new Set(['android']);
@@ -123,11 +200,16 @@ describe('Native behavior test selection', () => {
     ['tests/native/CreditWebViewNavigationTest.kt', ':app:testReleaseUnitTest'],
     ['tests/native/composer-keyboard.gradle', ':app:testReleaseUnitTest'],
     ['patches/react-native-screens+4.27.0.patch', ':app:testReleaseUnitTest']
-  ])('schedules the owning JVM task for %s', (file, task) => {
+  ])('schedules the JVM task for %s including %s', (file, task) => {
     expect(relatedNativeTasks([file])).toContain(task);
   });
   it.each([
-    '<testsuite name="Neighbor" tests="3" skipped="0" failures="0" errors="0"/>',
+    '<testsuite name="Owner" tests="1"><testcase classname="Neighbor" name="success"/></testsuite>',
+    '<testsuite name="Owner" tests="42" skipped="0" failures="0" errors="0"/>',
+    '<testsuite name="Owner" tests="1"><testcase classname="Owner" name="failed"><failure/></testcase></testsuite>',
+    '<testsuite name="Owner" tests="1"><testcase classname="Owner" name="errored"><error/></testcase></testsuite>',
+    '<testsuite name="Owner" tests="1"><testcase classname="Owner" name="skipped"><skipped/></testcase></testsuite>',
+    '<testsuite name="Owner" tests="2"><testcase classname="Owner" name="same"/><testcase classname="Owner" name="same"/></testsuite>',
     '<testsuite name="Owner" tests="0" skipped="0" failures="0" errors="0"/>',
     '<testsuite name="Owner" tests="3" skipped="3" failures="0" errors="0"/>',
     '<testsuite name="Owner" tests="3" skipped="0" failures="1" errors="0"/>',
@@ -149,14 +231,43 @@ describe('Native behavior test selection', () => {
       const file = join(root, 'TEST-owner.xml');
       writeFileSync(file, '<testsuite tests="0"/>');
       expect(() => verifyNativeTestReports(root, now)).toThrow();
-      writeFileSync(file, '<testsuite tests="2"/>');
+      writeFileSync(
+        file,
+        '<testsuite tests="2"><testcase classname="Owner" name="first"/><testcase classname="Owner" name="second"/></testsuite>'
+      );
       expect(verifyNativeTestReports(root, now)).toBe(2);
       utimesSync(file, new Date(0), new Date(0));
       expect(() => verifyNativeTestReports(root, now)).toThrow();
-      writeFileSync(join(root, 'TEST-neighbor.xml'), '<testsuite name="Neighbor" tests="3"/>');
+      writeFileSync(
+        join(root, 'TEST-neighbor.xml'),
+        '<testsuite name="Neighbor" tests="1"><testcase classname="Neighbor" name="success"/></testsuite>'
+      );
       expect(() => verifyNativeTestReports(root, now, ['Owner'])).toThrow('Owner');
-      writeFileSync(file, '<testsuite name="Owner" tests="2" skipped="1" failures="0" errors="0"/>');
-      expect(verifyNativeTestReports(root, now, ['Owner'])).toBe(4);
+      writeFileSync(
+        file,
+        '<testsuite name="Combined" tests="3" skipped="1"><testcase classname="Owner" name="ran"/><testcase classname="Second" name="alsoRan"/><testcase classname="Owner" name="omitted"><skipped/></testcase></testsuite>'
+      );
+      expect(verifyNativeTestReports(root, now, ['Owner', 'Second#alsoRan'])).toBe(3);
+      expect(() => verifyNativeTestReports(root, now, ['Owner#omitted'])).toThrow('Owner#omitted');
+      expect(() => verifyNativeTestReports(root, now, ['Owner#missing'])).toThrow('Owner#missing');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+  it.each([-400, 5000])('does not reuse an unchanged XML whose timestamp is offset by %i ms', (offset) => {
+    const root = mkdtempSync(join(tmpdir(), 'native-previous-run-'));
+    const xml = (method: string) => `<testsuite tests="1"><testcase classname="Owner" name="${method}"/></testsuite>`;
+    try {
+      const old = join(root, 'TEST-old.xml');
+      writeFileSync(old, xml('earlier'));
+      const stamp = new Date(Date.now() + offset);
+      utimesSync(old, stamp, stamp);
+      const started = beginNativeTestReportRun(root);
+      writeFileSync(join(root, 'TEST-new.xml'), xml('current'));
+      expect(() =>
+        verifyNativeTestReports(root, started, ['Owner#earlier', 'Owner#current'], { exactCases: true })
+      ).toThrow('Owner#earlier');
+      expect(verifyNativeTestReports(root, started, ['Owner#current'], { exactCases: true })).toBe(1);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -183,6 +294,11 @@ describe('image instrumentation runner mode isolation', () => {
     ['--hardware-pressure', ['NetworkImageHardwarePressureInstrumentedTest'], 300_000],
     ['--topic-share', [topicShareOwners.join(',')], 300_000],
     ['--svg-only', ['SvgRendererInstrumentedTest'], 180_000],
+    ['--svg-only', ['SvgRendererInstrumentedTest'], 180_000, 'summary-only'],
+    ['--svg-only', ['SvgRendererInstrumentedTest'], 180_000, 'wrong-sdk'],
+    ['--svg-only', ['SvgRendererInstrumentedTest'], 180_000, 'assumption'],
+    ['--svg-only', ['SvgRendererInstrumentedTest'], 180_000, 'partial-identity'],
+    ['--hardware-pressure', ['NetworkImageHardwarePressureInstrumentedTest'], 300_000, 'wrong-owner'],
     [
       '--platform-export-ui',
       [
@@ -213,7 +329,7 @@ describe('image instrumentation runner mode isolation', () => {
     [
       '',
       [
-        'NetworkImageRuntimeInstrumentedTest,com.wz.reader.ManagedCookieResponsesInstrumentedTest,com.wz.reader.SvgRendererInstrumentedTest',
+        'NetworkImageRuntimeInstrumentedTest,com.wz.reader.PreviewRegionRenderingInstrumentedTest,com.wz.reader.ManagedCookieResponsesInstrumentedTest#actualHttpUpdatesAndDeletionSurviveCancellationInThePlatformCookieStore,com.wz.reader.ManagedCookieResponsesInstrumentedTest#rawResponseAttributesAndExpiryFollowAndroidRules,com.wz.reader.SvgRendererInstrumentedTest',
         'ManagedCookieResponsesInstrumentedTest#persistRenewalBeforeProcessExit',
         'ManagedCookieResponsesInstrumentedTest#restartedProcessAuthenticatesWithPersistedRenewal',
         ...['complete', 'error', 'cancel'].flatMap(() => [
@@ -234,46 +350,11 @@ describe('image instrumentation runner mode isolation', () => {
         const installation = installTransport(command, args);
         if (installation !== undefined) return installation;
         if (args[0] === 'devices') return 'List of devices attached\nemulator-5556\tdevice\n';
-        if (args.includes('emu')) return 'WZ_ImageRuntime_Test_API35\nOK\n';
-        if (
-          args.includes('instrument') &&
-          (registry || mode === '--platform-file-faults' || mode === '--topic-share')
-        ) {
-          const expected = registry ? [registryOwner] : mode === '--topic-share' ? topicShareOwners : fileFaultOwners;
-          const completed = failure === 'missing' ? expected.slice(0, registry ? 0 : 1) : [...expected];
-          if (failure === 'duplicate') {
-            if (registry) completed.push(registryOwner);
-            else completed[3] = completed[0];
-          }
-          if (failure === 'wrong-owner') completed[registry ? 0 : 3] = 'com.wz.reader.OtherTest#otherMethod';
-          const statuses =
-            failure === 'summary-only'
-              ? ''
-              : completed
-                  .map((owner, index) => {
-                    const [className, method] = owner.split('#');
-                    const code =
-                      index === (registry ? 0 : 3) && failure
-                        ? failure === 'started'
-                          ? 1
-                          : failure === 'skipped'
-                            ? -3
-                            : failure === 'failed'
-                              ? -2
-                              : 0
-                        : 0;
-                    return `INSTRUMENTATION_STATUS: test=${method}\r\nINSTRUMENTATION_STATUS: class=${className}\r\nINSTRUMENTATION_STATUS_CODE: ${code}\r\n`;
-                  })
-                  .join('');
-          const final =
-            !registry || failure === 'missing-final-code'
-              ? ''
-              : `INSTRUMENTATION_CODE: ${failure === 'failed-final-code' ? -2 : -1}\n` +
-                (failure === 'duplicate-final-code' ? 'INSTRUMENTATION_CODE: -1\n' : '') +
-                (failure === 'instrumentation-failed' ? 'INSTRUMENTATION_FAILED: fixture launch failed\n' : '');
-          return `${statuses}OK (${registry ? 1 : completed.length} tests)\n${final}`;
-        }
-        return 'OK (1 test)\n';
+        if (args.includes('emu'))
+          return registry ? 'WZ_Performance_Isolated_20261201\nOK\n' : 'WZ_ImageRuntime_Test_API35\nOK\n';
+        if (args.includes('getprop')) return failure === 'wrong-sdk' ? '34' : '35';
+        if (args.includes('instrument')) return instrumentationReceipt(args[args.indexOf('class') + 1], failure);
+        return '';
       });
       const spawn = vi.fn((_command: string, _args: readonly string[]) => ({ status: 0 }));
       const write = vi.fn<(file: string, contents: string) => void>();
@@ -288,9 +369,7 @@ describe('image instrumentation runner mode isolation', () => {
         existsSync: () => true,
         mkdirSync: vi.fn(),
         mkdtempSync: (prefix: string) => `${prefix}fixture`,
-        readdirSync: () => sdkBuildTools,
-        readFileSync: (file: string) =>
-          file.endsWith('BuildConfig.java') ? 'fixturebuildid' : Buffer.from('fixture-apk'),
+        ...sourceReads,
         rmSync: vi.fn(),
         writeFileSync: write
       }));
@@ -299,9 +378,33 @@ describe('image instrumentation runner mode isolation', () => {
       try {
         process.argv = [process.execPath, 'scripts/run-network-image-instrumented-tests.mjs', ...(mode ? [mode] : [])];
         const running = import('../../scripts/run-network-image-instrumented-tests.mjs');
+        if (failure === 'wrong-sdk') {
+          await expect(running).rejects.toThrow('Expected Android API 35');
+          expect(spawn).not.toHaveBeenCalled();
+          expect(exec.mock.calls.some(([, args]) => args.includes('install'))).toBe(false);
+          return;
+        }
         if (failure) await expect(running).rejects.toThrow('instrumentation');
         else await running;
         const instruments = exec.mock.calls.filter(([, args]) => args.includes('instrument'));
+        if (!mode && !failure) {
+          expect(
+            instruments.slice(1, -1).map(([, args]) => {
+              const i = args.indexOf('cookieProofStage');
+              const j = i < 0 ? args.indexOf('webViewCookieMode') : i;
+              return args.slice(j, j + 2);
+            })
+          ).toEqual([
+            ['cookieProofStage', 'write'],
+            ['cookieProofStage', 'read'],
+            ['webViewCookieMode', 'complete'],
+            ['webViewCookieMode', 'complete'],
+            ['webViewCookieMode', 'error'],
+            ['webViewCookieMode', 'error'],
+            ['webViewCookieMode', 'cancel'],
+            ['webViewCookieMode', 'cancel']
+          ]);
+        }
         expect(instruments.map(([, args]) => args[args.indexOf('class') + 1])).toEqual(
           owners.map((owner) => (owner.startsWith('com.wz.reader.') ? owner : `com.wz.reader.${owner}`))
         );
@@ -379,8 +482,9 @@ describe('image instrumentation permission lease cleanup', () => {
       if (args.includes('grant') && failures.grant) throw failures.grant.error;
       if (args.includes('instrument')) {
         if (failures.instrument) throw failures.instrument.error;
-        return 'OK (1 test)\n';
+        return instrumentationReceipt(args[args.indexOf('class') + 1]);
       }
+      if (args.includes('getprop')) return '35';
       if (args.includes('revoke') && failures.revoke) throw failures.revoke.error;
       return '';
     });
@@ -403,9 +507,7 @@ describe('image instrumentation permission lease cleanup', () => {
       existsSync: () => true,
       mkdirSync: vi.fn(),
       mkdtempSync: (prefix: string) => `${prefix}fixture`,
-      readdirSync: () => sdkBuildTools,
-      readFileSync: (file: string) =>
-        file.endsWith('BuildConfig.java') ? 'fixturebuildid' : Buffer.from('fixture-apk'),
+      ...sourceReads,
       rmSync: remove,
       writeFileSync: vi.fn()
     }));

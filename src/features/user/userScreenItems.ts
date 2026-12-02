@@ -6,7 +6,6 @@ import type {
   UserRepliesPage,
   UserActivityTab
 } from '@/domain/forum/models';
-export type { UserActivityTab } from '@/domain/forum/models';
 
 // Local presentation data: a missing lane has not produced a trustworthy result yet.
 export type UserProfileView = UserDetails & Partial<UserTopicsPage> & UserRepliesPage;

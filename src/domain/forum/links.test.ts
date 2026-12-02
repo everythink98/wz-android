@@ -2,6 +2,16 @@ import { describe, expect, it } from 'vitest';
 import { parseForumTopicDestination, parseInternalTopicOpenLink } from './links';
 
 describe('forum links', () => {
+  it('locates numeric Discourse slugs and case-insensitive Yaohuo reply routes', () => {
+    expect(parseForumTopicDestination('https://linux.do/t/2026/987654/12')).toMatchObject({
+      topic: { id: '987654' },
+      location: { kind: 'reply', target: { floor: 12 } }
+    });
+    expect(parseForumTopicDestination('https://www.yaohuo.me/book_re.aspx?ID=35&CLASSID=177&TOFLOOR=3')).toMatchObject({
+      topic: { id: '35', categoryId: '177' },
+      location: { kind: 'reply', target: { floor: 3 } }
+    });
+  });
   it.each(['https://linux.do/t/456/1', 'https://linux.do/t/topic/456/1', '/t/topic/456/1'])(
     'preserves an explicit opening destination for %s',
     (href) => {

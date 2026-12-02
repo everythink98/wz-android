@@ -1,4 +1,5 @@
 import { seedLinuxDoAccount } from '../seedLinuxDoAccount';
+import { settleLocalIdentityRestore } from '../settleLocalIdentityRestore';
 import type { ComponentProps } from 'react';
 import { Linking, Pressable, Text } from 'react-native';
 import { NavigationContainer, createNavigationContainerRef } from '@react-navigation/native';
@@ -151,7 +152,10 @@ beforeEach(() => {
     .spyOn(SecureStore, 'getItemAsync')
     .mockImplementation(async (key) => (key.endsWith('-user-agent') ? 'Saved fixture browser UA' : null));
 });
-afterEach(() => jest.restoreAllMocks());
+afterEach(() => {
+  jest.restoreAllMocks();
+  jest.useRealTimers();
+});
 
 async function mount(
   readTopic?: Fetcher,
@@ -212,7 +216,6 @@ async function mount(
         getLinuxDoUserAgent: account.read.getLinuxDoUserAgent,
         getNodeSeekUserAgent: account.read.getNodeSeekUserAgent,
         nodeSeekUserId: null,
-        linuxDoVerificationVisible: account.hosts.linuxDoVerificationVisible,
         readGateway: nodeSeek ? { ...account.read.readGateway, ...nodeSeek.gateway } : account.read.readGateway,
         reconcileAccountStatus: account.read.reconcileAccountStatus,
         requestNodeSeekVerification: nodeSeek?.verify ?? account.hosts.requestNodeSeekVerification,
@@ -277,7 +280,7 @@ async function mount(
       </ForumSessionEpochProvider>
     );
   }
-  const view = await render(<Harness />, { wrapper: QueryTestWrapper });
+  const view = await settleLocalIdentityRestore('linuxdo', () => render(<Harness />, { wrapper: QueryTestWrapper }));
   await waitFor(() => expect(accountReady).toBe(true));
   return {
     view,
@@ -869,10 +872,13 @@ it('discards a late whole-topic refresh when verification is closed and can veri
 it.each(['background', 'identity', 'source', 'route'] as const)(
   'drops a pending manual recovery after %s changes',
   async (exit) => {
-    const { view, Harness, requests, allow } = await mount();
+    const { view, Harness, requests, allow, account } = await mount();
     await waitFor(() => expect(view.getByText('topic-error')).toBeTruthy());
     await fireEvent.press(view.getByText('取消验证'));
-    await act(async () => fireEvent.press(view.getByText('去验证')));
+    await act(async () => {
+      await fireEvent.press(view.getByText('去验证'));
+    });
+    expect(account().hosts.linuxDoVerificationVisible).toBe(true);
     await waitFor(() => expect(view.getByText('检测并继续')).toBeTruthy());
     const completeInitialization = await returnToForum(view);
     const handoff = Promise.withResolvers<void>();
@@ -883,10 +889,18 @@ it.each(['background', 'identity', 'source', 'route'] as const)(
     await completeInitialization();
     await waitFor(() => expect(beginHandoff).toHaveBeenCalledTimes(1));
     const before = requests.length;
-    if (exit === 'identity') await act(async () => seedLinuxDoAccount('bob'));
-    else if (exit === 'route') await fireEvent.press(view.getByText('离开详情'));
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
+    if (exit === 'identity') {
+      await act(async () => {
+        seedLinuxDoAccount('bob');
+        await jest.advanceTimersByTimeAsync(0);
+      });
+    } else if (exit === 'route') await fireEvent.press(view.getByText('离开详情'));
     else await view.rerender(<Harness active={exit !== 'background'} enabled={exit !== 'source'} />);
-    await act(async () => handoff.resolve());
+    await act(async () => {
+      handoff.resolve();
+      await jest.advanceTimersByTimeAsync(0);
+    });
     expect(requests).toHaveLength(before);
     expect(view.queryByText('Recovered topic')).toBeNull();
   }

@@ -8,6 +8,14 @@ vi.mock('expo-secure-store', () => ({
 
 import { getUserDetails, getUserTopics, getUserReplies, type UserReadOptions } from './sourceRead';
 import type { UserDetails } from '@/domain/forum/models';
+
+it('keeps Yaohuo user reads on the document transport with typed ordinary HTTP errors', async () => {
+  const fetcher = vi.fn(async (_url: string, init?: RequestInit) => {
+    expect(new Headers(init?.headers).get('user-agent')).toBeTruthy();
+    return new Response('站点暂时不可用', { status: 503 });
+  });
+  await expect(getUserDetails({ source: 'yaohuo', id: '7', fetcher })).rejects.toMatchObject({ status: 503 });
+});
 type UserFixtureOptions = UserReadOptions & { cursor?: string | null };
 async function readProfileTopics(options: UserFixtureOptions) {
   const profile = await getUserDetails(options);
@@ -104,7 +112,7 @@ describe('Yaohuo activity scan resources', () => {
     expect(result.topics.map((topic) => topic.id)).toEqual(['101']);
     expect(fetcher.mock.calls.filter(([url]) => new URL(url).pathname === '/bbs/book_list.aspx')).toHaveLength(2);
     expect(sourceDiagnosticSummary(result)).toMatchObject({ hasRepeatedCursor: true });
-    expect(result.nextTopicsCursor).toBe(listUrl + '&page=2');
+    expect(result.nextTopicsCursor).toBeNull();
   });
 
   it('ignores a different user’s topic paginator and preserves the current user’s topics', async () => {
@@ -136,6 +144,56 @@ describe('Yaohuo activity scan resources', () => {
       '妖火活动页与当前用户不匹配'
     );
   });
+
+  it('ends a redirected user reply cursor without appending the previous page twice', async () => {
+    const cursor = 'https://www.yaohuo.me/bbs/book_re_my.aspx?action=class&touserid=7&page=2';
+    const fetcher = vi.fn(async () => {
+      const response = new Response(
+        '<div>火友 (7) #2 妖火回复内容。 2026-05-20 10:30 <a href="/bbs-66.html">查看</a></div><a href="' +
+          cursor +
+          '">下一页</a>'
+      );
+      Object.defineProperty(response, 'url', { value: cursor.replace('page=2', 'page=1') });
+      return response;
+    });
+    const result = await getUserReplies({ source: 'yaohuo', profile: yaohuoCursorUser, cursor, fetcher });
+    expect(result).toMatchObject({ replies: [], hasMoreReplies: false, nextRepliesCursor: null });
+    expect(sourceDiagnosticSummary(result)).toMatchObject({ hasRepeatedCursor: true });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    {
+      activity: '主题',
+      label: '贴子(1)',
+      invalidUrl: listUrl.replace('key=7', 'key=8'),
+      validUrl: listUrl,
+      read: getUserTopics
+    },
+    {
+      activity: '回复',
+      label: '回复(1)',
+      invalidUrl: 'https://example.invalid/bbs/book_re_my.aspx?touserid=7',
+      validUrl: '/bbs/book_re_my.aspx?touserid=7',
+      read: getUserReplies
+    }
+  ])(
+    'reads the matching Yaohuo $activity link following an invalid candidate',
+    async ({ label, invalidUrl, validUrl, read }) => {
+      const expected = new URL(validUrl, 'https://www.yaohuo.me').toString();
+      const fetcher = vi.fn(async (input: string) => {
+        if (input === expected) return new Response('<div>暂无记录</div>');
+        expect(new URL(input).pathname).toBe('/bbs/userinfo.aspx');
+        return new Response(
+          `<div class="content">昵称:火友 <a href="${invalidUrl}">${label}</a> <a href="${validUrl}">${label}</a></div>`
+        );
+      });
+
+      await expect(read({ source: 'yaohuo', profile: yaohuoCursorUser, fetcher })).resolves.toBeDefined();
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      expect(fetcher.mock.calls[1][0]).toBe(expected);
+    }
+  );
 
   it('advances the actual page when a mixed-case cursor only reports a total', async () => {
     const cursor = listUrl + '&PAGE=10';
@@ -1392,7 +1450,7 @@ describe('source user read', () => {
     { counts: [29, 1], total: 30 },
     { counts: [29, 30], total: 59 },
     { counts: [15, 15, 15, 2], total: 47 }
-  ])('retains every Yaohuo user topic across pages of $counts', async ({ counts, total, overlap = 0 }) => {
+  ])('retains $total distinct Yaohuo user topics across pages of $counts', async ({ counts, total, overlap = 0 }) => {
     let nextId = 1000000;
     const pages = counts.map((count, index) => {
       if (index) nextId -= overlap;

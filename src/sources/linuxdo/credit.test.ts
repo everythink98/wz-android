@@ -3,6 +3,7 @@ import { LinuxDoCreditError } from '@/domain/forum/linuxDoCredit';
 import { LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
 import { RequestCanceledError, type Fetcher } from '@/platform/network/request';
 import { getLinuxDoCreditAccount, getLinuxDoCreditTransactions } from './credit';
+import * as webViewAgent from '@/platform/android/androidWebViewUserAgent';
 
 const account = {
   id: '42',
@@ -53,6 +54,39 @@ function fetchTransactions(orders: unknown[], { page = 1, total = orders.length 
 }
 
 describe('LDC account and transaction reads', () => {
+  it.each([
+    [new Response('', { status: 404 }), 'session-404'],
+    [new Response('unavailable', { status: 403, headers: { 'Discourse-Logged-Out': '1' } }), 'server-logged-out'],
+    [Response.json({ error_type: 'not_logged_in' }, { status: 404 }), 'server-logged-out'],
+    [Response.json({ current_user: null }), 'null-user']
+  ] as const)('requests a forum session recheck only on explicit session evidence', async (response, evidence) => {
+    const fetcher = vi.fn<Fetcher>().mockResolvedValue(response);
+    await expect(getLinuxDoCreditAccount({ userId: '42', fetcher })).rejects.toMatchObject({
+      reason: 'account-recheck-required',
+      accountEvidence: evidence
+    });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves an ordinary forum 404 without expiring the session', async () => {
+    const fetcher = vi.fn<Fetcher>().mockResolvedValue(Response.json({ error_type: 'not_found' }, { status: 404 }));
+    await expect(getLinuxDoCreditAccount({ userId: '42', fetcher })).rejects.toMatchObject({ status: 404 });
+  });
+  it('uses the default WebView identity on both forum and Credit reads without a saved agent', async () => {
+    const browser = vi
+      .spyOn(webViewAgent, 'getDefaultAndroidWebViewUserAgent')
+      .mockResolvedValue('fixture-default-agent');
+    try {
+      const fetcher = fetchCredit(json(account));
+      await getLinuxDoCreditAccount({ userId: '42', fetcher });
+      expect(fetcher.mock.calls.map(([, init]) => new Headers(init?.headers).get('User-Agent'))).toEqual([
+        'fixture-default-agent',
+        'fixture-default-agent'
+      ]);
+    } finally {
+      browser.mockRestore();
+    }
+  });
   it('rejects a reused username whose forum ID differs from the Credit session', async () => {
     const fetcher = vi
       .fn<Fetcher>()

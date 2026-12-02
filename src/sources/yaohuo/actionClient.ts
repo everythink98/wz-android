@@ -17,7 +17,8 @@ export const YAOHUO_ACTION_HEADERS = {
   'sec-fetch-mode': 'navigate',
   'sec-fetch-site': 'same-origin'
 };
-const YAOHUO_ACTION_FAILURE_PATTERN = /(失败|权限不足|请勿重复|重复提交|错误|禁止|无权|不允许|请选择|不能为空|未成功)/;
+const YAOHUO_ACTION_FAILURE_PATTERN =
+  /(失败|权限不足|余额不足|妖晶不足|请勿重复|重复提交|错误|禁止|无权|不允许|请选择|不能为空|未成功)/;
 const YAOHUO_ACTION_SUCCESS_PATTERN =
   /^(?:评论成功|回复成功！(?:\s*获得妖晶:\d+，获得经验:\d+)?(?:\s*跳转中\.\.\.返回)?)$/;
 const YAOHUO_DELETE_SUCCESS_PATTERN = /^删除成功[！!。\s]*(?:跳转中[.。…]*\s*)?(?:返回)?$/;
@@ -64,7 +65,7 @@ function actionMessage(html: string, action?: 'reply' | 'delete' | 'vote'): Yaoh
   if (!text || (!tip && text.length > 80)) {
     return { status: 'unknown', message: YAOHUO_ACTION_UNKNOWN_MESSAGE };
   }
-  assertYaohuoActionSuccess(text);
+  assertYaohuoActionSuccess(text, Boolean(tip));
   const successPattern =
     action === 'reply'
       ? YAOHUO_ACTION_SUCCESS_PATTERN
@@ -104,7 +105,7 @@ function assertYaohuoActionSuccess(message: string, serverRejected = false) {
   }
 }
 
-function deleteConfirmationPath(html: string, requestUrl: URL) {
+function deleteConfirmationPath(html: string, requestUrl: URL, responseUrl: string) {
   const link = parseHtml(html)
     .querySelectorAll('a[href]')
     .find((item) => {
@@ -116,11 +117,14 @@ function deleteConfirmationPath(html: string, requestUrl: URL) {
     return '';
   }
   try {
-    const url = new URL(normalizeYaohuoReplyDeletePath(href), YAOHUO_BASE_URL);
+    const base = new URL(responseUrl || requestUrl.href);
+    if (base.origin !== requestUrl.origin) return '';
+    const url = new URL(normalizeYaohuoReplyDeletePath(new URL(href, base).href), YAOHUO_BASE_URL);
     if (
       url.searchParams.get('action')?.toLowerCase() !== 'godel' ||
       url.searchParams.get('reid') !== requestUrl.searchParams.get('reid') ||
-      url.searchParams.get('id') !== requestUrl.searchParams.get('id')
+      url.searchParams.get('id') !== requestUrl.searchParams.get('id') ||
+      url.searchParams.get('classid') !== requestUrl.searchParams.get('classid')
     ) {
       return '';
     }
@@ -158,15 +162,19 @@ function isFavoriteDeleteRequest(request: YaohuoActionRequest) {
 }
 
 function favoriteDeleteMessage(text: string) {
-  let result: { success?: unknown; message?: unknown };
+  let result: unknown;
   try {
-    result = JSON.parse(text) as { success?: unknown; message?: unknown };
+    result = JSON.parse(text);
   } catch {
     throw new Error('取消收藏结果无法确认，请刷新原帖核对');
   }
+  if (!result || typeof result !== 'object' || !('success' in result))
+    throw new Error('取消收藏结果无法确认，请刷新原帖核对');
   if (result.success !== true) {
     throw new Error(
-      typeof result.message === 'string' && result.message.trim() ? result.message.trim() : '取消收藏失败'
+      'message' in result && typeof result.message === 'string' && result.message.trim()
+        ? result.message.trim()
+        : '取消收藏失败'
     );
   }
   return '已取消收藏';
@@ -402,7 +410,7 @@ export async function runYaohuoAction({
   });
 
   if (request.method === 'GET' && YAOHUO_REPLY_DELETE_PATH_PATTERN.test(requestUrl.pathname)) {
-    const confirmationPath = deleteConfirmationPath(html, requestUrl);
+    const confirmationPath = deleteConfirmationPath(html, requestUrl, responseUrl);
     if (confirmationPath) {
       ({ html, responseUrl } = await fetchYaohuoActionHtml({
         request,
@@ -412,6 +420,8 @@ export async function runYaohuoAction({
         timeoutMs
       }));
     } else if (requestUrl.searchParams.get('action')?.toLowerCase() !== 'godel') {
+      const tip = parseHtml(html).querySelector('.tip');
+      if (tip) assertYaohuoActionSuccess(elementText(tip), true);
       return { status: 'unknown', message: YAOHUO_ACTION_UNKNOWN_MESSAGE };
     }
   }

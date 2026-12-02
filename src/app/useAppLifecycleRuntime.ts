@@ -34,7 +34,7 @@ export function useAppLifecycleRuntime() {
   const [navigationListeners] = useState(() => new Set<() => void>());
   const onNavigationReady = useAppDeepLinkNavigation();
   const initialForeground = useInitialForegroundRuntime();
-  const { feedContentReady } = initialForeground;
+  const { feedContentReady, onDestinationReady } = initialForeground;
 
   const subscribeNavigation = useCallback(
     (listener: () => void) => {
@@ -83,6 +83,7 @@ export function useAppLifecycleRuntime() {
       const previous = navigationSnapshot.current;
       const previousScreen = previous.screen;
       const route = navigationRef.getCurrentRoute();
+      if (routeKey && route?.key === routeKey && nextScreen !== 'feed' && nextScreen !== 'search') onDestinationReady();
       const recoveryRoute = currentRecoveryRoute();
       const previousRecoveryRoute = previous.recoveryRoute;
       const sameRecoveryRoute =
@@ -125,7 +126,7 @@ export function useAppLifecycleRuntime() {
       });
       if (!sameRoute || !sameRecoveryRoute) navigationListeners.forEach((listener) => listener());
     },
-    [navigationListeners]
+    [navigationListeners, onDestinationReady]
   );
 
   useEffect(() => {

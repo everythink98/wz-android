@@ -1,4 +1,3 @@
-import { createKeyedSerialRunner } from '@/platform/concurrency/keyedSerialRunner';
 import { describe, expect, it } from 'vitest';
 import {
   MAX_RECENT_SEARCHES,
@@ -43,33 +42,5 @@ describe('search history helpers', () => {
     expect(sameSearchHistory(['AI', 'linux'], ['AI', 'linux'])).toBe(true);
     expect(sameSearchHistory(['AI', 'linux'], ['linux', 'AI'])).toBe(false);
     expect(sameSearchHistory(['AI'], ['ai'])).toBe(false);
-  });
-
-  it('serializes writes so the latest history state wins', async () => {
-    const queue = createKeyedSerialRunner<null>('after-reaction');
-    const writes: string[] = [];
-    const delivery: string[] = [];
-    const releaseFirstWrite = Promise.withResolvers<void>();
-    const first = queue.run(null, async () => {
-      delivery.push('first:start');
-      await releaseFirstWrite.promise;
-      writes.push('with A');
-    });
-    const second = queue.run(null, async () => {
-      delivery.push('second:start');
-      writes.push('without A');
-    });
-
-    const observer = first.then(() => {
-      delivery.push('observer');
-      queueMicrotask(() => delivery.push('observer:microtask'));
-    });
-    await Promise.resolve();
-    expect(delivery).toEqual([]);
-    releaseFirstWrite.resolve();
-    await Promise.all([first, second, observer]);
-
-    expect(writes).toEqual(['with A', 'without A']);
-    expect(delivery).toEqual(['first:start', 'observer', 'observer:microtask', 'second:start']);
   });
 });

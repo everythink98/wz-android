@@ -143,7 +143,7 @@ async function failed(operation: Promise<unknown>) {
   return outcome.error;
 }
 
-const snapshotRows = 'SELECT kind, key, value FROM reader_records ORDER BY ordinal';
+const snapshotRows = 'SELECT kind, key, value, ordinal FROM reader_records ORDER BY ordinal';
 const replaceRows = 'DELETE FROM reader_records; DELETE FROM reader_deleted;';
 
 it('requires a fresh JS module for the pending poll checkpoint and retains its disk claim across reopen', async () => {

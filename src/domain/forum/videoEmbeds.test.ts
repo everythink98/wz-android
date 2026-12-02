@@ -24,6 +24,9 @@ describe('NodeSeek video embeds', () => {
   });
 
   it('allows only Bilibili player navigation inside the embedded WebView', () => {
+    expect(bilibiliEmbedUrlFromUrl('http://player.bilibili.com/player.html?aid=123')).toBe(
+      'https://player.bilibili.com/player.html?aid=123'
+    );
     expect(shouldAllowBilibiliWebViewNavigation('about:blank')).toBe(true);
     expect(shouldAllowBilibiliWebViewNavigation('https://player.bilibili.com/player.html?bvid=BV1GUdgBdESz')).toBe(
       true

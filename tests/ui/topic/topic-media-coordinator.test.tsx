@@ -282,24 +282,27 @@ describe('TopicBodyMediaCoordinator', () => {
 
       expect(view.getAllByText('admitted')).toHaveLength(4);
       expect(view.getAllByText('idle')).toHaveLength(1_996);
-      const coordinatorTimerCallIndex = timeoutSpy.mock.calls.findIndex(([, delay]) => delay === 30_000);
-      expect(coordinatorTimerCallIndex).toBeGreaterThanOrEqual(0);
       expect(timeoutSpy.mock.calls.filter(([, delay]) => delay === 30_000)).toHaveLength(1);
 
+      const firstDeadline = Date.now() + 30_000;
       valuesSpy = jest.spyOn(Map.prototype, 'values');
       for (const lease of leases) lease.progress(1);
-      expect(valuesSpy).not.toHaveBeenCalled();
-      jest.advanceTimersByTime(1);
-      leases[3].progress(2);
-      expect(valuesSpy).toHaveBeenCalledTimes(1);
-      for (let value = 3; value < 103; value += 1) {
+      for (let value = 2; value < 103; value += 1) {
         jest.advanceTimersByTime(1);
-        const scans = valuesSpy.mock.calls.length;
         leases[3].progress(value);
-        expect(valuesSpy.mock.calls).toHaveLength(scans);
       }
+      const extendedDeadline = Date.now() + 30_000;
+      expect(valuesSpy).not.toHaveBeenCalled();
       valuesSpy.mockRestore();
       valuesSpy = undefined;
+
+      await act(() => jest.advanceTimersByTime(firstDeadline - Date.now() - 1));
+      expect(view.queryByText('failed:timeout')).toBeNull();
+      await act(() => jest.advanceTimersByTime(1));
+      expect(view.getAllByText('failed:timeout')).toHaveLength(3);
+      expect(view.getByTestId('media-image-3').props.children).toBe('admitted');
+      await act(() => jest.advanceTimersByTime(extendedDeadline - Date.now()));
+      expect(view.getByTestId('media-image-3').props.children).toBe('failed:timeout');
 
       await view.unmount();
     } finally {
@@ -491,6 +494,26 @@ describe('TopicBodyMediaCoordinator', () => {
     await fireEvent.press(view.getByLabelText('retry-native-video'));
     expect(view.getByTestId('media-native-video').props.children).toBe('admitted');
     expect(view.getByTestId('attempt-native-video').props.children).not.toBe(firstAttempt);
+  });
+
+  it('expires stalled media after elapsed time when the wall clock moves back', async () => {
+    jest.useFakeTimers();
+    try {
+      const view = await render(
+        <CoordinatorHarness>
+          <MediaProbe automaticRetry={false} id="clock-shift" kind="video" />
+        </CoordinatorHarness>
+      );
+      await act(() => jest.advanceTimersByTime(10_000));
+      jest.setSystemTime(Date.now() - 3_600_000);
+      await act(() => jest.advanceTimersByTime(19_999));
+      expect(view.getByTestId('media-clock-shift').props.children).toBe('admitted');
+      await act(() => jest.advanceTimersByTime(1));
+      expect(view.getByTestId('media-clock-shift').props.children).toBe('failed:timeout');
+      await view.unmount();
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('leaves opted-out media timed out until one explicit retry and releases its permit', async () => {
@@ -685,7 +708,7 @@ describe('TopicBodyMediaCoordinator', () => {
       expect(view.getAllByText('failed:timeout')).toHaveLength(4);
       expect(view.getByTestId('media-image-4').props.children).toBe('admitted');
       expect(timeoutSpy.mock.calls.filter(([, delay]) => delay === 30_000)).toHaveLength(3);
-      view.unmount();
+      await view.unmount();
     } finally {
       timeoutSpy?.mockRestore();
       jest.useRealTimers();
@@ -714,7 +737,7 @@ describe('TopicBodyMediaCoordinator', () => {
 
       await act(() => jest.advanceTimersByTime(30_000));
       expect(view.getByTestId('media-progressing').props.children).toBe('failed:timeout');
-      view.unmount();
+      await view.unmount();
     } finally {
       jest.useRealTimers();
     }
@@ -740,14 +763,16 @@ describe('TopicBodyMediaCoordinator', () => {
       await act(() => leases[0].progress(1));
       await act(() => leases[1].progress(1));
       jest.setSystemTime(1_000);
+      await act(() => jest.advanceTimersByTime(1_000));
       await act(() => leases[0].progress(2));
-      await act(() => jest.advanceTimersByTime(29_999));
+      await act(() => jest.advanceTimersByTime(28_999));
       expect(view.getByTestId('media-earliest-progress').props.children).toBe('admitted');
       expect(view.getByTestId('media-later-progress').props.children).toBe('admitted');
       await act(() => jest.advanceTimersByTime(1));
-      expect(view.getByTestId('media-earliest-progress').props.children).toBe('failed:timeout');
-      expect(view.getByTestId('media-later-progress').props.children).toBe('admitted');
+      expect(view.getByTestId('media-earliest-progress').props.children).toBe('admitted');
+      expect(view.getByTestId('media-later-progress').props.children).toBe('failed:timeout');
       await act(() => jest.advanceTimersByTime(1_000));
+      expect(view.getByTestId('media-earliest-progress').props.children).toBe('failed:timeout');
       expect(view.getByTestId('media-later-progress').props.children).toBe('failed:timeout');
     } finally {
       await view?.unmount();
@@ -773,7 +798,7 @@ describe('TopicBodyMediaCoordinator', () => {
       await act(() => jest.advanceTimersByTime(10_000));
 
       expect(view.getByTestId('attempt-duplicate-progress').props.children).not.toBe(firstAttempt);
-      view.unmount();
+      await view.unmount();
     } finally {
       jest.useRealTimers();
     }

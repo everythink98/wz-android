@@ -1,5 +1,15 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+  useSyncExternalStore
+} from 'react';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
+import { createComposerDismissal } from '@/ui/sheets/composerDismissal';
 import { createReplySearchCache, filterRepliesByQuery } from './model/replySearch';
 import type { ReplyEditTarget, ReplyFilter, ReplyTarget } from './model/types';
 import { appendReplyImageMarkup } from '@/sources/imageUpload';
@@ -152,6 +162,8 @@ export function useTopicSessionController({
   const [replyOrder, setReplyOrder] = useState<ReplyOrder>('oldest');
   const scope = JSON.stringify([topic.source, topic.id, accountScope]);
   const [composerState, dispatchReplyComposer] = useReducer(transitionReplyComposer, scope, initialReplyComposer);
+  const [dismissal] = useState(createComposerDismissal);
+  const replyComposerClosing = useSyncExternalStore(dismissal.subscribe, dismissal.isClosing);
   const { mode, reply } = composerState.scope === scope ? composerState : initialReplyComposer(scope);
   const replyDraft = mode.kind === 'edit' ? mode.draft : reply;
   const replyIntent = mode.kind === 'recovery' ? CLOSED_REPLY_COMPOSER.intent : mode.intent;
@@ -164,47 +176,71 @@ export function useTopicSessionController({
   const replyDraftRevisionRef = useRef(0);
   useLayoutEffect(() => {
     if (composerState.scope === scope) return;
+    dismissal.reset();
     replyDraftRevisionRef.current += 1;
     queuedEdit.current = null;
     dispatchReplyComposer({ type: 'reset', scope });
-  }, [composerState.scope, scope]);
+  }, [composerState.scope, dismissal, scope]);
   const [commentQuery, setCommentQuery] = useState('');
   const [debouncedCommentQuery, setDebouncedCommentQuery] = useState('');
   const [expandedQuotes, setExpandedQuotes] = useState<Record<string, boolean>>({});
-  const [quoteStateVersion, setQuoteStateVersion] = useState(0);
 
   useEffect(() => {
+    if (commentQuery === debouncedCommentQuery) return;
     const timer = setTimeout(() => setDebouncedCommentQuery(commentQuery), 180);
     return () => clearTimeout(timer);
-  }, [commentQuery]);
+  }, [commentQuery, debouncedCommentQuery]);
 
-  const toggleReplyComposer = useCallback((open: boolean) => {
-    replyDraftRevisionRef.current += 1;
-    queuedEdit.current = null;
-    dispatchReplyComposer({ type: open ? 'open' : 'close' });
-  }, []);
+  const toggleReplyComposer = useCallback(
+    (open: boolean) => {
+      const apply = () => {
+        replyDraftRevisionRef.current += 1;
+        queuedEdit.current = null;
+        dispatchReplyComposer({ type: open ? 'open' : 'close' });
+      };
+      if (open) dismissal.open(committedOwner.current.edit === null, apply);
+      else apply();
+    },
+    [committedOwner, dismissal]
+  );
 
   const replyToFloor = useCallback(
     (reply: Reply) => {
-      if (!reply.floor) {
+      const floor = reply.floor;
+      if (!floor) {
         notify('当前楼层信息不完整，刷新主题后再试。');
         return;
       }
-      replyDraftRevisionRef.current += 1;
-      queuedEdit.current = null;
-      dispatchReplyComposer({
-        type: 'reply-to-floor',
-        target: { floor: reply.floor, author: reply.author, authorId: reply.authorId }
+      dismissal.open(committedOwner.current.edit === null, () => {
+        replyDraftRevisionRef.current += 1;
+        queuedEdit.current = null;
+        dispatchReplyComposer({
+          type: 'reply-to-floor',
+          target: { floor, author: reply.author, authorId: reply.authorId }
+        });
       });
     },
-    [notify]
+    [committedOwner, dismissal, notify]
   );
 
-  const editReply = useCallback((target: ReplyEditTarget) => {
-    replyDraftRevisionRef.current += 1;
-    queuedEdit.current = target;
-    dispatchReplyComposer({ type: 'edit', target });
-  }, []);
+  const editReply = useCallback(
+    (target: ReplyEditTarget) => {
+      const current = committedOwner.current.edit;
+      const sameEdit =
+        current?.commentId === target.commentId &&
+        current.topicId === target.topicId &&
+        current.ticket.identityKey === target.ticket.identityKey &&
+        current.ticket.sessionEpoch === target.ticket.sessionEpoch;
+      const resume = sameEdit && dismissal.snapshot().kind === 'saving';
+      dismissal.open(sameEdit, () => {
+        if (resume) return;
+        replyDraftRevisionRef.current += 1;
+        queuedEdit.current = target;
+        dispatchReplyComposer({ type: 'edit', target });
+      });
+    },
+    [committedOwner, dismissal]
+  );
 
   const detachReplyEdit = useCallback(
     (target = queuedEdit.current ?? undefined) => {
@@ -274,7 +310,6 @@ export function useTopicSessionController({
 
   const changeQuoteExpanded = useCallback((key: string, expanded: boolean) => {
     setExpandedQuotes((current) => ({ ...current, [key]: expanded }));
-    setQuoteStateVersion((current) => current + 1);
   }, []);
 
   const composerCommands = useMemo(
@@ -284,6 +319,7 @@ export function useTopicSessionController({
       changeSnapshot: changeReplySnapshot,
       changeFace: changeReplyFace,
       completeSubmission: completeReplySubmission,
+      dismissal,
       getDraftRevision: () => replyDraftRevisionRef.current,
       detachEdit: detachReplyEdit,
       editRecoveryRef,
@@ -297,6 +333,7 @@ export function useTopicSessionController({
       changeReplySnapshot,
       changeReplyFace,
       completeReplySubmission,
+      dismissal,
       detachReplyEdit,
       editReply,
       replyToFloor,
@@ -329,8 +366,8 @@ export function useTopicSessionController({
       commentQuery,
       debouncedCommentQuery,
       expandedQuotes,
-      quoteStateVersion,
       replyComposerIntent: replyIntent,
+      replyComposerClosing,
       replyContent: replyDraft.content,
       replyFace: replyDraft.face,
       replyPendingNodeSeekPolls: replyDraft.polls,

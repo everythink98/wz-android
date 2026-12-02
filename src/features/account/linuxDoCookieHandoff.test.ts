@@ -21,7 +21,7 @@ describe('LinuxDo Cookie handoff ownership', () => {
     const close = cookies.close(1, async () => {
       calls.push('closed');
     });
-    cookies.reconcileCredit(() => credit.promise);
+    cookies.reconcileCompanions(() => credit.promise);
     let settled = false;
     const completed = cookies.settled().then(() => {
       settled = true;

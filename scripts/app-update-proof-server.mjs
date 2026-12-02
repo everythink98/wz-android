@@ -4,7 +4,6 @@ import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
 import signing from './apk-signing.cjs';
 
 // Local fixture/proxy only: this server never forwards a request to the Internet.
@@ -63,7 +62,7 @@ export function createUpdateProofServer(apk, manifest, delayMs = 12) {
   return server;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (import.meta.main) {
   const [apkPath, buildTools] = process.argv.slice(2);
   if (!apkPath || !buildTools)
     throw new Error('Usage: node scripts/app-update-proof-server.mjs <fixture.apk> <Android build-tools directory>');

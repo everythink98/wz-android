@@ -85,8 +85,7 @@ export function buildNodeSeekReplyRequest({
     author?: string;
   } | null;
 }): NodeSeekActionRequest {
-  const cleanContent = content.trim();
-  if (!cleanContent) {
+  if (!content.trim()) {
     throw new Error('请输入回复内容');
   }
   const cleanPostId = cleanPositiveInteger(postId, '帖子 id');
@@ -100,8 +99,8 @@ export function buildNodeSeekReplyRequest({
       )}#${targetFloor}`
     : '';
   const finalContent = targetFloor
-    ? `${targetAuthor ? `@${targetAuthor} ` : ''}[#${targetFloor}](${targetUrl})\n\n${cleanContent}`
-    : cleanContent;
+    ? `${targetAuthor ? `@${targetAuthor} ` : ''}[#${targetFloor}](${targetUrl})\n\n${content}`
+    : content;
 
   return {
     path: '/api/content/new-comment',
@@ -128,8 +127,7 @@ export function buildNodeSeekEditReplyRequest({
   content: string;
   csrfToken: string;
 }): NodeSeekActionRequest {
-  const cleanContent = content.trim();
-  if (!cleanContent) {
+  if (!content.trim()) {
     throw new Error('请输入回复内容');
   }
   const cleanCsrf = cleanCsrfToken(csrfToken);
@@ -142,7 +140,7 @@ export function buildNodeSeekEditReplyRequest({
     },
     body: JSON.stringify({
       commentId: cleanPositiveInteger(commentId, '评论 id'),
-      content: cleanContent,
+      content,
       mode: 'edit-comment'
     })
   };
@@ -304,6 +302,12 @@ export function nodeSeekActionErrorMessage(data: unknown, status: number, fallba
     }
     if (typeof record.error === 'string' && record.error.trim()) {
       return record.error.trim();
+    }
+    if (Array.isArray(record.errors)) {
+      const messages = record.errors.filter(
+        (entry): entry is string => typeof entry === 'string' && Boolean(entry.trim())
+      );
+      if (messages.length) return messages.join('；');
     }
   }
 

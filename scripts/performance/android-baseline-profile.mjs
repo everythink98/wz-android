@@ -1,19 +1,21 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { forumTopicIdentity } from '../../src/domain/forum/topicLinkIdentity.cjs';
+import { resolveNewScratchOutput } from '../scratch-output.mjs';
 import { startupEvents, timingSummary } from '../check-cold-start.mjs';
 import { inspectDeviceApk, readInstalledDeviceApk, readIsolatedDeviceApk } from '../device-apk-install.mjs';
 import { aapt2FromApkSigner, findApkSignerJar, parseApkBadging } from '../device-apk-signer.mjs';
 import { unsignedReleaseChildEnv } from '../release-environment.mjs';
+import { sharedApi35Avd } from '../isolated-proof-avd.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const reader = 'com.wz.reader';
 const testPackage = `${reader}.baselineprofile`;
-const profileAvd = 'WZ_BaselineProfile_Test_API35';
+const profileAvds = ['WZ_BaselineProfile_Test_API35', sharedApi35Avd];
 const defaultHeavyTopicUrl = 'https://www.nodeseek.com/post-863650-1';
 const heavyTopicScenarios = ['longTopicScroll', 'heavyTopicBack'];
 const scenarios = [
@@ -36,26 +38,13 @@ function command(executable, args, options = {}) {
   });
 }
 
-function normalizeExistingBase(targetPath) {
-  const resolved = path.resolve(targetPath);
-  const tail = [];
-  let current = resolved;
-  while (!existsSync(current)) {
-    const parent = path.dirname(current);
-    if (parent === current) return resolved;
-    tail.unshift(path.basename(current));
-    current = parent;
-  }
-  return path.join(realpathSync(current), ...tail);
-}
-
 function outputDirectory(relative) {
   if (!relative) throw new Error('Specify --output under .codex-tmp');
-  const scratch = normalizeExistingBase(path.join(root, '.codex-tmp'));
-  const directory = normalizeExistingBase(relative);
-  const rel = path.relative(scratch, directory);
-  if (!rel || rel.startsWith('..') || path.isAbsolute(rel) || existsSync(directory))
-    throw new Error('Use a new output directory under .codex-tmp');
+  const directory = resolveNewScratchOutput(
+    path.join(root, '.codex-tmp'),
+    relative,
+    'Use a new output directory under .codex-tmp'
+  );
   mkdirSync(directory, { recursive: true });
   return directory;
 }
@@ -112,8 +101,8 @@ export function hasHeavyTopicEvidence(transcript, topic) {
 
 function generate(adb, serial, output, flags, heavyTopicRun) {
   const androidProject = flags['android-project'];
-  if (!/^emulator-\d+$/u.test(serial) || adb('emu', 'avd', 'name').split(/\r?\n/u)[0].trim() !== profileAvd) {
-    throw new Error(`Generation requires the isolated ${profileAvd} AVD`);
+  if (!/^emulator-\d+$/u.test(serial) || !profileAvds.includes(adb('emu', 'avd', 'name').split(/\r?\n/u)[0].trim())) {
+    throw new Error(`Generation requires an isolated AVD: ${profileAvds.join(' or ')}`);
   }
   if (adb('shell', 'getprop', 'ro.build.version.sdk').trim() !== '35') throw new Error('Expected Android API 35');
   const before = readInstalledDeviceApk(adb, reader);
@@ -171,7 +160,30 @@ function assertInstallation(adb, expected) {
   }
 }
 
-function measure(adb, serial, output, flags, heavyTopicRun) {
+export function assertBenchmarkMetrics(directory, scenario, iterations) {
+  const files = readdirSync(directory).filter((name) => name.endsWith('-benchmarkData.json'));
+  const results = files.flatMap(
+    (file) => JSON.parse(readFileSync(path.join(directory, file), 'utf8')).benchmarks ?? []
+  );
+  const benchmark = results[0];
+  const startup = scenario === 'startup' || scenario === 'startupLayout';
+  const runs = startup
+    ? benchmark?.metrics?.timeToInitialDisplayMs?.runs
+    : benchmark?.sampledMetrics?.frameDurationCpuMs?.runs;
+  const duration = (value) => Number.isFinite(value) && value >= 0;
+  if (
+    results.length !== 1 ||
+    benchmark.className !== `${testPackage}.ReaderBenchmark` ||
+    benchmark.name !== scenario ||
+    benchmark.repeatIterations !== iterations ||
+    !Array.isArray(runs) ||
+    runs.length !== iterations ||
+    !runs.every((run) => (startup ? duration(run) : Array.isArray(run) && run.length > 0 && run.every(duration)))
+  )
+    throw new Error('Missing or mismatched Macrobenchmark metrics for ' + scenario);
+}
+
+export function measureAndroidBenchmark(adb, serial, output, flags, heavyTopicRun) {
   const { apk, 'test-apk': testApk, scenario, compilation } = flags;
   const iterations = Number(flags.iterations);
   if (
@@ -190,8 +202,11 @@ function measure(adb, serial, output, flags, heavyTopicRun) {
     throw new Error('Compilation control requires Android API 34 or later');
   }
   const emulator = /^emulator-\d+$/u.test(serial);
-  if (emulator && adb('emu', 'avd', 'name').split(/\r?\n/u)[0].trim() !== profileAvd)
-    throw new Error(`Emulator smoke measurements require ${profileAvd}`);
+  if (emulator) {
+    const avd = adb('emu', 'avd', 'name').split(/\r?\n/u)[0].trim();
+    if (!profileAvds.includes(avd) || (avd === sharedApi35Avd && sdk !== 35))
+      throw new Error(`Emulator smoke measurements require an isolated AVD: ${profileAvds.join(' or ')}`);
+  }
   const identity = readInstalledDeviceApk(adb, reader);
   const candidate = inspectDeviceApk(apk);
   if (candidate.package !== reader || identity.apkSha256 !== candidate.apkSha256)
@@ -309,7 +324,7 @@ function measure(adb, serial, output, flags, heavyTopicRun) {
     emulator,
     observedFilter,
     ...heavyTopicEvidence,
-    passed,
+    passed: false,
     verificationBlocked,
     rejectedPreparations,
     apkSha256: candidate.apkSha256,
@@ -321,7 +336,8 @@ function measure(adb, serial, output, flags, heavyTopicRun) {
     searchActions,
     returnActions
   };
-  writeFileSync(path.join(output, 'measurement.json'), JSON.stringify(result, null, 2));
+  const measurementFile = path.join(output, 'measurement.json');
+  writeFileSync(measurementFile, JSON.stringify(result, null, 2));
   if (verificationBlocked) {
     try {
       if (adb('shell', `if [ -d ${remote} ]; then echo present; fi`).trim() === 'present') adb('pull', remote, output);
@@ -347,8 +363,7 @@ function measure(adb, serial, output, flags, heavyTopicRun) {
   adb('pull', remote, output);
   if (observedFilter !== (compilation === 'none' ? 'verify' : 'speed-profile'))
     throw new Error('ART compilation changed during the run');
-  if (!readdirSync(path.join(output, path.posix.basename(remote))).some((name) => name.endsWith('-benchmarkData.json')))
-    throw new Error('Missing Macrobenchmark metrics');
+  assertBenchmarkMetrics(path.join(output, path.posix.basename(remote)), scenario, iterations);
   if (scenario === 'historyCold' && historyActions.length !== iterations)
     throw new Error('Missing history action evidence');
   if (scenario === 'searchWarm' && searchActions.length !== 2 * iterations)
@@ -373,6 +388,7 @@ function measure(adb, serial, output, flags, heavyTopicRun) {
       throw new Error('Invalid startup sample coverage. Check the local measurement report');
     }
   }
+  writeFileSync(measurementFile, JSON.stringify({ ...result, passed: true }, null, 2));
 }
 
 function main() {
@@ -403,10 +419,10 @@ function main() {
   const output = outputDirectory(values.output);
   if (action === 'fixture') fixture(output);
   if (action === 'generate') generate(adb, values.serial, output, values, heavyTopicRun);
-  if (action === 'measure') measure(adb, values.serial, output, values, heavyTopicRun);
+  if (action === 'measure') measureAndroidBenchmark(adb, values.serial, output, values, heavyTopicRun);
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (import.meta.main) {
   try {
     main();
   } catch (error) {

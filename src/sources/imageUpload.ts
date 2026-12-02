@@ -1,5 +1,4 @@
 import type { Source } from '@/domain/forum/models';
-import { sourceSupportsTopicAction } from '@/domain/forum/sourceCatalog';
 import type { UploadImageAsset } from '@/platform/media/prepareUploadImage';
 
 type ReplyImageAsset = {
@@ -12,10 +11,6 @@ type ReplyImageAsset = {
 export type NormalizedReplyImageAsset = UploadImageAsset;
 
 export const MAX_REPLY_IMAGE_UPLOAD_BYTES = 20 * 1024 * 1024;
-
-export function replyImageUploadSupported(source?: Source) {
-  return sourceSupportsTopicAction(source, 'upload');
-}
 
 export function normalizeReplyImageAsset(asset: ReplyImageAsset): NormalizedReplyImageAsset {
   const uri = String(asset.uri || '').trim();

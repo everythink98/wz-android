@@ -23,6 +23,19 @@ const signing = {
   WZ_ANDROID_KEY_PASSWORD: 'key-secret'
 };
 
+function writeAppTestSources(root: string) {
+  const directory = path.join(root, 'tests/native');
+  mkdirSync(directory, { recursive: true });
+  for (const owner of nativeTestTasks[':app:testReleaseUnitTest'].classes) {
+    const name = owner.split('.').at(-1)!;
+    const pkg = owner.slice(0, -(name.length + 1));
+    writeFileSync(
+      path.join(directory, `${name}.kt`),
+      `package ${pkg}\nclass ${name} {\n@Test fun behavior() {}\n@Test fun recovery() {}\n}`
+    );
+  }
+}
+
 function writeAppTestReports(androidDir: string) {
   const plan = nativeTestTasks[':app:testReleaseUnitTest'];
   const directory = path.resolve(androidDir, '..', plan.reports);
@@ -30,7 +43,7 @@ function writeAppTestReports(androidDir: string) {
   for (const name of plan.classes) {
     writeFileSync(
       path.join(directory, `TEST-${name}.xml`),
-      `<testsuite name="${name}" tests="1" skipped="0" failures="0" errors="0"/>`
+      `<testsuite name="${name}" tests="2"><testcase classname="${name}" name="behavior"/><testcase classname="${name}" name="recovery"/></testsuite>`
     );
   }
   return directory;
@@ -53,9 +66,12 @@ describe('Java version provenance', () => {
   });
 
   it.each([
-    'Picked up JAVA_TOOL_OPTIONS: -DwzReviewMarker=manifest-probe',
-    'openjdk version "17.0.12" 2024-07-16 LTS\njava version "21.0.4" 2024-07-16 LTS\nwzReviewMarker=manifest-probe'
-  ])('rejects zero or conflicting matches without echoing raw output', (output) => {
+    ['no version line', 'Picked up JAVA_TOOL_OPTIONS: -DwzReviewMarker=manifest-probe'],
+    [
+      'conflicting versions',
+      'openjdk version "17.0.12" 2024-07-16 LTS\njava version "21.0.4" 2024-07-16 LTS\nwzReviewMarker=manifest-probe'
+    ]
+  ])('rejects %s without echoing raw output', (_condition, output) => {
     let message = '';
     try {
       parseJavaVersionOutput(output);
@@ -225,6 +241,7 @@ describe('release environment boundary', () => {
       const directory = mkdtempSync(path.join(tmpdir(), 'wz-release-stages-'));
       const androidDir = path.join(directory, 'android');
       try {
+        writeAppTestSources(directory);
         runReleaseBuildStages({
           androidDir,
           builtAbis: ['arm64-v8a', 'x86_64'],
@@ -263,35 +280,52 @@ describe('release environment boundary', () => {
     }
   );
 
-  it.each(['stale', 'skipped'])(
-    'rejects %s App Native evidence before signed assembly even when Gradle exits successfully',
-    (failure) => {
-      const directory = mkdtempSync(path.join(tmpdir(), 'wz-release-evidence-'));
-      const androidDir = path.join(directory, 'android');
-      const calls: string[][] = [];
-      try {
-        expect(() =>
-          runReleaseBuildStages({
-            androidDir,
-            builtAbis: ['arm64-v8a', 'x86_64'],
-            ordinaryEnv: {},
-            releaseEnv: signing,
-            run: (_command: string, args: string[]) => {
-              calls.push(args);
-              if (!args.includes(':app:testReleaseUnitTest')) return;
-              const reports = writeAppTestReports(androidDir);
-              const owner = nativeTestTasks[':app:testReleaseUnitTest'].classes[0];
-              const file = path.join(reports, `TEST-${owner}.xml`);
-              if (failure === 'stale') utimesSync(file, new Date(0), new Date(0));
-              else writeFileSync(file, `<testsuite name="${owner}" tests="1" skipped="1" failures="0" errors="0"/>`);
-            }
-          })
-        ).toThrow();
-        expect(calls).toHaveLength(1);
-        expect(calls[0]).not.toContain(':app:assembleRelease');
-      } finally {
-        rmSync(directory, { recursive: true, force: true });
-      }
+  it.each([
+    ['stale', 'behavior'],
+    ['skipped', 'behavior'],
+    ['missing method', 'recovery'],
+    ['unexpected method', 'outsideThisRun']
+  ])('rejects %s App Native evidence before signed assembly even when Gradle exits successfully', (failure, method) => {
+    const directory = mkdtempSync(path.join(tmpdir(), 'wz-release-evidence-'));
+    const androidDir = path.join(directory, 'android');
+    const calls: string[][] = [];
+    const owner = nativeTestTasks[':app:testReleaseUnitTest'].classes[0];
+    try {
+      writeAppTestSources(directory);
+      expect(() =>
+        runReleaseBuildStages({
+          androidDir,
+          builtAbis: ['arm64-v8a', 'x86_64'],
+          ordinaryEnv: {},
+          releaseEnv: signing,
+          run: (_command: string, args: string[]) => {
+            calls.push(args);
+            if (!args.includes(':app:testReleaseUnitTest')) return;
+            const reports = writeAppTestReports(androidDir);
+            const file = path.join(reports, `TEST-${owner}.xml`);
+            if (failure === 'stale') utimesSync(file, new Date(0), new Date(0));
+            else if (failure === 'unexpected method')
+              writeFileSync(
+                path.join(reports, 'TEST-extra.xml'),
+                `<testsuite name="${owner}" tests="1"><testcase classname="${owner}" name="outsideThisRun"/></testsuite>`
+              );
+            else if (failure === 'missing method')
+              writeFileSync(
+                file,
+                `<testsuite name="${owner}" tests="1"><testcase classname="${owner}" name="behavior"/></testsuite>`
+              );
+            else
+              writeFileSync(
+                file,
+                `<testsuite name="${owner}" tests="1" skipped="1"><testcase classname="${owner}" name="behavior"><skipped/></testcase></testsuite>`
+              );
+          }
+        })
+      ).toThrow(`${owner}#${method}`);
+      expect(calls).toHaveLength(1);
+      expect(calls[0]).not.toContain(':app:assembleRelease');
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
     }
-  );
+  });
 });

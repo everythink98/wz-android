@@ -14,21 +14,23 @@ export interface LibraryFilters {
 
 export const allLibraryFilters: LibraryFilters = { source: 'all', category: 'all' };
 
+export function scopeLibraryFilters(selection: LibraryFilters, enabledSources: readonly Source[]) {
+  return selection.source === 'all' || enabledSources.includes(selection.source) ? selection : allLibraryFilters;
+}
+
 export function resolveLibraryFilters(
   selection: LibraryFilters,
   enabledSources: readonly Source[],
   categories: Category[],
   categoriesReady: boolean
 ) {
-  const source = selection.source === 'all' || enabledSources.includes(selection.source) ? selection.source : 'all';
+  const { source, category: requestedCategory } = scopeLibraryFilters(selection, enabledSources);
   const categoryItems = libraryCategoryFilterItems(
     categories.filter((item) => enabledSources.includes(item.source)),
     source
   );
   const category =
-    source === selection.source && (!categoriesReady || categoryItems.some((item) => item.value === selection.category))
-      ? selection.category
-      : 'all';
+    !categoriesReady || categoryItems.some((item) => item.value === requestedCategory) ? requestedCategory : 'all';
   return { source, category, categoryItems };
 }
 
@@ -68,6 +70,8 @@ export function groupLibraryRecordsByTime(records: TopicRecord[], now = new Date
   todayStart.setHours(0, 0, 0, 0);
   const weekStart = new Date(todayStart);
   weekStart.setDate(weekStart.getDate() - 6);
+  const todayTime = todayStart.getTime();
+  const weekTime = weekStart.getTime();
   const groups: LibrarySection[] = [
     { label: '今天', records: [] },
     { label: '本周', records: [] },
@@ -75,8 +79,8 @@ export function groupLibraryRecordsByTime(records: TopicRecord[], now = new Date
   ];
   for (const record of records) {
     const time = Date.parse(record.savedAt);
-    if (Number.isFinite(time) && time >= todayStart.getTime()) groups[0].records.push(record);
-    else if (Number.isFinite(time) && time >= weekStart.getTime()) groups[1].records.push(record);
+    if (time >= todayTime) groups[0].records.push(record);
+    else if (time >= weekTime) groups[1].records.push(record);
     else groups[2].records.push(record);
   }
   return groups.filter((group) => group.records.length > 0);

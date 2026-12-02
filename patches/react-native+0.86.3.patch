@@ -82,7 +82,7 @@ index ec04d15..325142d 100644
        view.updateCallerContext(
            callerContextFactory.getOrCreateCallerContext(
 diff --git a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/image/ReactImageView.kt b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/image/ReactImageView.kt
-index 1e91267..c70a9a2 100644
+index 1e91267..bdb2192 100644
 --- a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/image/ReactImageView.kt
 +++ b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/image/ReactImageView.kt
 @@ -76,6 +76,9 @@ import com.facebook.react.views.imagehelper.MultiSourceHelper.getBestSourceForSi
@@ -110,7 +110,7 @@ index 1e91267..c70a9a2 100644
    private var resizeMultiplier = 1.0f
    private var resizeMethod = ImageResizeMethod.AUTO
  
-@@ -120,78 +125,21 @@ public class ReactImageView(
+@@ -120,78 +125,22 @@ public class ReactImageView(
      }
    }
  
@@ -195,10 +195,11 @@ index 1e91267..c70a9a2 100644
 -              )
 -            }
 -          }
++      hierarchy.setProgressBarImage(null)
      }
      isDirty = true
    }
-@@ -375,10 +323,12 @@ public class ReactImageView(
+@@ -375,10 +324,12 @@ public class ReactImageView(
          super.onDraw(canvas)
        } catch (e: RuntimeException) {
          // Only provide updates if downloadListener is set (shouldNotify is true)
@@ -212,7 +213,7 @@ index 1e91267..c70a9a2 100644
            )
          }
        }
-@@ -450,6 +400,72 @@ public class ReactImageView(
+@@ -450,6 +401,72 @@ public class ReactImageView(
      val uri = imageSource.uri
      val cacheControl = imageSource.cacheControl
      val requestLevel = computeRequestLevel(cacheControl)
@@ -285,7 +286,7 @@ index 1e91267..c70a9a2 100644
  
      val postprocessorList = mutableListOf<Postprocessor>()
      iterativeBoxBlurPostProcessor?.let { postprocessorList.add(it) }
-@@ -511,20 +527,20 @@ public class ReactImageView(
+@@ -511,20 +528,20 @@ public class ReactImageView(
        builder.setLowResImageRequest(cachedImageRequestBuilder.build())
      }
  
@@ -1130,9 +1131,10 @@ index e69de29b..230e367a 100644
 +}
 diff --git a/node_modules/react-native/ReactAndroid/src/test/java/com/facebook/react/views/image/ReactImageViewEventTest.kt b/node_modules/react-native/ReactAndroid/src/test/java/com/facebook/react/views/image/ReactImageViewEventTest.kt
 new file mode 100644
+index 0000000..df2d468
 --- /dev/null
 +++ b/node_modules/react-native/ReactAndroid/src/test/java/com/facebook/react/views/image/ReactImageViewEventTest.kt
-@@ -0,0 +1,146 @@
+@@ -0,0 +1,154 @@
 +@file:Suppress("DEPRECATION")
 +
 +package com.facebook.react.views.image
@@ -1265,6 +1267,14 @@ new file mode 100644
 +    view.setSource(JavaOnlyArray.of(JavaOnlyMap.of("uri", "https://example.test/quiet.png")))
 +    view.maybeUpdateView()
 +    assertEquals(count, listeners.size)
++    events.clear()
++    view.hierarchy.setProgress(0.5f, true)
++    assertTrue("A quiet source must not emit the previous request's progress", events.isEmpty())
++    view.setShouldNotifyLoadEvents(true)
++    request("wz-inline-attempt-next", "https://example.test/next.png")
++    events.clear()
++    view.hierarchy.setProgress(0.75f, true)
++    assertEquals("wz-inline-attempt-next", events.single().internal_getEventData()!!.getString("requestGeneration"))
 +  }
 +
 +  private fun request(generation: String, uri: String): ControllerListener<ImageInfo> {
@@ -1600,28 +1610,171 @@ diff --git a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/r
    override fun redBoxV2Android(): Boolean = false
  
 diff --git a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/MaintainVisibleScrollPositionHelper.kt b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/MaintainVisibleScrollPositionHelper.kt
+index 2bee605..8ab0022 100644
 --- a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/MaintainVisibleScrollPositionHelper.kt
 +++ b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/MaintainVisibleScrollPositionHelper.kt
-@@ -34,6 +34,10 @@
- ) : UIManagerListener where ScrollViewT : HasSmoothScroll?, ScrollViewT : ViewGroup? {
+@@ -10,6 +10,8 @@ package com.facebook.react.views.scroll
+ import android.graphics.Rect
+ import android.view.View
+ import android.view.ViewGroup
++import android.view.ViewTreeObserver
++import com.facebook.react.R
+ import com.facebook.react.bridge.ReactContext
+ import com.facebook.react.bridge.ReadableMap
+ import com.facebook.react.bridge.UIManager
+@@ -19,6 +21,8 @@ import com.facebook.react.common.annotations.UnstableReactNativeAPI
+ import com.facebook.react.uimanager.UIManagerHelper
+ import com.facebook.react.uimanager.common.UIManagerType
+ import com.facebook.react.views.scroll.ReactScrollViewHelper.HasSmoothScroll
++import com.facebook.react.views.scroll.ReactScrollViewHelper.HasScrollEventThrottle
++import com.facebook.react.views.scroll.ReactScrollViewHelper.HasScrollState
+ import com.facebook.react.views.view.ReactViewGroup
+ import java.lang.ref.WeakReference
+ 
+@@ -31,21 +35,50 @@ import java.lang.ref.WeakReference
+ internal class MaintainVisibleScrollPositionHelper<ScrollViewT>(
+     private val scrollView: ScrollViewT,
+     private val horizontal: Boolean,
+-) : UIManagerListener where ScrollViewT : HasSmoothScroll?, ScrollViewT : ViewGroup? {
++) : UIManagerListener where
++    ScrollViewT : HasSmoothScroll,
++    ScrollViewT : HasScrollEventThrottle,
++    ScrollViewT : HasScrollState,
++    ScrollViewT : ViewGroup {
  
    var config: Config? = null
 +    set(value) {
 +      field = value
-+      if (value == null) resetAnchor()
++      if (value == null) {
++        flashListAnchor = null
++        resetAnchor()
++      }
 +    }
    private var firstVisibleViewRef: WeakReference<View>? = null
    private var prevFirstVisibleFrame: Rect? = null
    private var isListening = false
-@@ -82,12 +86,24 @@
++  private sealed interface AnchorBinding {
++    data object Missing : AnchorBinding
++    data class Bound(val view: WeakReference<View>, val reactTag: Int, val position: Int) :
++        AnchorBinding
++  }
++
++  private var flashListAnchor: AnchorBinding? = null
++  private data class LayoutCheck(val observer: ViewTreeObserver, val reattached: Boolean)
++  private var layoutCheck: LayoutCheck? = null
++  private val checkAttachedLayout = ViewTreeObserver.OnPreDrawListener {
++    if (updateFlashListAnchor() != AnchorUpdate.WaitingForLayout) stopCheckingLayout()
++    true
++  }
++
++  private enum class AnchorUpdate { Legacy, WaitingForLayout, Settled }
+ 
+   private val contentView: ReactViewGroup?
+-    get() = scrollView?.getChildAt(0) as ReactViewGroup?
++    get() = scrollView.getChildAt(0) as? ReactViewGroup
++
++  private val scrollState
++    get() = scrollView.reactScrollViewScrollState
+ 
+   private val uIManager: UIManager
+     get() =
+         checkNotNull(
+             UIManagerHelper.getUIManager(
+-                checkNotNull(scrollView?.context as ReactContext?),
++                scrollView.context as ReactContext,
+                 UIManagerType.FABRIC,
+             )
+         )
+@@ -71,10 +104,12 @@ internal class MaintainVisibleScrollPositionHelper<ScrollViewT>(
+     }
+     isListening = true
+     uIManager.addUIManagerEventListener(this)
++    checkNextLayout(reattached = flashListAnchor != null)
+   }
+ 
+   /** Stop listening to view hierarchy updates. Should be called before this is destroyed. */
+   fun stop() {
++    stopCheckingLayout()
+     if (!isListening) {
+       return
+     }
+@@ -82,12 +117,91 @@ internal class MaintainVisibleScrollPositionHelper<ScrollViewT>(
      uIManager.removeUIManagerEventListener(this)
    }
  
++  private fun checkNextLayout(reattached: Boolean) {
++    if (layoutCheck != null || !scrollView.isAttachedToWindow) return
++    val observer = scrollView.viewTreeObserver
++    layoutCheck = LayoutCheck(observer, reattached)
++    observer.addOnPreDrawListener(checkAttachedLayout)
++  }
++
++  private fun stopCheckingLayout() {
++    layoutCheck?.observer?.takeIf { it.isAlive }?.removeOnPreDrawListener(checkAttachedLayout)
++    layoutCheck = null
++  }
++
 +  private fun resetAnchor() {
 +    firstVisibleViewRef = null
 +    prevFirstVisibleFrame = null
-+    (scrollView as? ReactScrollViewHelper.HasScrollState)
-+        ?.reactScrollViewScrollState?.contentOffsetCorrection?.set(0, 0)
++    scrollState.contentOffsetCorrection.set(0, 0)
++  }
++
++  private fun View?.requestId(): Long? {
++    val nativeId = this?.getTag(R.id.view_tag_native_id) as? String ?: return null
++    if (!nativeId.startsWith(FLASH_LIST_ANCHOR_PREFIX)) return null
++    return nativeId.substring(FLASH_LIST_ANCHOR_PREFIX.length).toLongOrNull()
++  }
++
++  private fun updateFlashListAnchor(): AnchorUpdate {
++    val config = config ?: return AnchorUpdate.Legacy
++    val content = contentView
++    val view = content?.getChildAt(config.minIndexForVisible)
++    val requestId = view.requestId()
++    val binding = flashListAnchor
++    if (binding == null && requestId == null) return AnchorUpdate.Legacy
++    if (!scrollView.isAttachedToWindow || !scrollView.isLaidOut ||
++        scrollView.width <= 0 || scrollView.height <= 0 || content == null ||
++        (requestId != null && (content.width <= 0 || content.height <= 0))
++    ) return AnchorUpdate.WaitingForLayout
++
++    val previous = binding as? AnchorBinding.Bound
++    val sameAnchor = previous != null && requestId != null &&
++        previous.view.get() === view && previous.reactTag == view?.id
++    val reason = when {
++      binding == null -> if (scrollState.correctionCycleId == 0L) "initial" else "anchor-reset"
++      previous != null && !sameAnchor -> "anchor-reset"
++      layoutCheck?.reattached == true -> "reattach"
++      else -> null
++    }
++    if (reason != null) {
++      resetAnchor()
++      scrollState.correctionCycleId = ++nextCycleId
++      scrollState.correctionReason = reason
++    }
++
++    val previousRequest = scrollState.correctionRequestId
++    val previousOffset = if (horizontal) scrollView.scrollX else scrollView.scrollY
++    if (view != null && requestId != null) {
++      val position = if (horizontal) view.left else view.top
++      val delta = if (sameAnchor && previous != null) position - previous.position else 0
++      flashListAnchor = AnchorBinding.Bound(WeakReference(view), view.id, position)
++      scrollState.correctionRequestId = maxOf(previousRequest, requestId)
++      if (delta != 0) {
++        scrollView.scrollToPreservingMomentum(
++            scrollView.scrollX + if (horizontal) delta else 0,
++            scrollView.scrollY + if (horizontal) 0 else delta,
++            true,
++        )
++      }
++    } else {
++      flashListAnchor = AnchorBinding.Missing
++    }
++    val currentOffset = if (horizontal) scrollView.scrollX else scrollView.scrollY
++    if (reason != null || scrollState.correctionRequestId != previousRequest || currentOffset != previousOffset) {
++      ReactScrollViewHelper.emitScrollCorrection(scrollView)
++    }
++    return AnchorUpdate.Settled
 +  }
 +
    private fun updateScrollPositionInternal() {
@@ -1629,8 +1782,8 @@ diff --git a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/r
      val firstVisibleViewRef = firstVisibleViewRef ?: return
      val prevFirstVisibleFrame = prevFirstVisibleFrame ?: return
 -    val firstVisibleView = firstVisibleViewRef.get() ?: return
+-    val scrollView = scrollView ?: return
 +    val firstVisibleView = firstVisibleViewRef.get()
-     val scrollView = scrollView ?: return
 +    if (firstVisibleView == null || firstVisibleView.parent !== contentView) {
 +      // Fabric can mount a new anchor while skipping an intermediate disabled revision.
 +      resetAnchor()
@@ -1639,84 +1792,201 @@ diff --git a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/r
  
      val newFrame = Rect()
      firstVisibleView.getHitRect(newFrame)
-@@ -96,6 +112,9 @@
+@@ -96,7 +210,9 @@ internal class MaintainVisibleScrollPositionHelper<ScrollViewT>(
        val deltaX = newFrame.left - prevFirstVisibleFrame.left
        if (deltaX != 0) {
          val scrollX = scrollView.scrollX
+-        scrollView.scrollToPreservingMomentum(scrollX + deltaX, scrollView.scrollY)
 +        // scrollTo can synchronously emit an event; tag its coordinate system first.
-+        (scrollView as? ReactScrollViewHelper.HasScrollState)
-+            ?.reactScrollViewScrollState?.contentOffsetCorrection?.offset(deltaX, 0)
-         scrollView.scrollToPreservingMomentum(scrollX + deltaX, scrollView.scrollY)
++        scrollState.contentOffsetCorrection.offset(deltaX, 0)
++        scrollView.scrollToPreservingMomentum(scrollX + deltaX, scrollView.scrollY, false)
          this.prevFirstVisibleFrame = newFrame
          if (config.autoScrollToTopThreshold != null && scrollX <= config.autoScrollToTopThreshold) {
-@@ -106,6 +125,8 @@
+           scrollView.reactSmoothScrollTo(0, scrollView.scrollY)
+@@ -106,7 +222,8 @@ internal class MaintainVisibleScrollPositionHelper<ScrollViewT>(
        val deltaY = newFrame.top - prevFirstVisibleFrame.top
        if (deltaY != 0) {
          val scrollY = scrollView.scrollY
-+        (scrollView as? ReactScrollViewHelper.HasScrollState)
-+            ?.reactScrollViewScrollState?.contentOffsetCorrection?.offset(0, deltaY)
-         scrollView.scrollToPreservingMomentum(scrollView.scrollX, scrollY + deltaY)
+-        scrollView.scrollToPreservingMomentum(scrollView.scrollX, scrollY + deltaY)
++        scrollState.contentOffsetCorrection.offset(0, deltaY)
++        scrollView.scrollToPreservingMomentum(scrollView.scrollX, scrollY + deltaY, false)
          this.prevFirstVisibleFrame = newFrame
          if (config.autoScrollToTopThreshold != null && scrollY <= config.autoScrollToTopThreshold) {
+           scrollView.reactSmoothScrollTo(scrollView.scrollX, 0)
+@@ -117,8 +234,8 @@ internal class MaintainVisibleScrollPositionHelper<ScrollViewT>(
+ 
+   private fun computeTargetView() {
+     val config = config ?: return
+-    val scrollView = scrollView ?: return
+     val contentView = contentView ?: return
++    if (flashListAnchor != null || contentView.getChildAt(config.minIndexForVisible).requestId() != null) return
+ 
+     val currentScroll = if (horizontal) scrollView.scrollX else scrollView.scrollY
+     for (i in config.minIndexForVisible until contentView.childCount) {
+@@ -148,7 +265,11 @@ internal class MaintainVisibleScrollPositionHelper<ScrollViewT>(
+   }
+ 
+   override fun didMountItems(uiManager: UIManager) {
+-    updateScrollPositionInternal()
++    when (updateFlashListAnchor()) {
++      AnchorUpdate.Legacy -> updateScrollPositionInternal()
++      AnchorUpdate.Settled -> stopCheckingLayout()
++      AnchorUpdate.WaitingForLayout -> checkNextLayout(reattached = false)
++    }
+   }
+ 
+   override fun didDispatchMountItems(uiManager: UIManager) {
+@@ -158,4 +279,11 @@ internal class MaintainVisibleScrollPositionHelper<ScrollViewT>(
+   override fun didScheduleMountItems(uiManager: UIManager) {
+     // noop
+   }
++
++  private companion object {
++    const val FLASH_LIST_ANCHOR_PREFIX = "wz-flash-list-anchor:"
++    // A React list can keep its controller while Fabric replaces its native ScrollView.
++    // Allocate on the UI thread so queued events from the former view still sort before this one.
++    var nextCycleId = 0L
++  }
+ }
 diff --git a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactScrollViewHelper.kt b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactScrollViewHelper.kt
+index 98b52e0..e3257f2 100644
 --- a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactScrollViewHelper.kt
 +++ b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactScrollViewHelper.kt
-@@ -135,6 +135,8 @@
+@@ -100,6 +100,11 @@ public object ReactScrollViewHelper {
+     emitScrollEvent(scrollView, ScrollEventType.MOMENTUM_END)
+   }
+ 
++  internal fun <T> emitScrollCorrection(scrollView: T)
++      where T : HasScrollEventThrottle, T : ViewGroup {
++    emitScrollEvent(scrollView, ScrollEventType.CORRECTION, 0f, 0f)
++  }
++
+   private fun <T> emitScrollEvent(scrollView: T, scrollEventType: ScrollEventType)
+       where T : HasScrollEventThrottle?, T : ViewGroup {
+     emitScrollEvent(scrollView, scrollEventType, 0f, 0f)
+@@ -123,8 +128,10 @@ public object ReactScrollViewHelper {
+       return
+     }
+     val contentView = scrollView.getChildAt(0) ?: return
+-    for (scrollListener in scrollListeners.toList()) {
+-      scrollListener.get()?.onScroll(scrollView, scrollEventType, xVelocity, yVelocity)
++    if (scrollEventType != ScrollEventType.CORRECTION) {
++      for (scrollListener in scrollListeners.toList()) {
++        scrollListener.get()?.onScroll(scrollView, scrollEventType, xVelocity, yVelocity)
++      }
+     }
+     val reactContext = scrollView.context as ReactContext
+     val surfaceId = UIManagerHelper.getSurfaceId(reactContext)
+@@ -135,6 +142,7 @@ public object ReactScrollViewHelper {
      // this since the crash is usually a red herring.
      val eventDispatcher = UIManagerHelper.getEventDispatcher(reactContext)
      if (eventDispatcher != null) {
-+      val correction =
-+          (scrollView as? HasScrollState)?.reactScrollViewScrollState?.contentOffsetCorrection
++      val state = (scrollView as? HasScrollState)?.reactScrollViewScrollState
        eventDispatcher.dispatchEvent(
            ScrollEvent.obtain(
                surfaceId,
-@@ -149,6 +151,7 @@
+@@ -149,6 +157,13 @@ public object ReactScrollViewHelper {
                scrollView.width,
                scrollView.height,
            )
-+              .withContentOffsetCorrection(correction?.x ?: 0, correction?.y ?: 0)
++              .withContentOffsetCorrection(
++                  state?.contentOffsetCorrection?.x ?: 0,
++                  state?.contentOffsetCorrection?.y ?: 0,
++                  state?.correctionCycleId ?: 0,
++                  state?.correctionRequestId ?: 0,
++                  state?.correctionReason,
++              )
        )
        if (scrollEventType == ScrollEventType.SCROLL) {
          scrollView.lastScrollDispatchTime = now
-@@ -633,6 +636,8 @@
+@@ -440,7 +455,9 @@ public object ReactScrollViewHelper {
+     // "more correct" scroll position. It will frequently be /incorrect/ but this decreases
+     // the error as much as possible.
+     updateFabricScrollState(scrollView, scrollView.scrollX, scrollView.scrollY)
+-    emitScrollEvent(scrollView, xVelocity, yVelocity)
++    if (!scrollView.reactScrollViewScrollState.applyingOffsetCorrection) {
++      emitScrollEvent(scrollView, xVelocity, yVelocity)
++    }
+   }
+ 
+   public fun <T> registerFlingAnimator(scrollView: T)
+@@ -633,6 +650,8 @@ public object ReactScrollViewHelper {
        var scrollAwayPaddingBottom: Int = 0,
        /** Get the Fabric state of last scroll position */
        val lastStateUpdateScroll: Point = Point(-1, -1),
-+      /** Cumulative MVCP layout correction, before native clamping or reader movement. */
++      /** Cumulative MVCP correction used to remove layout movement from gestures. */
 +      val contentOffsetCorrection: Point = Point(),
        /** Get true if the previous animation was canceled */
        var isCanceled: Boolean = false,
        /** Get true if previous animation was finished */
+@@ -642,6 +661,15 @@ public object ReactScrollViewHelper {
+       /** Get true if the component submitted the state through user scrolling */
+       var isUpdatedByScroll: Boolean = false,
+   ) {
++    internal var correctionCycleId = 0L
++    internal var correctionRequestId = 0L
++    internal var correctionReason: String? = null
++    public var applyingOffsetCorrection: Boolean = false
++
++    public fun recordOffsetCorrection(dx: Int, dy: Int) {
++      if (applyingOffsetCorrection) contentOffsetCorrection.offset(dx, dy)
++    }
++
+     /** Set the final scroll position after scrolling animation is finished */
+     public fun setFinalAnimatedPositionScroll(
+         finalAnimatedPositionScrollX: Int,
+@@ -694,6 +722,6 @@ public object ReactScrollViewHelper {
+   public interface HasSmoothScroll {
+     public fun reactSmoothScrollTo(x: Int, y: Int)
+ 
+-    public fun scrollToPreservingMomentum(x: Int, y: Int)
++    public fun scrollToPreservingMomentum(x: Int, y: Int, recordCorrection: Boolean)
+   }
+ }
 diff --git a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ScrollEvent.kt b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ScrollEvent.kt
+index e7bcd77c..d7730fcc 100644
 --- a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ScrollEvent.kt
 +++ b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ScrollEvent.kt
-@@ -31,6 +31,8 @@
+@@ -31,6 +31,11 @@ public class ScrollEvent private constructor() : Event<ScrollEvent>() {
    private var scrollViewHeight = 0
    private var scrollEventType: ScrollEventType? = null
    private var timestamp: Long = 0
 +  private var contentOffsetCorrectionX = 0
 +  private var contentOffsetCorrectionY = 0
++  private var correctionCycleId = 0L
++  private var correctionRequestId = 0L
++  private var correctionReason: String? = null
  
    override fun onDispose() {
      try {
-@@ -68,8 +70,16 @@
+@@ -68,6 +73,26 @@ public class ScrollEvent private constructor() : Event<ScrollEvent>() {
      this.scrollViewWidth = scrollViewWidth
      this.scrollViewHeight = scrollViewHeight
      this.timestamp = timestampMs
 +    contentOffsetCorrectionX = 0
 +    contentOffsetCorrectionY = 0
-   }
- 
-+  public fun withContentOffsetCorrection(x: Int, y: Int): ScrollEvent {
-+    contentOffsetCorrectionX = x
-+    contentOffsetCorrectionY = y
-+    return this
++    correctionCycleId = 0L
++    correctionRequestId = 0L
++    correctionReason = null
 +  }
 +
-   override fun getEventName(): String =
-       ScrollEventType.getJSEventName(Assertions.assertNotNull(scrollEventType))
++  internal fun withContentOffsetCorrection(
++      x: Int,
++      y: Int,
++      cycleId: Long,
++      requestId: Long,
++      reason: String?,
++  ): ScrollEvent {
++    contentOffsetCorrectionX = x
++    contentOffsetCorrectionY = y
++    correctionCycleId = cycleId
++    correctionRequestId = requestId
++    correctionReason = reason
++    return this
+   }
  
-@@ -93,6 +103,11 @@
+   override fun getEventName(): String =
+@@ -93,6 +118,11 @@ public class ScrollEvent private constructor() : Event<ScrollEvent>() {
        put("height", toDIPFromPixel(contentHeight.toFloat()).toDouble())
      }
  
@@ -1728,19 +1998,25 @@ diff --git a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/r
      val layoutMeasurement = buildReadableMap {
        put("width", toDIPFromPixel(scrollViewWidth.toFloat()).toDouble())
        put("height", toDIPFromPixel(scrollViewHeight.toFloat()).toDouble())
-@@ -106,6 +121,7 @@
+@@ -106,6 +136,12 @@ public class ScrollEvent private constructor() : Event<ScrollEvent>() {
      val event = Arguments.createMap()
      event.putMap("contentInset", contentInset)
      event.putMap("contentOffset", contentOffset)
 +    event.putMap("contentOffsetCorrection", contentOffsetCorrection)
++    if (correctionCycleId > 0) {
++      event.putDouble("scrollCorrectionCycle", correctionCycleId.toDouble())
++      event.putDouble("scrollCorrectionRequestId", correctionRequestId.toDouble())
++      correctionReason?.let { event.putString("scrollCorrectionReason", it) }
++    }
      event.putMap("contentSize", contentSize)
      event.putMap("layoutMeasurement", layoutMeasurement)
      event.putMap("velocity", velocity)
 diff --git a/node_modules/react-native/ReactAndroid/src/test/java/com/facebook/react/views/scroll/MaintainVisibleScrollPositionHelperTest.kt b/node_modules/react-native/ReactAndroid/src/test/java/com/facebook/react/views/scroll/MaintainVisibleScrollPositionHelperTest.kt
 new file mode 100644
+index 0000000..69829c7
 --- /dev/null
 +++ b/node_modules/react-native/ReactAndroid/src/test/java/com/facebook/react/views/scroll/MaintainVisibleScrollPositionHelperTest.kt
-@@ -0,0 +1,289 @@
+@@ -0,0 +1,450 @@
 +/*
 + * Copyright (c) Meta Platforms, Inc. and affiliates.
 + *
@@ -1752,10 +2028,12 @@ new file mode 100644
 +
 +package com.facebook.react.views.scroll
 +
++import android.app.Activity
 +import android.content.Context
 +import android.graphics.Point
 +import android.util.DisplayMetrics
 +import android.view.View
++import android.view.ViewGroup
 +import android.widget.FrameLayout
 +import com.facebook.react.bridge.Arguments
 +import com.facebook.react.bridge.BridgeReactContext
@@ -1768,6 +2046,7 @@ new file mode 100644
 +import com.facebook.react.uimanager.events.EventDispatcher
 +import com.facebook.react.uimanager.events.EventDispatcherProvider
 +import com.facebook.react.views.view.ReactViewGroup
++import com.facebook.react.R
 +import org.junit.After
 +import org.junit.Assert.*
 +import org.junit.Before
@@ -1780,6 +2059,7 @@ new file mode 100644
 +import org.mockito.kotlin.mock
 +import org.mockito.kotlin.whenever
 +import org.robolectric.RobolectricTestRunner
++import org.robolectric.Robolectric
 +import org.robolectric.RuntimeEnvironment
 +import org.robolectric.annotation.Config
 +
@@ -1812,6 +2092,153 @@ new file mode 100644
 +    maps.close()
 +    DisplayMetricsHolder.setWindowDisplayMetrics(null)
 +    DisplayMetricsHolder.setScreenDisplayMetrics(null)
++  }
++
++  @Test
++  fun layoutWithNoMovementStillAcknowledgesTheMountedRequest() {
++    val (scrollView, anchor) = scrollView()
++    val activity = Robolectric.buildActivity(Activity::class.java).setup()
++    try {
++      activity.get().setContentView(scrollView)
++      assertTrue(scrollView.isAttachedToWindow)
++      scrollView.layout(0, 0, 400, 400)
++      (anchor.parent as ReactViewGroup).layout(0, 0, 2000, 2000)
++      anchor.setTag(R.id.view_tag_native_id, "wz-flash-list-anchor:0")
++      val helper = MaintainVisibleScrollPositionHelper(scrollView, false)
++      helper.config = MaintainVisibleScrollPositionHelper.Config(0, null)
++      val uiManager = mock<UIManager>()
++      helper.willMountItems(uiManager)
++      anchor.setTag(R.id.view_tag_native_id, "wz-flash-list-anchor:7")
++      scrollView.scrollEventThrottle = 10_000
++      scrollView.lastScrollDispatchTime = System.currentTimeMillis()
++      helper.didMountItems(uiManager)
++
++      val receipt = events.single()
++      assertEquals("topScrollCorrection", receipt.eventName)
++      assertFalse(receipt.canCoalesce())
++      assertEquals(7.0, receipt.internal_getEventData()!!.getDouble("scrollCorrectionRequestId"), 0.0)
++      assertCorrection(receipt, 0.0, 0.0)
++    } finally {
++      activity.pause().stop().destroy()
++    }
++  }
++
++  @Test
++  fun scrollEventsReportOnlyTheActualClampedMovementOnEitherAxis() {
++    fun <T> checkClamping(scrollView: T, horizontal: Boolean) where
++        T : ViewGroup, T : ReactScrollViewHelper.HasSmoothScroll,
++        T : ReactScrollViewHelper.HasScrollEventThrottle, T : ReactScrollViewHelper.HasScrollState {
++      val activity = Robolectric.buildActivity(Activity::class.java).setup()
++      try {
++        val content = ReactViewGroup(context)
++        val anchor = View(context)
++        scrollView.id = 42
++        scrollView.addView(content)
++        content.addView(anchor)
++        activity.get().setContentView(scrollView)
++        scrollView.layout(0, 0, 400, 400)
++        content.layout(0, 0, 1000, 1000)
++        anchor.layout(100, 100, 100, 100)
++        anchor.setTag(R.id.view_tag_native_id, "wz-flash-list-anchor:0")
++        scrollView.scrollTo(if (horizontal) 588 else 0, if (horizontal) 0 else 588)
++        val helper = MaintainVisibleScrollPositionHelper(scrollView, horizontal)
++        helper.config = MaintainVisibleScrollPositionHelper.Config(0, null)
++        val uiManager = mock<UIManager>()
++        helper.didMountItems(uiManager)
++        val beforeMove = events.size
++        anchor.offsetLeftAndRight(if (horizontal) 80 else 0)
++        anchor.offsetTopAndBottom(if (horizontal) 0 else 80)
++        anchor.setTag(R.id.view_tag_native_id, "wz-flash-list-anchor:2")
++        helper.didMountItems(uiManager)
++
++        assertEquals(if (horizontal) 600 else 0, scrollView.scrollX)
++        assertEquals(if (horizontal) 0 else 600, scrollView.scrollY)
++        val dispatched = events.drop(beforeMove)
++        val receipt = dispatched.last()
++        assertEquals("topScrollCorrection", receipt.eventName)
++        assertEquals(2.0, receipt.internal_getEventData()!!.getDouble("scrollCorrectionRequestId"), 0.0)
++        assertEquals(listOf("topScrollCorrection"), dispatched.map { it.eventName })
++        assertCorrection(receipt, if (horizontal) 6.0 else 0.0, if (horizontal) 0.0 else 6.0)
++        val beforeReaderMovement = events.size
++        scrollView.scrollTo(if (horizontal) 584 else 0, if (horizontal) 0 else 584)
++        assertTrue(events.drop(beforeReaderMovement).any { it.eventName == "topScroll" })
++        ReactScrollViewHelper.emitScrollBeginDragEvent(scrollView)
++        assertCorrection(events.last(), if (horizontal) 6.0 else 0.0, if (horizontal) 0.0 else 6.0)
++      } finally {
++        activity.pause().stop().destroy()
++      }
++    }
++    checkClamping(ReactScrollView(context), false)
++    checkClamping(ReactHorizontalScrollView(context), true)
++    checkClamping(ReactNestedScrollView(context), false)
++  }
++
++  @Test
++  fun aRetainedAnchorSettlesDetachedMovementOnceAndBindsItsReplacement() {
++    val (scrollView, anchor) = scrollView()
++    val activity = Robolectric.buildActivity(Activity::class.java).setup()
++    val uiManager = mock<UIManager>()
++    Mockito.mockStatic(UIManagerHelper::class.java, Mockito.CALLS_REAL_METHODS).use { managers ->
++      managers.`when`<UIManager> { UIManagerHelper.getUIManager(context, UIManagerType.FABRIC) }
++          .thenReturn(uiManager)
++      val container = FrameLayout(activity.get())
++      activity.get().setContentView(container)
++      container.addView(scrollView)
++      val content = anchor.parent as ReactViewGroup
++      val helper = MaintainVisibleScrollPositionHelper(scrollView, false)
++      try {
++        scrollView.layout(0, 0, 400, 400)
++        content.layout(0, 0, 2000, 2000)
++        anchor.layout(1000, 1000, 1000, 1000)
++        anchor.setTag(R.id.view_tag_native_id, "wz-flash-list-anchor:1")
++        helper.config = MaintainVisibleScrollPositionHelper.Config(0, null)
++        helper.start()
++        helper.didMountItems(uiManager)
++        val oldCycle = events.last().internal_getEventData()!!.getDouble("scrollCorrectionCycle")
++
++        helper.stop()
++        container.removeView(scrollView)
++        anchor.offsetTopAndBottom(80)
++        anchor.setTag(R.id.view_tag_native_id, "wz-flash-list-anchor:2")
++        container.addView(scrollView)
++        scrollView.layout(0, 0, 400, 400)
++        content.layout(0, 0, 2000, 0)
++        helper.start()
++        val beforeValidLayout = events.size
++        helper.didMountItems(uiManager)
++        assertEquals(0, scrollView.scrollY)
++        assertEquals(beforeValidLayout, events.size)
++        content.layout(0, 0, 2000, 2000)
++        anchor.layout(1000, 1080, 1000, 1080)
++        scrollView.viewTreeObserver.dispatchOnPreDraw()
++        val reattached = events.last().internal_getEventData()!!
++        assertEquals(80, scrollView.scrollY)
++        assertTrue(reattached.getDouble("scrollCorrectionCycle") > oldCycle)
++        assertEquals(2.0, reattached.getDouble("scrollCorrectionRequestId"), 0.0)
++        val eventCount = events.size
++        helper.didMountItems(uiManager)
++        assertEquals(80, scrollView.scrollY)
++        assertEquals(eventCount, events.size)
++
++        content.removeView(anchor)
++        val replacement = View(context).apply {
++          id = 9
++          layout(1000, 1000, 1000, 1000)
++          setTag(R.id.view_tag_native_id, "wz-flash-list-anchor:4")
++        }
++        content.addView(replacement)
++        helper.didMountItems(uiManager)
++        val rebound = events.last()
++        val reboundPayload = rebound.internal_getEventData()!!
++        assertEquals(80, scrollView.scrollY)
++        assertTrue(reboundPayload.getDouble("scrollCorrectionCycle") > reattached.getDouble("scrollCorrectionCycle"))
++        assertEquals(4.0, reboundPayload.getDouble("scrollCorrectionRequestId"), 0.0)
++        assertCorrection(rebound, 0.0, 0.0)
++      } finally {
++        helper.stop()
++        activity.pause().stop().destroy()
++      }
++    }
 +  }
 +
 +  @Test
@@ -2014,10 +2441,20 @@ new file mode 100644
 +    override var lastScrollDispatchTime = 0L
 +    val correctionsBeforeScroll = mutableListOf<Point>()
 +
-+    override fun scrollToPreservingMomentum(x: Int, y: Int) {
++    override fun scrollToPreservingMomentum(x: Int, y: Int, recordCorrection: Boolean) {
 +      correctionsBeforeScroll.add(Point(reactScrollViewScrollState.contentOffsetCorrection))
-+      scrollTo(x, y)
++      reactScrollViewScrollState.applyingOffsetCorrection = recordCorrection
++      try {
++        scrollTo(x, y)
++      } finally {
++        reactScrollViewScrollState.applyingOffsetCorrection = false
++      }
 +      ReactScrollViewHelper.emitScrollEvent(this, 0f, 0f)
++    }
++
++    override fun onScrollChanged(l: Int, t: Int, oldl: Int, oldt: Int) {
++      reactScrollViewScrollState.recordOffsetCorrection(l - oldl, t - oldt)
++      super.onScrollChanged(l, t, oldl, oldt)
 +    }
 +
 +    override fun reactSmoothScrollTo(x: Int, y: Int) {
@@ -2031,7 +2468,7 @@ new file mode 100644
 +  }
 +}
 diff --git a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactScrollView.java b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactScrollView.java
-index d263aab..4f0815a 100644
+index d263aab7..d57d6e69 100644
 --- a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactScrollView.java
 +++ b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactScrollView.java
 @@ -108,6 +108,9 @@ public class ReactScrollView extends ScrollView
@@ -2099,7 +2536,34 @@ index d263aab..4f0815a 100644
      if (mMaintainVisibleContentPositionHelper != null) {
        mMaintainVisibleContentPositionHelper.stop();
      }
+@@ -580,6 +610,7 @@ public class ReactScrollView extends ScrollView
+ 
+   @Override
+   protected void onScrollChanged(int x, int y, int oldX, int oldY) {
++    mReactScrollViewScrollState.recordOffsetCorrection(x - oldX, y - oldY);
+     Systrace.beginSection(Systrace.TRACE_TAG_REACT, "ReactScrollView.onScrollChanged");
+     try {
+       super.onScrollChanged(x, y, oldX, oldY);
+@@ -1408,9 +1439,14 @@ public class ReactScrollView extends ScrollView
+ 
+   /** Scrolls to a new position preserving any momentum scrolling animation. */
+   @Override
+-  public void scrollToPreservingMomentum(int x, int y) {
+-    scrollTo(x, y);
+-    recreateFlingAnimation(y);
++  public void scrollToPreservingMomentum(int x, int y, boolean recordCorrection) {
++    mReactScrollViewScrollState.setApplyingOffsetCorrection(recordCorrection);
++    try {
++      scrollTo(x, y);
++    } finally {
++      mReactScrollViewScrollState.setApplyingOffsetCorrection(false);
++    }
++    recreateFlingAnimation(recordCorrection ? getScrollY() : y);
+   }
+ 
+   private boolean isContentReady() {
 diff --git a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactHorizontalScrollView.java b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactHorizontalScrollView.java
+index fb8918fc..276e2df7 100644
 --- a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactHorizontalScrollView.java
 +++ b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactHorizontalScrollView.java
 @@ -428,6 +428,7 @@ public class ReactHorizontalScrollView extends HorizontalScrollView
@@ -2110,3 +2574,330 @@ diff --git a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/r
        mMaintainVisibleContentPositionHelper.stop();
        mMaintainVisibleContentPositionHelper = null;
      }
+@@ -632,6 +633,7 @@ public class ReactHorizontalScrollView extends HorizontalScrollView
+ 
+   @Override
+   protected void onScrollChanged(int x, int y, int oldX, int oldY) {
++    mReactScrollViewScrollState.recordOffsetCorrection(x - oldX, y - oldY);
+     if (DEBUG_MODE) {
+       FLog.i(TAG, "onScrollChanged[%d] x %d y %d oldx %d oldy %d", getId(), x, y, oldX, oldY);
+     }
+@@ -1625,9 +1627,14 @@ public class ReactHorizontalScrollView extends HorizontalScrollView
+ 
+   /** Scrolls to a new position preserving any momentum scrolling animation. */
+   @Override
+-  public void scrollToPreservingMomentum(int x, int y) {
+-    scrollTo(x, y);
+-    recreateFlingAnimation(x, Integer.MAX_VALUE);
++  public void scrollToPreservingMomentum(int x, int y, boolean recordCorrection) {
++    mReactScrollViewScrollState.setApplyingOffsetCorrection(recordCorrection);
++    try {
++      scrollTo(x, y);
++    } finally {
++      mReactScrollViewScrollState.setApplyingOffsetCorrection(false);
++    }
++    recreateFlingAnimation(recordCorrection ? getScrollX() : x, Integer.MAX_VALUE);
+   }
+ 
+   private boolean isContentReady() {
+diff --git a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ScrollEventType.kt b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ScrollEventType.kt
+index 94d8d82e..a59e904a 100644
+--- a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ScrollEventType.kt
++++ b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ScrollEventType.kt
+@@ -12,6 +12,7 @@ public enum class ScrollEventType {
+   BEGIN_DRAG,
+   END_DRAG,
+   SCROLL,
++  CORRECTION,
+   MOMENTUM_BEGIN,
+   MOMENTUM_END;
+ 
+@@ -22,6 +23,7 @@ public enum class ScrollEventType {
+           BEGIN_DRAG -> "topScrollBeginDrag"
+           END_DRAG -> "topScrollEndDrag"
+           SCROLL -> "topScroll"
++          CORRECTION -> "topScrollCorrection"
+           MOMENTUM_BEGIN -> "topMomentumScrollBegin"
+           MOMENTUM_END -> "topMomentumScrollEnd"
+         }
+diff --git a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactScrollViewManager.kt b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactScrollViewManager.kt
+index 6139e527..e72eeeb4 100644
+--- a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactScrollViewManager.kt
++++ b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactScrollViewManager.kt
+@@ -445,6 +445,8 @@ constructor(private val fpsListener: FpsListener? = null) :
+     public fun createExportedCustomDirectEventTypeConstants(): Map<String, Any> =
+         mapOf(
+             getJSEventName(ScrollEventType.SCROLL) to mapOf("registrationName" to "onScroll"),
++            getJSEventName(ScrollEventType.CORRECTION) to
++                mapOf("registrationName" to "onScrollCorrection"),
+             getJSEventName(ScrollEventType.BEGIN_DRAG) to
+                 mapOf("registrationName" to "onScrollBeginDrag"),
+             getJSEventName(ScrollEventType.END_DRAG) to
+diff --git a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactNestedScrollViewManager.kt b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactNestedScrollViewManager.kt
+index 46263bdb..19e1cfa3 100644
+--- a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactNestedScrollViewManager.kt
++++ b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactNestedScrollViewManager.kt
+@@ -453,6 +453,8 @@ constructor(private val fpsListener: FpsListener? = null) :
+     public fun createExportedCustomDirectEventTypeConstants(): Map<String, Any> =
+         mapOf(
+             getJSEventName(ScrollEventType.SCROLL) to mapOf("registrationName" to "onScroll"),
++            getJSEventName(ScrollEventType.CORRECTION) to
++                mapOf("registrationName" to "onScrollCorrection"),
+             getJSEventName(ScrollEventType.BEGIN_DRAG) to
+                 mapOf("registrationName" to "onScrollBeginDrag"),
+             getJSEventName(ScrollEventType.END_DRAG) to
+diff --git a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactNestedScrollView.java b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactNestedScrollView.java
+index a49ef046..8e203ace 100644
+--- a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactNestedScrollView.java
++++ b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactNestedScrollView.java
+@@ -403,6 +403,7 @@ class ReactNestedScrollView extends NestedScrollView
+       mMaintainVisibleContentPositionHelper = new MaintainVisibleScrollPositionHelper(this, false);
+       mMaintainVisibleContentPositionHelper.start();
+     } else if (config == null && mMaintainVisibleContentPositionHelper != null) {
++      mMaintainVisibleContentPositionHelper.setConfig(null);
+       mMaintainVisibleContentPositionHelper.stop();
+       mMaintainVisibleContentPositionHelper = null;
+     }
+@@ -588,6 +589,7 @@ class ReactNestedScrollView extends NestedScrollView
+ 
+   @Override
+   protected void onScrollChanged(int x, int y, int oldX, int oldY) {
++    mReactScrollViewScrollState.recordOffsetCorrection(x - oldX, y - oldY);
+     Systrace.beginSection(Systrace.TRACE_TAG_REACT, "ReactNestedScrollView.onScrollChanged");
+     try {
+       super.onScrollChanged(x, y, oldX, oldY);
+@@ -1416,9 +1418,14 @@ class ReactNestedScrollView extends NestedScrollView
+ 
+   /** Scrolls to a new position preserving any momentum scrolling animation. */
+   @Override
+-  public void scrollToPreservingMomentum(int x, int y) {
+-    scrollTo(x, y);
+-    recreateFlingAnimation(y);
++  public void scrollToPreservingMomentum(int x, int y, boolean recordCorrection) {
++    mReactScrollViewScrollState.setApplyingOffsetCorrection(recordCorrection);
++    try {
++      scrollTo(x, y);
++    } finally {
++      mReactScrollViewScrollState.setApplyingOffsetCorrection(false);
++    }
++    recreateFlingAnimation(recordCorrection ? getScrollY() : y);
+   }
+ 
+   private boolean isContentReady() {
+diff --git a/node_modules/react-native/Libraries/Components/ScrollView/ScrollView.d.ts b/node_modules/react-native/Libraries/Components/ScrollView/ScrollView.d.ts
+index bd9f1539..84a408a0 100644
+--- a/node_modules/react-native/Libraries/Components/ScrollView/ScrollView.d.ts
++++ b/node_modules/react-native/Libraries/Components/ScrollView/ScrollView.d.ts
+@@ -698,6 +698,10 @@ export interface ScrollViewProps
+     | ((event: NativeSyntheticEvent<NativeScrollEvent>) => void)
+     | undefined;
+ 
++  onScrollCorrection?:
++    | ((event: NativeSyntheticEvent<NativeScrollEvent>) => void)
++    | undefined;
++
+   /**
+    * Fires if a user initiates a scroll gesture.
+    */
+diff --git a/node_modules/react-native/Libraries/Components/ScrollView/ScrollView.js b/node_modules/react-native/Libraries/Components/ScrollView/ScrollView.js
+index c8392ea6..3e11af0f 100644
+--- a/node_modules/react-native/Libraries/Components/ScrollView/ScrollView.js
++++ b/node_modules/react-native/Libraries/Components/ScrollView/ScrollView.js
+@@ -539,6 +539,7 @@ type ScrollViewBaseProps = Readonly<{
+    * Fires at most once per frame during scrolling.
+    */
+   onScroll?: ?(event: ScrollEvent) => void,
++  onScrollCorrection?: ?(event: ScrollEvent) => void,
+   /**
+    * Called when the user begins to drag the scroll view.
+    */
+diff --git a/node_modules/react-native/Libraries/Components/ScrollView/ScrollViewNativeComponent.js b/node_modules/react-native/Libraries/Components/ScrollView/ScrollViewNativeComponent.js
+index eeee1a60..8676cb5e 100644
+--- a/node_modules/react-native/Libraries/Components/ScrollView/ScrollViewNativeComponent.js
++++ b/node_modules/react-native/Libraries/Components/ScrollView/ScrollViewNativeComponent.js
+@@ -32,6 +32,9 @@ export const __INTERNAL_VIEW_CONFIG: PartialViewConfig =
+           topScroll: {
+             registrationName: 'onScroll',
+           },
++          topScrollCorrection: {
++            registrationName: 'onScrollCorrection',
++          },
+           topScrollBeginDrag: {
+             registrationName: 'onScrollBeginDrag',
+           },
+diff --git a/node_modules/react-native/Libraries/Components/ScrollView/ScrollViewNativeComponentType.js b/node_modules/react-native/Libraries/Components/ScrollView/ScrollViewNativeComponentType.js
+index 9cd18a3d..1d12b3d8 100644
+--- a/node_modules/react-native/Libraries/Components/ScrollView/ScrollViewNativeComponentType.js
++++ b/node_modules/react-native/Libraries/Components/ScrollView/ScrollViewNativeComponentType.js
+@@ -56,6 +56,7 @@ export type ScrollViewNativeProps = Readonly<{
+   onMomentumScrollBegin?: ?(event: ScrollEvent) => void,
+   onMomentumScrollEnd?: ?(event: ScrollEvent) => void,
+   onScroll?: ?(event: ScrollEvent) => void,
++  onScrollCorrection?: ?(event: ScrollEvent) => void,
+   onScrollBeginDrag?: ?(event: ScrollEvent) => void,
+   onScrollEndDrag?: ?(event: ScrollEvent) => void,
+   onScrollToTop?: (event: ScrollEvent) => void,
+diff --git a/node_modules/react-native/Libraries/Components/ScrollView/AndroidHorizontalScrollViewNativeComponent.js b/node_modules/react-native/Libraries/Components/ScrollView/AndroidHorizontalScrollViewNativeComponent.js
+index 6efbf577..e8243e76 100644
+--- a/node_modules/react-native/Libraries/Components/ScrollView/AndroidHorizontalScrollViewNativeComponent.js
++++ b/node_modules/react-native/Libraries/Components/ScrollView/AndroidHorizontalScrollViewNativeComponent.js
+@@ -18,7 +18,11 @@ import {colorAttribute} from '../View/ReactNativeStyleAttributes';
+ export const __INTERNAL_VIEW_CONFIG: PartialViewConfig = {
+   uiViewClassName: 'AndroidHorizontalScrollView',
+   bubblingEventTypes: {},
+-  directEventTypes: {},
++  directEventTypes: {
++    topScrollCorrection: {
++      registrationName: 'onScrollCorrection',
++    },
++  },
+   validAttributes: {
+     decelerationRate: true,
+     disableIntervalMomentum: true,
+diff --git a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/modules/network/NetworkingModule.kt b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/modules/network/NetworkingModule.kt
+--- a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/modules/network/NetworkingModule.kt
++++ b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/modules/network/NetworkingModule.kt
+@@ -21,12 +21,10 @@
+ import com.facebook.react.bridge.ReadableType
+ import com.facebook.react.bridge.WritableMap
+ import com.facebook.react.common.build.ReactBuildConfig
+-import com.facebook.react.common.network.OkHttpCallUtil
+ import com.facebook.react.module.annotations.ReactModule
+ import java.io.IOException
+ import java.nio.charset.StandardCharsets
+ import java.util.ArrayList
+-import java.util.HashSet
+ import java.util.UUID
+ import java.util.concurrent.TimeUnit
+ import okhttp3.Call
+@@ -90,11 +88,11 @@
+   private val cookieHandler = ForwardingCookieHandler()
+   private val defaultUserAgent: String?
+   private var cookieJarContainer: CookieJarContainer? = null
+-  private val requestIds: MutableSet<Int> = HashSet()
++  private val activeCalls = mutableMapOf<Int, Call>()
+   private val requestBodyHandlers: MutableList<RequestBodyHandler> = ArrayList()
+   private val uriHandlers: MutableList<UriHandler> = ArrayList()
+   private val responseHandlers: MutableList<ResponseHandler> = ArrayList()
+-  private var shuttingDown = false
++  @Volatile private var shuttingDown = false
+ 
+   init {
+     var resolvedClient: OkHttpClient = client
+@@ -602,7 +600,6 @@
+ 
+     requestBuilder.method(method, wrapRequestBodyWithProgressEmitter(requestBody, requestId))
+ 
+-    addRequest(requestId)
+     val request = requestBuilder.build()
+ 
+     NetworkEventUtil.onCreateRequest(
+@@ -615,15 +612,13 @@
+         request.body()?.contentLength() ?: 0,
+     )
+ 
+-    client
+-        .newCall(request)
+-        .enqueue(
++    val requestCall = client.newCall(request)
++    if (!registerCall(requestId, requestCall)) return
++    requestCall.enqueue(
+             object : Callback {
+               override fun onFailure(call: Call, e: IOException) {
+-                if (shuttingDown) {
+-                  return
+-                }
+-                removeRequest(requestId)
++                releaseCall(requestId, call)
++                if (shuttingDown) return
+                 val errorMessage =
+                     e.message ?: ("Error while executing request: ${e.javaClass.simpleName}")
+                 NetworkEventUtil.onRequestError(
+@@ -637,22 +632,18 @@
+ 
+               @Throws(IOException::class)
+               override fun onResponse(call: Call, response: Response) {
+-                if (shuttingDown) {
+-                  return
+-                }
+-                removeRequest(requestId)
+-                // Before we touch the body send headers to JS
+-                NetworkEventUtil.onResponseReceived(
+-                    reactApplicationContext,
+-                    requestId,
+-                    devToolsRequestId,
+-                    response.request().url().toString(),
+-                    response.code(),
+-                    NetworkEventUtil.okHttpHeadersToMap(response.headers()),
+-                    response.body()?.contentLength() ?: 0L,
+-                )
+-
+                 try {
++                  if (shuttingDown) return
++                  // Before we touch the body send headers to JS.
++                  NetworkEventUtil.onResponseReceived(
++                      reactApplicationContext,
++                      requestId,
++                      devToolsRequestId,
++                      response.request().url().toString(),
++                      response.code(),
++                      NetworkEventUtil.okHttpHeadersToMap(response.headers()),
++                      response.body()?.contentLength() ?: 0L,
++                  )
+                   // OkHttp implements something called transparent gzip, which mean that it will
+                   // automatically add the Accept-Encoding gzip header and handle decoding
+                   // internally.
+@@ -781,6 +772,9 @@
+                       "Out of memory while processing network response",
+                       null,
+                   )
++                } finally {
++                  releaseCall(requestId, call)
++                  response.body()?.close()
+                 }
+               }
+             }
+@@ -862,31 +856,25 @@
+   }
+ 
+   @Synchronized
+-  private fun addRequest(requestId: Int) {
+-    requestIds.add(requestId)
++  private fun registerCall(requestId: Int, call: Call): Boolean {
++    if (shuttingDown) return false
++    activeCalls.put(requestId, call)?.cancel()
++    return true
+   }
+ 
+   @Synchronized
+-  private fun removeRequest(requestId: Int) {
+-    requestIds.remove(requestId)
+-  }
+-
+-  @Synchronized
++  private fun releaseCall(requestId: Int, call: Call) {
++    if (activeCalls[requestId] === call) activeCalls.remove(requestId)
++  }
++
+   private fun cancelAllRequests() {
+-    for (requestId in requestIds) {
+-      cancelRequest(requestId)
+-    }
+-    requestIds.clear()
++    val calls = synchronized(this) { activeCalls.values.toList().also { activeCalls.clear() } }
++    calls.forEach { it.cancel() }
+   }
+ 
+   override fun abortRequest(requestIdAsDouble: Double) {
+-    val requestId = requestIdAsDouble.toInt()
+-    cancelRequest(requestId)
+-    removeRequest(requestId)
+-  }
+-
+-  private fun cancelRequest(requestId: Int) {
+-    OkHttpCallUtil.cancelTag(client, requestId)
++    val call = synchronized(this) { activeCalls.remove(requestIdAsDouble.toInt()) }
++    call?.cancel()
+   }
+ 
+   @ReactMethod

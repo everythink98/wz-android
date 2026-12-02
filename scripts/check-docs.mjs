@@ -402,4 +402,4 @@ function main() {
   console.log(`文档引用检查通过（${markdownFiles.length} 个 Markdown 文件）`);
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main();
+if (import.meta.main) main();

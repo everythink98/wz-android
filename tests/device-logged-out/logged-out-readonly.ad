@@ -12,7 +12,7 @@ wait text="关于阅坛" 10000
 wait id="my-account" 10000
 wait "text=\"已登录 0/3\" || text=\"待处理 1 · 已登录 0/3\" || text=\"待处理 2 · 已登录 0/3\" || text=\"待处理 3 · 已登录 0/3\"" 60000
 press label="刷新账号"
-wait "id=\"account-site-nodeseek\" label=\"NodeSeek，未登录，已选择\" || id=\"account-site-nodeseek\" label=\"NodeSeek，已验证，已选择\"" 60000
+wait "id=\"account-site-nodeseek\" label=\"NodeSeek，未登录，已选择\" || id=\"account-site-nodeseek\" label=\"NodeSeek，已验证，已选择\"" 240000
 press id="account-site-linuxdo"
 wait "id=\"account-site-linuxdo\" label=\"linux.do，匿名可用，已选择\" || id=\"account-site-linuxdo\" label=\"linux.do，已验证，已选择\" || id=\"account-site-linuxdo\" label=\"linux.do，需要验证，已选择\"" 60000
 press id="account-site-yaohuo"

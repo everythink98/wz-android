@@ -1,9 +1,7 @@
-import { useCallback, useLayoutEffect, useRef } from 'react';
+import { useCallback } from 'react';
+import { useCommittedRef } from './useCommittedRef';
 
 export function useLatestCallback<Arguments extends unknown[], Result>(callback: (...args: Arguments) => Result) {
-  const callbackRef = useRef(callback);
-  useLayoutEffect(() => {
-    callbackRef.current = callback;
-  }, [callback]);
-  return useCallback((...args: Arguments) => callbackRef.current(...args), []);
+  const callbackRef = useCommittedRef(callback);
+  return useCallback((...args: Arguments) => callbackRef.current(...args), [callbackRef]);
 }

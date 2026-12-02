@@ -36,14 +36,10 @@ type DiagnosticRequestInit = RequestInit & { [DIAGNOSTIC_REQUEST]?: DiagnosticRe
 let traceSequence = 0;
 let requestSequence = 0;
 
-type EventWriter = (event: DiagnosticEvent) => void | Promise<void>;
-let writer: EventWriter | null = null;
+let writer: DiagnosticWriter | null = null;
 
-export function setDiagnosticWriter(nextWriter: DiagnosticWriter | { writeEvent: EventWriter } | null) {
-  writer =
-    typeof nextWriter === 'function'
-      ? (event) => nextWriter(`${JSON.stringify(event)}\n`)
-      : (nextWriter?.writeEvent ?? null);
+export function setDiagnosticWriter(nextWriter: DiagnosticWriter | null) {
+  writer = nextWriter;
 }
 
 export function beginDiagnosticTrace(

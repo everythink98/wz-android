@@ -1,5 +1,6 @@
-import { Image, KeyboardAvoidingView, StatusBar, View } from 'react-native';
+import { Image, StatusBar, View } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
+import { KeyboardProvider } from 'react-native-keyboard-controller';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { ForumSessionEpochProvider } from '@/platform/media/mediaSessionEpoch';
 import { ReaderStyleProvider } from '@/ui/theme/ReaderStyleProvider';
@@ -26,7 +27,7 @@ export function AppFrame({
   return (
     <GestureHandlerRootView style={styles.screen} onTouchStart={onUserInteraction} onTouchMove={onUserInteraction}>
       <SafeAreaProvider>
-        <KeyboardAvoidingView style={styles.screen}>
+        <KeyboardProvider statusBarTranslucent navigationBarTranslucent preload={false}>
           <SafeAreaView edges={['left', 'right']} style={styles.screen}>
             <PortalProvider shouldAddRootHost={false}>
               <StatusBar barStyle={dark ? 'light-content' : 'dark-content'} />
@@ -36,7 +37,7 @@ export function AppFrame({
               {accountHost}
             </PortalProvider>
           </SafeAreaView>
-        </KeyboardAvoidingView>
+        </KeyboardProvider>
       </SafeAreaProvider>
     </GestureHandlerRootView>
   );
@@ -66,6 +67,7 @@ export function AppComposition() {
     <ReaderStyleProvider value={runtime.readerStyleContext}>
       <ForumSessionEpochProvider
         sessionEpochs={runtime.sessionEpochs}
+        readLanes={runtime.mediaReadLanes}
         transportIdentity={runtime.mediaTransportIdentity}
       >
         <AppFrame

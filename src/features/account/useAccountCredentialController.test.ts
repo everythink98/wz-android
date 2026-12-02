@@ -1,3 +1,4 @@
+import { captureDiagnosticEvents } from '../../../tests/helpers/diagnosticEvents';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('react', () => ({
@@ -63,10 +64,7 @@ describe('account credential controller ownership', () => {
       mocks[mode].mockImplementationOnce(() => {
         throw failure;
       });
-      const lines: string[] = [];
-      setDiagnosticWriter((line) => {
-        lines.push(line);
-      });
+      const events = captureDiagnosticEvents();
       const { controller } = createController();
       const reload = controller.reloadCredentialSummaries();
       try {
@@ -79,7 +77,7 @@ describe('account credential controller ownership', () => {
         ).rejects.toBe(failure);
         pending.resolve();
         await expect(reload).resolves.toBe(false);
-        expect(lines.map((line) => JSON.parse(line))).toEqual(
+        expect(events).toEqual(
           expect.arrayContaining([
             expect.objectContaining({ operation: mode, phase: 'finish', outcome: 'failure' }),
             expect.objectContaining({ operation: 'load-summary', phase: 'finish', outcome: 'stale' })
@@ -118,19 +116,14 @@ describe('account credential controller ownership', () => {
   });
 
   it('ignores a failure from an older attempt of the same site', () => {
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const events = captureDiagnosticEvents();
     const { controller } = createController();
     controller.openAccountLogin('nodeseek', true);
     controller.openAccountLogin('nodeseek', true);
 
     controller.finishCredentialFillForLoginFailure('nodeseek', 1, 'timeout');
 
-    const finishes = lines
-      .map((line) => JSON.parse(line) as { operation?: string; phase?: string; outcome?: string })
-      .filter((event) => event.operation === 'load' && event.phase === 'finish');
+    const finishes = events.filter((event) => event.operation === 'load' && event.phase === 'finish');
     expect(finishes).toEqual([expect.objectContaining({ outcome: 'stale' })]);
   });
 
@@ -166,29 +159,21 @@ describe('account credential controller ownership', () => {
   });
 
   it('does not start a fill trace when linux.do rejects opening during close', () => {
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const events = captureDiagnosticEvents();
     const { controller } = createController({ changeLinuxDoPanel: vi.fn(() => false) });
 
     controller.openAccountLogin('linuxdo', true);
 
-    expect(lines.map((line) => JSON.parse(line) as { operation?: string })).not.toEqual(
-      expect.arrayContaining([expect.objectContaining({ operation: 'load' })])
-    );
+    expect(events).not.toEqual(expect.arrayContaining([expect.objectContaining({ operation: 'load' })]));
   });
 
   it('finishes automatic fill immediately when WebViews are blocked', () => {
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const events = captureDiagnosticEvents();
     const { controller } = createController({ webViewBlockMessage: 'WebView unavailable' });
 
     controller.openAccountLogin('nodeseek', true);
 
-    expect(lines.map((line) => JSON.parse(line) as { operation?: string; phase?: string; outcome?: string })).toEqual(
+    expect(events).toEqual(
       expect.arrayContaining([expect.objectContaining({ operation: 'load', phase: 'finish', outcome: 'blocked' })])
     );
   });
@@ -238,10 +223,7 @@ describe('account credential controller ownership', () => {
       hasCredential: true,
       protection: 'biometric'
     });
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const events = captureDiagnosticEvents();
     const { controller } = createController();
 
     await controller.handleAccountCenterCommand({
@@ -251,20 +233,19 @@ describe('account credential controller ownership', () => {
       password: 'private-password'
     });
 
-    expect(
-      lines
-        .map((line) => JSON.parse(line) as { operation?: string; phase?: string })
-        .filter((event) => event.operation === 'save')
-        .map((event) => event.phase)
-    ).toEqual(['intent', 'guard', 'credential', 'persist', 'apply', 'finish']);
+    expect(events.filter((event) => event.operation === 'save').map((event) => event.phase)).toEqual([
+      'intent',
+      'guard',
+      'credential',
+      'persist',
+      'apply',
+      'finish'
+    ]);
   });
 
   it('records biometric cancellation without account or password text', async () => {
     mocks.save.mockRejectedValue(new Error('User canceled the authentication'));
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const events = captureDiagnosticEvents();
     const { controller } = createController();
 
     await expect(
@@ -276,16 +257,6 @@ describe('account credential controller ownership', () => {
       })
     ).rejects.toThrow('User canceled');
 
-    const events = lines.map(
-      (line) =>
-        JSON.parse(line) as {
-          operation?: string;
-          phase?: string;
-          outcome?: string;
-          reason?: string;
-          isAuthenticationRequired?: boolean;
-        }
-    );
     expect(events).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ operation: 'save', phase: 'intent', isAuthenticationRequired: true }),
@@ -293,7 +264,7 @@ describe('account credential controller ownership', () => {
         expect.objectContaining({ operation: 'save', phase: 'finish', outcome: 'canceled', reason: 'canceled' })
       ])
     );
-    expect(lines.join('')).not.toMatch(/PRIVATE_ACCOUNT_VALUE|PRIVATE_PASSWORD_VALUE|User canceled/);
+    expect(JSON.stringify(events)).not.toMatch(/PRIVATE_ACCOUNT_VALUE|PRIVATE_PASSWORD_VALUE|User canceled/);
   });
 
   it('drops an older summary reload that finishes after a save', async () => {
@@ -315,10 +286,7 @@ describe('account credential controller ownership', () => {
       hasCredential: true,
       protection: 'biometric'
     });
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const events = captureDiagnosticEvents();
     const { controller } = createController();
 
     const oldReload = controller.reloadCredentialSummaries();
@@ -333,7 +301,7 @@ describe('account credential controller ownership', () => {
     });
 
     await expect(oldReload).resolves.toBe(false);
-    expect(lines.map((line) => JSON.parse(line) as { operation?: string; phase?: string; outcome?: string })).toEqual(
+    expect(events).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ operation: 'load-summary', phase: 'finish', outcome: 'stale' })
       ])

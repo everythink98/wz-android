@@ -8,6 +8,7 @@ import expo.modules.kotlin.modules.ModuleDefinition
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Request
@@ -17,11 +18,13 @@ import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resumeWithException
 
 internal data class DownloadedImage(val file: File, val contentType: String, val byteCount: Long)
 
 private data class SavedImageFormat(val extension: String, val contentType: String)
 private const val IMAGE_PREFIX_BYTES = 1024
+private const val MAX_SAVED_RASTER_BYTES = 128L * 1024 * 1024
 private val savedSvgFormat = SavedImageFormat("svg", "image/svg+xml")
 private val svgRoot = Regex("""^<(?:[A-Za-z_][\w.-]*:)?svg(?=[\s/>])""")
 
@@ -54,11 +57,12 @@ private fun downloadImageFormat(response: Response): SavedImageFormat {
   }
   // Peek without consuming the original body or decoding an unbounded bitmap.
   val prefix = response.peekBody(IMAGE_PREFIX_BYTES.toLong()).use { it.bytes() }
-  savedImageFormat(prefix)?.let { return it }
+  val detected = savedImageFormat(prefix)
+  if (detected != null && detected != savedSvgFormat) return detected
 
-  // A declared SVG can have a longer XML prolog. Apply the renderer's bounded XML policy.
+  // A declared SVG can have a longer XML prolog. Both detection paths validate the entire document.
   val body = response.body
-  if (declaredSvg && body != null && body.contentLength() <= MAX_SVG_BYTES) {
+  if ((declaredSvg || detected == savedSvgFormat) && body != null && body.contentLength() <= MAX_SVG_BYTES) {
     val svg = body.source().peek().use(::boundedSvgBytes)
     if (svg != null && isValidSvgDocument(svg)) return savedSvgFormat
   }
@@ -77,6 +81,7 @@ internal fun streamImageDownload(
   call: Call,
   directory: File,
   openOutput: (File) -> java.io.OutputStream = { it.outputStream() },
+  maxRasterBytes: Long = MAX_SAVED_RASTER_BYTES,
   checkActive: () -> Unit
 ): DownloadedImage {
   var byteCount = 0L
@@ -87,6 +92,8 @@ internal fun streamImageDownload(
       val body = response.body ?: throw IOException("图片文件无效")
       checkActive()
       format = downloadImageFormat(response)
+      val limit = if (format == savedSvgFormat) MAX_SVG_BYTES.toLong() else maxRasterBytes
+      if (body.contentLength() > limit) throw IOException("图片文件过大")
       openOutput(partial).use { output ->
         body.byteStream().use { input ->
           val buffer = ByteArray(32 * 1024)
@@ -94,6 +101,7 @@ internal fun streamImageDownload(
             checkActive()
             val count = input.read(buffer)
             if (count == -1) break
+            if (count > limit - byteCount) throw IOException("图片文件过大")
             output.write(buffer, 0, count)
             byteCount += count
           }
@@ -107,6 +115,17 @@ internal fun streamImageDownload(
   }
   return DownloadedImage(file, format.contentType, byteCount)
 }
+
+internal suspend fun downloadCancellableImage(call: Call, directory: File, checkActive: () -> Unit): DownloadedImage =
+  suspendCancellableCoroutine { continuation ->
+    continuation.invokeOnCancellation { call.cancel() }
+    try {
+      val result = streamImageDownload(call, directory, checkActive = checkActive)
+      continuation.resume(result) { _, abandoned, _ -> abandoned.file.delete() }
+    } catch (error: Exception) {
+      continuation.resumeWithException(error)
+    }
+  }
 
 class ImageDownloadModule : Module() {
   private val downloads = ConcurrentHashMap<String, TemporaryImageOperation>()
@@ -151,7 +170,7 @@ class ImageDownloadModule : Module() {
         }
         try {
           checkActive()
-          val result = streamImageDownload(call, directory, checkActive = checkActive)
+          val result = downloadCancellableImage(call, directory, checkActive)
           state.publish(result.file)
           checkActive()
           mapOf("uri" to Uri.fromFile(result.file).toString(), "contentType" to result.contentType, "byteCount" to result.byteCount)

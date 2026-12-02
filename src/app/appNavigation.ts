@@ -30,7 +30,7 @@ function appScreenForRouteName(routeName?: string): Screen {
 }
 
 export function currentAppRoute() {
-  const route = navigationRef.getCurrentRoute();
+  const route = navigationRef.isReady() ? navigationRef.getCurrentRoute() : undefined;
   return {
     routeKey: route?.name === 'ReadingSettings' ? '' : route?.key || '',
     screen: appScreenForRouteName(route?.name)
@@ -64,19 +64,10 @@ export function openLibraryRoute(initialTab: LibraryTab = 'favorites') {
 }
 
 export function isNativeStackScreen() {
-  const routeName = navigationRef.getCurrentRoute()?.name;
-  return (
-    routeName === 'Topic' ||
-    routeName === 'TopicComposer' ||
-    routeName === 'User' ||
-    routeName === 'Library' ||
-    routeName === 'NotificationDetail' ||
-    routeName === 'NotificationSettings' ||
-    routeName === 'NodeSeekCredits' ||
-    routeName === 'LinuxDoCredit' ||
-    routeName === 'ReadingSettings' ||
-    routeName === 'NetworkSettings'
-  );
+  if (!navigationRef.isReady()) return false;
+  const root = navigationRef.getRootState();
+  const route = root?.routes[root.index];
+  return !!route && route.name !== 'MainTabs';
 }
 
 export function pushTopicRoute(destination: RootStackParamList['Topic']) {

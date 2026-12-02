@@ -28,7 +28,9 @@ import expo.modules.kotlin.events.EventName
 import expo.modules.kotlin.events.OnActivityResultPayload
 import expo.modules.kotlin.modules.Module
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -65,6 +67,8 @@ class DocumentPickerThreadingTest {
     private lateinit var provider: PickerDocumentProvider
     private lateinit var activity: Activity
     private lateinit var reactContext: BridgeReactContext
+    private var lastCode = 0
+    private lateinit var lastIntent: Intent
 
     @Before
     fun setUp() {
@@ -134,9 +138,8 @@ class DocumentPickerThreadingTest {
         types: List<String> = listOf("image/*"),
     ) {
         pick(copy = copy, multiple = multiple, types = types)
-        val request = requireNotNull(shadowOf(activity).nextStartedActivityForResult)
-        assertEquals(4137, request.requestCode)
-        val intent = request.intent
+        assertTrue(lastCode in 1..0xffff)
+        val intent = lastIntent
         assertEquals(action, intent.action)
         assertTrue(intent.hasCategory(Intent.CATEGORY_OPENABLE))
         assertEquals(multiple, intent.getBooleanExtra(Intent.EXTRA_ALLOW_MULTIPLE, false))
@@ -176,7 +179,7 @@ class DocumentPickerThreadingTest {
         provider.release.countDown()
         awaitSettlement(promise)
         assertEquals(1, promise.settlements)
-        assertNull(promise.error)
+        assertNull(promise.errorCause?.stackTraceToString(), promise.error)
         assertSame(Looper.getMainLooper().thread, promise.settledOn)
         val asset = requireNotNull(promise.value?.assets).single()
         assertEquals("first.png", asset.name)
@@ -256,6 +259,24 @@ class DocumentPickerThreadingTest {
     }
 
     @Test
+    fun dotlessNamesUseTheOrdinaryCopyLimitUnlessTheMimeConfirmsAnImage() {
+        provider.names = mapOf("plain" to "png", "suffix" to "photo.PNG", "mime" to "unnamed")
+        provider.types = mapOf("plain" to "application/octet-stream", "suffix" to "application/octet-stream")
+        val promise = pick(
+            multiple = true,
+            limits = DocumentPickerCopyLimits(
+                maxBytes = 4,
+                alternate = DocumentPickerFileSizeOverride(5, listOf("image/png"), listOf("png"))
+            )
+        )
+        result(multipleSelection("plain", "suffix", "mime"))
+        awaitSettlement(promise)
+        assertNull(promise.error)
+        assertEquals(uri("plain"), requireNotNull(promise.value?.assets).first().uri)
+        assertEquals(listOf("suffix", "mime"), provider.opened)
+    }
+
+    @Test
     fun knownAndUnknownOversizedFilesDoNotDiscardAnAcceptedImage() {
         provider.unknownSize = "unknown"
         val before = pickerCacheFiles()
@@ -290,6 +311,76 @@ class DocumentPickerThreadingTest {
         result(Intent().setData(uri("next")))
         awaitSettlement(next)
         assertEquals(uri("next"), requireNotNull(next.value?.assets).single().uri)
+    }
+
+    @Test
+    fun recreationKeepsThePickerButFinishingReleasesItAndLateResultsCannotSettleANewPicker() {
+        val rotated = pick(copy = false)
+        holder.post(EventName.ACTIVITY_DESTROYS)
+        activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        assertEquals(0, rotated.settlements)
+        result(Intent().setData(uri("rotated")))
+        awaitSettlement(rotated)
+        assertEquals(uri("rotated"), requireNotNull(rotated.value?.assets).single().uri)
+        val first = pick(copy = false)
+        val staleCode = lastCode
+        activity.finish()
+        holder.post(EventName.ACTIVITY_DESTROYS)
+        assertEquals(1, first.settlements)
+        assertEquals(true, first.value?.canceled)
+        activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val next = pick(copy = false)
+        result(null, Activity.RESULT_CANCELED, staleCode)
+        assertEquals(0, next.settlements)
+        result(Intent().setData(uri("next")))
+        awaitSettlement(next)
+        assertEquals(uri("next"), requireNotNull(next.value?.assets).single().uri)
+    }
+
+    @Test
+    fun finishingReleasesAPendingBackupSaveButARecreatedHostCanDeliverItsResult() {
+        val backup = com.wz.reader.BackupExportModule()
+        appContext.registry.register(backup, null)
+        val backupHolder = requireNotNull(appContext.registry.getModuleHolder(backup))
+        // Expo's ModuleHolder test adapter supports ordinary AsyncFunction only.
+        // Run the registered Coroutine body with the same Main dispatcher as Android.
+        val registered = requireNotNull(backupHolder.definition.asyncFunctions["saveBackupDocument"])
+        @Suppress("UNCHECKED_CAST")
+        val save = registered.javaClass.getDeclaredField("body").apply { isAccessible = true }.get(registered)
+            as suspend CoroutineScope.(Array<out Any?>) -> Any?
+        fun start(promise: RecordingPromise): Int {
+            appContext.mainQueue.launch {
+                try { promise.resolve(save(arrayOf("test.json", "{}"))) }
+                catch (failure: Exception) { promise.reject("ERR_BACKUP", failure.message, failure) }
+            }
+            var code: Int? = null
+            awaitCondition("backup opens the document creator") {
+                if (code == null) code = shadowOf(activity).nextStartedActivityForResult?.requestCode
+                code != null
+            }
+            return requireNotNull(code)
+        }
+        fun cancel(code: Int) = backupHolder.post(EventName.ON_ACTIVITY_RESULT, activity,
+            OnActivityResultPayload(code, Activity.RESULT_CANCELED, null))
+        val first = RecordingPromise()
+        val staleCode = start(first)
+        backupHolder.post(EventName.ACTIVITY_DESTROYS)
+        assertEquals(0, first.settlements)
+        activity.finish()
+        backupHolder.post(EventName.ACTIVITY_DESTROYS)
+        awaitSettlement(first)
+        assertEquals("canceled", first.exportedStatus)
+        activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val next = RecordingPromise()
+        val activeCode = start(next)
+        cancel(staleCode)
+        assertEquals(0, next.settlements)
+        backupHolder.post(EventName.ACTIVITY_DESTROYS)
+        activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        cancel(activeCode)
+        awaitSettlement(next)
+        assertNull(next.error)
+        assertEquals("canceled", next.exportedStatus)
     }
 
     @Test
@@ -360,6 +451,10 @@ class DocumentPickerThreadingTest {
         limits: DocumentPickerCopyLimits? = null,
     ): RecordingPromise {
         holder.call("getDocumentAsync", arrayOf(DocumentPickerOptions(copy, types, multiple, limits)), promise)
+        shadowOf(activity).nextStartedActivityForResult?.let {
+            lastCode = it.requestCode
+            lastIntent = it.intent
+        }
         return promise
     }
 
@@ -371,8 +466,8 @@ class DocumentPickerThreadingTest {
         }
     }
 
-    private fun result(intent: Intent?, code: Int = Activity.RESULT_OK) {
-        holder.post(EventName.ON_ACTIVITY_RESULT, activity, OnActivityResultPayload(4137, code, intent))
+    private fun result(intent: Intent?, code: Int = Activity.RESULT_OK, requestCode: Int = lastCode) {
+        holder.post(EventName.ON_ACTIVITY_RESULT, activity, OnActivityResultPayload(requestCode, code, intent))
     }
 
     private fun awaitSettlement(promise: RecordingPromise) {
@@ -392,16 +487,20 @@ class DocumentPickerThreadingTest {
     private class RecordingPromise : Promise {
         var settlements = 0
         var value: DocumentPickerResult? = null
+        var exportedStatus: String? = null
         var error: String? = null
+        var errorCause: Throwable? = null
         var settledOn: Thread? = null
         override fun resolve(value: Any?) {
             settledOn = Thread.currentThread()
             settlements++
-            this.value = value as DocumentPickerResult
+            this.value = value as? DocumentPickerResult
+            exportedStatus = (value as? Map<*, *>)?.get("status") as? String
         }
         override fun reject(code: String?, message: String?, cause: Throwable?) {
             settledOn = Thread.currentThread()
             settlements++
+            errorCause = cause
             error = code ?: message ?: "rejected"
         }
     }
@@ -413,6 +512,8 @@ class DocumentPickerThreadingTest {
         var failOpen: String? = null
         var unknownSize: String? = null
         var omitMetadata: String? = null
+        var names: Map<String, String> = emptyMap()
+        var types: Map<String, String> = emptyMap()
         val opened = mutableListOf<String>()
         var reads = 0
         val bytes = byteArrayOf(1, 2, 3, 4, 5)
@@ -440,10 +541,10 @@ class DocumentPickerThreadingTest {
             if (name == omitMetadata) return MatrixCursor(emptyArray())
             val extension = if (name == "accepted") "jpeg" else "png"
             return MatrixCursor(arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE, DocumentsContract.Document.COLUMN_LAST_MODIFIED)).apply {
-                addRow(arrayOf<Any?>("$name.$extension", bytes.size.toLong().takeUnless { name == unknownSize }, 123L))
+                addRow(arrayOf<Any?>(names[name] ?: "$name.$extension", bytes.size.toLong().takeUnless { name == unknownSize }, 123L))
             }
         }
-        override fun getType(uri: Uri) = "image/png"
+        override fun getType(uri: Uri) = types[uri.lastPathSegment] ?: "image/png"
         override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
             blockAt(BlockAt.OPEN)
             val name = requireNotNull(uri.lastPathSegment)

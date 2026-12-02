@@ -153,6 +153,18 @@ describe('Android request helpers', () => {
     );
   });
 
+  it.each(['omit', 'same-origin'] as const)(
+    'keeps explicit %s credential policy through the timeout boundary',
+    async (credentials) => {
+      const fetcher = vi.fn(async () => new Response(null));
+      await fetchWithTimeout('https://example.invalid/resource', { credentials }, { fetcher });
+      expect(fetcher).toHaveBeenCalledWith(
+        'https://example.invalid/resource',
+        expect.objectContaining({ credentials })
+      );
+    }
+  );
+
   it('rejects with a clear timeout message when a request exceeds the timeout', async () => {
     vi.useFakeTimers();
     const fetcher = vi.fn(

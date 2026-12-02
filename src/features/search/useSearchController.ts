@@ -43,12 +43,7 @@ import {
 import { authNoticeForSource, authNoticeForSourceError } from '@/domain/session/siteSessionPrompts';
 import type { SiteSessionViewModels } from '@/domain/session/siteSessionState';
 import type { Category, FeedSource, Source, SourceErrorInfo } from '@/domain/forum/models';
-import {
-  groupFromRemoteSearchResult,
-  nextSearchPage,
-  type RemoteSearchSourceResult,
-  type SearchGroup
-} from './listItems';
+import { nextSearchPage, type RemoteSearchSourceResult, type SearchGroup } from './listItems';
 import { linuxDoAiFailureState, mergeLinuxDoAiTopics, type LinuxDoAiSearchState } from './aiSearch';
 import { remoteSearchSort, snapshotSearchFilters, type SearchRunOptions } from './searchRun';
 import {
@@ -66,7 +61,7 @@ import {
   type FirstPageInfiniteQueryOptions
 } from '@/platform/query/useFirstPageInfiniteQuery';
 import { RequestCanceledError } from '@/platform/network/request';
-import { useCommitRefValue } from '@/ui/hooks/useCommittedRef';
+import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 
 type RecentSearchHistoryOwner = {
   read: 'waiting' | 'retryable' | 'hydrated';
@@ -97,6 +92,9 @@ function combineAggregateSearchQueries(results: AggregateSearchQueryProjection[]
   }));
 }
 
+const hiddenAggregateSearchResults: AggregateSearchQueryProjection[] = [];
+const selectHiddenAggregateSearch = () => hiddenAggregateSearchResults;
+
 async function runSearchOptions<Item>(
   source: DiscourseSource,
   trace: DiagnosticTrace,
@@ -121,12 +119,31 @@ function firstSearchPageData(result: RemoteSearchSourceResult): InfiniteData<Rem
   return { pages: [result], pageParams: [1] };
 }
 
+function searchCacheKey(
+  plan: ForumReadPlan,
+  lane: 'pages' | 'preview',
+  query: string,
+  sort: SearchSort,
+  filter: SourceSearchFilter | undefined,
+  scope: ForumSessionEpochs
+) {
+  return forumQueryKeys.search({
+    source: plan.source,
+    lane,
+    query,
+    readPlanScope: plan.cacheScope,
+    sort,
+    filter,
+    scope
+  });
+}
+
 class SearchPageError extends Error {
   constructor(
     readonly page: number,
     readonly result: RemoteSearchSourceResult
   ) {
-    super(groupFromRemoteSearchResult(result).error || '搜索失败');
+    super(result.group.error || '搜索失败');
   }
 }
 
@@ -156,7 +173,7 @@ function mergeSearchPages(pages: RemoteSearchSourceResult[]): SearchGroup | null
   if (!pages.length) {
     return null;
   }
-  const groups = pages.map(groupFromRemoteSearchResult);
+  const groups = pages.map(({ group }) => group);
   return {
     ...groups.at(-1)!,
     items: mergeTopics(
@@ -240,8 +257,7 @@ export function useSearchController({
     notify('最近搜索保存失败，已恢复上次保存的记录。');
     setRecentSearchHistory((current) => ({ ...current, writeFailed: false }));
   }, [notify, searchActive, writeFailed]);
-  const enabledSearchSourcesRef = useRef(enabledSearchSources);
-  useCommitRefValue(enabledSearchSourcesRef, enabledSearchSources);
+  const enabledSearchSourcesRef = useCommittedRef(enabledSearchSources);
   const searchSourceIncluded = searchSource === 'all' || enabledSearchSources.includes(searchSource);
   const submittedSearchSourceIncluded =
     !submittedSearch || submittedSearch.source === 'all' || enabledSearchSources.includes(submittedSearch.source);
@@ -491,6 +507,21 @@ export function useSearchController({
   );
 
   const submittedSource = submittedSearch?.source === 'all' ? 'v2ex' : submittedSearch?.source || 'v2ex';
+  const readSearchPage = useCallback(
+    async (
+      plan: ForumReadPlan,
+      query: string,
+      page: number,
+      signal: AbortSignal,
+      sort: SearchSort,
+      filter?: SourceSearchFilter
+    ) => {
+      const result = await runRemoteSearchSource(plan, query, page, signal, sort, filter);
+      if (result.kind !== 'success') throw new SearchPageError(page, result);
+      return result;
+    },
+    [runRemoteSearchSource]
+  );
   const submittedFilter = submittedSearch?.source === 'all' ? undefined : submittedSearch?.filters[submittedSource];
   const submittedSort = submittedSearch
     ? remoteSearchSort(submittedSearch.source, submittedSearch.filters)
@@ -499,15 +530,14 @@ export function useSearchController({
   const singleExternalSearchUrl = externalSearchUrlForPlan(singleSearchPlan, submittedSearch?.query || '');
   const singleSearchKey = useMemo(
     () =>
-      forumQueryKeys.search({
-        source: singleSearchPlan.source,
-        lane: 'pages',
-        query: submittedSearch?.query || '',
-        readPlanScope: singleSearchPlan.cacheScope,
-        sort: submittedSort,
-        filter: submittedFilter,
-        scope: sessionEpochs
-      }),
+      searchCacheKey(
+        singleSearchPlan,
+        'pages',
+        submittedSearch?.query || '',
+        submittedSort,
+        submittedFilter,
+        sessionEpochs
+      ),
     [
       submittedSource,
       submittedSearch?.query,
@@ -521,34 +551,34 @@ export function useSearchController({
   const aggregatePlans = aggregateSources.map((source) => readGateway.getReadPlan(source, 'search'));
   const externalSearchSources = aggregatePlans.filter(searchPlanUsesExternalBrowser).map((plan) => plan.source);
   const aggregateQuerySources = submittedSearch ? aggregateSources : NO_AGGREGATE_QUERY_SOURCES;
-  const aggregateExternalSearchUrls = submittedSearch
-    ? aggregatePlans.map((plan) => externalSearchUrlForPlan(plan, submittedSearch.query))
-    : [];
+  const overviewSources = submittedSearch?.source === 'all' ? aggregateSources : NO_AGGREGATE_QUERY_SOURCES;
+  const aggregateExternalSearchUrls =
+    submittedSearch?.source === 'all'
+      ? aggregatePlans.map((plan) => externalSearchUrlForPlan(plan, submittedSearch.query))
+      : [];
   const aggregateExternalSearchKey = aggregateExternalSearchUrls.join('\u0000');
   const aggregateSorts = aggregateQuerySources.map((source) => remoteSearchSort(source, DEFAULT_SEARCH_FILTERS));
   const aggregateKeys = aggregateQuerySources.map((source, index) => {
     const plan = aggregatePlans[index];
-    return forumQueryKeys.search({
-      source,
-      lane: 'preview',
-      query: submittedSearch?.query || '',
-      readPlanScope: plan.cacheScope,
-      sort: aggregateSorts[index],
-      filter: DEFAULT_SEARCH_FILTERS[source],
-      scope: sessionEpochs
-    });
+    return searchCacheKey(
+      plan,
+      'preview',
+      submittedSearch?.query || '',
+      aggregateSorts[index],
+      DEFAULT_SEARCH_FILTERS[source],
+      sessionEpochs
+    );
   });
-  const aggregatePageKeys = aggregateQuerySources.map((source, index) => {
+  const aggregatePageKeys = overviewSources.map((source, index) => {
     const plan = aggregatePlans[index];
-    return forumQueryKeys.search({
-      source,
-      lane: 'pages',
-      query: submittedSearch?.query || '',
-      readPlanScope: plan.cacheScope,
-      sort: aggregateSorts[index],
-      filter: DEFAULT_SEARCH_FILTERS[source],
-      scope: sessionEpochs
-    });
+    return searchCacheKey(
+      plan,
+      'pages',
+      submittedSearch?.query || '',
+      aggregateSorts[index],
+      DEFAULT_SEARCH_FILTERS[source],
+      sessionEpochs
+    );
   });
   const searchReadScope = hashKey(submittedSearch?.source === 'all' ? aggregateKeys : singleSearchKey);
   const activeSearchRead = useRef<string | null>(null);
@@ -568,22 +598,18 @@ export function useSearchController({
         submittedSearch.source === 'all' &&
         !aggregateExternalSearchUrls[index]
       ),
-      queryFn: async ({ signal }: { signal: AbortSignal }) => {
-        const result = await runRemoteSearchSource(
+      queryFn: ({ signal }: { signal: AbortSignal }) =>
+        readSearchPage(
           aggregatePlans[index],
           submittedSearch?.query || '',
           1,
           signal,
           aggregateSorts[index],
           DEFAULT_SEARCH_FILTERS[source]
-        );
-        if (result.kind !== 'success') {
-          throw new SearchPageError(1, result);
-        }
-        return result;
-      }
+        )
     })),
-    combine: combineAggregateSearchQueries
+    // Keep in-flight previews warm when opening one source. Only publish them to the overview.
+    combine: submittedSearch?.source === 'all' ? combineAggregateSearchQueries : selectHiddenAggregateSearch
   });
 
   const promoteAggregateSearchPage = useCallback(
@@ -636,22 +662,10 @@ export function useSearchController({
       !singleExternalSearchUrl
     ),
     initialPageParam: 1,
-    queryFn: async ({ pageParam, signal }) => {
-      const result = await runRemoteSearchSource(
-        singleSearchPlan,
-        submittedSearch?.query || '',
-        pageParam,
-        signal,
-        submittedSort,
-        submittedFilter
-      );
-      if (result.kind !== 'success') {
-        throw new SearchPageError(pageParam, result);
-      }
-      return result;
-    },
+    queryFn: ({ pageParam, signal }) =>
+      readSearchPage(singleSearchPlan, submittedSearch?.query || '', pageParam, signal, submittedSort, submittedFilter),
     getNextPageParam: (lastPage, _pages, lastPageParam) => {
-      const group = groupFromRemoteSearchResult(lastPage);
+      const group = lastPage.group;
       return nextSearchPage(group, lastPageParam);
     }
   };
@@ -659,7 +673,7 @@ export function useSearchController({
 
   const aggregateGroups = useMemo(
     () =>
-      aggregateQuerySources.map((source, index): SearchGroup => {
+      overviewSources.map((source, index): SearchGroup => {
         const externalSearchUrl = aggregateExternalSearchUrls[index];
         if (externalSearchUrl) {
           return {
@@ -676,11 +690,11 @@ export function useSearchController({
         if (query.error) {
           const failed =
             query.error instanceof SearchPageError
-              ? groupFromRemoteSearchResult(query.error.result)
+              ? query.error.result.group
               : searchGroupForUnexpectedError(source, query.error);
           if (query.data) {
             return {
-              ...groupFromRemoteSearchResult(query.data),
+              ...query.data.group,
               authNotice: failed.authNotice,
               error: failed.error,
               errorKind: failed.errorKind,
@@ -691,7 +705,7 @@ export function useSearchController({
           return { ...failed, loading: query.isFetching };
         }
         if (query.data) {
-          return { ...groupFromRemoteSearchResult(query.data), loading: query.isFetching };
+          return { ...query.data.group, loading: query.isFetching };
         }
         return {
           source,
@@ -704,7 +718,7 @@ export function useSearchController({
     [
       aggregateExternalSearchKey,
       aggregateQueries,
-      aggregateQuerySources,
+      overviewSources,
       searchActive,
       submittedSearch?.query,
       submittedSearch?.source
@@ -731,9 +745,7 @@ export function useSearchController({
     const error = singleSearchQuery.error;
     if (merged && error) {
       const failed =
-        error instanceof SearchPageError
-          ? groupFromRemoteSearchResult(error.result)
-          : searchGroupForUnexpectedError(submittedSource, error);
+        error instanceof SearchPageError ? error.result.group : searchGroupForUnexpectedError(submittedSource, error);
       const retryPage = singleSearchQuery.isFetchNextPageError && error instanceof SearchPageError ? error.page : null;
       merged = {
         ...merged,
@@ -751,7 +763,7 @@ export function useSearchController({
       };
     }
     if (singleSearchQuery.error instanceof SearchPageError) {
-      return { ...groupFromRemoteSearchResult(singleSearchQuery.error.result), loading: singleSearchQuery.isFetching };
+      return { ...singleSearchQuery.error.result.group, loading: singleSearchQuery.isFetching };
     }
     if (singleSearchQuery.error) {
       return {
@@ -810,6 +822,7 @@ export function useSearchController({
           { plan: linuxDoSemanticPlan, trace }
         );
         if (!result) throw new Error('AI 搜索未返回结果');
+        if (sourceDiagnosticSummary(result)?.isParseEmpty) throw new Error('AI 搜索结果返回内容无法解析，请重试。');
         if (signal.aborted) {
           finishDiagnosticTrace(trace, 'canceled', { source: 'linuxdo', reason: 'canceled' });
           return result;
@@ -838,10 +851,14 @@ export function useSearchController({
   const linuxDoAiState = useMemo<LinuxDoAiSearchState>(() => {
     if (!linuxDoAiVisible) return { status: 'idle', enabled: false, count: 0 };
     if (linuxDoSemanticPlan.state === 'blocked') return { status: 'idle', enabled: false, count: 0 };
-    if (linuxDoAiQuery.isPending || (linuxDoAiQuery.isError && linuxDoAiQuery.isFetching))
-      return { status: 'loading', enabled: false, count: 0 };
-    if (linuxDoAiQuery.isError) return linuxDoAiFailureState(linuxDoAiQuery.error);
     const count = linuxDoAiQuery.data?.items.length || 0;
+    const enabled = count > 0 && linuxDoAiEnabled;
+    if (linuxDoAiQuery.isPending || (linuxDoAiQuery.isError && linuxDoAiQuery.isFetching))
+      return { status: 'loading', enabled, count };
+    if (linuxDoAiQuery.isError) {
+      const failure = linuxDoAiFailureState(linuxDoAiQuery.error);
+      return failure.status === 'error' ? { ...failure, enabled, count } : failure;
+    }
     return count
       ? { status: 'ready', enabled: linuxDoAiEnabled, count }
       : { status: 'empty', enabled: false, count: 0, message: '未找到 AI 结果' };
@@ -911,7 +928,7 @@ export function useSearchController({
   );
 
   const loadMoreSearchSource = useCallback(
-    async (source: Source, page: number): Promise<LinuxDoReadResumeOutcome> => {
+    async (source: Source, page: number, explicitRetry = false): Promise<LinuxDoReadResumeOutcome> => {
       if (
         !searchReadIsCurrent() ||
         !enabledSearchSourcesRef.current.includes(source) ||
@@ -923,7 +940,7 @@ export function useSearchController({
       const current = queryClient.getQueryState<InfiniteData<RemoteSearchSourceResult, number>>(singleSearchKey);
       if (!current || current.fetchStatus !== 'idle') return 'stale';
       const last = current.data?.pages.at(-1);
-      const group = last ? groupFromRemoteSearchResult(last) : null;
+      const group = last?.group ?? null;
       const retryPage =
         current.status === 'error' &&
         current.fetchMeta?.fetchMore?.direction === 'forward' &&
@@ -931,6 +948,10 @@ export function useSearchController({
           ? current.error.page
           : group?.nextPage;
       if (retryPage !== page) return 'stale';
+      if (explicitRetry && source === 'yaohuo' && current.status === 'error') {
+        searchRecovery.newIntent();
+        yaohuoLoginHandledRef.current = false;
+      }
       const result = await singleSearchQuery.fetchNextPage({ cancelRefetch: false });
       if (!searchReadIsCurrent()) return 'stale';
       return result.isError ? 'failed' : 'completed';
@@ -938,6 +959,7 @@ export function useSearchController({
     [
       queryClient,
       searchReadIsCurrent,
+      searchRecovery,
       singleSearchKey,
       singleSearchQuery.fetchNextPage,
       submittedSearch?.source,
@@ -1076,6 +1098,31 @@ export function useSearchController({
           void refreshSearchFirstPage();
         }
       } else {
+        for (const target of source === 'all' ? aggregateSources : [source]) {
+          const plan = readGateway.getReadPlan(target, 'search');
+          if (externalSearchUrlForPlan(plan, query)) continue;
+          const targetFilters = source === 'all' ? DEFAULT_SEARCH_FILTERS : filters;
+          const filter = targetFilters[target];
+          const sort = remoteSearchSort(target, targetFilters);
+          const key = searchCacheKey(plan, source === 'all' ? 'preview' : 'pages', query, sort, filter, sessionEpochs);
+          if (queryClient.getQueryData(key) === undefined) continue;
+          const reload =
+            source === 'all'
+              ? queryClient.fetchQuery({
+                  queryKey: key,
+                  staleTime: 0,
+                  queryFn: ({ signal }) => readSearchPage(plan, query, 1, signal, sort, filter)
+                })
+              : queryClient.fetchInfiniteQuery({
+                  queryKey: key,
+                  staleTime: 0,
+                  initialPageParam: 1,
+                  pages: 1,
+                  queryFn: ({ pageParam, signal }) => readSearchPage(plan, query, pageParam, signal, sort, filter),
+                  getNextPageParam: (last, _pages, param) => nextSearchPage(last.group, param)
+                });
+          void reload.catch(() => undefined);
+        }
         setSubmittedSearch(next);
       }
       if (source !== 'all') {
@@ -1096,12 +1143,15 @@ export function useSearchController({
       aggregateSources,
       notify,
       onOpenExternalSearch,
+      queryClient,
       readGateway,
+      readSearchPage,
       searchReadIsCurrent,
       searchFilters,
       searchQuery,
       searchSource,
       refreshSearchFirstPage,
+      sessionEpochs,
       submittedSearch,
       searchRecovery
     ]

@@ -10,10 +10,10 @@ import { createTopicProofTransport, topicProofBody, topicProofTitle } from '../.
 import { createTopicEditTransport } from '../../helpers/topicEditingTransport';
 import { TopicCreationFixture } from '../topicCreationFixture';
 import { QueryTestWrapper } from '../QueryTestWrapper';
+import { writtenProofFiles } from '../topicProofFileSystem';
 import { act, fireEvent, render, waitFor } from '../render';
 
 const mockDatabases = new Map<string, DatabaseSync>();
-const mockFiles = new Set<string>();
 // Replace native I/O only: routes, controllers, gateways and SQLite statements remain production code.
 jest.mock('expo-sqlite', () => ({
   openDatabaseAsync: async (name: string) => {
@@ -29,31 +29,10 @@ jest.mock('expo-sqlite', () => ({
     };
   }
 }));
-jest.mock('expo-file-system', () => {
-  class File {
-    uri: string;
-    constructor(...parts: string[]) {
-      this.uri = parts.join('/');
-    }
-    get exists() {
-      return mockFiles.has(this.uri);
-    }
-    write() {
-      mockFiles.add(this.uri);
-    }
-  }
-  class Directory extends File {
-    get exists() {
-      return [...mockFiles].some((uri) => uri.startsWith(`${this.uri}/`));
-    }
-  }
-  return { Directory, File, Paths: { cache: 'file:///synthetic-cache', document: 'file:///synthetic-documents' } };
-});
+jest.mock('expo-file-system', () => require('../topicProofFileSystem').topicProofFileSystem);
 jest.mock('react-native-reanimated', () => ({
   ...jest.requireActual<typeof import('react-native-reanimated')>('react-native-reanimated'),
   __esModule: true,
-  useAnimatedKeyboard: () =>
-    jest.requireActual<typeof import('react')>('react').useRef({ height: { value: 0 }, state: { value: 0 } }).current,
   useAnimatedReaction: () => {}
 }));
 
@@ -104,7 +83,7 @@ describe('large topic drafts through production create and edit screens', () => 
   beforeEach(async () => {
     jest.clearAllMocks();
     await AsyncStorage.clear();
-    mockFiles.clear();
+    writtenProofFiles.clear();
   });
   afterAll(() => mockDatabases.forEach((db) => db.close()));
 
@@ -277,6 +256,7 @@ describe('large topic drafts through production create and edit screens', () => 
             expect((await loadTopicDraft(source, identity, 'edit:123'))?.body).toBe(body);
             expect(view.getByLabelText('帖子标题').props.value).toBe('保留原文编辑标题 99');
             if (current) expect(current.initial).toBe(body);
+            else expect(view.getByLabelText('帖子正文').props.value).toBe(body);
           }
         }
         await waitFor(() => expect(view.getByText('编辑测试主帖')).toBeTruthy());

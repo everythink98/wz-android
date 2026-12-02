@@ -19,7 +19,7 @@ import { normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPoli
 import { checkYaohuoLoginDirect, fetchYaohuoHtml } from './reader';
 import { parseYaohuoUserProfileDocument } from './userParser';
 import { parseYaohuoListDocument } from './feedParser';
-import { YAOHUO_BASE_URL, yaohuoUserProfileTopicListUrlFromRoot } from './protocol';
+import { YAOHUO_BASE_URL, yaohuoUserProfileActivityUrl } from './protocol';
 
 export const YAOHUO_ACCOUNT_STATUS_URL = `${YAOHUO_BASE_URL}/wapindex.aspx?sid=-2`;
 
@@ -41,7 +41,7 @@ async function enrichYaohuoAccountName(user: UserIdentity, fetcher: Fetcher, sig
   };
   if ((profile.displayName || profile.username).trim() !== user.id) return profile;
 
-  const topicUrl = yaohuoUserProfileTopicListUrlFromRoot(profileRoot, user.id, profilePage.url);
+  const topicUrl = yaohuoUserProfileActivityUrl(profileRoot, user.id, 'topics', profilePage.url);
   if (!topicUrl) return profile;
   const topicPage = await fetchYaohuoHtml(topicUrl, fetcher, { signal, validateLogin: false });
   const topicAuthor = parseYaohuoListDocument(parseHtml(topicPage.html), topicPage.html, {

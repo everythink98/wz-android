@@ -1,9 +1,16 @@
 import { ActivityIndicator } from 'react-native-paper';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
-import { Pressable, StyleSheet, Text, View, type StyleProp, type ViewStyle } from 'react-native';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+  type LayoutChangeEvent,
+  type StyleProp,
+  type ViewStyle
+} from 'react-native';
 import { useEvent } from 'expo';
 import { VideoView, createVideoPlayer, type VideoPlayer } from 'expo-video';
-import { useReleasingSharedObjectWithLifecycle } from 'expo-modules-core';
 import type { MediaReferrerPolicy } from '@/domain/forum/mediaReferrer';
 import type { ForumMediaRequestContext } from '@/platform/media/mediaRequestContext';
 import { forumMediaPlayerSourceFromUrl } from '@/platform/media/imageRequestSource';
@@ -27,6 +34,8 @@ import { readerRadii, type ReaderTheme } from '@/ui/theme/tokens';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 
 const VIDEO_TIME_UPDATE_INTERVAL_SECONDS = 1;
+const VIDEO_BUTTON_OPTIONS = { showSettings: true, showBottomBar: true };
+const VIDEO_FULLSCREEN_OPTIONS = { enable: true };
 const DEFAULT_VIDEO_ASPECT_RATIO = 16 / 9;
 const MIN_VIDEO_ASPECT_RATIO = 1 / 2;
 
@@ -254,7 +263,11 @@ function ForumContentVideoRuntime({
   const handlePresentation = useCallback(
     (aspectRatio: number, hasFrame: boolean) => {
       if (renderingLease && activeLease.current === renderingLease) {
-        setVideoPresentation({ owner: renderingLease, aspectRatio, hasFrame });
+        setVideoPresentation((current) =>
+          current?.owner === renderingLease && current.aspectRatio === aspectRatio && current.hasFrame === hasFrame
+            ? current
+            : { owner: renderingLease, aspectRatio, hasFrame }
+        );
       }
     },
     [renderingLease]
@@ -390,47 +403,64 @@ function ForumContentVideoRuntime({
   );
 }
 
-function ForumContentVideoPlayer({
-  lease,
-  mediaContext,
-  onProgress,
-  onPresentation,
-  onStatusChange,
-  source,
-  src
-}: Pick<ForumContentVideoProps, 'mediaContext' | 'src'> & {
+type ForumContentVideoPlayerProps = Pick<ForumContentVideoProps, 'mediaContext' | 'src'> & {
   onProgress: (value: number) => void;
   onPresentation: (aspectRatio: number, hasFrame: boolean) => void;
   lease: VideoRuntimeLease;
   onStatusChange: (status: string, error?: unknown) => void;
   source: ForumMediaPlayerSource;
-}) {
-  const sourceKey = JSON.stringify(source);
-  const releaseHandles = useRef(new WeakMap<VideoPlayer, { handle?: MediaPlaybackHandle; releaseLease: () => void }>());
-  const player = useReleasingSharedObjectWithLifecycle(
-    {
-      factory: () => {
-        const player = createVideoPlayer(null);
-        player.timeUpdateEventInterval = VIDEO_TIME_UPDATE_INTERVAL_SECONDS;
-        releaseHandles.current.set(player, { releaseLease: lease.retainPlayer() });
-        return player;
-      },
-      release: (player) => {
-        const attachment = releaseHandles.current.get(player);
-        const release = () => {
-          try {
-            player.release();
-          } finally {
-            releaseHandles.current.delete(player);
-            attachment?.releaseLease();
-          }
-        };
-        if (attachment?.handle) attachment.handle.detach(release);
-        else release();
+};
+
+type InlinePlayerResource = {
+  lease: VideoRuntimeLease;
+  player: VideoPlayer;
+  setPlaybackHandle: (handle: MediaPlaybackHandle) => void;
+};
+
+function ForumContentVideoPlayer({ lease, ...props }: ForumContentVideoPlayerProps) {
+  const [resource, setResource] = useState<InlinePlayerResource | null>(null);
+  useEffect(() => {
+    const player = createVideoPlayer(null);
+    player.timeUpdateEventInterval = VIDEO_TIME_UPDATE_INTERVAL_SECONDS;
+    const releaseLease = lease.retainPlayer();
+    let playbackHandle: MediaPlaybackHandle | undefined;
+    setResource({
+      lease,
+      player,
+      setPlaybackHandle: (handle) => {
+        playbackHandle = handle;
       }
-    },
-    [sourceKey]
-  );
+    });
+    return () => {
+      const release = () => {
+        try {
+          player.release();
+        } finally {
+          releaseLease();
+        }
+      };
+      if (playbackHandle) {
+        playbackHandle.afterDispose(release);
+        playbackHandle.detach(() => undefined);
+      } else {
+        release();
+      }
+    };
+  }, [lease]);
+  return resource?.lease === lease ? <BoundVideoPlayer {...props} resource={resource} /> : null;
+}
+
+function BoundVideoPlayer({
+  mediaContext,
+  onProgress,
+  onPresentation,
+  onStatusChange,
+  resource,
+  source,
+  src
+}: Omit<ForumContentVideoPlayerProps, 'lease'> & { resource: InlinePlayerResource }) {
+  const { player } = resource;
+  const sourceKey = useMemo(() => JSON.stringify(source), [source]);
   const statusCallback = useRef(onStatusChange);
   statusCallback.current = onStatusChange;
   const sourceRef = useRef(source);
@@ -482,12 +512,11 @@ function ForumContentVideoPlayer({
     const handle = playback.attach(player, mediaIdentity, 'video', {
       onTimeout: () => statusCallback.current('error', new Error('Video buffering timed out'))
     });
-    const attachment = releaseHandles.current.get(player);
-    if (attachment) attachment.handle = handle;
+    resource.setPlaybackHandle(handle);
     return () => {
       handle.detach(() => undefined);
     };
-  }, [mediaIdentity, playback, player]);
+  }, [mediaIdentity, playback, player, resource]);
   const ended = presentation.player === player && presentation.playback === 'ended';
   const hasReadyFrame = presentation.player === player && presentation.frame === 'rendered';
   const progressCallback = useCommittedRef(onProgress);
@@ -521,17 +550,22 @@ function ForumContentVideoPlayer({
   useEffect(() => onStatusChange(status || 'idle', statusEvent.error), [onStatusChange, status, statusEvent.error]);
   const aspectRatio = videoAspectRatio(videoTrack?.size);
   useLayoutEffect(() => onPresentation(aspectRatio, hasReadyFrame), [aspectRatio, hasReadyFrame, onPresentation]);
+  const onLayout = useCallback(
+    ({ nativeEvent: { layout } }: LayoutChangeEvent) => {
+      if (layout.width > 0 && layout.height > 0) observePlayer(player, 'layout');
+    },
+    [observePlayer, player]
+  );
+  const onFirstFrameRender = useCallback(() => observePlayer(player, 'frame'), [observePlayer, player]);
   return (
     <VideoView
       key={sourceKey}
-      onLayout={({ nativeEvent: { layout } }) => {
-        if (layout.width > 0 && layout.height > 0) observePlayer(player, 'layout');
-      }}
+      onLayout={onLayout}
       contentFit="contain"
-      buttonOptions={{ showSettings: true, showBottomBar: true }}
-      fullscreenOptions={{ enable: true }}
+      buttonOptions={VIDEO_BUTTON_OPTIONS}
+      fullscreenOptions={VIDEO_FULLSCREEN_OPTIONS}
       nativeControls
-      onFirstFrameRender={() => observePlayer(player, 'frame')}
+      onFirstFrameRender={onFirstFrameRender}
       player={player}
       style={styles.video}
       surfaceType="textureView"

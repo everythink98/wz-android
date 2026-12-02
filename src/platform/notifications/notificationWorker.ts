@@ -1,5 +1,5 @@
-import type { ForumNotification, NotificationPage } from '@/domain/notifications/models';
-import { notificationPageError } from '@/domain/notifications/notificationQuality';
+import type { NotificationDeliveryRow, NotificationPage } from '@/domain/notifications/models';
+import { NOTIFICATION_DELIVERY_ROW_LIMIT, notificationPageError } from '@/domain/notifications/notificationQuality';
 import { sourceCatalog, type NotificationSource } from '@/domain/forum/sourceCatalog';
 import {
   beginDiagnosticTrace,
@@ -36,7 +36,10 @@ const actionText = {
   'private-message': '发来了私信'
 } as const;
 
-export function buildSourceNotificationDigest(source: NotificationSource, items: ForumNotification[]) {
+export function buildSourceNotificationDigest<Row extends NotificationDeliveryRow>(
+  source: NotificationSource,
+  items: readonly Row[]
+) {
   const latest = items
     .map((item) => ({ item, time: item.createdAt ? Date.parse(item.createdAt) : Number.NEGATIVE_INFINITY }))
     .sort((left, right) => right.time - left.time)[0]?.item;
@@ -74,7 +77,8 @@ export interface NotificationWorkerDependencies<Access extends NotificationWorke
       source: NotificationSource,
       access: Access,
       signal: AbortSignal,
-      cursor?: string | null
+      cursor: string | null | undefined,
+      limit: number
     ): Promise<NotificationPage>;
   };
   store: {
@@ -101,11 +105,12 @@ export interface NotificationWorkerDependencies<Access extends NotificationWorke
       identifier: string,
       assertCurrent: () => Promise<void>
     ): Promise<string>;
-    dismissDigest(source: NotificationSource, identifier: string): Promise<void>;
+    dismissDigest(identifier: string): Promise<void>;
   };
   deadlineMs?: number;
   deadline?: ReturnType<typeof createNotificationWorkerDeadline>;
   flow?: 'foreground' | 'background';
+  foregroundRows?(source: NotificationSource): readonly NotificationDeliveryRow[] | undefined;
   parentTrace?: DiagnosticTrace;
   // Foreground scheduling stays occupied until native cleanup and commits release their identity lanes.
   captureDeliverySettlement?(settlement: Promise<void>): void;
@@ -296,7 +301,6 @@ export async function runNotificationBackgroundWorker<Access extends Notificatio
               finishDiagnosticTrace(trace, 'blocked', { source, reason: 'not_ready' });
               return;
             }
-            await assertCurrent();
             const diagnosticAccess = {
               ...access,
               fetcher: withFetchGuard(withDiagnosticFetcher(trace, access.fetcher || fetch), async () => {
@@ -304,14 +308,22 @@ export async function runNotificationBackgroundWorker<Access extends Notificatio
               }),
               signal: deadline.signal
             };
-            const uniqueItems = new Map<string, ForumNotification>();
-            let rawScannedCount = 0;
+            // Foreground rows and each network page need a fresh check immediately before the read.
+            if (dependencies.foregroundRows) await assertCurrent();
+            const foregroundRows = dependencies.foregroundRows?.(source)?.slice(0, NOTIFICATION_DELIVERY_ROW_LIMIT);
+            const fetchedRows: NotificationDeliveryRow[] = [];
             const seenCursors = new Set<string>();
             let cursor: string | null | undefined;
-            while (rawScannedCount < 60) {
+            while (!foregroundRows && fetchedRows.length < NOTIFICATION_DELIVERY_ROW_LIMIT) {
               await assertCurrent();
               const page = await beforeDeadline(
-                dependencies.network.listPage(source, diagnosticAccess, deadline.signal, cursor)
+                dependencies.network.listPage(
+                  source,
+                  diagnosticAccess,
+                  deadline.signal,
+                  cursor,
+                  NOTIFICATION_DELIVERY_ROW_LIMIT
+                )
               );
               const summary = sourceDiagnosticSummary(page);
               markDiagnosticStage(trace, 'parse', {
@@ -332,18 +344,18 @@ export async function runNotificationBackgroundWorker<Access extends Notificatio
                 throw qualityError;
               }
               await assertCurrent();
-              const scannedPage = page.items.slice(0, 60 - rawScannedCount);
-              rawScannedCount += scannedPage.length;
-              for (const item of scannedPage) {
-                const key = `${item.source}:${item.id}`;
-                if (!uniqueItems.has(key)) uniqueItems.set(key, item);
-              }
+              fetchedRows.push(...page.items.slice(0, NOTIFICATION_DELIVERY_ROW_LIMIT - fetchedRows.length));
               const nextCursor = page.hasMore ? page.cursor : null;
               if (!nextCursor || seenCursors.has(nextCursor)) break;
               seenCursors.add(nextCursor);
               cursor = nextCursor;
             }
             if (deadline.signal.aborted) throw deadlineError;
+            const uniqueItems = new Map<string, NotificationDeliveryRow>();
+            for (const item of foregroundRows ?? fetchedRows) {
+              const key = `${item.source}:${item.id}`;
+              if (!uniqueItems.has(key)) uniqueItems.set(key, item);
+            }
             const items = [...uniqueItems.values()];
             const scanned = items.filter((item) => item.unread && deliverableKinds.has(item.kind));
             const scannedIds = scanned.map((item) => item.id);
@@ -413,9 +425,7 @@ export async function runNotificationBackgroundWorker<Access extends Notificatio
               attempt.recorded(recorded.rollback);
               await assertCurrent();
               if (previousIdentifier && previousIdentifier !== attempt.identifier) {
-                await step('apply', 'dismiss-previous', () =>
-                  dependencies.system.dismissDigest(source, previousIdentifier)
-                );
+                await step('apply', 'dismiss-previous', () => dependencies.system.dismissDigest(previousIdentifier));
               }
               delivered += newItems.length;
               finishDiagnosticTrace(trace, 'success', { source, itemCount: items.length, count: newItems.length });
@@ -430,15 +440,24 @@ export async function runNotificationBackgroundWorker<Access extends Notificatio
               if (error === deadlineError) {
                 if (compensation.kind === 'dismiss') {
                   await step('rollback', 'dismiss-staged', () =>
-                    dependencies.system.dismissDigest(source, attempt.identifier)
+                    dependencies.system.dismissDigest(attempt.identifier)
                   ).catch(() => undefined);
                 }
                 throw error;
               }
-              if (compensation.kind === 'rollback') await step('rollback', 'rollback-delivery', compensation.rollback);
+              if (compensation.kind === 'rollback') {
+                await step('rollback', 'rollback-delivery', compensation.rollback).catch(() => undefined);
+                // A failed replacement cleanup may leave this digest as the only durable receipt for the new rows.
+                const cause = error && typeof error === 'object' ? (error as { reason?: unknown }).reason : undefined;
+                if (cause !== 'private-access-stale' && cause !== 'source-disabled') {
+                  const permitted = await beforeDeadline(dependencies.system.permissionGranted()).catch(() => false);
+                  const current = permitted ? await assertCurrent().catch(() => null) : null;
+                  if (current?.sources[source].notificationIdentifier === attempt.identifier) throw error;
+                }
+              }
               await step('rollback', 'dismiss-staged', () =>
-                dependencies.system.dismissDigest(source, attempt.identifier)
-              );
+                dependencies.system.dismissDigest(attempt.identifier)
+              ).catch(() => undefined);
               if (
                 compensation.kind === 'rollback' &&
                 error &&
@@ -498,6 +517,9 @@ export async function runNotificationBackgroundWorker<Access extends Notificatio
       timedOut: deadline.signal.aborted
     });
   } catch (error) {
+    if (error === deadlineError) {
+      return finishRound({ status: 'failed' as const, reason: 'deadline' as const, delivered: 0, failedSources: 0 });
+    }
     finishDiagnosticTrace(roundTrace, 'failure', { state: roundState, reason: normalizeDiagnosticReason(error) });
     throw error;
   } finally {

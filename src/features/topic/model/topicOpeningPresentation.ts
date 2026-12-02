@@ -1,4 +1,11 @@
-import type { QuotedPostMetadata, Reply, Source, TopicDetail, TopicPoll } from '@/domain/forum/models';
+import type {
+  QuotedPostMetadata,
+  QuotedPostReference,
+  Reply,
+  Source,
+  TopicDetail,
+  TopicPoll
+} from '@/domain/forum/models';
 import type { ForumImagePreviewDescriptor } from '@/domain/forum/forumContentMedia';
 import { accessRequirementFromNoticeText } from '@/domain/forum/accessRequirements';
 import { textContentFromHtml } from '@/domain/forum/html';
@@ -7,8 +14,7 @@ import { type CompiledForumContentRow, requirePreparedForumContent } from '@/dom
 import {
   quotedPostReferenceFromReply,
   quotedPostReferenceKey,
-  topicQuotedPostInstanceKey,
-  type QuotedPostReference
+  topicQuotedPostInstanceKey
 } from '@/domain/forum/quotedPosts';
 import { isDiscourseSource } from '@/domain/forum/sourceCatalog';
 import { stableTextHash } from './contentIdentity';
@@ -59,6 +65,7 @@ function plannedContentItemsFromCompilation(
   topicId?: string
 ): PlannedTopicContent {
   let quoteIndex = 0;
+  const occurrences = new Map<string, number>();
   return {
     contentItems: compilation.rows.map((row): TopicContentItem => {
       if (row.type === 'poll') {
@@ -72,10 +79,12 @@ function plannedContentItemsFromCompilation(
       if (row.type === 'quote') {
         const index = quoteIndex++;
         const referenceKey = quotedPostReferenceKey(row.quote.reference);
+        const occurrence = occurrences.get(referenceKey) ?? 0;
+        occurrences.set(referenceKey, occurrence + 1);
         return {
           type: 'quoteSummary',
           key: `${keyPrefix}-quote-${index}-${referenceKey}`,
-          instanceKey: topicQuotedPostInstanceKey(topicId!, row.quote.reference),
+          instanceKey: topicQuotedPostInstanceKey(topicId!, row.quote.reference, occurrence),
           quote: row.quote,
           row
         };

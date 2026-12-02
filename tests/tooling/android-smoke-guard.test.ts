@@ -6,6 +6,8 @@ import ts from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
 
 import {
+  androidGestureCommands,
+  assertCompleteDeviceReplay,
   deviceSelectionArgs,
   isVersionSupported,
   runAgentDevice,
@@ -31,6 +33,8 @@ import { resolveLoggedOutDevice } from '../../scripts/run-logged-out-device-repl
 import { runSensitiveReplay, sensitiveReplayErrorCode, sensitiveReplayPlan } from '../../scripts/sensitive-replay.mjs';
 
 const rootDir = path.resolve(__dirname, '../..');
+const loggedOutNodeSeekTerminal =
+  'id="account-site-nodeseek" label="NodeSeek，未登录，已选择" || id="account-site-nodeseek" label="NodeSeek，已验证，已选择"';
 const bootedAndroidDeviceOutput = JSON.stringify({
   success: true,
   data: {
@@ -52,6 +56,15 @@ const smokeAndroidDevicesOutput = JSON.stringify({ data: { devices: [smokeAndroi
 
 function readProjectFile(...parts: string[]) {
   return readFileSync(path.join(rootDir, ...parts), 'utf8');
+}
+
+function ordinaryReplayReport(file: string, session: string, replayed: number) {
+  return (
+    '<testsuites><testsuite name="agent-device replay suite" tests="1" failures="0" skipped="0">' +
+    `<testcase name="${path.basename(file)}" file="${file}"><system-out>` +
+    `status: passed\nattempts: 1\nsession: ${session}:test:controlled:attempt-1\n` +
+    `replayed: ${replayed}\nhealed: 0</system-out></testcase></testsuite></testsuites>`
+  );
 }
 
 function runApkSanity(options: {
@@ -256,28 +269,44 @@ describe('Android release evidence guards', () => {
     expect(deviceSelectionArgs('  WZ Pixel API 35  ')).toEqual(['--device', 'WZ Pixel API 35']);
   });
 
-  it.runIf(process.platform === 'win32')(
-    'captures only stdout from the Windows Node CLI with unchanged arguments',
-    () => {
-      const directory = mkdtempSync(path.join(tmpdir(), 'agent-device-command-'));
-      const originalPath = process.env.PATH;
-      try {
+  it('captures CLI stdout and targets the requested serial for Android gesture commands and snapshots', () => {
+    const directory = mkdtempSync(path.join(tmpdir(), 'agent-device-command-'));
+    const originalPath = process.env.PATH;
+    try {
+      let cli = path.join(directory, 'agent-device');
+      if (process.platform === 'win32') {
         const bin = path.join(directory, 'node_modules', 'agent-device', 'bin');
         mkdirSync(bin, { recursive: true });
         writeFileSync(path.join(directory, 'agent-device.ps1'), "throw 'Do not launch a PowerShell shim'");
-        writeFileSync(
-          path.join(bin, 'agent-device.mjs'),
-          'process.stderr.write("warning: backend probe timed out\\n"); process.stdout.write(JSON.stringify(process.argv.slice(2)))'
-        );
-        process.env.PATH = directory;
-        const args = ['--device', 'WZ Pixel API 35', '带空格 " 引号'];
-        expect(JSON.parse(runAgentDevice(args, { capture: true, echoCapture: false }))).toEqual(args);
-      } finally {
-        process.env.PATH = originalPath;
-        rmSync(directory, { recursive: true, force: true });
+        cli = path.join(bin, 'agent-device.mjs');
       }
+      writeFileSync(
+        cli,
+        [
+          '#!/usr/bin/env node',
+          'const args = process.argv.slice(2);',
+          'process.stderr.write("warning: backend probe timed out\\n");',
+          'process.stdout.write(JSON.stringify(args[0] === "snapshot" ? { data: { nodes: args } } : args));'
+        ].join('\n'),
+        { mode: 0o755 }
+      );
+      process.env.PATH = [directory, path.dirname(process.execPath)].join(path.delimiter);
+      const args = ['--device', 'WZ Pixel API 35', '带空格 " 引号'];
+      expect(JSON.parse(runAgentDevice(args, { capture: true, echoCapture: false }))).toEqual(args);
+      const serial = 'emulator-5560';
+      const gesture = androidGestureCommands(serial);
+      const target = ['--platform', 'android', '--serial', serial];
+      expect(JSON.parse(gesture.run('press', 'id="feed-source-all"'))).toEqual([
+        'press',
+        'id="feed-source-all"',
+        ...target
+      ]);
+      expect(gesture.snapshot()).toEqual(['snapshot', '--json', ...target]);
+    } finally {
+      process.env.PATH = originalPath;
+      rmSync(directory, { recursive: true, force: true });
     }
-  );
+  });
 
   it('lets each Replay own its wall-clock budget', () => {
     const runner = readProjectFile('scripts', 'run-device-replay.mjs');
@@ -1031,10 +1060,10 @@ describe('Android release evidence guards', () => {
     expect(loggedOutReplay).not.toContain('刷新账号状态');
     expect(loggedOutReplay).toContain('press "id=\\"main-tab-more\\" || label=\\"关闭\\""');
     expect(
-      loggedOutReplay.match(
-        /wait "id=\\"account-site-nodeseek\\" label=\\"NodeSeek，未登录，已选择\\" \|\| id=\\"account-site-nodeseek\\" label=\\"NodeSeek，已验证，已选择\\"" 60000/g
-      )
-    ).toHaveLength(2);
+      sensitiveReplayPlan(loggedOutReplay, 'com.wz.reader')
+        .steps.filter(([command, selector]) => command === 'wait' && selector === loggedOutNodeSeekTerminal)
+        .map(([, , timeout]) => timeout)
+    ).toEqual(['240000', '60000']);
     expect(loggedOutReplay).toContain(
       'wait "id=\\"account-site-linuxdo\\" label=\\"linux.do，匿名可用，已选择\\" || id=\\"account-site-linuxdo\\" label=\\"linux.do，已验证，已选择\\" || id=\\"account-site-linuxdo\\" label=\\"linux.do，需要验证，已选择\\"" 60000'
     );
@@ -1138,10 +1167,23 @@ describe('Android release evidence guards', () => {
     );
 
     for (const replay of [loggedOutReplay, multiSourceSearchReplay]) {
-      expect(replay).toContain('wait id="search-all-sources-settled" 60000');
-      expect(replay).not.toMatch(/search-result-first|search-outcome-/);
-      const aggregatePhase = replay.split('wait id="search-all-sources-settled" 60000')[0];
-      expect(aggregatePhase.match(/press id="search-submit"/g)).toHaveLength(1);
+      const commands = replay
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line && !line.startsWith('#'));
+      const select = 'press id="search-source-all"';
+      const submit = 'press id="search-submit"';
+      const settled = 'wait id="search-all-sources-settled" 60000';
+      const selected = commands.indexOf(select);
+      expect(selected).toBeGreaterThanOrEqual(0);
+      const afterSelection = commands.slice(selected + 1);
+      const nextSource = afterSelection.findIndex((line) => line.startsWith('press id="search-source-'));
+      expect(nextSource).toBeGreaterThan(0);
+      expect(afterSelection.slice(0, nextSource).filter((line) => line === submit || line === settled)).toEqual([
+        submit,
+        settled
+      ]);
+      expect(commands.join('\n')).not.toMatch(/search-result-first|search-outcome-/);
     }
   });
 
@@ -1246,26 +1288,53 @@ describe('Android release evidence guards', () => {
     expect(readProjectFile('scripts', 'smoke-android.mjs')).not.toContain('feed-list-ready-');
   });
 
-  it('keeps true logged-out Replay on its explicit isolated device suite', () => {
-    const deviceDir = path.join(rootDir, 'tests', 'device');
-    const loggedOutDeviceDir = path.join(rootDir, 'tests', 'device-logged-out');
-    const releaseReplayNames = listReplayFiles(deviceDir).map((file) => path.basename(file));
+  it('passes the isolated guest device and its own suite to the Replay runner through the logged-out entry', async () => {
+    const device = { ...smokeAndroidDevice, id: 'emulator-5556', name: 'Guest' };
+    const resolve = vi.fn(() => device);
+    const run = vi.fn().mockResolvedValue(undefined);
+    const argv = process.argv;
+    vi.resetModules();
+    try {
+      vi.stubEnv('WZ_ANDROID_LOGGED_OUT_DEVICE', device.name);
+      vi.stubEnv('WZ_ANDROID_TEST_DEVICE', 'Main');
+      vi.stubEnv('WZ_ANDROID_SMOKE_DEVICE', 'Smoke');
+      vi.doMock('../../scripts/run-device-replay.mjs', async (importOriginal) => ({
+        ...(await importOriginal<typeof import('../../scripts/run-device-replay.mjs')>()),
+        resolveAndroidDevice: resolve,
+        runDeviceReplay: run
+      }));
+      process.argv = [process.execPath, path.join(rootDir, 'scripts', 'run-logged-out-device-replay.mjs')];
+      const { runLoggedOutDeviceReplay } = await import('../../scripts/run-logged-out-device-replay.mjs');
+      await runLoggedOutDeviceReplay();
+      expect(resolve).toHaveBeenCalledExactlyOnceWith(device.name);
+      expect(run).toHaveBeenCalledExactlyOnceWith({
+        device,
+        selectedDevice: device.id,
+        replayDirectory: path.join(rootDir, 'tests', 'device-logged-out')
+      });
+    } finally {
+      process.argv = argv;
+      vi.doUnmock('../../scripts/run-device-replay.mjs');
+      vi.unstubAllEnvs();
+      vi.resetModules();
+    }
+  });
 
-    expect(releaseReplayNames).toEqual([
-      'account-readonly.ad',
-      'feed-gesture-priority.ad',
-      'feed-source-controls.ad',
-      'library-return.ad',
-      'more-readonly.ad',
-      'nodeseek-session.ad',
-      'notifications-readonly.ad',
-      'search-multi-source.ad'
-    ]);
-    expect(listReplayFiles(loggedOutDeviceDir).map((file) => path.basename(file))).toEqual(['logged-out-readonly.ad']);
-    expect(readProjectFile('scripts', 'smoke-android.mjs')).not.toContain('device-logged-out');
-    expect(readProjectFile('scripts', 'run-logged-out-device-replay.mjs')).toContain(
-      "path.join(rootDir, 'tests', 'device-logged-out')"
-    );
+  it('requires the selected file, current session and all authored steps in the ordinary CLI report', () => {
+    const file = path.join(rootDir, 'tests/device/library-return.ad');
+    const report = ordinaryReplayReport(file, 'current-run', 42);
+    expect(() => assertCompleteDeviceReplay(report, file, 'current-run')).not.toThrow();
+    for (const incomplete of [
+      report.replace('replayed: 42', 'replayed: 0'),
+      report.replace('skipped="0"', 'skipped="1"'),
+      report.replace('<system-out>', '<skipped/><system-out>'),
+      report.replace('current-run:test:', 'previous-run:test:'),
+      report.replace(file, path.join(rootDir, 'tests/device/search-multi-source.ad')),
+      report.replace('healed: 0', 'healed: 1'),
+      '<testsuites/>'
+    ]) {
+      expect(() => assertCompleteDeviceReplay(incomplete, file, 'current-run')).toThrow(/Incomplete Replay/);
+    }
   });
 
   it('continues independent Replay files and reports all failures together', async () => {
@@ -1290,11 +1359,12 @@ describe('Android release evidence guards', () => {
     expect((failure as Error).message).toContain('last.ad');
   });
 
-  it.each(
-    (['default', 'logged-out'] as const).flatMap((suite) =>
+  it.each([
+    ...(['default', 'logged-out'] as const).flatMap((suite) =>
       (['success', 'selector-failure', 'cleanup-failure'] as const).map((outcome) => ({ suite, outcome }))
-    )
-  )(
+    ),
+    { suite: 'default', outcome: 'partial-replay' } as const
+  ])(
     'runs $suite Replay without sensitive captures, recording or raw backend errors on $outcome',
     async ({ suite, outcome }) => {
       const directory = mkdtempSync(path.join(tmpdir(), 'wz-sensitive-replay-'));
@@ -1323,6 +1393,8 @@ describe('Android release evidence guards', () => {
           ...actual,
           mkdirSync: (target: string, options?: Parameters<typeof mkdirSync>[1]) =>
             target.startsWith(artifacts) ? undefined : actual.mkdirSync(target, options),
+          readFileSync: (target: string, encoding: BufferEncoding) =>
+            files.get(target) ?? actual.readFileSync(target, encoding),
           writeFileSync: (target: string, data: string) => {
             if (target.startsWith(artifacts)) files.set(target, String(data));
             else actual.writeFileSync(target, data);
@@ -1355,7 +1427,16 @@ describe('Android release evidence guards', () => {
             const artifactDirectory = args[args.indexOf('--artifacts-dir') + 1];
             if (sensitive.includes(name)) files.set(path.join(artifactDirectory, 'recording.mp4'), canary);
             const reporter = args.find((arg) => arg.startsWith('junit:'));
-            if (reporter) files.set(reporter.slice(6), '<testsuite tests="1" failures="0"/>');
+            const steps: Record<string, number> = {
+              'feed-gesture-priority': 38,
+              'feed-source-controls': 14,
+              'library-return': 42,
+              'notifications-readonly': 30,
+              'search-multi-source': 46
+            };
+            const session = args[args.indexOf('--session') + 1];
+            const replayed = outcome === 'partial-replay' && name === 'library-return' ? 41 : steps[name];
+            if (reporter) files.set(reporter.slice(6), ordinaryReplayReport(args[1], session, replayed));
             return '';
           }
           atomicCalls.push({
@@ -1438,10 +1519,14 @@ describe('Android release evidence guards', () => {
         expect([...files.keys()].some((file) => /\.(?:png|mp4)$|overflow|divergence/.test(file))).toBe(false);
         expect([...files.values()].join('\n')).not.toContain(canary);
         expect(String(failure)).not.toContain(canary);
-        expect(failure instanceof AggregateError).toBe(outcome === 'selector-failure');
+        expect(failure instanceof AggregateError).toBe(outcome === 'selector-failure' || outcome === 'partial-replay');
+        if (outcome === 'partial-replay') {
+          expect((failure as AggregateError).errors[0].message).toMatch(/library-return\.ad.*41\/42/);
+          expect(log).not.toHaveBeenCalledWith('DEVICE_REPLAY_PASS');
+        }
         if (outcome === 'cleanup-failure') expect((failure as Error).name).toBe('ReplayCleanupError');
         expect(files.get(path.join(artifacts, `${failureJourney}.junit.xml`))).toContain(
-          `failures="${outcome === 'success' ? 0 : 1}"`
+          `failures="${outcome === 'selector-failure' || outcome === 'cleanup-failure' ? 1 : 0}"`
         );
       } finally {
         log.mockRestore();
@@ -1563,6 +1648,63 @@ describe('Android release evidence guards', () => {
     }
   });
 
+  it.each([
+    { outcome: 'a confirmed account after 64 seconds', elapsed: 165_000, terminalAfter: 64_000, error: null },
+    { outcome: 'a confirmed account after the deadline', elapsed: 181_000, terminalAfter: 64_000, error: 'TIMEOUT' },
+    { outcome: 'an account that stays unknown', elapsed: 165_000, terminalAfter: Infinity, error: 'TIMEOUT' }
+  ])('spends the remaining logged-out journey budget on $outcome', ({ elapsed, terminalAfter, error }) => {
+    const directory = mkdtempSync(path.join(tmpdir(), 'wz-sensitive-account-'));
+    const junitPath = path.join(directory, 'result.xml');
+    let now = 0;
+    let refreshing = false;
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+    const run = vi.fn((args: string[]) => {
+      if (args[0] === 'press' && args[1] === 'label="刷新账号"') {
+        now = elapsed;
+        refreshing = true;
+      } else if (refreshing && args[0] === 'wait') {
+        refreshing = false;
+        const allowed = Number(args[2]);
+        now += Math.min(terminalAfter, allowed);
+        if (args[1] !== loggedOutNodeSeekTerminal || terminalAfter > allowed)
+          return JSON.stringify({ success: false, error: { code: 'TIMEOUT' } });
+      }
+      return JSON.stringify({ success: true });
+    });
+    try {
+      const result = runSensitiveReplay({
+        replayFile: path.join(rootDir, 'tests/device-logged-out/logged-out-readonly.ad'),
+        replaySession: 'controlled',
+        deviceSerial: 'controlled-device',
+        appPackage: 'com.wz.reader',
+        artifactsDir: directory,
+        junitPath,
+        runAgentDevice: run,
+        cwd: rootDir
+      });
+      const commands = run.mock.calls.map(([args]) => args);
+      const refresh = commands.findIndex(
+        ([command, selector]) => command === 'press' && selector === 'label="刷新账号"'
+      );
+      expect(refresh).toBeGreaterThanOrEqual(0);
+      expect(commands[refresh + 1].slice(0, 3)).toEqual(['wait', loggedOutNodeSeekTerminal, String(240_000 - elapsed)]);
+      expect(now).toBe(error ? 240_000 : elapsed + terminalAfter);
+      const xml = readFileSync(junitPath, 'utf8');
+      if (error) {
+        expect(result.error?.message).toContain(error);
+        expect(commands.slice(refresh + 2).map(([command]) => command)).toEqual(['close']);
+        expect(xml).toContain('<testcase name="unreached step 11"><skipped/></testcase>');
+      } else {
+        expect(result.error).toBeUndefined();
+        expect(commands[refresh + 2].slice(0, 2)).toEqual(['press', 'id="account-site-linuxdo"']);
+        expect(xml).toContain('failures="0" skipped="0"');
+      }
+    } finally {
+      clock.mockRestore();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it('bounds the fixed logged-out delay by the remaining deadline without changing its command shape', () => {
     const directory = mkdtempSync(path.join(tmpdir(), 'wz-sensitive-delay-'));
     const replayFile = path.join(directory, 'logged-out-readonly.ad');
@@ -1630,7 +1772,8 @@ describe('Android release evidence guards', () => {
       const names = [`${prefix}-first`, `${prefix}-last`];
       mkdirSync(replayDirectory);
       writeFileSync(apkPath, 'controlled APK identity');
-      for (const name of names) writeFileSync(path.join(replayDirectory, `${name}.ad`), 'context timeout=1000\n');
+      for (const name of names)
+        writeFileSync(path.join(replayDirectory, `${name}.ad`), 'context timeout=1000\nwait 1\n');
       const config = JSON.parse(readProjectFile('app.json')).expo;
       let activeSession: string | undefined;
       const attempted: string[] = [];
@@ -1676,6 +1819,9 @@ describe('Android release evidence guards', () => {
             attempted.push(path.basename(args[1], '.ad'));
             activeSession = args[args.indexOf('--session') + 1];
             if (scenario === 'body' || scenario === 'both') throw thrown;
+            const reporter = args.find((arg) => arg.startsWith('junit:'));
+            if (!reporter) throw new Error('Missing Replay reporter');
+            writeFileSync(reporter.slice(6), ordinaryReplayReport(args[1], activeSession, 1));
             return '';
           }
           if (args[0] === 'record' && args[1] === 'stop') {
@@ -1744,8 +1890,10 @@ describe('Android release evidence guards', () => {
         vi.doUnmock('../../scripts/agent-device-runtime.mjs');
         vi.resetModules();
         rmSync(directory, { recursive: true, force: true });
-        for (const name of names)
+        for (const name of names) {
           rmSync(path.join(rootDir, 'tmp', 'agent-device', name), { recursive: true, force: true });
+          rmSync(path.join(rootDir, 'tmp', 'agent-device', `${name}.junit.xml`), { force: true });
+        }
       }
     }
   );

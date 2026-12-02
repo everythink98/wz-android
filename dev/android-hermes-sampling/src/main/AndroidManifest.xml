@@ -1,0 +1,11 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
+    <uses-permission tools:node="removeAll" />
+    <application android:allowBackup="false" android:label="Reader Hermes sampling test">
+        <activity tools:node="removeAll" />
+        <activity-alias tools:node="removeAll" />
+        <service tools:node="removeAll" />
+        <receiver tools:node="removeAll" />
+        <provider tools:node="removeAll" />
+    </application>
+    <instrumentation android:name=".HermesReturnInstrumentation" android:targetPackage="com.wz.reader" />
+</manifest>

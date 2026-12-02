@@ -61,6 +61,7 @@ import okio.Buffer
 import okio.BufferedSource
 
 internal const val MAX_SVG_BYTES = 1024 * 1024
+private const val MAX_AVATAR_SVG_BYTES = 64 * 1024
 internal const val MAX_POSTER_EDGE = 4096
 internal const val MAX_POSTER_PIXELS = 4_194_304L
 internal const val MAX_SVG_CACHE_KEY_CHARS = 512
@@ -574,13 +575,13 @@ private fun writePosterBitmap(bitmap: Bitmap, outputFile: File) {
   }
 }
 
-internal fun boundedSvgBytes(source: BufferedSource): ByteArray? {
+internal fun boundedSvgBytes(source: BufferedSource, maxBytes: Int = MAX_SVG_BYTES): ByteArray? {
   val buffer = Buffer()
   var total = 0L
-  while (total <= MAX_SVG_BYTES.toLong()) {
+  while (total <= maxBytes.toLong()) {
     val read = source.read(
       buffer,
-      min(8192L, MAX_SVG_BYTES.toLong() + 1L - total)
+      min(8192L, maxBytes.toLong() + 1L - total)
     )
     if (read == -1L) {
       return buffer.readByteArray()
@@ -598,7 +599,7 @@ internal fun isSvgResponseContentType(value: String?): Boolean {
 private object SvgDocumentFetcherRuntime {
   private val mainHandler = Handler(Looper.getMainLooper())
 
-  fun fetch(url: String, headers: ReadableMap, timeoutMs: Double, promise: Promise) {
+  fun fetch(url: String, headers: ReadableMap, timeoutMs: Double, promise: Promise, avatar: Boolean = false) {
     val parsed = Uri.parse(url)
     if (parsed.scheme != "http" && parsed.scheme != "https") {
       promise.reject("svg_invalid_url", "SVG 地址无效。")
@@ -623,6 +624,7 @@ private object SvgDocumentFetcherRuntime {
     val call = NetworkProxyRuntime.imageCallFactory.newCall(
       request.newBuilder().tag(ImageRequestPurpose::class.java, ImageRequestPurpose.SVG_PROBE).build()
     )
+    val maxBytes = if (avatar) MAX_AVATAR_SVG_BYTES else MAX_SVG_BYTES
     call.timeout().timeout(boundedSvgFetchTimeoutMs(timeoutMs), TimeUnit.MILLISECONDS)
     call.enqueue(object : Callback {
       override fun onFailure(call: Call, error: IOException) {
@@ -631,7 +633,11 @@ private object SvgDocumentFetcherRuntime {
 
       override fun onResponse(call: Call, response: Response) {
         response.use {
-          if (!response.isSuccessful || !isSvgResponseContentType(response.header("Content-Type"))) {
+          val contentType = response.header("Content-Type")
+          val unspecified = avatar && (
+            contentType.isNullOrBlank() || contentType.substringBefore(';').trim().equals("application/octet-stream", true)
+          )
+          if (!response.isSuccessful || (!isSvgResponseContentType(contentType) && !unspecified)) {
             mainHandler.post { promise.resolve(null) }
             return
           }
@@ -639,12 +645,12 @@ private object SvgDocumentFetcherRuntime {
             mainHandler.post { promise.resolve(null) }
             return
           }
-          if (body.contentLength() > MAX_SVG_BYTES) {
+          if (body.contentLength() > maxBytes) {
             mainHandler.post { promise.resolve(null) }
             return
           }
           val bytes = try {
-            boundedSvgBytes(body.source())
+            boundedSvgBytes(body.source(), maxBytes)
           } catch (error: IOException) {
             mainHandler.post { promise.reject("svg_fetch_failed", "SVG 读取失败。", error) }
             return
@@ -667,7 +673,7 @@ private object SvgDocumentFetcherRuntime {
 private sealed class SvgRendererLease {
   object Empty : SvgRendererLease()
   data class Ready(val view: WebView) : SvgRendererLease()
-  data class Clearing(val view: WebView) : SvgRendererLease()
+  class Clearing(val view: WebView, val timeout: Runnable) : SvgRendererLease()
 }
 
 private object SvgPosterRendererRuntime {
@@ -770,6 +776,8 @@ private object SvgPosterRendererRuntime {
               loadPoster(request, prepared)
             }
           }
+        } catch (error: OutOfMemoryError) {
+          mainHandler.post { fail(request, "svg_render_oom", "SVG 海报渲染内存不足。", error) }
         } catch (error: SvgPosterException) {
           mainHandler.post { fail(request, error.code, error.message ?: "SVG 海报准备失败。", error) }
         } catch (error: Exception) {
@@ -828,6 +836,7 @@ private object SvgPosterRendererRuntime {
       override fun onPageFinished(view: WebView, url: String) {
         val lease = rendererLease
         if (lease is SvgRendererLease.Clearing && lease.view === view && url == "about:blank" && view.url == "about:blank") {
+          mainHandler.removeCallbacks(lease.timeout)
           rendererLease = SvgRendererLease.Ready(view)
           startNext()
           return
@@ -885,6 +894,8 @@ private object SvgPosterRendererRuntime {
       val pageUrl = "https://svg-renderer.invalid/render/" + request.id + "/"
       if (!request.load(prepared, pageUrl)) return
       view.loadDataWithBaseURL(pageUrl, prepared.html, "text/html", "UTF-8", pageUrl)
+    } catch (error: OutOfMemoryError) {
+      fail(request, "svg_render_oom", "SVG 海报渲染内存不足。", error)
     } catch (error: Exception) {
       fail(request, "svg_render_failed", error.message ?: "Chromium SVG 渲染启动失败。", error)
     }
@@ -959,6 +970,8 @@ private object SvgPosterRendererRuntime {
           "data:image/png;base64," + Base64.encodeToString(bytes.toByteArray(), Base64.NO_WRAP)
         }
         mainHandler.post { succeed(request, prepared, uri) }
+      } catch (error: OutOfMemoryError) {
+        mainHandler.post { fail(request, "svg_render_oom", "SVG 海报渲染内存不足。", error) }
       } catch (error: SvgPosterException) {
         mainHandler.post { fail(request, error.code, error.message ?: "SVG 海报写入失败。", error) }
       } catch (error: Exception) {
@@ -1017,7 +1030,15 @@ private object SvgPosterRendererRuntime {
       view.stopLoading()
       // A subsequent loadDataWithBaseURL can be treated as a reload while the previous
       // data URL is still committed. Await this navigation before reusing the renderer.
-      rendererLease = SvgRendererLease.Clearing(view)
+      val timeout = object : Runnable {
+        override fun run() {
+          if ((rendererLease as? SvgRendererLease.Clearing)?.timeout !== this) return
+          destroyRenderer(view)
+          startNext()
+        }
+      }
+      rendererLease = SvgRendererLease.Clearing(view, timeout)
+      mainHandler.postDelayed(timeout, VISUAL_STATE_CALLBACK_TIMEOUT_MS)
       view.loadUrl("about:blank")
     } catch (_: Exception) {
       destroyRenderer(view)
@@ -1026,6 +1047,7 @@ private object SvgPosterRendererRuntime {
 
   private fun destroyRenderer(view: WebView) {
     if (webView === view) {
+      (rendererLease as? SvgRendererLease.Clearing)?.timeout?.let(mainHandler::removeCallbacks)
       rendererLease = SvgRendererLease.Empty
     }
     try {
@@ -1088,6 +1110,11 @@ class SvgRendererModule(
   @ReactMethod
   fun fetchSvgDocument(url: String, headers: ReadableMap, timeoutMs: Double, promise: Promise) {
     SvgDocumentFetcherRuntime.fetch(url, headers, timeoutMs, promise)
+  }
+
+  @ReactMethod
+  fun fetchAvatarSvgDocument(url: String, headers: ReadableMap, timeoutMs: Double, promise: Promise) {
+    SvgDocumentFetcherRuntime.fetch(url, headers, timeoutMs, promise, avatar = true)
   }
 
   @ReactMethod

@@ -6,6 +6,7 @@ import { act, fireEvent, render, within } from '../render';
 import { ComposerBottomSheet } from '@/ui/sheets/ComposerBottomSheet';
 
 const mockKeyboard = { height: { value: 0 }, state: { value: 0 } };
+const mockWindowKeyboard = { height: { value: 0 }, progress: { value: 0 } };
 const mockKeyboardState = { UNKNOWN: 0, OPENING: 1, OPEN: 2, CLOSING: 3, CLOSED: 4 } as const;
 let mockTopInset = 0;
 const mockFrames = new Set<() => void>();
@@ -14,6 +15,19 @@ const mockAnimatedStyles = new Set<() => Record<string, unknown>>();
 let mockHoldAnimations = false;
 const mockAnimations: { finish: () => void; deliverQueuedCallback: () => void }[] = [];
 let mockKeyboardSubscriptions = 0;
+jest.mock('react-native-keyboard-controller', () => ({
+  ...require('../keyboardControllerMock').default,
+  useKeyboardContext: () => ({ reanimated: mockWindowKeyboard }),
+  useAnimatedKeyboard: () => {
+    (require('react') as typeof React).useEffect(() => {
+      mockKeyboardSubscriptions += 1;
+      return () => {
+        mockKeyboardSubscriptions -= 1;
+      };
+    }, []);
+    return mockKeyboard;
+  }
+}));
 jest.mock('react-native-reanimated', () => ({
   ...jest.requireActual<typeof import('react-native-reanimated')>('react-native-reanimated'),
   __esModule: true,
@@ -46,15 +60,8 @@ jest.mock('react-native-reanimated', () => ({
     callback
   }),
   cancelAnimation: () => undefined,
-  useAnimatedKeyboard: () => {
-    (require('react') as typeof React).useEffect(() => {
-      mockKeyboardSubscriptions += 1;
-      return () => {
-        mockKeyboardSubscriptions -= 1;
-      };
-    }, []);
-    return mockKeyboard;
-  },
+  useEvent: (handler: (event: object) => void) => (event: { nativeEvent: object }) => handler(event.nativeEvent),
+
   runOnJS: (callback: (...args: unknown[]) => unknown) => callback,
   runOnUI:
     (callback: (...args: unknown[]) => unknown) =>
@@ -131,6 +138,8 @@ async function acknowledgeKeyboardHidden(view: Awaited<ReturnType<typeof render>
 describe('Composer native keyboard viewport', () => {
   beforeEach(() => {
     mockKeyboard.height.value = 0;
+    mockWindowKeyboard.height.value = 0;
+    mockWindowKeyboard.progress.value = 0;
     mockTopInset = 0;
     mockKeyboard.state.value = mockKeyboardState.CLOSED;
     mockQueuedUI = null;
@@ -138,6 +147,17 @@ describe('Composer native keyboard viewport', () => {
     mockAnimations.length = 0;
     mockAnimatedStyles.clear();
     jest.mocked(ReactNative.UIManager.dispatchViewManagerCommand).mockClear();
+  });
+  it('positions a newly opened sheet above an already visible keyboard', async () => {
+    mockKeyboard.state.value = mockKeyboardState.UNKNOWN;
+    mockWindowKeyboard.height.value = -312;
+    mockWindowKeyboard.progress.value = 1;
+    await render(
+      <ComposerBottomSheet dark={false} fixedContent visible onOpenChange={() => undefined}>
+        {() => <Text>回复</Text>}
+      </ComposerBottomSheet>
+    );
+    expect(fixedBottom() - fixedGeometry().paddingBottom).toBe(Dimensions.get('window').height - 312);
   });
   it.each([
     { fixedContent: true, presentation: 'sheet', measuredHeight: 0 },
@@ -465,6 +485,64 @@ describe('Composer native keyboard viewport', () => {
     expect(view.getByText('focus=1')).toBeTruthy();
     expect(view.getByTestId('retained-editor')).toBe(editor);
   });
+  it('preserves fullscreen and focus when a closing editor returns after a failed snapshot', async () => {
+    const change = jest.fn();
+    const sheet = (dismissing: boolean, presentation: 'sheet' | 'fullscreen') => (
+      <ComposerBottomSheet
+        dark={false}
+        fixedContent
+        visible
+        dismissing={dismissing}
+        presentation={presentation}
+        onPresentationChange={change}
+        onOpenChange={() => {}}
+      >
+        {(focus) => <Text>{`focus=${focus}`}</Text>}
+      </ComposerBottomSheet>
+    );
+    const view = await render(sheet(false, 'sheet'));
+    await view.rerender(sheet(false, 'fullscreen'));
+    expect(view.getByText('focus=1')).toBeTruthy();
+    change.mockClear();
+    await view.rerender(sheet(true, 'fullscreen'));
+    await view.rerender(sheet(false, 'fullscreen'));
+    expect(change).not.toHaveBeenCalled();
+    expect(view.getByText('focus=1')).toBeTruthy();
+  });
+
+  it('follows current IME closing frames after the fixed panel regains its Android window', async () => {
+    const androidVersion = jest.spyOn(ReactNative.Platform, 'Version', 'get').mockReturnValue(35);
+    try {
+      const view = await render(
+        <ComposerBottomSheet dark={false} fixedContent visible onOpenChange={() => {}}>
+          {() => <Text>回复</Text>}
+        </ComposerBottomSheet>
+      );
+      const bottom = fixedBottom();
+      const insets = (epoch: number, focused: boolean, height: number) =>
+        fireEvent(view.getByTestId('composer-bottom-sheet'), 'imeInsets', {
+          nativeEvent: { focusEpoch: epoch, focused, bottom: height, keyboardBottom: height }
+        });
+      const frame = (height: number, state: number) => {
+        mockKeyboard.state.value = state;
+        mockKeyboard.height.value = height;
+        mockFrames.forEach((update) => update());
+      };
+      await insets(1, false, 0);
+      await insets(2, true, 0);
+      frame(120, mockKeyboardState.OPENING);
+      frame(336, mockKeyboardState.OPEN);
+      await insets(2, true, 336);
+      frame(260, mockKeyboardState.CLOSING);
+      await insets(2, true, 0);
+      expect(fixedBottom()).toBe(bottom - 236);
+      frame(0, mockKeyboardState.CLOSED);
+      expect(fixedBottom()).toBe(bottom);
+    } finally {
+      androidVersion.mockRestore();
+    }
+  });
+
   it('handles Back as keyboard, fullscreen, then controlled close without backdrop dismissal', async () => {
     let back!: () => boolean | null | undefined;
     const subscription = jest.spyOn(BackHandler, 'addEventListener').mockImplementation((_event, callback) => {
@@ -632,7 +710,6 @@ describe('Composer native keyboard viewport', () => {
   });
   it('does not revive an unmounted picker wait when its queued UI work starts late', async () => {
     const frame = jest.spyOn(globalThis, 'requestAnimationFrame').mockReturnValue(1);
-    mockQueuedUI = [];
     let awaitKeyboardSettled!: () => Promise<void>;
     try {
       const view = await render(
@@ -643,6 +720,7 @@ describe('Composer native keyboard viewport', () => {
           }}
         </ComposerBottomSheet>
       );
+      mockQueuedUI = [];
       const waiting = awaitKeyboardSettled();
       const rejected = expect(waiting).rejects.toThrow('编辑器已关闭');
       await acknowledgeKeyboardHidden(view);

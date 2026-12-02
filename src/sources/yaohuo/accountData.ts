@@ -5,9 +5,9 @@ import { fetchYaohuoHtml, type DirectRequestOptions } from './reader';
 import { parseYaohuoUserProfileDocument } from './userParser';
 import { YAOHUO_BASE_URL } from './protocol';
 
-function countText(value: string) {
+function accountInteger(value: string, signed = false) {
   const normalized = value.replace(/,/g, '').trim();
-  if (!/^\d+$/.test(normalized)) return undefined;
+  if (!(signed ? /^-?\d+$/ : /^\d+$/).test(normalized)) return undefined;
   const count = Number(normalized);
   return Number.isSafeInteger(count) ? count : undefined;
 }
@@ -28,7 +28,7 @@ export async function getYaohuoAccountOverview(
     const item = account
       .querySelectorAll('.myfile-stats-grid .stat-item')
       .find((row) => elementText(row.querySelector('.stat-label')) === label);
-    return countText(elementText(item?.querySelector('.stat-value')));
+    return accountInteger(elementText(item?.querySelector('.stat-value')));
   };
   const infoValue = (label: string) =>
     account
@@ -49,8 +49,11 @@ export async function getYaohuoAccountOverview(
       postCount: topicCount !== undefined && replyCount !== undefined ? topicCount + replyCount : undefined,
       ...(levelLabel ? { levelLabel } : {})
     },
-    crystals: countText(elementText(infoValue('我的妖晶')?.querySelector('.info-value-number'))),
-    experience: countText(elementText(account.querySelector('.progress-label')).replace(/^经验值\s*[:：]\s*/, '')),
+    crystals: accountInteger(elementText(infoValue('我的妖晶')?.querySelector('.info-value-number')), true),
+    experience: accountInteger(
+      elementText(account.querySelector('.progress-label')).replace(/^经验值\s*[:：]\s*/, ''),
+      true
+    ),
     memberLabel: elementText(infoValue('我的身份')?.querySelector('.current-identity')) || undefined,
     memberExpiresAt: elementText(infoValue('有效期至')?.querySelector('.ExpirationDate')) || undefined
   };

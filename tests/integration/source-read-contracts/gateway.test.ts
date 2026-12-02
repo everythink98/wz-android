@@ -1,5 +1,6 @@
+import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { jsonResponse } from '../../helpers/jsonResponse';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, assert, describe, expect, it, vi } from 'vitest';
 import { getFeed } from '@/sources/feedRead';
 import type { Fetcher } from '@/platform/network/request';
 import { createTopicEditTransport } from '../../helpers/topicEditingTransport';
@@ -634,10 +635,7 @@ describe('Android local sources', () => {
   it.each(['Cloudflare', 'NodeSeek security check'])(
     'reads the browser topic response after a %s 403',
     async (challenge) => {
-      const lines: string[] = [];
-      setDiagnosticWriter((line) => {
-        lines.push(line);
-      });
+      const recordedEvents = captureDiagnosticEvents();
       const normalFetcher = vi.fn(
         async () =>
           new Response(
@@ -674,9 +672,7 @@ describe('Android local sources', () => {
       expect(webViewFetcher).toHaveBeenCalledTimes(1);
       const webViewCalls = webViewFetcher.mock.calls as unknown as [string, RequestInit?][];
       expect(webViewCalls[0]?.[0]).toBe('https://www.nodeseek.com/post-743011-1');
-      const events = lines
-        .map((line) => JSON.parse(line))
-        .filter(({ operation }) => operation === 'transport-fallback');
+      const events = recordedEvents.filter(({ operation }) => operation === 'transport-fallback');
       expect(events).toEqual([
         expect.objectContaining({ phase: 'intent', source: 'nodeseek', reason: 'verification_required' }),
         expect.objectContaining({
@@ -752,10 +748,7 @@ describe('Android local sources', () => {
   });
 
   it('keeps NodeSeek direct and WebView fallback stages on the caller trace', async () => {
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const events = captureDiagnosticEvents();
     const trace = beginDiagnosticTrace('topic', 'open');
     const fallbackFetcher = createNodeSeekWebViewFallbackFetcher({
       defaultFetcher: async () =>
@@ -778,7 +771,6 @@ describe('Android local sources', () => {
     finishDiagnosticTrace(trace, 'success');
 
     expect(topic.title).toBe('NodeSeek shared trace detail');
-    const events = lines.map((line) => JSON.parse(line));
     expect(new Set(events.map((event) => event.traceId))).toEqual(new Set([trace.traceId]));
     expect(events.filter((event) => event.phase === 'intent')).toHaveLength(1);
     expect(events.filter((event) => event.phase === 'finish')).toHaveLength(1);
@@ -1561,10 +1553,7 @@ describe('Android local sources', () => {
   });
 
   it('retries a linux.do JSON read once through the WebView fallback after Cloudflare', async () => {
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const recordedEvents = captureDiagnosticEvents();
     const normalFetcher = vi.fn(
       async () =>
         new Response('<html><div class="cf-turnstile"></div></html>', {
@@ -1598,7 +1587,7 @@ describe('Android local sources', () => {
     expect(webViewFetcher).toHaveBeenCalledTimes(1);
     const webViewCalls = webViewFetcher.mock.calls as unknown as [string, RequestInit?][];
     expect(webViewCalls[0]?.[0]).toBe('https://linux.do/t/42.json');
-    const events = lines.map((line) => JSON.parse(line)).filter(({ operation }) => operation === 'transport-fallback');
+    const events = recordedEvents.filter(({ operation }) => operation === 'transport-fallback');
     expect(events).toEqual([
       expect.objectContaining({ phase: 'intent', source: 'linuxdo', reason: 'verification_required' }),
       expect.objectContaining({ phase: 'transport', channel: 'direct', status: 403, reason: 'verification_required' }),
@@ -1671,13 +1660,32 @@ describe('Android local sources', () => {
     expect(webViewFetcher).not.toHaveBeenCalled();
   });
 
+  it('does not turn a timed-out HEAD into a GET through the WebView', async () => {
+    vi.useFakeTimers();
+    try {
+      const defaultFetcher = vi.fn(
+        (_input: string, init?: RequestInit) =>
+          new Promise<Response>((_resolve, reject) =>
+            init?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), {
+              once: true
+            })
+          )
+      );
+      const webViewFetcher = vi.fn(async () => new Response(''));
+      const fetcher = createLinuxDoWebViewFallbackFetcher({ defaultFetcher, webViewFetcher });
+      const read = expect(fetcher('https://linux.do/site.json', { method: 'HEAD' })).rejects.toThrow();
+      await vi.advanceTimersByTimeAsync(15_000);
+      await read;
+      expect(webViewFetcher).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('rotates only after the eight-second timeout is recovered by WebView', async () => {
     vi.useFakeTimers();
     try {
-      const lines: string[] = [];
-      setDiagnosticWriter((line) => {
-        lines.push(line);
-      });
+      const recordedEvents = captureDiagnosticEvents();
       const defaultFetcher = vi.fn(
         (_input: string, init?: RequestInit) =>
           new Promise<Response>((_resolve, reject) => {
@@ -1717,7 +1725,7 @@ describe('Android local sources', () => {
 
       await expect(request).resolves.toMatchObject({ items: [] });
       expect(recoverReadChannel).toHaveBeenCalledTimes(1);
-      const recoveryEvents = lines.map((line) => JSON.parse(line)).filter((event) => event.source === 'linuxdo');
+      const recoveryEvents = recordedEvents.filter((event) => event.source === 'linuxdo');
       expect(recoveryEvents.filter((event) => event.recoveryDecision === 'commit')).toHaveLength(1);
       expect(recoveryEvents.filter((event) => event.recoveryDecision === 'direct-reset')).toHaveLength(0);
     } finally {
@@ -1952,10 +1960,7 @@ describe('Android local sources', () => {
   });
 
   it('settles the canonical Account probe through one hidden read after a direct network error', async () => {
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const allEvents = captureDiagnosticEvents();
     const normalFetcher = vi.fn(async () => {
       throw new TypeError('Network request failed');
     });
@@ -1986,10 +1991,10 @@ describe('Android local sources', () => {
       owner: 'account',
       priority: 'background'
     });
-    const allEvents = lines.map((line) => JSON.parse(line));
     const parent = allEvents.find(
       (event) => event.area === 'session' && event.operation === 'refresh' && event.phase === 'intent'
     );
+    assert.isDefined(parent, 'expected the account refresh intent');
     const events = allEvents.filter((event) => event.owner === 'account');
     expect(events).toEqual([
       expect.objectContaining({ phase: 'transport', channel: 'direct', owner: 'account', reason: 'network_error' }),
@@ -2241,6 +2246,40 @@ describe('Android local sources', () => {
     await expect(fetcher('https://linux.do/latest.json')).resolves.toBe(direct);
     expect(webViewFetcher).not.toHaveBeenCalled();
   });
+
+  it('allows a slow ordinary direct read to use the full budget when no WebView is available', async () => {
+    vi.useFakeTimers();
+    try {
+      const webViewFetcher = vi.fn<Fetcher>();
+      const fetcher = createLinuxDoWebViewFallbackFetcher({
+        allowWebViewFallback: () => false,
+        webViewFetcher,
+        defaultFetcher: () =>
+          new Promise((resolve) => setTimeout(() => resolve(Response.json({ valid: true })), 10_000))
+      });
+      const result = expect(fetcher('https://linux.do/latest.json')).resolves.toMatchObject({ status: 200 });
+      const settled = Promise.allSettled([result]);
+      await vi.advanceTimersByTimeAsync(10_000);
+      await settled;
+      await result;
+      expect(webViewFetcher).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([200, 403])(
+    'routes a clearly signaled challenge document at HTTP %i to existing verification handling without relying on Content-Type',
+    async (status) => {
+      const blocked = new Response('<form id="challenge-form" action="/cdn-cgi/challenge"></form>', { status });
+      blocked.headers.delete('content-type');
+      const final = new Response('', { status: 403, headers: { 'cf-mitigated': 'challenge' } });
+      const webViewFetcher = vi.fn<Fetcher>(async () => final);
+      const fetcher = createLinuxDoWebViewFallbackFetcher({ defaultFetcher: async () => blocked, webViewFetcher });
+      expect(await fetcher('https://linux.do/latest.json')).toBe(final);
+      expect(webViewFetcher).toHaveBeenCalledTimes(1);
+    }
+  );
 
   it('preserves an ordinary linux.do 429 without opening the WebView fallback', async () => {
     const normalFetcher = vi.fn(async () => new Response('rate limited', { status: 429 }));

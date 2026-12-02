@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useLayoutEffect, useMemo } from 'react';
 import type { ForumMediaRequestContext } from '@/platform/media/mediaRequestContext';
 import { imageRequestHeadersForUrl } from '@/platform/media/imageRequestSource';
 import { ForumContentAudio } from '@/ui/content/ForumContentAudio';
@@ -109,7 +109,9 @@ function useManagedTopicContentMediaAdmission(
   );
   const resolvedReferer = requestHeaders?.Referer || 'none';
   const requestIdentity = `${kind}:${mediaContext.sessionIdentity}:${src}:referrer:${resolvedReferer}`;
-  linkDiagnosticRefs('media', [src, requestIdentity]);
+  useLayoutEffect(() => {
+    linkDiagnosticRefs('media', [src, requestIdentity]);
+  }, [requestIdentity, src]);
   const admission = useTopicBodyMediaLease({
     automaticRetry: false,
     kind,

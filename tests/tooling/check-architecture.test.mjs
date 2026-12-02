@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, test } from 'node:test';
@@ -27,6 +28,29 @@ function architectureFixture(files, projectFiles = {}) {
 
 afterEach(() => {
   for (const root of temporaryRoots.splice(0)) rmSync(root, { force: true, recursive: true });
+});
+
+test('runs the CLI through its physical path and a directory link and reports architecture violations', () => {
+  const src = architectureFixture({ 'domain/model.ts': 'export const value = 1;' });
+  const project = path.dirname(src);
+  const scripts = path.resolve(import.meta.dirname, '../../scripts');
+  const linked = path.join(project, 'linked-scripts');
+  symlinkSync(scripts, linked, process.platform === 'win32' ? 'junction' : 'dir');
+  const run = (dir) =>
+    spawnSync(process.execPath, [path.join(dir, 'check-architecture.mjs')], { cwd: project, encoding: 'utf8' });
+  for (const dir of [scripts, linked]) {
+    const result = run(dir);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /Architecture check passed \(1 modules\)/);
+  }
+  writeFileSync(path.join(src, 'domain/model.ts'), "import '@/features/feed/screen';");
+  mkdirSync(path.join(src, 'features/feed'), { recursive: true });
+  writeFileSync(path.join(src, 'features/feed/screen.ts'), 'export const screen = 1;');
+  for (const dir of [scripts, linked]) {
+    const result = run(dir);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /domain\/model\.ts/);
+  }
 });
 
 test('accepts the dependency direction and same-feature imports', () => {
@@ -120,6 +144,27 @@ test('rejects process-global WebView cleanup in tracked Android plugins', () => 
   assert.ok(issues.every((issue) => issue.message.includes('plugins/android/unsafe.kt')));
 });
 
+test('rejects Java cleanup and added patch calls while accepting removed lines and context', () => {
+  const srcDir = architectureFixture(
+    {},
+    {
+      'modules/sample/Unsafe.java': 'cookies.removeAllCookies(null);',
+      'patches/example+1.0.0.patch': [
+        '--- a/example.java',
+        '+++ b/example.java',
+        '@@ -1,2 +1,2 @@',
+        '-cookies.removeSessionCookies(null);',
+        ' web.clearCache(true);',
+        '+storage.deleteAllData();'
+      ].join('\n')
+    }
+  );
+  const issues = analyzeArchitecture(srcDir).issues.filter((issue) => issue.code === 'global-webview-state-owner');
+  assert.equal(issues.length, 2);
+  assert.ok(issues.some((issue) => issue.message.includes('modules/sample/Unsafe.java')));
+  assert.ok(issues.some((issue) => issue.message.includes('patches/example+1.0.0.patch')));
+});
+
 test('rejects process-global cleanup in local native modules without scanning generated builds', () => {
   const srcDir = architectureFixture(
     {},
@@ -178,41 +223,50 @@ test('resolves Metro platform files before generic modules', () => {
 });
 
 test('accepts the declarative app composition contract', () => {
-  const srcDir = architectureFixture({
-    'app/AppRoot.tsx': "import { AppComposition } from './AppComposition'; export const AppRoot = AppComposition;",
-    'app/AppComposition.tsx':
-      "import { AppRoutes } from './AppRoutes'; import { useAppRuntime } from './useAppRuntime'; export const AppComposition = () => useAppRuntime() && AppRoutes;",
-    'app/AppRoutes.tsx':
-      "import { AppNavigator } from './AppNavigator'; import { FeedRoute } from '@/features/feed/FeedRoute'; import { NotificationsRoute } from '@/features/notifications/NotificationRoute'; export const AppRoutes = [AppNavigator, FeedRoute, NotificationsRoute];",
-    'app/AppNavigator.tsx': "import { Nav } from '@/ui/Nav'; export const AppNavigator = Nav;",
-    'app/useAppRuntime.ts':
-      "import { useMemo } from 'react'; import type { FeedRouteRuntimeValue } from '@/features/feed/FeedRoute'; export const useAppRuntime = (): FeedRouteRuntimeValue => useMemo(() => true, []);",
-    'features/feed/FeedRoute.tsx': 'export type FeedRouteRuntimeValue = boolean; export const FeedRoute = true;',
-    'features/notifications/NotificationRoute.tsx': 'export const NotificationsRoute = true;',
-    'ui/Nav.ts': 'export const Nav = true;'
-  });
+  const srcDir = architectureFixture(
+    {
+      'app/AppComposition.tsx':
+        "import { AppRoutes } from './AppRoutes'; import { useAppRuntime } from './useAppRuntime'; export const AppComposition = () => useAppRuntime() && AppRoutes;",
+      'app/AppRoutes.tsx':
+        "import { AppNavigator } from './AppNavigator'; import { FeedRoute } from '@/features/feed/FeedRoute'; import { NotificationsRoute } from '@/features/notifications/NotificationRoute'; export const AppRoutes = [AppNavigator, FeedRoute, NotificationsRoute];",
+      'app/AppNavigator.tsx': "import { Nav } from '@/ui/Nav'; export const AppNavigator = Nav;",
+      'app/useAppRuntime.ts':
+        "import { useMemo } from 'react'; import type { FeedRouteRuntimeValue } from '@/features/feed/FeedRoute'; export const useAppRuntime = (): FeedRouteRuntimeValue => useMemo(() => true, []);",
+      'features/feed/FeedRoute.tsx': 'export type FeedRouteRuntimeValue = boolean; export const FeedRoute = true;',
+      'features/notifications/NotificationRoute.tsx': 'export const NotificationsRoute = true;',
+      'ui/Nav.ts': 'export const Nav = true;'
+    },
+    {
+      'App.tsx':
+        "import { QueryClientProvider } from '@tanstack/react-query'; import { AppComposition } from '@/app/AppComposition'; import { appQueryClient } from '@/platform/query/serverState'; export default function App() { return <QueryClientProvider client={appQueryClient}><AppComposition /></QueryClientProvider>; }"
+    }
+  );
 
   assert.deepEqual(analyzeArchitecture(srcDir).issues, []);
 });
 
 test('rejects state and fine-grained dependencies in the app composition chain', () => {
-  const srcDir = architectureFixture({
-    'app/AppRoot.tsx':
-      "import { useState } from 'react'; import { FeedScreen } from '@/features/feed/FeedScreen'; export const AppRoot = () => useState(FeedScreen);",
-    'app/AppComposition.tsx':
-      "import { useTopicController } from '@/features/topic/useTopicController'; export const AppComposition = useTopicController;",
-    'app/AppRoutes.tsx':
-      "import { FeedScreen } from '@/features/feed/FeedScreen'; export const AppRoutes = FeedScreen;",
-    'app/AppNavigator.tsx':
-      "import { TopicRoute } from '@/features/topic/TopicRoute'; export const AppNavigator = TopicRoute;",
-    'app/useAppRuntime.tsx':
-      "import { useRef } from 'react'; import { FeedRoute } from '@/features/feed/FeedRoute'; import { FeedScreen } from '@/features/feed/FeedScreen'; export const useAppRuntime = () => useRef([FeedRoute, FeedScreen]);",
-    'app/useAppTheme.ts':
-      "import type { FeedRouteRuntimeValue } from '@/features/feed/FeedRoute'; export type Theme = FeedRouteRuntimeValue;",
-    'features/feed/FeedScreen.tsx': 'export const FeedScreen = true;',
-    'features/topic/TopicRoute.tsx': 'export const TopicRoute = true;',
-    'features/topic/useTopicController.ts': 'export const useTopicController = true;'
-  });
+  const srcDir = architectureFixture(
+    {
+      'app/AppComposition.tsx':
+        "import { useTopicController } from '@/features/topic/useTopicController'; export const AppComposition = useTopicController;",
+      'app/AppRoutes.tsx':
+        "import { FeedScreen } from '@/features/feed/FeedScreen'; export const AppRoutes = FeedScreen;",
+      'app/AppNavigator.tsx':
+        "import { TopicRoute } from '@/features/topic/TopicRoute'; export const AppNavigator = TopicRoute;",
+      'app/useAppRuntime.tsx':
+        "import { useRef } from 'react'; import { FeedRoute } from '@/features/feed/FeedRoute'; import { FeedScreen } from '@/features/feed/FeedScreen'; export const useAppRuntime = () => useRef([FeedRoute, FeedScreen]);",
+      'app/useAppTheme.ts':
+        "import type { FeedRouteRuntimeValue } from '@/features/feed/FeedRoute'; export type Theme = FeedRouteRuntimeValue;",
+      'features/feed/FeedScreen.tsx': 'export const FeedScreen = true;',
+      'features/topic/TopicRoute.tsx': 'export const TopicRoute = true;',
+      'features/topic/useTopicController.ts': 'export const useTopicController = true;'
+    },
+    {
+      'App.tsx':
+        "import { useState } from 'react'; import { FeedScreen } from '@/features/feed/FeedScreen'; export default function App() { return useState(FeedScreen); }"
+    }
+  );
   const codes = analyzeArchitecture(srcDir).issues.map((issue) => issue.code);
 
   assert.ok(codes.includes('app-root-state-hook'));
@@ -328,7 +382,7 @@ test('allows the explicit account recheck command without exposing raw session s
 
 test('keeps source-string contracts in tooling instead of behavior suites', () => {
   const sourceReader =
-    "import { readFileSync } from 'node:fs'; export const source = readFileSync('src/app/AppRoot.tsx', 'utf8');";
+    "import { readFileSync } from 'node:fs'; export const source = readFileSync('src/app/AppComposition.tsx', 'utf8');";
   const srcDir = architectureFixture(
     {},
     {

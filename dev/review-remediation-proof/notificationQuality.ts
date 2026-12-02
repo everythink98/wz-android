@@ -2,22 +2,16 @@ import { check } from '../proofCheck';
 import * as Notifications from 'expo-notifications';
 import type { ForumNotification, NotificationPage } from '@/domain/notifications/models';
 import {
-  clearNotificationSourceForContentDisable,
   defaultNotificationState,
   loadNotificationState,
-  recordNotificationDelivery,
+  notificationWorkerStore,
   saveNotificationState
 } from '@/platform/notifications/notificationStore';
 import {
   notificationIdentifiersForIdentity,
   runNotificationBackgroundWorker
 } from '@/platform/notifications/notificationWorker';
-import {
-  dismissSourceNotificationExact,
-  notificationPermissionGranted,
-  presentSourceNotification,
-  reconcileSourceNotificationSlots
-} from '@/platform/notifications/notificationSystem';
+import { dismissSourceNotificationExact, notificationWorkerSystem } from '@/platform/notifications/notificationSystem';
 
 export async function verifyNotificationQuality(mode: 'partial' | 'invalid' | 'legacy') {
   const identityKey = 'nodeseek:quality-proof';
@@ -64,19 +58,13 @@ export async function verifyNotificationQuality(mode: 'partial' | 'invalid' | 'l
         probeAccess: async () => ({ identityKey, userId: 'quality-proof' }),
         listPage: async (_source, _access, _signal, cursor) => pages[cursor ? Number(cursor) : 0]
       },
-      store: {
-        load: loadNotificationState,
-        record: recordNotificationDelivery,
-        clearForContentDisable: clearNotificationSourceForContentDisable
-      },
+      store: notificationWorkerStore,
       system: {
-        permissionGranted: notificationPermissionGranted,
-        reconcileDigests: reconcileSourceNotificationSlots,
+        ...notificationWorkerSystem,
         presentDigest: async (...args) => {
           presentations += 1;
-          return presentSourceNotification(...args);
-        },
-        dismissDigest: (_source, identifier) => dismissSourceNotificationExact(identifier)
+          return notificationWorkerSystem.presentDigest(...args);
+        }
       }
     });
   try {

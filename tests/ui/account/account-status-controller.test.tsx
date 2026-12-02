@@ -4,8 +4,6 @@ import { act, render, renderHook as renderNativeHook, waitFor } from '@testing-l
 import { createRef, memo, useEffect, useLayoutEffect, useMemo } from 'react';
 import { createRoot } from 'test-renderer';
 
-jest.mock('@react-native-async-storage/async-storage', () => require('@react-native-async-storage/async-storage/jest'));
-
 jest.mock('@/sources/sourceRead', () => ({
   ...jest.requireActual<typeof import('@/sources/sourceRead')>('@/sources/sourceRead'),
   getCurrentUserIdentity: jest.fn()
@@ -173,8 +171,8 @@ describe('account status queries', () => {
     await AsyncStorage.clear();
     jest.clearAllMocks();
     diagnosticEvents = [];
-    setDiagnosticWriter((line) => {
-      diagnosticEvents.push(JSON.parse(line));
+    setDiagnosticWriter((event) => {
+      diagnosticEvents.push(event);
     });
     mockReadLinuxDoCookieHeader.mockResolvedValue(undefined);
     mockReadYaohuoCookieHeader.mockResolvedValue(undefined);
@@ -976,12 +974,9 @@ describe('account status queries', () => {
       enabledSources: []
     });
 
-    await act(async () => {
-      hook.rerender({
-        renderedEnabledSources: ['nodeseek'],
-        renderedSessionEpochs: initialForumSessionEpochs
-      });
-      await Promise.resolve();
+    await hook.rerender({
+      renderedEnabledSources: ['nodeseek'],
+      renderedSessionEpochs: initialForumSessionEpochs
     });
 
     expect(mockGetCurrentUser).not.toHaveBeenCalled();
@@ -1001,11 +996,9 @@ describe('account status queries', () => {
     });
     jest.clearAllMocks();
 
-    await act(async () => {
-      hook.rerender({
-        renderedEnabledSources: ['nodeseek', 'linuxdo'],
-        renderedSessionEpochs: initialForumSessionEpochs
-      });
+    await hook.rerender({
+      renderedEnabledSources: ['nodeseek', 'linuxdo'],
+      renderedSessionEpochs: initialForumSessionEpochs
     });
 
     expect(mockGetCurrentUser).not.toHaveBeenCalled();
@@ -1030,16 +1023,13 @@ describe('account status queries', () => {
     await waitFor(() => expect(readNodeSeekCookieHeader).toHaveBeenCalledTimes(1));
 
     await act(async () => {
-      hook.rerender({ renderedSessionEpochs: initialForumSessionEpochs, renderedEnabledSources: [] });
+      const disabling = hook.rerender({ renderedSessionEpochs: initialForumSessionEpochs, renderedEnabledSources: [] });
       firstCookie.resolve(undefined);
-      await probe;
+      await Promise.all([disabling, probe]);
     });
     expect(onAccountStatusChanged).not.toHaveBeenCalled();
 
-    await act(async () => {
-      hook.rerender({ renderedSessionEpochs: initialForumSessionEpochs, renderedEnabledSources: ['nodeseek'] });
-      await Promise.resolve();
-    });
+    await hook.rerender({ renderedSessionEpochs: initialForumSessionEpochs, renderedEnabledSources: ['nodeseek'] });
     expect(readNodeSeekCookieHeader).toHaveBeenCalledTimes(1);
   });
 
@@ -1063,9 +1053,7 @@ describe('account status queries', () => {
       })
     );
 
-    await act(async () => {
-      hook.rerender({ renderedSessionEpochs: initialForumSessionEpochs, renderedEnabledSources: [] });
-    });
+    await hook.rerender({ renderedSessionEpochs: initialForumSessionEpochs, renderedEnabledSources: [] });
     await waitFor(() =>
       expect(hook.result.current.accountSessionViewModels.nodeseek).toMatchObject({
         currentUser: nodeSeekUser,
@@ -1073,10 +1061,7 @@ describe('account status queries', () => {
       })
     );
 
-    await act(async () => {
-      hook.rerender({ renderedSessionEpochs: initialForumSessionEpochs, renderedEnabledSources: ['nodeseek'] });
-      await Promise.resolve();
-    });
+    await hook.rerender({ renderedSessionEpochs: initialForumSessionEpochs, renderedEnabledSources: ['nodeseek'] });
     expect(readNodeSeekCookieHeader).toHaveBeenCalledTimes(1);
     expect(hook.result.current.accountSessionViewModels.nodeseek.identityTrust).toBe('confirmed');
   });
@@ -1110,12 +1095,9 @@ describe('account status queries', () => {
       .catch(() => undefined);
     await Promise.resolve();
 
-    await act(async () => {
-      hook.rerender({
-        renderedSessionEpochs: initialForumSessionEpochs,
-        renderedEnabledSources: ['nodeseek']
-      });
-      await Promise.resolve();
+    await hook.rerender({
+      renderedSessionEpochs: initialForumSessionEpochs,
+      renderedEnabledSources: ['nodeseek']
     });
 
     expect(directAbort).not.toHaveBeenCalled();
@@ -1942,7 +1924,7 @@ describe('account status queries', () => {
 
     await waitFor(() =>
       expect(hook.result.current.accountSessionViewModels.nodeseek).toMatchObject({
-        status: 'verified',
+        status: 'anonymous',
         isLoggedIn: false
       })
     );
@@ -1967,7 +1949,7 @@ describe('account status queries', () => {
 
     await waitFor(() =>
       expect(hook.result.current.accountSessionViewModels.nodeseek).toMatchObject({
-        status: 'verified',
+        status: 'anonymous',
         isLoggedIn: false
       })
     );
@@ -2003,7 +1985,7 @@ describe('account status queries', () => {
 
     await waitFor(() =>
       expect(hook.result.current.accountSessionViewModels.nodeseek).toMatchObject({
-        status: 'verified',
+        status: 'anonymous',
         isLoggedIn: false
       })
     );
@@ -2034,6 +2016,72 @@ describe('account status queries', () => {
         isLoggedIn: false
       })
     );
+  });
+
+  it('runs a protected read recheck after an ordinary probe and shares it with other protected rechecks', async () => {
+    const ordinary = Promise.withResolvers<{ status: 'ok'; header: string }>();
+    const protectedRead = Promise.withResolvers<void>();
+    const readManagedCookieHeader = jest
+      .fn<ReadManagedCookieHeader>()
+      .mockImplementationOnce(() => ordinary.promise)
+      .mockResolvedValue({ status: 'ok', header: '' });
+    const release = jest.fn(async () => {});
+    const prepareReadRecheck = jest.fn(() => ({ ready: protectedRead.promise, release }));
+    const { hook } = await renderStatusController({ enabledSources: ['linuxdo'], readManagedCookieHeader });
+    const reconcile = hook.result.current.reconcileAccountStatus;
+    let old!: ReturnType<typeof reconcile>,
+      checked!: ReturnType<typeof reconcile>,
+      joined!: ReturnType<typeof reconcile>;
+    try {
+      await act(async () => {
+        old = reconcile('linuxdo');
+      });
+      await waitFor(() => expect(readManagedCookieHeader).toHaveBeenCalledTimes(1));
+      await act(async () => {
+        checked = reconcile('linuxdo', { prepareReadRecheck });
+        joined = reconcile('linuxdo', { prepareReadRecheck });
+      });
+      expect(prepareReadRecheck).toHaveBeenCalledTimes(1);
+      expect(joined).toBe(checked);
+      expect(readManagedCookieHeader).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        protectedRead.resolve();
+        ordinary.resolve({ status: 'ok', header: '' });
+        await Promise.all([old, checked, joined]);
+      });
+      await expect(old).resolves.toMatchObject({ status: 'stale' });
+      expect(readManagedCookieHeader).toHaveBeenCalledTimes(2);
+      expect(release).toHaveBeenCalledTimes(1);
+    } finally {
+      ordinary.resolve({ status: 'ok', header: '' });
+      protectedRead.resolve();
+      await hook.unmount();
+    }
+  });
+
+  it('releases the account busy state when clearing interrupts its probe before a clear event', async () => {
+    const waiting = Promise.withResolvers<UserIdentity>();
+    mockGetCurrentUser.mockImplementationOnce(() => waiting.promise);
+    const { hook } = await renderStatusController({ enabledSources: ['nodeseek'] });
+    let probe!: ReturnType<typeof hook.result.current.reconcileAccountStatus>;
+    try {
+      await act(async () => {
+        probe = hook.result.current.reconcileAccountStatus('nodeseek');
+      });
+      await waitFor(() => expect(hook.result.current.statusBusy).toBe(true));
+      await act(async () => {
+        hook.result.current.beginAccountSessionClear('nodeseek');
+      });
+      await act(async () => {
+        waiting.resolve(nodeSeekUser);
+        await probe;
+      });
+      await waitFor(() => expect(hook.result.current.statusBusy).toBe(false));
+      expect(hook.result.current.accountSessionViewModels.nodeseek.isVerifying).toBe(false);
+    } finally {
+      waiting.resolve(nodeSeekUser);
+      await hook.unmount();
+    }
   });
 
   it('drops a superseded surface probe before it can send or commit stale identity', async () => {
@@ -2235,11 +2283,8 @@ describe('account status queries', () => {
       })
     );
 
-    await act(async () => {
-      hook.rerender({
-        renderedSessionEpochs: { ...initialForumSessionEpochs, nodeseek: 2 }
-      });
-      await Promise.resolve();
+    await hook.rerender({
+      renderedSessionEpochs: { ...initialForumSessionEpochs, nodeseek: 2 }
     });
 
     expect(hook.result.current.accountSessionViewModels.nodeseek).toMatchObject({

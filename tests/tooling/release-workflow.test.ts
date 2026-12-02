@@ -6,6 +6,7 @@ import { parseArgs } from 'node:util';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
+import { parse as parseYaml } from 'yaml';
 import { RELEASE_REQUIRED_TRACKED_INPUTS, RELEASE_SIGNING_ENV_NAMES } from '../../scripts/release-environment.mjs';
 import { nativeTestTasks } from '../../scripts/native-test-plan.mjs';
 
@@ -62,6 +63,12 @@ function release(
   put('fixture-release.keystore', 'synthetic keystore');
   put('android/app/debug.keystore', 'synthetic debug keystore');
   put('fixture-sdk/build-tools/36.0.0/lib/apksigner.jar', 'synthetic signer');
+  const appTests = nativeTestTasks[':app:testReleaseUnitTest'];
+  for (const owner of appTests.classes) {
+    const name = owner.slice(owner.lastIndexOf('.') + 1);
+    const pkg = owner.slice(0, owner.lastIndexOf('.'));
+    put(`tests/native/${name}.kt`, `package ${pkg}\nclass ${name} { @Test fun behavior() {} }`);
+  }
   put(
     'android/gradle/wrapper/gradle-wrapper.properties',
     'distributionUrl=https://example.invalid/gradle-9.1.0-bin.zip'
@@ -97,7 +104,7 @@ function release(
       files.has(name) || [...files.keys()].some((file) => file.startsWith(`${name}${path.sep}`)),
     statSync: (name: string) => ({ isFile: () => files.has(name), mtimeMs: Date.now() }),
     readdirSync: (name: string) =>
-      name.endsWith('testReleaseUnitTest')
+      name === path.join(root, 'tests/native') || name.endsWith('testReleaseUnitTest')
         ? [...files.keys()].filter((file) => path.dirname(file) === name).map((file) => path.basename(file))
         : [{ name: '36.0.0', isDirectory: () => true }]
   };
@@ -133,11 +140,10 @@ function release(
       put('package.json', '{"name":"release-fixture","scripts":{"ios":"expo run:ios"}}');
     } else if (args.includes(':app:compileReleaseKotlin')) {
       stage = 'compile';
-      const nativeTest = nativeTestTasks[':app:testReleaseUnitTest'];
-      for (const name of nativeTest.classes)
+      for (const name of appTests.classes)
         put(
-          `${nativeTest.reports}/TEST-${name}.xml`,
-          `<testsuite name="${name}" tests="1" skipped="0" failures="0" errors="0"/>`
+          `${appTests.reports}/TEST-${name}.xml`,
+          `<testsuite name="${name}" tests="1"><testcase classname="${name}" name="behavior"/></testsuite>`
         );
     } else if (args.includes(':app:assembleRelease')) {
       stage = 'assemble';
@@ -218,6 +224,7 @@ function release(
         if (
           [
             './release-environment.mjs',
+            './android-sdk.mjs',
             './apk-signing.cjs',
             './device-apk-signer.mjs',
             './native-test-plan.mjs'
@@ -394,17 +401,29 @@ function readProjectFile(...parts: string[]) {
 
 describe('release workflow trust gates', () => {
   it('fetches the release history and tags in CI', () => {
-    const ciWorkflow = readProjectFile('.github', 'workflows', 'ci.yml');
-    expect(ciWorkflow).toMatch(/uses: actions\/checkout@v4\s+with:\s+fetch-depth: 0/);
+    const { steps } = parseYaml(readProjectFile('.github', 'workflows', 'ci.yml')).jobs.test;
+    const verify = steps.findIndex((step: { run?: string }) => step.run === 'npm run verify');
+    expect(verify).toBeGreaterThan(0);
+    const checkout = steps
+      .slice(0, verify)
+      .filter((step: { uses?: string }) => step.uses?.startsWith('actions/checkout@'))
+      .at(-1);
+    expect(String(checkout?.with?.['fetch-depth'])).toBe('0');
+    expect(checkout.if).toBeUndefined();
+    expect(checkout['continue-on-error'] ?? false).toBe(false);
   });
 
   it('pins React Doctor while retaining the permissions used by its configured review features', () => {
-    const workflow = readProjectFile('.github', 'workflows', 'react-doctor.yml');
-
-    expect(workflow).toContain('uses: millionco/react-doctor@01820bb4fd4d0a4aebcd8df2b2a143a098649cb2');
-    expect(workflow).not.toContain('millionco/react-doctor@v2');
-    expect(workflow).toContain('pull-requests: write');
-    expect(workflow).toContain('issues: write');
-    expect(workflow).toContain('statuses: write');
+    const workflow = parseYaml(readProjectFile('.github', 'workflows', 'react-doctor.yml'));
+    const job = workflow.jobs['react-doctor'];
+    const actions = job.steps.flatMap((step: { uses?: string }) =>
+      step.uses?.startsWith('millionco/react-doctor@') ? [step.uses] : []
+    );
+    expect(actions).toEqual(['millionco/react-doctor@01820bb4fd4d0a4aebcd8df2b2a143a098649cb2']);
+    expect(job.permissions ?? workflow.permissions).toMatchObject({
+      'pull-requests': 'write',
+      issues: 'write',
+      statuses: 'write'
+    });
   });
 });

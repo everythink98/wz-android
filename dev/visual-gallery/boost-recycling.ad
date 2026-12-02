@@ -1,0 +1,24 @@
+context platform=android
+context timeout=90000
+context retries=0
+
+open com.wz.reader --relaunch
+wait id="visual-gallery-search" 30000
+fill id="visual-gallery-search" "topic.replies.boosts-recycle"
+press label="浅色"
+press label="100%"
+press label="标准"
+press label="全屏预览"
+wait id="visual-frame-topic.replies.boosts-recycle-light-1-full" 10000
+gesture pan 540 1800 0 -1100 1200
+wait "label=\"查看全部 10 条加电\"" 10000
+press label="采样布局"
+get text id="boost-recycle-layout"
+press label="切换合成回复"
+wait id="post-boost-viewport-801" 10000
+press label="采样布局"
+get text id="boost-recycle-layout"
+wait "label=\"查看全部 10 条加电\"" 10000
+press "label=\"查看全部 10 条加电\""
+gesture pan 540 1820 0 -1150 1000
+wait "label=\"加电 这条加电用来检查评论展开位置10\"" 10000

@@ -66,7 +66,11 @@ export async function readNodeSeekAccountStatus({
           {
             type: 'cookie-loaded',
             cookieSummary,
-            hasVerification: cookieSummary.length > 0,
+            hasVerification:
+              cookieSummary.length > 0 &&
+              error instanceof Error &&
+              'confirmedGuestPage' in error &&
+              error.confirmedGuestPage === true,
             loggedIn: false,
             currentUser: null,
             at: new Date().toISOString()

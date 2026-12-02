@@ -1,3 +1,4 @@
+import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SplashScreen from 'expo-splash-screen';
@@ -6,7 +7,6 @@ import { useAppStartupRuntime } from '@/app/useAppStartupRuntime';
 import { peekPreloadedSearchHistory, readStoredSearchHistory } from '@/features/search/searchHistoryStorage';
 import { setStartupTimingRecorder, type StartupPhase } from '@/platform/diagnostics/startupTiming';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
-import type { DiagnosticEvent } from '@/platform/diagnostics/diagnosticPolicy';
 import { StatusBar, Text } from 'react-native';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { AppComposition, AppFrame } from '@/app/AppComposition';
@@ -23,9 +23,11 @@ import type { ReadGateway } from '@/sources/readGateway';
 import { pruneDiagnosticExports } from '@/platform/diagnostics/diagnosticExportFiles';
 import { RecoverableEmptyState } from '@/ui/controls/FeedbackStates';
 
+const publicMediaReadLanes = { linuxdo: 'public', nodeseek: 'public', yaohuo: 'public' } as const;
+
 jest.mock('@/app/AppRoutes', () => ({ AppRoutes: jest.fn(() => null) }));
 jest.mock('@/app/useForumCatalogRuntime', () => ({
-  useForumCatalogRuntime: () => ({ categories: [], settled: true })
+  useForumCatalogRuntime: () => ({ categories: [] })
 }));
 jest.mock('@/app/useAppRuntime', () => ({
   ...jest.requireActual<typeof import('@/app/useAppRuntime')>('@/app/useAppRuntime'),
@@ -101,6 +103,7 @@ describe('App composition bootstrap', () => {
       accountHost: (<Text>账号</Text>) as ReturnType<typeof useAppRuntime>['accountHost'],
       appStyles: createAppStyles(theme),
       mediaTransportIdentity: 'disabled',
+      mediaReadLanes: publicMediaReadLanes,
       readerStyleContext: { settings: resolveReaderStyleSettings(settings), theme },
       routes,
       sessionEpochs: { linuxdo: 0, nodeseek: 0, yaohuo: 0 },
@@ -173,10 +176,7 @@ describe('App composition bootstrap', () => {
 
   it('primes search history and maintains diagnostic exports during idle time after page ready', async () => {
     const read = jest.spyOn(AsyncStorage, 'getItem').mockResolvedValueOnce('[" Cached ","cached"]');
-    const events: DiagnosticEvent[] = [];
-    setDiagnosticWriter((line) => {
-      events.push(JSON.parse(line));
-    });
+    const events = captureDiagnosticEvents();
     const hook = await renderHook(() => useAppStartupRuntime(undefined, () => 'feed'));
     await act(async () => hook.result.current.onReady());
     expect(globalThis.requestIdleCallback).not.toHaveBeenCalled();
@@ -227,6 +227,7 @@ describe('App composition bootstrap', () => {
       accountHost: (<Text>账号</Text>) as ReturnType<typeof useAppRuntime>['accountHost'],
       appStyles: createAppStyles(theme),
       mediaTransportIdentity: 'loading',
+      mediaReadLanes: publicMediaReadLanes,
       readerStyleContext: { settings: resolveReaderStyleSettings(settings), theme },
       routes: null,
       sessionEpochs: { linuxdo: 0, nodeseek: 0, yaohuo: 0 },
@@ -279,6 +280,7 @@ describe('App composition bootstrap', () => {
       accountHost: (<Text>账号 WebView 已阻止</Text>) as ReturnType<typeof useAppRuntime>['accountHost'],
       appStyles: createAppStyles(theme),
       mediaTransportIdentity: 'loading',
+      mediaReadLanes: publicMediaReadLanes,
       readerStyleContext: { settings: resolveReaderStyleSettings(settings), theme },
       routes: null,
       sessionEpochs: { linuxdo: 0, nodeseek: 0, yaohuo: 0 },

@@ -1,6 +1,6 @@
 import { ActivityIndicator } from 'react-native-paper';
 import Slider from '@react-native-community/slider';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { Pressable, StyleSheet, Text, View, type StyleProp, type ViewStyle } from 'react-native';
 import { Pause, Play, RotateCcw } from 'lucide-react-native';
 import { readerRadii, type ReaderTheme } from '@/ui/theme/tokens';
@@ -34,7 +34,12 @@ export function ForumContentAudio({
   onRetry: () => void;
   onSeek: (position: number) => void;
 }) {
-  const [dragPosition, setDragPosition] = useState<number | null>(null);
+  const [dragPosition, renderDragPosition] = useState<number | null>(null);
+  const touchPosition = useRef<number | null>(null);
+  const setDragPosition = (value: number | null) => {
+    touchPosition.current = value;
+    renderDragPosition(value);
+  };
   const safeDuration = Number.isFinite(duration) ? Math.max(0, duration) : 0;
   const loading = status === 'loading';
   const failed = status === 'error';
@@ -108,7 +113,11 @@ export function ForumContentAudio({
             thumbTintColor={sliderDisabled ? theme.muted : theme.primaryStrong}
             value={displayedPosition}
             onSlidingStart={(value) => setDragPosition(value)}
-            onValueChange={setDragPosition}
+            onValueChange={(value) => {
+              if (sliderDisabled) return;
+              if (touchPosition.current !== null) setDragPosition(value);
+              else onSeek(clampPosition(value));
+            }}
             onTouchCancel={() => setDragPosition(null)}
             onSlidingComplete={(value) => {
               if (!sliderDisabled) onSeek(clampPosition(value));

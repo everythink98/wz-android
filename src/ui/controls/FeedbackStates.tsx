@@ -1,9 +1,8 @@
 import { ActivityIndicator } from 'react-native-paper';
 import { useStartupPageLayout } from '@/ui/navigation/startupPageLayout';
 import {
-  dispatchFocusedRoute,
   goBackFromFocusedRoute,
-  manageContentSourcesAction,
+  openContentSourceSettings,
   type FocusedRouteNavigation
 } from '@/ui/navigation/appRouteActions';
 import type { ReactNode } from 'react';
@@ -191,11 +190,7 @@ export function ContentSourceDisabledState({
       </Text>
       <Text style={[styles.text, styles.centeredText]}>{text}</Text>
       <View style={styles.actions}>
-        <AppButton
-          label="管理内容源"
-          variant="primary"
-          onPress={() => dispatchFocusedRoute(navigation, manageContentSourcesAction())}
-        />
+        <AppButton label="管理内容源" variant="primary" onPress={() => openContentSourceSettings(navigation)} />
         <AppButton label="返回" variant="ghost" onPress={() => goBackFromFocusedRoute(navigation)} />
       </View>
     </View>

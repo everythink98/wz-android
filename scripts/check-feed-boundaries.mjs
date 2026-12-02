@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { setTimeout } from 'node:timers/promises';
-import { prepareDeviceEvidence, runAgentDevice } from './agent-device-runtime.mjs';
+import { androidGestureCommands, prepareDeviceEvidence } from './agent-device-runtime.mjs';
 
 const serial = process.env.ANDROID_SERIAL;
 const evidence = process.argv[2];
@@ -14,9 +14,7 @@ const railSource = process.argv[4];
 assert(!railSource || (mode === 'rail' && railSources.includes(railSource)), 'Select a supported rail source.');
 assert(serial && evidence, 'Set ANDROID_SERIAL and pass an ignored evidence directory.');
 prepareDeviceEvidence(evidence);
-const device = (...args) =>
-  runAgentDevice([...args, '--platform', 'android', '--serial', serial], { capture: true, echoCapture: false });
-const snapshot = () => JSON.parse(device('snapshot', '--json')).data.nodes;
+const { run: device, snapshot } = androidGestureCommands(serial);
 const initial = snapshot();
 const tabs = initial.filter((n) => n.identifier?.startsWith('feed-source-')).sort((a, b) => a.rect.x - b.rect.x);
 assert(tabs.length >= 3 && tabs[0].identifier === 'feed-source-all', 'Visible source order is required.');

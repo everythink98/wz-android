@@ -7,10 +7,9 @@ function accessRequirementFromLevel(value: unknown) {
   return level > 0 ? { type: 'level' as const, label: '需等级', detail: `Lv${level}` } : undefined;
 }
 
-function accessRequirementDetail(text: string, match: RegExpMatchArray, html: boolean) {
+function accessRequirementDetail(text: string, match: RegExpMatchArray) {
   const start = Math.max(0, (match.index ?? 0) - 12);
-  const detail = text.slice(start, start + 112);
-  return (html ? textContentFromHtml(detail) : detail).slice(0, 80);
+  return text.slice(start, start + 80);
 }
 
 const ACCESS_REQUIREMENT_LEVEL_PATTERN_SOURCE = String.raw`需要[^。；\n]{0,40}(?:等级|trust level|lv\s*\d+)|需要[^。；\n]{0,40}\d+\s*级[^。；\n]{0,24}(?:查看|阅读|才能|才可|以上|可见)|(?:等级|trust level|lv\s*\d+)[^。；\n]{0,40}(?:不足|要求|required|才能|才可|以上)|requires?[^.]{0,40}(?:trust\s+level|level\s*(?:of\s+|[:：#-]\s*)?\d+)|minimum (?:trust\s+level|level\s*(?:of\s+|[:：#-]\s*)?\d+)|must be (?:at least )?(?:trust\s+level|level\s*(?:of\s+|[:：#-]\s*)?\d+)`;
@@ -41,7 +40,7 @@ const accessRequirementEmbeddedPermissionPattern = new RegExp(
 );
 
 export function accessRequirementFromText(value: unknown) {
-  return parseAccessRequirementText(textContentFromHtml(value), true);
+  return parseAccessRequirementText(textContentFromHtml(value));
 }
 
 // DOM text has already been decoded by the HTML parser. Literal tags/entities remain visible text.
@@ -49,26 +48,25 @@ export function accessRequirementFromPlainText(value: unknown) {
   return parseAccessRequirementText(
     String(value || '')
       .replace(/\s+/g, ' ')
-      .trim(),
-    false
+      .trim()
   );
 }
 
-function parseAccessRequirementText(text: string, html: boolean) {
+function parseAccessRequirementText(text: string) {
   const levelMatch = text.match(accessRequirementLevelPattern);
   if (levelMatch) {
-    return { type: 'level' as const, label: '需等级', detail: accessRequirementDetail(text, levelMatch, html) };
+    return { type: 'level' as const, label: '需等级', detail: accessRequirementDetail(text, levelMatch) };
   }
   const loginMatch = text.match(accessRequirementLoginPattern);
   if (loginMatch) {
-    return { type: 'login' as const, label: '需登录', detail: accessRequirementDetail(text, loginMatch, html) };
+    return { type: 'login' as const, label: '需登录', detail: accessRequirementDetail(text, loginMatch) };
   }
   const permissionMatch = text.match(accessRequirementPermissionPattern);
   if (permissionMatch) {
     return {
       type: 'permission' as const,
       label: '需权限',
-      detail: accessRequirementDetail(text, permissionMatch, html)
+      detail: accessRequirementDetail(text, permissionMatch)
     };
   }
   return undefined;
@@ -78,18 +76,20 @@ export function accessRequirementFromNoticeText(
   value: unknown,
   { maxLength = 240, requireStart = false }: { maxLength?: number; requireStart?: boolean } = {}
 ) {
-  const text = textContentFromHtml(value).replace(/\s+/g, ' ').trim();
+  const text = String(value ?? '')
+    .replace(/\s+/g, ' ')
+    .trim();
   if (!text || text.length > maxLength) {
     return undefined;
   }
   if (requireStart && !accessRequirementNoticeStartPattern.test(text)) {
     const permissionMatch = text.match(accessRequirementEmbeddedPermissionPattern);
     if (permissionMatch) {
-      return accessRequirementFromText(permissionMatch[0]);
+      return parseAccessRequirementText(permissionMatch[0]);
     }
     return undefined;
   }
-  return accessRequirementFromText(text);
+  return parseAccessRequirementText(text);
 }
 
 function accessRequirementFromToken(value: unknown): AccessRequirement | undefined {
@@ -121,7 +121,7 @@ function normalizeAccessRequirement(value: unknown): AccessRequirement | undefin
     return undefined;
   }
   const detail = typeof value.detail === 'string' ? value.detail : undefined;
-  const detected = detail ? accessRequirementFromText(detail) : undefined;
+  const detected = detail ? accessRequirementFromPlainText(detail) : undefined;
   return detected?.type === 'level' ? detected : { type, label, detail };
 }
 

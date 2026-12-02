@@ -7,10 +7,12 @@ import { DatabaseSync } from 'node:sqlite';
 import { Server } from 'node:net';
 import { execFileSync, spawn } from 'node:child_process';
 import {
+  PRIVATE_PROOF_DATABASE_FILES,
   proofDeviceForSerial,
   resumeProofCheckpoint,
   withProofCheckpoint
 } from '../../scripts/review-proof-checkpoint.mjs';
+import proofNamespace from '../../dev/reader-storage-proof/namespace.json';
 
 vi.mock('node:child_process', async (importOriginal) => ({
   ...(await importOriginal<typeof import('node:child_process')>()),
@@ -21,6 +23,52 @@ const directories: string[] = [];
 afterEach(() => {
   for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
 });
+
+it.each([false, true])(
+  'binds the final proof receipt to the installation after restoration (changed: %s)',
+  async (changed) => {
+    const output = mkdtempSync(path.resolve('.codex-tmp', 'wz-final-checkpoint-identity-'));
+    directories.push(output);
+    const receipt = path.join(output, 'receipt.json');
+    const first = { uid: '10001', firstInstallTime: 'original' };
+    const identity = vi
+      .fn()
+      .mockReturnValueOnce(first)
+      .mockReturnValue({ ...first, uid: changed ? '10002' : first.uid });
+    vi.resetModules();
+    vi.doMock('../../scripts/review-proof-checkpoint.mjs', () => ({
+      proofDeviceForSerial: () => ({ avd: 'controlled', package: 'com.wz.reader', identity, adb: () => '{}' }),
+      withProofCheckpoint: async () => ({ result: { checkpoint: 'passed' }, checkpoint: { phase: 'restored' } }),
+      resumeProofCheckpoint: vi.fn()
+    }));
+    const argv = process.argv;
+    process.argv = [
+      process.execPath,
+      'run-proof',
+      '--serial',
+      'controlled',
+      '--apk',
+      'controlled.apk',
+      '--acceptance',
+      'boundaries',
+      '--output',
+      receipt
+    ];
+    try {
+      const run = import('../../scripts/run-review-remediation-device-proof.mjs');
+      if (changed) await expect(run).rejects.toThrow('Installation identity changed');
+      else await run;
+      expect(JSON.parse(readFileSync(receipt, 'utf8'))).toMatchObject({
+        passed: !changed,
+        restoration: { phase: 'restored' }
+      });
+    } finally {
+      process.argv = argv;
+      vi.doUnmock('../../scripts/review-proof-checkpoint.mjs');
+      vi.resetModules();
+    }
+  }
+);
 
 function fixture() {
   const root = mkdtempSync(path.join(os.tmpdir(), 'wz-proof-checkpoint-'));
@@ -89,6 +137,46 @@ function failNextLeaseRelease(error: Error) {
 }
 
 describe('isolated device proof checkpoint', () => {
+  it.each([true, false])(
+    'opens only the named fixture files and requires the SQLite owner (owned: %s)',
+    async (owned) => {
+      const context = fixture();
+      const readerFile = PRIVATE_PROOF_DATABASE_FILES[0]!;
+      const storageFile = PRIVATE_PROOF_DATABASE_FILES[3]!;
+      for (const file of [readerFile, storageFile])
+        mkdirSync(path.dirname(path.join(context.remote, file)), { recursive: true });
+      const db = new DatabaseSync(path.join(context.remote, readerFile));
+      db.exec(`PRAGMA application_id = ${owned ? proofNamespace.applicationId : 1234}`);
+      db.close();
+      const kv = new DatabaseSync(path.join(context.remote, storageFile));
+      kv.exec(
+        "CREATE TABLE Storage(key TEXT PRIMARY KEY, value TEXT); INSERT INTO Storage VALUES('reader-storage-proof-owner','isolated')"
+      );
+      kv.close();
+      const before = context.device.read(storageFile);
+      const read = vi.spyOn(context.device, 'read');
+      const write = vi.spyOn(context.device, 'write');
+      const remove = vi.spyOn(context.device, 'remove');
+      const run = vi.fn(() => {
+        const changed = new DatabaseSync(path.join(context.remote, storageFile));
+        changed.exec("INSERT INTO Storage VALUES('temporary','value')");
+        changed.close();
+      });
+      const operation = withProofCheckpoint({ ...context, privateStorage: true, run });
+      if (owned) {
+        await expect(operation).resolves.toMatchObject({ checkpoint: { phase: 'restored' } });
+        expect(run).toHaveBeenCalledOnce();
+        expect(context.device.read(storageFile)).toEqual(before);
+      } else {
+        await expect(operation).rejects.toThrow('private Reader database owner');
+        expect(run).not.toHaveBeenCalled();
+        expect(write).not.toHaveBeenCalled();
+      }
+      for (const [file] of [...read.mock.calls, ...write.mock.calls, ...remove.mock.calls]) {
+        expect(PRIVATE_PROOF_DATABASE_FILES).toContain(file);
+      }
+    }
+  );
   it('rejects a thrown undefined after restoring the baseline', async () => {
     const context = fixture();
     const original = context.device.read('files/SQLite/reader-data.db');
@@ -428,28 +516,34 @@ describe('isolated device proof checkpoint', () => {
     }
   });
 
-  it.each([30, 35])('restores the original database bytes and modes after a business failure on API%s', async (api) => {
-    const context = fixture();
-    context.identity.avd = `WZ_ReaderStorage_API${api}_20260910`;
-    const original = context.device.read('files/SQLite/reader-data.db');
-    await expect(
-      withProofCheckpoint({
-        ...context,
-        run: async () => {
-          context.start();
-          writeFileSync(path.join(context.remote, 'files/SQLite/reader-data.db'), 'broken fixture');
-          throw new Error('business failed');
-        }
-      })
-    ).rejects.toThrow('business failed');
-    expect(context.device.read('files/SQLite/reader-data.db')?.equals(original!)).toBe(true);
-    expect(context.device.mode('files/SQLite/reader-data.db')).toBe('600');
-    expect(context.device.mode('databases/AsyncStorage')).toBe('660');
-    expect(context.device.mode('files/SQLite/reader-data.db-wal')).toBeNull();
-  });
+  it.each(['WZ_ReaderStorage_API30_20260910', 'WZ_ReaderStorage_API35_20260910', 'WZ_Performance_Isolated_20261201'])(
+    'restores the original database bytes and modes after a business failure on %s',
+    async (avd) => {
+      const context = fixture();
+      context.identity.avd = avd;
+      const original = context.device.read('files/SQLite/reader-data.db');
+      await expect(
+        withProofCheckpoint({
+          ...context,
+          run: async () => {
+            context.start();
+            writeFileSync(path.join(context.remote, 'files/SQLite/reader-data.db'), 'broken fixture');
+            throw new Error('business failed');
+          }
+        })
+      ).rejects.toThrow('business failed');
+      expect(context.device.read('files/SQLite/reader-data.db')?.equals(original!)).toBe(true);
+      expect(context.device.mode('files/SQLite/reader-data.db')).toBe('600');
+      expect(context.device.mode('databases/AsyncStorage')).toBe('660');
+      expect(context.device.mode('files/SQLite/reader-data.db-wal')).toBeNull();
+    }
+  );
 
   it.each([
     { api: undefined, avd: 'WZ_ReaderStorage_API35_20260910', sdk: 35, accepted: true },
+    { api: undefined, avd: 'WZ_Performance_Isolated_20261201', sdk: 35, accepted: true },
+    { api: 30, avd: 'WZ_Performance_Isolated_20261201', sdk: 35, accepted: false },
+    { api: 35, avd: 'WZ_Performance_Isolated_20261201', sdk: 30, accepted: false },
     { api: 30, avd: 'WZ_ReaderStorage_API30_20260910', sdk: 30, accepted: true },
     { api: 29, avd: 'WZ_ReaderRecovery_API29_20261119', sdk: 29, accepted: true },
     { api: 29, avd: 'WZ_ReaderStorage_API30_20260910', sdk: 29, accepted: false },

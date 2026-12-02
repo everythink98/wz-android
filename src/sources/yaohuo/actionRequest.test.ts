@@ -55,6 +55,7 @@ describe('yaohuo action request builders', () => {
     const submitDelete = () =>
       transport(
         buildYaohuoDeleteReplyRequest({
+          expectedTopicId: '798458',
           deletePath: '/bbs/Book_re_del.aspx?action=go&siteid=1000&classid=177&lpage=1&page=1&reid=17080475&id=798458',
           sid: extractYaohuoSid(cookieHeader)
         })
@@ -74,6 +75,7 @@ describe('yaohuo action request builders', () => {
       sid
     });
     const deletion = buildYaohuoDeleteReplyRequest({
+      expectedTopicId: '798458',
       deletePath: '/bbs/Book_re_del.aspx?action=go&siteid=1000&classid=177&lpage=1&page=1&reid=17080475&id=798458',
       sid
     });
@@ -179,6 +181,7 @@ describe('yaohuo action request builders', () => {
 
   it('builds a yaohuo own-reply delete request from the original delete link', () => {
     const request = buildYaohuoDeleteReplyRequest({
+      expectedTopicId: '798458',
       deletePath: '/bbs/Book_re_del.aspx?action=go&siteid=1000&classid=177&lpage=1&page=1&reid=17080475&id=798458',
       sid: 'abc123'
     });
@@ -195,15 +198,30 @@ describe('yaohuo action request builders', () => {
     expect(params.get('sid')).toBe('abc123');
   });
 
+  it('blocks a cached control for a different topic before calling the isolated transport', () => {
+    const transport = vi.fn();
+    expect(() =>
+      transport(
+        buildYaohuoDeleteReplyRequest({
+          expectedTopicId: '456',
+          deletePath: '/bbs/book_re_del.aspx?action=go&classid=177&reid=9&id=123'
+        })
+      )
+    ).toThrow('目标');
+    expect(transport).not.toHaveBeenCalled();
+  });
+
   it('rejects yaohuo reply delete links outside yaohuo or without required ids', () => {
     expect(() =>
       buildYaohuoDeleteReplyRequest({
+        expectedTopicId: '798458',
         deletePath: 'https://evil.example/bbs/Book_re_del.aspx?action=go&classid=177&reid=17080475&id=798458'
       })
     ).toThrow('妖火删除链接不正确');
 
     expect(() =>
       buildYaohuoDeleteReplyRequest({
+        expectedTopicId: '798458',
         deletePath: '/bbs/Book_re_del.aspx?action=go&classid=177&id=798458'
       })
     ).toThrow('回复 id 不正确');
@@ -214,6 +232,7 @@ describe('yaohuo action request builders', () => {
     (duplicate) => {
       expect(() =>
         buildYaohuoDeleteReplyRequest({
+          expectedTopicId: '123',
           deletePath: `/bbs/book_re_del.aspx?action=go&classid=177&reid=9&id=123&${duplicate}`
         })
       ).toThrow('妖火删除链接不正确');
@@ -223,6 +242,7 @@ describe('yaohuo action request builders', () => {
   it.each(['', 'action=&', 'action=+&'])('rejects a deletion URL without a clear action: %s', (action) => {
     expect(() =>
       buildYaohuoDeleteReplyRequest({
+        expectedTopicId: '123',
         deletePath: `/bbs/book_re_del.aspx?${action}classid=177&reid=9&id=123`
       })
     ).toThrow('妖火删除链接不正确');

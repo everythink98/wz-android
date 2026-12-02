@@ -4,6 +4,73 @@ import { draftFromTopicEdit } from '@/domain/forum/topicComposer';
 import { editYaohuoTopic, loadYaohuoTopicEditContext } from './topicEditing';
 
 describe('Yaohuo own opening edits', () => {
+  it('selects the target post editor when another form comes first', async () => {
+    const transport = createTopicEditTransport('yaohuo');
+    const fetcher: typeof transport.fetcher = async (url, init) => {
+      const response = await transport.fetcher(url, init);
+      return new Response('<form action="/search" method="get"><input name="q"></form>' + (await response.text()));
+    };
+    expect(
+      (await loadYaohuoTopicEditContext({ fetcher, userAgent: 'test', topicId: '123', identityKey: 'yaohuo:42' }))
+        .original.body
+    ).toBe(transport.state.body);
+  });
+
+  it.each(['server failure', 'interrupted write', 'unrelated page', 'unrelated error text'])(
+    'keeps a dispatched reward edit unknown after %s',
+    async (variant) => {
+      const transport = createTopicEditTransport('yaohuo');
+      const options = { ...transport, userAgent: 'test', topicId: '123', identityKey: 'yaohuo:42' };
+      const draft = { ...draftFromTopicEdit(await loadYaohuoTopicEditContext(options)), additionalReward: '1000' };
+      transport.respond(() => {
+        if (variant === 'interrupted write') throw new Error('中断');
+        if (variant === 'unrelated error text') return new Response('<main>昨日的失败记录</main>');
+        if (variant === 'server failure') return new Response('<div class="tip">服务器错误</div>', { status: 502 });
+        const response = new Response('<div class="tip">修改成功！</div>');
+        Object.defineProperty(response, 'url', { value: 'https://www.yaohuo.me/bbs-456.html' });
+        return response;
+      });
+      expect((await editYaohuoTopic({ ...options, draft })).status).toBe('unknown');
+      expect(transport.writes()).toHaveLength(1);
+    }
+  );
+  it.each(['literal', 'escaped'])('preserves %s textarea markup when only the title changes', async (encoding) => {
+    const transport = createTopicEditTransport('yaohuo');
+    const body = '  示例 <b>文字</b> &amp; 末尾\n';
+    transport.state.body = body;
+    const fetcher: typeof transport.fetcher = async (url, init) => {
+      const response = await transport.fetcher(url, init);
+      if (encoding !== 'literal' || init?.method === 'POST' || !url.includes('book_view_mod')) return response;
+      return new Response((await response.text()).replaceAll('&lt;', '<'));
+    };
+    const options = { fetcher, userAgent: 'test', topicId: '123', identityKey: 'yaohuo:42' };
+    const draft = draftFromTopicEdit(await loadYaohuoTopicEditContext(options));
+    const result = await editYaohuoTopic({ ...options, draft: { ...draft, title: '只修改标题' } });
+    expect(result.status).toBe('saved');
+    expect(new URLSearchParams(transport.writes()[0]!.body).get('book_content')).toBe(body);
+  });
+
+  it('decodes edit links and form actions exactly once', async () => {
+    const transport = createTopicEditTransport('yaohuo');
+    const visits: URL[] = [];
+    const fetcher: typeof transport.fetcher = async (url, init) => {
+      visits.push(new URL(url));
+      const response = await transport.fetcher(url, init);
+      if (init?.method === 'POST') return response;
+      return new Response(
+        (await response.text())
+          .replace('siteid=1000"', 'siteid=1000&amp;label=a&amp;amp;b"')
+          .replace('action="/bbs/book_view_mod.aspx"', 'action="/bbs/book_view_mod.aspx?label=a&amp;amp;b"')
+      );
+    };
+    const options = { fetcher, userAgent: 'test', topicId: '123', identityKey: 'yaohuo:42' };
+    const draft = draftFromTopicEdit(await loadYaohuoTopicEditContext(options));
+    expect((await editYaohuoTopic({ ...options, draft: { ...draft, title: '只修改标题' } })).status).toBe('saved');
+    const forms = visits.filter((url) => url.pathname.endsWith('book_view_mod.aspx'));
+    expect(forms).toHaveLength(3);
+    expect(forms.every((url) => url.searchParams.has('amp;b') && !url.searchParams.has('b'))).toBe(true);
+  });
+
   it('decodes form text exactly once so a body-only edit leaves entity literals in the title intact', async () => {
     const transport = createTopicEditTransport('yaohuo');
     transport.state.title = '示例 &amp; &lt; &quot;';
@@ -62,7 +129,7 @@ describe('Yaohuo own opening edits', () => {
     expect(transport.writes()).toHaveLength(2);
   });
 
-  it.each(['matching', 'changed', 'unavailable'] as const)(
+  it.each(['matching', 'crlf', 'changed', 'unavailable'] as const)(
     'uses one readback to resolve an ambiguous plain-edit receipt when the original is %s',
     async (readback) => {
       const transport = createTopicEditTransport('yaohuo');
@@ -82,18 +149,20 @@ describe('Yaohuo own opening edits', () => {
       };
       transport.respond((_path, body) => {
         posted = true;
-        if (readback === 'matching') {
+        if (readback === 'matching' || readback === 'crlf') {
           const fields = new URLSearchParams(body);
           transport.state.title = fields.get('book_title')!;
-          transport.state.body = fields.get('book_content')!;
+          transport.state.body =
+            readback === 'crlf' ? fields.get('book_content')!.replaceAll('\n', '\r\n') : fields.get('book_content')!;
         }
         return new Response('<html>正在跳转</html>');
       });
 
       const result = await editYaohuoTopic({ ...options, draft });
 
-      expect(result.status).toBe(readback === 'matching' ? 'saved' : 'unknown');
-      if (readback === 'matching') expect(result.message).toBe('已回读确认修改');
+      const matches = readback === 'matching' || readback === 'crlf';
+      expect(result.status).toBe(matches ? 'saved' : 'unknown');
+      if (matches) expect(result.message).toBe('已回读确认修改');
       expect(transport.writes()).toHaveLength(1);
       // Each edit context reads the topic and its current form; failed readback stops at its first read.
       expect(reads).toBe(readback === 'unavailable' ? 5 : 6);

@@ -7,6 +7,12 @@ import org.junit.Test
 
 class PreviewRegionImageMathTest {
   @Test
+  fun sourceSizeIsDeliveredToTheReactNativePreviewHandler() {
+    val events = PreviewRegionImageViewManager().getExportedCustomDirectEventTypeConstants()
+    assertEquals(mapOf("registrationName" to "onSourceSize"), events["topSourceSize"])
+  }
+
+  @Test
   fun mapsTheUprightViewportThroughAllExifOrientations() {
     val viewport = NormalizedViewport(0.1, 0.2, 0.3, 0.4)
     val expected =

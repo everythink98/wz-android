@@ -1,5 +1,5 @@
 import type { TopicStyles } from '../styles';
-import { memo, useCallback, useMemo } from 'react';
+import { memo, useCallback, useMemo, type ComponentProps } from 'react';
 import { Pressable, Text, ToastAndroid, View } from 'react-native';
 import { ActivityIndicator } from 'react-native-paper';
 import { TopicCopySurface } from './TopicCopySurface';
@@ -30,6 +30,7 @@ import type {
 } from '@/domain/forum/models';
 import { highlightHtml } from '@/ui/text/highlight';
 import { stripHtml } from '@/domain/forum/text';
+import { forumContentRowPlainText, requirePreparedForumContent } from '@/domain/forum/topicContentSplit';
 import { formatDateTime } from '@/domain/forum/presentation';
 import { topicLocationForReply } from '@/domain/forum/topicLocation';
 import { imageSourceFromUrl } from '@/platform/media/imageRequestSource';
@@ -54,14 +55,19 @@ import { DisclosureChevron } from '@/ui/controls/ExpandableControls';
 import { Avatar } from '@/ui/avatar/Avatar';
 import { normalizeUserReference, userFromReply, userReferenceFromUsername } from '@/domain/forum/userNavigation';
 import { topicActionStateKey, type InteractionType } from '@/domain/forum/topicActionState';
-import { TopicPolls } from './TopicPolls';
+import { TopicPolls, type TopicPollSelections } from './TopicPolls';
 import { DetailActionButton } from './TopicActionBar';
 import { LinuxDoBoostButton, LinuxDoBoosts, LinuxDoReactionButton } from './LinuxDoPostInteractions';
 import { MemoizedTopicContentBlock } from './TopicContentBlock';
 import { DiscoursePolicyPanel } from '@/ui/content/DiscoursePolicyPanel';
 import type { DiscoursePostPolicy } from '@/domain/forum/discoursePolicy';
 import type { TopicActionsController } from '../actions/useTopicActionsController';
-import { getReplyKey, type ReplyRenderableContent, type TopicReplyListItem } from '../model/replyListModel';
+import {
+  buildVirtualizedReplyItems,
+  getReplyKey,
+  type ReplyRenderableContent,
+  type TopicReplyListItem
+} from '../model/replyListModel';
 import { useForumMediaRequestContext } from '@/platform/media/mediaSessionEpoch';
 import type { TopicActionDecisionFor } from '../actions/topicActionDecision';
 import { TopicSplitDisclosureScope } from '../rendering/TopicSplitDisclosure';
@@ -198,7 +204,37 @@ function systemActionText(reply: Pick<Reply, 'actionCode' | 'contentHtml'>) {
   return contentText && (!reply.actionCode || !contentText.includes(reply.actionCode)) ? contentText : '更新了主题';
 }
 
-export function ReplyItem({
+export function ReplyItem(props: ComponentProps<typeof ReplyItemPart>) {
+  if (
+    !props.section &&
+    props.source &&
+    props.reply.quotedPosts?.length &&
+    props.reply.preparedContent &&
+    requirePreparedForumContent(props.reply.preparedContent, props.reply.contentHtml).rows.some(
+      (row) => row.type === 'quote'
+    )
+  ) {
+    const sections = buildVirtualizedReplyItems({
+      ...props,
+      replies: [props.reply],
+      source: props.source,
+      topicId: props.topicId,
+      materializeAllQuotes: true
+    });
+    return (
+      <>
+        {sections.map((section) =>
+          'reply' in section && section.type !== 'reply' ? (
+            <ReplyItemPart {...props} key={section.key} section={section} />
+          ) : null
+        )}
+      </>
+    );
+  }
+  return <ReplyItemPart {...props} />;
+}
+
+function ReplyItemPart({
   actionBusy,
   bodyContent,
   decisionFor,
@@ -224,6 +260,7 @@ export function ReplyItem({
   topicBaseUrl,
   topicId,
   topicStateKey,
+  copyScope,
   onInteract,
   onDeleteReply,
   onEditReply,
@@ -249,7 +286,7 @@ export function ReplyItem({
   loadedQuotedReplies: Record<string, Reply>;
   loadingQuotedFloors: Record<string, boolean>;
   onTogglePollSelection: (key: string, poll: TopicPoll, optionId: string) => void;
-  pollSelections: Record<string, string[]>;
+  pollSelections: TopicPollSelections;
   query: string;
   reply: Reply;
   replyFloor: number;
@@ -263,6 +300,7 @@ export function ReplyItem({
   topicBaseUrl?: string;
   topicId?: string;
   topicStateKey: string;
+  copyScope?: string;
   onInteract: (type: InteractionType, commentId?: number) => void;
   onDeleteReply: (reply: Reply) => void;
   onEditReply: (reply: Reply) => void;
@@ -279,6 +317,7 @@ export function ReplyItem({
 }) {
   const { getMappingKey } = useMappingHelper();
   const replyInstanceKey = getReplyKey(reply);
+  const copyOwner = JSON.stringify([copyScope, topicStateKey, replyInstanceKey]);
   const isDiscourse = isDiscourseSource(source);
   const isDetachedContent =
     section?.type === 'replyQuoteContent' ||
@@ -312,32 +351,34 @@ export function ReplyItem({
   );
   const replyContentWidth = Math.max(220, contentWidth - 42);
   const copyReplyTextToClipboard = useCallback(() => {
-    const htmlParts = quotedPostsForSource(reply, source).flatMap(({ reference }) => {
-      const key = replyQuotedPostInstanceKey(replyInstanceKey, reference);
-      if (!expandedQuotes[key]) {
-        return [];
-      }
+    const quotes = quotedPostsForSource(reply, source);
+    const visibleQuoteText = (quote: (typeof quotes)[number]) => {
+      const { reference, occurrence } = quote;
+      if (!expandedQuotes[replyQuotedPostInstanceKey(replyInstanceKey, reference, occurrence)]) return '';
       const quotedReply = replyForQuotedPost(reference, source, topicId, repliesByFloor, loadedQuotedReplies);
-      return quotedReply?.contentHtml ? [quotedReply.contentHtml] : [];
-    });
-    htmlParts.push(reply.contentHtml);
-    const replyCopyText = stripHtml(htmlParts.join('\n\n'));
+      return quotedReply?.preparedContent ? stripHtml(quotedReply.contentHtml) : '';
+    };
+    const rows = reply.preparedContent
+      ? requirePreparedForumContent(reply.preparedContent, reply.contentHtml).rows
+      : undefined;
+    let quoteIndex = 0;
+    const text = rows?.some((row) => row.type === 'quote')
+      ? rows.map((row) => {
+          if (row.type === 'quote') {
+            const quote = quotes[quoteIndex++] ?? row.quote;
+            return visibleQuoteText(quote) || quote.preview || '';
+          }
+          return 'html' in row ? stripHtml(row.html) : forumContentRowPlainText(row);
+        })
+      : [...quotes.map(visibleQuoteText), stripHtml(reply.contentHtml)];
+    const replyCopyText = text.filter(Boolean).join('\n');
     if (!replyCopyText) {
       return;
     }
     void Clipboard.setStringAsync(replyCopyText)
       .then(() => ToastAndroid.show('评论已复制', ToastAndroid.SHORT))
       .catch(() => ToastAndroid.show('复制失败', ToastAndroid.SHORT));
-  }, [
-    expandedQuotes,
-    loadedQuotedReplies,
-    repliesByFloor,
-    reply,
-    reply.contentHtml,
-    replyInstanceKey,
-    source,
-    topicId
-  ]);
+  }, [expandedQuotes, loadedQuotedReplies, repliesByFloor, reply, replyInstanceKey, source, topicId]);
   if (section?.type === 'replyContent') {
     return (
       <View style={[styles.replyCard, styles.replyCardMiddle]} testID={`reply-content-row-${section.key}`}>
@@ -360,7 +401,7 @@ export function ReplyItem({
             </View>
           ) : (
             <TopicSplitDisclosureScope scopeKey={`reply:${replyInstanceKey}:body`}>
-              <TopicCopySurface style={styles.replyBody} onCopy={copyReplyTextToClipboard}>
+              <TopicCopySurface ownerKey={copyOwner} style={styles.replyBody} onCopy={copyReplyTextToClipboard}>
                 <MemoizedTopicContentBlock
                   contentWidth={replyContentWidth}
                   html={highlightedSectionHtml || undefined}
@@ -439,7 +480,7 @@ export function ReplyItem({
                 />
               ) : (
                 <TopicSplitDisclosureScope scopeKey={`reply-quote:${section.instanceKey}`}>
-                  <TopicCopySurface onCopy={copyReplyTextToClipboard}>
+                  <TopicCopySurface ownerKey={copyOwner} onCopy={copyReplyTextToClipboard}>
                     <MemoizedTopicContentBlock
                       contentWidth={Math.max(220, replyContentWidth - 24)}
                       html={'html' in section.content ? highlightHtml(section.content.html, query) : undefined}
@@ -640,7 +681,7 @@ export function ReplyItem({
             <View style={styles.quoteStack}>
               {replyQuotes.map((quote, index) => {
                 const { reference } = quote;
-                const key = replyQuotedPostInstanceKey(replyInstanceKey, reference);
+                const key = replyQuotedPostInstanceKey(replyInstanceKey, reference, quote.occurrence);
                 const quotedReply =
                   section?.type === 'replyQuoteSummary'
                     ? section.quotedReply
@@ -720,6 +761,7 @@ export function ReplyItem({
                           onToggleReplyQuote({
                             replyKey: replyInstanceKey,
                             reference,
+                            ...(quote.occurrence && { occurrence: quote.occurrence }),
                             quotedReply
                           })
                         }
@@ -769,7 +811,7 @@ export function ReplyItem({
             <>
               {!bodyVirtualized && bodyContent ? (
                 <TopicSplitDisclosureScope scopeKey={`reply:${replyInstanceKey}:body`}>
-                  <TopicCopySurface style={styles.replyBody} onCopy={copyReplyTextToClipboard}>
+                  <TopicCopySurface ownerKey={copyOwner} style={styles.replyBody} onCopy={copyReplyTextToClipboard}>
                     <MemoizedTopicContentBlock
                       contentWidth={replyContentWidth}
                       html={'html' in bodyContent ? highlightedHtml : undefined}
@@ -820,7 +862,7 @@ export function ReplyItem({
                   ))}
                 </View>
               ) : null}
-              {source === 'nodeseek' && !canReply && !canLike && nodeSeekReplyReactionStats.length ? (
+              {source === 'nodeseek' && !canUseNodeSeekInteractions && nodeSeekReplyReactionStats.length ? (
                 <View style={styles.replyStatRail}>
                   {nodeSeekReplyReactionStats.map((stat, index) => (
                     <NodeSeekStatPill
@@ -833,7 +875,7 @@ export function ReplyItem({
                   ))}
                 </View>
               ) : null}
-              {(canReply || canEdit || canLike) && source === 'nodeseek' ? (
+              {(canReply || canEdit || canUseNodeSeekInteractions) && source === 'nodeseek' ? (
                 <View style={styles.replyActionRow}>
                   {canReply ? (
                     <DetailActionButton
@@ -923,16 +965,18 @@ export function ReplyItem({
               ) : null}
               {(canReply || canDelete) && source === 'yaohuo' ? (
                 <View style={styles.replyActionRow}>
-                  <DetailActionButton
-                    alignStart
-                    accessibilityLabel="回复"
-                    icon={MessageCircle}
-                    label="回复"
-                    styles={styles}
-                    theme={theme}
-                    disabled={actionBusy}
-                    onPress={() => onReplyToFloor(reply)}
-                  />
+                  {canReply ? (
+                    <DetailActionButton
+                      alignStart
+                      accessibilityLabel="回复"
+                      icon={MessageCircle}
+                      label="回复"
+                      styles={styles}
+                      theme={theme}
+                      disabled={actionBusy}
+                      onPress={() => onReplyToFloor(reply)}
+                    />
+                  ) : null}
                   {canDelete ? (
                     <DetailActionButton
                       alignStart
@@ -1072,6 +1116,8 @@ export const MemoizedReplyItem = memo(ReplyItem, (previous, next) => {
     previous.onSetPolicyAcceptance !== next.onSetPolicyAcceptance ||
     previous.policySubmission !== next.policySubmission ||
     previous.pollSelections !== next.pollSelections ||
+    previous.copyScope !== next.copyScope ||
+    previous.topicStateKey !== next.topicStateKey ||
     previous.query !== next.query ||
     previous.reply !== next.reply ||
     previous.reply.replyTarget !== next.reply.replyTarget ||
@@ -1101,9 +1147,9 @@ export const MemoizedReplyItem = memo(ReplyItem, (previous, next) => {
   )
     return false;
 
-  for (const { reference } of next.reply.quotedPosts || []) {
-    const previousKey = replyQuotedPostInstanceKey(getReplyKey(previous.reply), reference);
-    const nextKey = replyQuotedPostInstanceKey(getReplyKey(next.reply), reference);
+  for (const { reference, occurrence } of quotedPostsForSource(next.reply, next.source)) {
+    const previousKey = replyQuotedPostInstanceKey(getReplyKey(previous.reply), reference, occurrence);
+    const nextKey = replyQuotedPostInstanceKey(getReplyKey(next.reply), reference, occurrence);
     if (
       Boolean(previous.expandedQuotes[previousKey]) !== Boolean(next.expandedQuotes[nextKey]) ||
       Boolean(previous.loadingQuotedFloors[previousKey]) !== Boolean(next.loadingQuotedFloors[nextKey]) ||

@@ -15,7 +15,7 @@ import {
   type DiagnosticOutcome,
   type DiagnosticTrace
 } from '@/platform/diagnostics/diagnosticPolicy';
-import { useCommitRefValue } from '@/ui/hooks/useCommittedRef';
+import { useCommittedRef, useCommitRefValue } from '@/ui/hooks/useCommittedRef';
 import { shouldOpenLoginWebViewUrl } from '@/platform/network/loginWebViewNavigation';
 import { startCloudflareEgressProbe } from '@/platform/network/cloudflareEgressDiagnostics';
 import {
@@ -315,8 +315,7 @@ export function useVerificationController({
   updateNodeSeekSession: (event: SiteSessionEvent) => void;
 }) {
   const linuxDoVerificationTraceRef = useRef<DiagnosticTrace | null>(null);
-  const getLinuxDoSurfaceGenerationRef = useRef(getLinuxDoSurfaceGeneration);
-  useCommitRefValue(getLinuxDoSurfaceGenerationRef, getLinuxDoSurfaceGeneration);
+  const getLinuxDoSurfaceGenerationRef = useCommittedRef(getLinuxDoSurfaceGeneration);
   const linuxDoVerificationPhaseRef = useRef<LinuxDoVerificationPhase>('idle');
   const linuxDoVerificationGenerationRef = useRef(0);
   const standaloneVerification = useRef(false);
@@ -344,8 +343,7 @@ export function useVerificationController({
     request: { phase: 'empty' },
     timer: null
   });
-  const onQueuedLinuxDoLoginCanceledRef = useRef(onQueuedLinuxDoLoginCanceled);
-  useCommitRefValue(onQueuedLinuxDoLoginCanceledRef, onQueuedLinuxDoLoginCanceled);
+  const onQueuedLinuxDoLoginCanceledRef = useCommittedRef(onQueuedLinuxDoLoginCanceled);
   const changeLinuxDoPanelRef = useRef<(visible: boolean, startAtChallenge?: boolean) => boolean>(() => false);
   const showLinuxDoVerificationRef = useRef<
     ((message?: string, request?: LinuxDoVerificationRequest, routeKey?: string) => Promise<boolean>) | null

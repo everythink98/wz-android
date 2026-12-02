@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals
 import { createNavigationContainerRef, NavigationContainer } from '@react-navigation/native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { QueryClientProvider } from '@tanstack/react-query';
-import { cleanup } from '@testing-library/react-native';
+import { act, cleanup } from '@testing-library/react-native';
 import { Text } from 'react-native';
 import { LinuxDoCreditError } from '@/domain/forum/linuxDoCredit';
 import { createSiteSessionStates, type SessionSite } from '@/domain/session/siteSessionState';
@@ -177,6 +177,19 @@ describe('LDC route access gates', () => {
     expect(mockRuntime.account.center.linuxDoCredit.open).not.toHaveBeenCalled();
     await fireEvent.press(view.getByRole('button', { name: '连接 LDC' }));
     expect(mockRuntime.account.center.linuxDoCredit.open).toHaveBeenCalledTimes(1);
+  });
+
+  it('ignores the queued manual LDC authorization after its route loses focus', async () => {
+    jest
+      .mocked(mockRuntime.account.read.gateway.getLinuxDoCreditAccount)
+      .mockRejectedValue(new LinuxDoCreditError('authorization-required', '请先连接 LDC'));
+    const { view, navigation } = await openRoute();
+    const connect = await view.findByRole('button', { name: '连接 LDC' });
+    await act(async () => {
+      navigation.navigate('MainTabs', { screen: 'more' });
+      await fireEvent.press(connect);
+    });
+    expect(mockRuntime.account.center.linuxDoCredit.open).not.toHaveBeenCalled();
   });
 
   it('delegates a forum verification challenge to the forum login instead of the LDC website', async () => {

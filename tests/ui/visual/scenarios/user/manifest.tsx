@@ -114,8 +114,7 @@ function UserScenario({ state, source }: { state: UserScenarioState; source: Use
         requestedUser={requestedUser}
         topicStateIndex={topicStateIndex}
         onBack={noop}
-        onLoadMoreReplies={noop}
-        onLoadMoreTopics={noop}
+        onLoadMoreActivity={noop}
         onOpenOriginal={noop}
         onOpenTopic={noop}
         onRefresh={state === 'refresh-cycle' ? () => setRefreshing(true) : noop}

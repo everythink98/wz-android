@@ -1,4 +1,4 @@
-import type { QuotedPostMetadata, TopicPoll } from '@/domain/forum/models';
+import type { TopicPoll } from '@/domain/forum/models';
 import type { HTMLElement } from 'node-html-parser';
 import {
   escapeHtmlAttribute,
@@ -13,11 +13,7 @@ import {
 } from '@/domain/forum/html';
 import { sanitizeContentHtml } from '@/domain/forum/contentSanitizer';
 import { discoursePollPlaceholder, prepareSanitizedForumContent } from '@/domain/forum/topicContentSplit';
-import {
-  discourseContentNeedsCalloutNormalization,
-  discourseQuoteMetadataFromRoot,
-  normalizeDiscourseCallouts
-} from '@/sources/discourse/content';
+import { discourseContentNeedsCalloutNormalization, normalizeDiscourseCallouts } from '@/sources/discourse/content';
 import { LINUXDO_BASE_URL } from './protocol';
 import { normalizeDiscoursePolicyMarkup } from '@/sources/discourse/policy';
 
@@ -88,7 +84,6 @@ export function prepareLinuxDoContent(
     topicId
   }: { checkRenderability?: boolean; role: 'opening' | 'reply'; topicId?: string }
 ) {
-  let quotedPosts: QuotedPostMetadata[] = [];
   let hasRenderableContent = false;
   const preparedContent = prepareSanitizedForumContent(html, {
     baseUrl: LINUXDO_BASE_URL,
@@ -99,8 +94,11 @@ export function prepareLinuxDoContent(
     transformRoot: linuxDoContentTransform(html, polls),
     afterSanitizeRoot: (root) => {
       if (checkRenderability) hasRenderableContent = hasRenderableHtmlContent('', root);
-      if (role === 'reply') quotedPosts = discourseQuoteMetadataFromRoot(root, 'linuxdo', topicId);
     }
   });
+  const quotedPosts =
+    role === 'reply'
+      ? preparedContent.contentPlan.rows.flatMap((row) => (row.type === 'quote' ? [row.quote] : []))
+      : [];
   return { hasRenderableContent, preparedContent, quotedPosts };
 }

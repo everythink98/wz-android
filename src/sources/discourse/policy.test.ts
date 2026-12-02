@@ -30,15 +30,15 @@ describe('Discourse post policy', () => {
   });
 
   it.each([
-    { ...post, id: undefined },
-    { ...post, id: '777wrong' },
-    { ...post, id: -777 },
-    { ...post, id: Number.MAX_SAFE_INTEGER + 1 },
-    { ...post, cooked: '<p>ordinary post</p>' },
-    { ...post, policy_can_accept: 'true' },
-    { ...post, policy_accepted: undefined },
-    { ...post, policy_accepted: true, policy_revoked: true }
-  ])('does not invent a policy state or action from incomplete data', (value) => {
-    expect(discoursePostPolicy(value)).toBeUndefined();
+    { id: undefined },
+    { id: '777wrong' },
+    { id: -777 },
+    { id: Number.MAX_SAFE_INTEGER + 1 },
+    { cooked: '<p>ordinary post</p>' },
+    { policy_can_accept: 'true' },
+    { policy_accepted: undefined },
+    { policy_accepted: true, policy_revoked: true }
+  ])('does not invent a policy state or action when the post contains %o', (fields) => {
+    expect(discoursePostPolicy({ ...post, ...fields })).toBeUndefined();
   });
 });

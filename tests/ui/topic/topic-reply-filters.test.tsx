@@ -1,8 +1,10 @@
+import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { inactivePostInteractionActions } from '../topicInteractionFixture';
 import { createStardustPayments } from '@/features/topic/actions/stardustPayments';
 import { projectTestAccountSessions, testAccountUser } from '../../helpers/accountSessions';
 import { act, fireEvent, render, waitFor, within } from '../render';
+import { finishReplyLongPress } from './replyCopyGesture';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   PixelRatio,
@@ -74,6 +76,7 @@ import { RequestCanceledError } from '@/platform/network/request';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { renderHook } from '@testing-library/react-native';
 import { useRecyclerViewController } from '@shopify/flash-list/dist/recyclerview/hooks/useRecyclerViewController';
+import { createNativeScrollAnchor } from '../shared/nativeScrollAnchor';
 import { RecyclerViewManager } from '@shopify/flash-list/dist/recyclerview/RecyclerViewManager';
 import { useBoundDetection } from '@shopify/flash-list/dist/recyclerview/hooks/useBoundDetection';
 
@@ -85,7 +88,7 @@ jest.mock('react-native-reanimated', () => ({
   withTiming: (value: unknown) => value
 }));
 
-const mockGetDiscourseSourceEmojiUrls = jest.fn(async () => ({}));
+const getEmptyDiscourseEmojiUrls = async () => ({});
 const mockReplyComposerSheet = jest.fn<(_props: React.ComponentProps<typeof ReplyComposerSheet>) => null>(() => null);
 const mockScrollToIndex = jest.fn();
 const mockScrollToOffset = jest.fn();
@@ -116,10 +119,13 @@ let mockFlashListLayoutReady = true;
 let mockRecycledReplySlot = false;
 let mockRealViewportCells = false;
 beforeEach(() => {
+  // Topic rendering starts with an available emoji catalog. Catalog lifecycle cases configure their own cache.
+  appQueryClient.setQueryData(forumQueryKeys.emojiUrls('linuxdo'), {});
   mockScrollToIndex.mockReset();
   mockScrollToOffset.mockReset();
   mockGetLayout.mockReset();
   mockGetFirstItemOffset.mockReset();
+  mockFlashListLayoutReady = true;
   jest.spyOn(View.prototype, 'measureInWindow').mockImplementation((callback) => callback(220, 200, 80, 36));
   mockRecycledReplySlot = false;
   mockRealViewportCells = false;
@@ -140,12 +146,13 @@ const replyListDragEvent = {
   }
 };
 
-function replyListScrollEvent(y: number, correction = 0) {
+function replyListScrollEvent(y: number, correction = 0, cycleId?: number) {
   return {
     nativeEvent: {
       ...replyListDragEvent.nativeEvent,
       contentOffset: { x: 0, y },
-      contentOffsetCorrection: { x: 0, y: correction }
+      contentOffsetCorrection: { x: 0, y: correction },
+      scrollCorrectionCycle: cycleId
     }
   };
 }
@@ -840,7 +847,7 @@ function TopicFilterHarness({
   canUseYaohuoActions = false,
   filteredCommentQuery,
   expandedQuotes = {},
-  getDiscourseEmojiUrls = mockGetDiscourseSourceEmojiUrls,
+  getDiscourseEmojiUrls = getEmptyDiscourseEmojiUrls,
   loadedQuotedReplies = {},
   authorOnlyQuotedReferences,
   loadingMoreReplies = false,
@@ -1010,11 +1017,19 @@ function TopicFilterHarness({
     resolveLinuxDoUpload: async () => {
       throw new Error('Unexpected image lookup');
     },
-    loadNodeSeekStardustStatus: async () => ({ participantCount: 0, totalAmount: 0, paid: false, closed: false }),
+    loadNodeSeekStardustStatus: async () => ({
+      participantCount: 0,
+      paymentCount: 0,
+      totalAmount: 0,
+      paid: false,
+      closed: false
+    }),
+    loadNodeSeekStardustPaymentPage: async () => ({ records: [], continuation: { kind: 'end' } }),
     lockNodeSeekPoll: async () => undefined,
     payNodeSeekStardust: async () => 'canceled' as const,
     stardustPayments,
     stardustPayer: 'nodeseek:fixture',
+    stardustReadScope: null,
     submitReply: async () => undefined,
     uploadReplyImage: async () => undefined,
     uploadReplyImageMarkup: async () => undefined,
@@ -1064,7 +1079,6 @@ function TopicFilterHarness({
       commentQuery,
       debouncedCommentQuery: effectiveCommentQuery,
       expandedQuotes,
-      quoteStateVersion: 0,
       replyComposerIntent: { kind: 'closed' },
       replyContent: '',
       replyFace: '',
@@ -1175,6 +1189,38 @@ describe('NodeSeek reply count availability', () => {
 });
 
 describe('Topic reply filters', () => {
+  it('keeps an idle comment search from rendering again and applies only the last typed query', async () => {
+    jest.useFakeTimers();
+    const onRender = jest.fn();
+    const notify = jest.fn();
+    const hook = await renderHook(() => useTopicSessionController({ notify, topic }), {
+      wrapper: ({ children }) => (
+        <React.Profiler id="comment-search" onRender={onRender}>
+          {children}
+        </React.Profiler>
+      )
+    });
+    try {
+      await act(() => hook.result.current.commands.view.changeReplyOrder('newest'));
+      expect(hook.result.current.state.replyOrder).toBe('newest');
+      onRender.mockClear();
+      await act(() => jest.advanceTimersByTime(180));
+      expect(onRender).not.toHaveBeenCalled();
+
+      await act(() => hook.result.current.commands.view.changeCommentQuery('first'));
+      await act(() => jest.advanceTimersByTime(100));
+      await act(() => hook.result.current.commands.view.changeCommentQuery('second'));
+      await act(() => jest.advanceTimersByTime(100));
+      expect(hook.result.current.state.commentQuery).toBe('second');
+      expect(hook.result.current.state.debouncedCommentQuery).toBe('');
+      await act(() => jest.advanceTimersByTime(80));
+      expect(hook.result.current.state.debouncedCommentQuery).toBe('second');
+    } finally {
+      await hook.unmount();
+      jest.useRealTimers();
+    }
+  });
+
   it('identifies the loaded topic independently of its title', async () => {
     const first = {
       ...topic,
@@ -1196,6 +1242,48 @@ describe('Topic reply filters', () => {
     expect(nextScreen.getByTestId('topic-detail-loaded')).toBeTruthy();
     expect(nextScreen.getByTestId('topic-opening-title')).toHaveTextContent(next.title);
     expect(view.queryByTestId('topic-screen-nodeseek-863650')).toBeNull();
+  });
+
+  it.each([
+    ['standalone', '<br>\n'],
+    ['inline', '']
+  ])('retains the opening rich-text host when FlashList recycles a %s image row', async (_kind, separator) => {
+    const { ViewHolder } = jest.requireActual<typeof import('@shopify/flash-list/dist/recyclerview/ViewHolder')>(
+      '@shopify/flash-list/dist/recyclerview/ViewHolder'
+    );
+    const images = Array.from({ length: 8 }, (_, index) => `<img src="https://images.example/${index}.jpg">`);
+    const detail = { ...topic, contentHtml: `<p>${images.join(separator)}</p>`, replyCount: 0, replies: [] };
+    const screen = await render(<TopicFilterHarness selectedTopic={detail} topicDetail={detail} topicReplies={[]} />);
+    const data = lastFlashListProps.data as TopicListItem[];
+    const rows = data.flatMap((item, index) =>
+      item.type === 'topicContent' && item.content.type === 'content' && item.content.row.type === 'richText'
+        ? [index]
+        : []
+    );
+    expect(rows).toHaveLength(2);
+    const refHolder: MockHolderProps['refHolder'] = new Map();
+    const holder = (index: number) => (
+      <ViewHolder
+        extraData={lastFlashListProps.extraData}
+        hidden={false}
+        index={index}
+        item={data[index]}
+        layout={{ x: 0, y: index * 120, height: 120, width: 320 }}
+        refHolder={refHolder}
+        renderItem={lastFlashListProps.renderItem}
+        target="Cell"
+        trailingItem={undefined}
+      />
+    );
+    const cell = await render(holder(rows[0]));
+    const textHost = cell.getByText(/images\.example\/0\.jpg/);
+    await cell.rerender(holder(rows[1]));
+    expect(cell.queryByText(/images\.example\/0\.jpg/)).toBeNull();
+    expect(cell.getByText(/images\.example\/4\.jpg/) === textHost).toBe(true);
+    await cell.rerender(holder(rows[0]));
+    expect(cell.getByText(/images\.example\/0\.jpg/) === textHost).toBe(true);
+    await cell.unmount();
+    await screen.unmount();
   });
 
   it('shares the non-selectable HTML configuration across mounted replies', async () => {
@@ -1960,23 +2048,23 @@ describe('Topic reply filters', () => {
       }
     }
   );
-  it('keeps an authorized LinuxDo edit visible on a closed topic without permission to like its opening', async () => {
-    const closedTopic: TopicDetail = { ...topic, source: 'linuxdo', closed: true, canLike: false, liked: false };
+  it.each(['linuxdo', 'nodeseek'] as const)('keeps an authorized %s edit visible on a closed topic', async (source) => {
+    const closedTopic: TopicDetail = { ...topic, source, closed: true, canLike: false, liked: false };
     const editableReply: Reply = { ...sourceReplies[0], commentId: 101, canEdit: true, contentMarkdown: 'edit draft' };
     const accountStates = createSiteSessionStates();
-    accountStates.linuxdo = {
-      ...accountStates.linuxdo,
+    accountStates[source] = {
+      ...accountStates[source],
       status: 'logged-in',
-      currentUser: testAccountUser('linuxdo')
+      currentUser: testAccountUser(source)
     };
     const decisionFor: TopicActionDecisionFor = (request) =>
       decideTopicAction({
         ...request,
-        account: projectTestAccountSessions(accountStates).linuxdo,
+        account: projectTestAccountSessions(accountStates)[source],
         objectAllowed: request.action !== 'like',
         topic: closedTopic
       });
-    const ticket = { source: 'linuxdo' as const, identityKey: 'linuxdo:123', sessionEpoch: 0 };
+    const ticket = { source, identityKey: `${source}:123`, sessionEpoch: 0 };
     const hook = await renderHook(() => useTopicSessionController({ notify: jest.fn(), topic: closedTopic }), {
       wrapper: QueryTestWrapper
     });
@@ -2037,18 +2125,12 @@ describe('Topic reply filters', () => {
       />
     );
     await fireEvent.press(view.getByLabelText(`查看完整解决方案，第 ${acceptedFloor} 楼`));
-    await fireEvent(view.getByText(/accepted preview/), 'touchStart', {
-      nativeEvent: { pageX: 100, pageY: 100, touches: [{ pageX: 100, pageY: 100 }] }
-    });
-    await fireEvent(view.getByText(/accepted preview/), 'touchMove', {
-      nativeEvent: { pageX: 100, pageY: 106, touches: [{ pageX: 100, pageY: 106 }] }
-    });
-    await fireEvent(view.getByText(/accepted preview/), 'longPress');
+    const preview = view.getByText(/accepted preview/);
+    await fireEvent(preview, 'pressIn');
+    await finishReplyLongPress(preview, false);
     expect(copy).not.toHaveBeenCalled();
-    await fireEvent(view.getByText(/accepted preview/), 'touchStart', {
-      nativeEvent: { pageX: 100, pageY: 100, touches: [{ pageX: 100, pageY: 100 }] }
-    });
-    await fireEvent(view.getByText(/accepted preview/), 'longPress');
+    await fireEvent(preview, 'pressIn');
+    await finishReplyLongPress(preview);
 
     await waitFor(() => expect(copy).toHaveBeenCalledWith('accepted preview\naccepted code'));
     await waitFor(() => expect(toast).toHaveBeenCalledWith('评论已复制', ToastAndroid.SHORT));
@@ -2814,6 +2896,7 @@ describe('Topic reply filters', () => {
           setScrollDirection: () => undefined,
           computeVisibleIndices: () => ({ startIndex: targetIndex, endIndex: targetIndex })
         };
+        const nativeAnchor = createNativeScrollAnchor();
         const hook = await renderHook(() =>
           useRecyclerViewController(
             manager as unknown as Parameters<typeof useRecyclerViewController>[0],
@@ -2825,9 +2908,10 @@ describe('Topic reply filters', () => {
                 }
               }
             } as unknown as Parameters<typeof useRecyclerViewController>[2],
-            { current: { scrollBy: () => undefined } }
+            nativeAnchor.ref
           )
         );
+        nativeAnchor.connect(hook.result.current);
         const command = mockScrollToIndex.mock.calls[0][0] as Parameters<
           typeof hook.result.current.handlerMethods.scrollToIndex
         >[0];
@@ -2920,20 +3004,18 @@ describe('Topic reply filters', () => {
           hook.result.current.applyOffsetCorrection();
         }
       };
+      const nativeAnchor = createNativeScrollAnchor((delta) => {
+        nativeOffset += delta;
+      });
       const hook = await renderHook(() =>
         useRecyclerViewController(
           manager as unknown as Parameters<typeof useRecyclerViewController>[0],
           null,
           { current: { scrollTo: nativeScrollTo } } as unknown as Parameters<typeof useRecyclerViewController>[2],
-          {
-            current: {
-              scrollBy: (delta: number) => {
-                nativeOffset += delta;
-              }
-            }
-          }
+          nativeAnchor.ref
         )
       );
+      nativeAnchor.connect(hook.result.current);
       const view = await render(
         <TopicFilterHarness selectedTopic={tallTopic} topicDetail={tallTopic} topicReplies={replies} />
       );
@@ -3054,6 +3136,7 @@ describe('Topic reply filters', () => {
           endIndex: layouts().findLastIndex((row) => row.y < logicalOffset + 800)
         })
       };
+      const nativeAnchor = createNativeScrollAnchor();
       const hook = await renderHook(() =>
         useRecyclerViewController(
           manager as unknown as Parameters<typeof useRecyclerViewController>[0],
@@ -3065,9 +3148,10 @@ describe('Topic reply filters', () => {
               }
             }
           } as unknown as Parameters<typeof useRecyclerViewController>[2],
-          { current: { scrollBy: () => undefined } }
+          nativeAnchor.ref
         )
       );
+      nativeAnchor.connect(hook.result.current);
       mockGetLayout.mockImplementation((index) => layouts()[index]);
       mockGetFirstItemOffset.mockReturnValue(0);
       mockScrollToIndex.mockImplementation((command) =>
@@ -3258,6 +3342,46 @@ describe('Topic reply filters', () => {
     }
   );
 
+  it.each(['replaced', 'removed'] as const)(
+    'settles a pending resume when its row is %s during refresh',
+    async (change) => {
+      mockFlashListLayoutReady = false;
+      mockScrollToIndex.mockImplementation(() => undefined);
+      const location: TopicLocationTarget = { kind: 'reply', target: { floor: 2, readingResume: true } };
+      const entry = {
+        ready: true,
+        positionReady: false,
+        windowReady: true,
+        windowLoaded: jest.fn(),
+        anchor: undefined,
+        location,
+        baseline: undefined,
+        highest: undefined,
+        positioned: jest.fn(),
+        failed: jest.fn()
+      };
+      const view = await render(<TopicFilterHarness location={location} readingEntry={entry} />);
+      await act(() => {
+        lastFlashListProps.onLayout({ nativeEvent: { layout: { x: 0, y: 0, width: 320, height: 700 } } });
+        lastFlashListProps.onLoad({ elapsedTimeInMs: 0 });
+      });
+      expect(mockScrollToIndex).toHaveBeenCalledTimes(1);
+      const next =
+        change === 'removed'
+          ? []
+          : sourceReplies.map((reply) => (reply.floor === 2 ? { ...reply, commentId: 202 } : reply));
+      await view.rerender(<TopicFilterHarness location={location} readingEntry={entry} topicReplies={next} />);
+      if (change === 'removed') {
+        expect(entry.failed).toHaveBeenCalledTimes(1);
+      } else {
+        expect(mockScrollToIndex).toHaveBeenCalledTimes(2);
+        const index = lastReplyListIndex(2);
+        await act(() => lastFlashListProps.onScroll(replyListScrollEvent(index * 900)));
+        expect(entry.positioned).toHaveBeenCalledTimes(1);
+      }
+    }
+  );
+
   it('finishes a resume at the native pixel boundary of a reply', async () => {
     mockFlashListLayoutReady = false;
     mockScrollToIndex.mockImplementation(() => undefined);
@@ -3421,7 +3545,8 @@ describe('Topic reply filters', () => {
     let timestamp = 0;
     let anchorDelta = 0;
     let mountedAnchorDelta = 0;
-    const acknowledgements: { offset: number; timestamp: number; maxOffset: number }[] = [];
+    let mountedRequestId = 0;
+    const acknowledgements: { offset: number; timestamp: number; maxOffset: number; requestId: number }[] = [];
     const nativeScroll = jest.fn<(options: { y: number; animated?: boolean }) => void>();
     const layouts = () => [
       { x: 0, y: 0, width: 320, height: beforeHeight },
@@ -3461,49 +3586,69 @@ describe('Topic reply filters', () => {
         return { startIndex: visible[0], endIndex: visible.at(-1) };
       }
     };
+    const nativeAnchor = createNativeScrollAnchor((delta) => {
+      anchorDelta += delta;
+    });
     const hook = await renderHook(() =>
       useRecyclerViewController(
         manager as unknown as Parameters<typeof useRecyclerViewController>[0],
         null,
         { current: { scrollTo: nativeScroll } } as unknown as Parameters<typeof useRecyclerViewController>[2],
-        {
-          current: {
-            scrollBy: (delta: number) => {
-              anchorDelta += delta;
-            }
-          }
-        }
+        nativeAnchor.ref
       )
     );
+    nativeAnchor.connect(hook.result.current);
     const commitLayout = (height: number) => {
       beforeHeight = height;
       hook.result.current.applyOffsetCorrection();
       hook.result.current.onContentSizeChange(320, beforeHeight + 1000);
       // ReactScrollView clamps to the mounted content bounds before MVCP runs.
       const maxOffset = PixelRatio.roundToNearestPixel(manager.getMaxScrollOffset());
-      const commitOffset = (next: number) => {
-        if (next !== nativeOffset) {
+      const commitOffset = (next: number, requestId: number) => {
+        if (next !== nativeOffset || requestId !== mountedRequestId) {
           nativeOffset = next;
-          acknowledgements.push({ offset: next, maxOffset, timestamp: ++timestamp });
+          acknowledgements.push({ offset: next, maxOffset, timestamp: ++timestamp, requestId });
+          mountedRequestId = requestId;
         }
       };
-      commitOffset(Math.max(0, Math.min(maxOffset, nativeOffset)));
-      commitOffset(Math.max(0, Math.min(maxOffset, nativeOffset + anchorDelta - mountedAnchorDelta)));
+      commitOffset(Math.max(0, Math.min(maxOffset, nativeOffset)), mountedRequestId);
+      commitOffset(
+        Math.max(0, Math.min(maxOffset, nativeOffset + anchorDelta - mountedAnchorDelta)),
+        nativeAnchor.requestId
+      );
       mountedAnchorDelta = anchorDelta;
     };
     const deliverAcknowledgements = () => {
       for (const event of acknowledgements.splice(0)) {
-        if (hook.result.current.acceptScrollOffset(event.offset, event.timestamp, event.maxOffset)) {
+        if (
+          hook.result.current.acceptScrollOffset(
+            event.offset,
+            event.timestamp,
+            event.maxOffset,
+            nativeAnchor.stamp(event.requestId)
+          )
+        ) {
           logicalOffset = event.offset;
           hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
         }
       }
     };
+    hook.result.current.acceptScrollOffset(
+      nativeOffset,
+      ++timestamp,
+      manager.getMaxScrollOffset(),
+      nativeAnchor.stamp(0)
+    );
     hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
     if (eventOrder.endsWith('before correction acknowledgement') || eventOrder === 'disable pending correction') {
-      expect(hook.result.current.acceptScrollOffset(nativeOffset, ++timestamp, manager.getMaxScrollOffset(), 0)).toBe(
-        true
-      );
+      expect(
+        hook.result.current.acceptScrollOffset(
+          nativeOffset,
+          ++timestamp,
+          manager.getMaxScrollOffset(),
+          nativeAnchor.stamp(0)
+        )
+      ).toBe(true);
       beforeHeight += 300;
       hook.result.current.applyOffsetCorrection();
       expect(anchorDelta).toBe(300);
@@ -3511,15 +3656,22 @@ describe('Topic reply filters', () => {
         maintainPosition = false;
         await hook.rerender(undefined);
         hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
-        hook.result.current.applyOffsetCorrection();
+        hook.result.current.cancelScrollAnchor();
         anchorDelta = mountedAnchorDelta = 0;
         maintainPosition = true;
         await hook.rerender(undefined);
         nativeOffset -= 20;
-        expect(hook.result.current.beginScrollInteraction('drag', ++timestamp, nativeOffset, 0)).toBe(true);
-        expect(hook.result.current.acceptScrollOffset(nativeOffset, ++timestamp, manager.getMaxScrollOffset(), 0)).toBe(
-          true
-        );
+        expect(
+          hook.result.current.beginScrollInteraction('drag', ++timestamp, nativeOffset, nativeAnchor.stamp(0))
+        ).toBe(true);
+        expect(
+          hook.result.current.acceptScrollOffset(
+            nativeOffset,
+            ++timestamp,
+            manager.getMaxScrollOffset(),
+            nativeAnchor.stamp(0)
+          )
+        ).toBe(true);
         logicalOffset = nativeOffset;
         hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
         const targetScreenY = beforeHeight - nativeOffset;
@@ -3528,7 +3680,12 @@ describe('Topic reply filters', () => {
         expect(anchorDelta).toBe(100);
         nativeOffset += anchorDelta;
         expect(
-          hook.result.current.acceptScrollOffset(nativeOffset, ++timestamp, manager.getMaxScrollOffset(), 100)
+          hook.result.current.acceptScrollOffset(
+            nativeOffset,
+            ++timestamp,
+            manager.getMaxScrollOffset(),
+            nativeAnchor.stamp()
+          )
         ).toBe(true);
         logicalOffset = nativeOffset;
         hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
@@ -3538,16 +3695,33 @@ describe('Topic reply filters', () => {
         hook.result.current.handlerMethods.scrollToOffset({ offset: target, animated: false });
         expect(nativeScroll).toHaveBeenLastCalledWith(expect.objectContaining({ y: target, animated: false }));
         nativeOffset = target;
-        if (hook.result.current.acceptScrollOffset(nativeOffset, ++timestamp, manager.getMaxScrollOffset(), 0)) {
+        if (
+          hook.result.current.acceptScrollOffset(
+            nativeOffset,
+            ++timestamp,
+            manager.getMaxScrollOffset(),
+            nativeAnchor.stamp(0)
+          )
+        ) {
           logicalOffset = nativeOffset;
         }
         nativeScroll.mockClear();
         nativeOffset += anchorDelta;
-        hook.result.current.acceptScrollOffset(nativeOffset, ++timestamp, manager.getMaxScrollOffset(), 300);
+        hook.result.current.acceptScrollOffset(
+          nativeOffset,
+          ++timestamp,
+          manager.getMaxScrollOffset(),
+          nativeAnchor.stamp()
+        );
         expect(nativeScroll).toHaveBeenLastCalledWith(expect.objectContaining({ y: target, animated: false }));
         nativeOffset = nativeScroll.mock.calls.at(-1)![0].y;
         expect(
-          hook.result.current.acceptScrollOffset(nativeOffset, ++timestamp, manager.getMaxScrollOffset(), 300)
+          hook.result.current.acceptScrollOffset(
+            nativeOffset,
+            ++timestamp,
+            manager.getMaxScrollOffset(),
+            nativeAnchor.stamp()
+          )
         ).toBe(true);
         logicalOffset = nativeOffset;
         expect(nativeOffset).toBe(target);
@@ -3558,7 +3732,9 @@ describe('Topic reply filters', () => {
     }
     if (eventOrder === 'zero boundary') {
       commitLayout(0);
-      expect(acknowledgements).toHaveLength(0);
+      expect(acknowledgements).toHaveLength(1);
+      expect(acknowledgements[0].offset).toBe(0);
+      deliverAcknowledgements();
       expect(hook.result.current.getPendingScroll()).toBeUndefined();
       commitLayout(1000);
       deliverAcknowledgements();
@@ -3567,7 +3743,12 @@ describe('Topic reply filters', () => {
       commitLayout(2000);
       if (eventOrder === 'reader takeover') {
         nativeOffset = 1100;
-        hook.result.current.beginScrollInteraction('drag', ++timestamp, nativeOffset);
+        hook.result.current.beginScrollInteraction(
+          'drag',
+          ++timestamp,
+          nativeOffset,
+          nativeAnchor.stamp(mountedRequestId)
+        );
         deliverAcknowledgements();
         expect(logicalOffset).toBe(1100);
         commitLayout(3000);
@@ -3731,6 +3912,7 @@ describe('Topic reply filters', () => {
       getEngagedIndices: () => [],
       computeVisibleIndices: () => ({ startIndex: Math.floor(offset / 400), endIndex: Math.floor(offset / 400) })
     };
+    const nativeAnchor = createNativeScrollAnchor(nativeCorrection);
     const hook = await renderHook(() =>
       useRecyclerViewController(
         manager as unknown as Parameters<typeof useRecyclerViewController>[0],
@@ -3738,9 +3920,10 @@ describe('Topic reply filters', () => {
         { current: { scrollTo: nativeScroll, scrollToEnd: nativeEnd } } as unknown as Parameters<
           typeof useRecyclerViewController
         >[2],
-        { current: { scrollBy: nativeCorrection } }
+        nativeAnchor.ref
       )
     );
+    nativeAnchor.connect(hook.result.current);
     let scroll: Promise<void>;
     await act(() => {
       scroll = hook.result.current.handlerMethods.scrollToIndex({ index: 8, animated: true, viewPosition: 0 });
@@ -4062,9 +4245,9 @@ describe('Topic reply filters', () => {
       />
     );
 
-    expect((lastFlashListProps.data as TopicListItem[]).findIndex((item) => item.key === headerItem.key)).toBeLessThan(
-      updatedHeaderIndex
-    );
+    const reorderedKeys = (lastFlashListProps.data as TopicListItem[]).map((item) => item.key);
+    expect(reorderedKeys.filter((key) => key === headerItem.key)).toEqual([headerItem.key]);
+    expect(reorderedKeys.indexOf(headerItem.key)).toBeLessThan(updatedHeaderIndex);
     expect(mockBodyMediaViewportRowKeys).toEqual(stableRowKeys);
   });
 
@@ -4664,21 +4847,17 @@ describe('Topic reply filters', () => {
     );
     expect(replyItem).toBeDefined();
     expect(lastFlashListProps.getItemType(replyItem)).toBe('reply:codeBlock');
-    expect(view.getAllByTestId('topic-code-frame')).toHaveLength(1);
-    const rendered = JSON.stringify(view.toJSON(), ['children', 'props', 'testID']);
-    expect(rendered.indexOf('target-author')).toBeLessThan(rendered.indexOf('code-line-01'));
-    expect(rendered.indexOf('code-line-01')).toBeLessThan(rendered.indexOf('code-line-52'));
+    const target = view.getByText(/target-author/);
+    const code = view.getByTestId('topic-code-frame');
+    expect(within(code).getByText(/code-line-01[\s\S]*code-line-52/)).toBeVisible();
+    const rows = view.root?.queryAll((node) => node === target || node === code);
+    expect(rows?.map((node) => (node === target ? 'target' : 'code'))).toEqual(['target', 'code']);
   });
 
   it('records sparse scroll jumps, explicit commands and reply window changes', async () => {
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const recordedEvents = captureDiagnosticEvents();
     const events = (operation: string) =>
-      lines
-        .map((line) => JSON.parse(line) as Record<string, unknown>)
-        .filter((event) => event.operation === operation && event.phase === 'finish');
+      recordedEvents.filter((event) => event.operation === operation && event.phase === 'finish');
     try {
       const view = await render(<TopicFilterHarness />);
       expect(events('scroll-window')).toEqual([
@@ -4733,10 +4912,7 @@ describe('Topic reply filters', () => {
   });
 
   it('emits one route aggregate with the actual bounded opening-post plan', async () => {
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const recordedEvents = captureDiagnosticEvents();
     const imageTopic: TopicDetail = {
       ...topic,
       source: 'nodeseek',
@@ -4756,9 +4932,7 @@ describe('Topic reply filters', () => {
       );
       await view.unmount();
 
-      const aggregateEvents = lines
-        .map((line) => JSON.parse(line) as Record<string, unknown>)
-        .filter((event) => event.operation === 'topic-body-media');
+      const aggregateEvents = recordedEvents.filter((event) => event.operation === 'topic-body-media');
       expect(aggregateEvents).toEqual([
         expect.objectContaining({ phase: 'intent', source: 'nodeseek' }),
         expect.objectContaining({
@@ -4775,12 +4949,9 @@ describe('Topic reply filters', () => {
   });
 
   it('records the first opening row layout from the response-ready monotonic epoch once', async () => {
-    const lines: string[] = [];
     let now = 1_000;
     const nowSpy = jest.spyOn(globalThis.performance, 'now').mockImplementation(() => now);
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const recordedEvents = captureDiagnosticEvents();
 
     try {
       const layoutTopic: TopicDetail = { ...topic, contentHtml: '<p>opening body</p>' };
@@ -4801,9 +4972,7 @@ describe('Topic reply filters', () => {
       });
       await view.unmount();
 
-      const finish = lines
-        .map((line) => JSON.parse(line) as Record<string, unknown>)
-        .find((event) => event.operation === 'topic-body-media' && event.phase === 'finish');
+      const finish = recordedEvents.find((event) => event.operation === 'topic-body-media' && event.phase === 'finish');
       expect(finish).toEqual(expect.objectContaining({ firstRowElapsedMs: 250 }));
     } finally {
       nowSpy.mockRestore();
@@ -4812,7 +4981,6 @@ describe('Topic reply filters', () => {
   });
 
   it('admits at most four atomic opening videos before one settles', async () => {
-    const lines: string[] = [];
     const videoTopic: TopicDetail = {
       ...topic,
       id: 'bounded-video-topic',
@@ -4823,9 +4991,7 @@ describe('Topic reply filters', () => {
       replies: [],
       replyCount: 0
     };
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const recordedEvents = captureDiagnosticEvents();
 
     try {
       const view = await render(
@@ -4849,9 +5015,7 @@ describe('Topic reply filters', () => {
       await waitFor(() => expect(view.getAllByTestId('topic-managed-video-admitted')).toHaveLength(5));
       await view.unmount();
 
-      const finish = lines
-        .map((line) => JSON.parse(line) as Record<string, unknown>)
-        .find((event) => event.operation === 'topic-body-media' && event.phase === 'finish');
+      const finish = recordedEvents.find((event) => event.operation === 'topic-body-media' && event.phase === 'finish');
       expect(finish).toEqual(expect.objectContaining({ runningHighWater: 4 }));
     } finally {
       setDiagnosticWriter(null);
@@ -5002,6 +5166,18 @@ describe('Topic reply filters', () => {
     expect(prefetch).toHaveBeenCalledTimes(1);
     expect(prefetch).toHaveBeenCalledWith(expect.objectContaining({ prefetch: 'author', reference }));
     expect(lastFlashListItemTypes).not.toContain('replyQuoteContent');
+    const nextSessionPrefetch = jest.fn();
+    await view.rerender(
+      <TopicFilterHarness
+        selectedTopic={discussion}
+        topicDetail={discussion}
+        topicReplies={rows}
+        mediaSessionIdentity="linuxdo:next"
+        onToggleTopicBodyQuote={nextSessionPrefetch}
+      />
+    );
+    expect(nextSessionPrefetch).toHaveBeenCalledTimes(1);
+    expect(nextSessionPrefetch).toHaveBeenCalledWith(expect.objectContaining({ prefetch: 'author', reference }));
     const catalog = jest.fn<(descriptors: readonly ForumImagePreviewDescriptor[]) => void>();
     const key = 'linuxdo:2686247:1';
     const remoteImage = 'https://img.example/foreign.png';
@@ -5235,9 +5411,10 @@ describe('Topic reply filters', () => {
           (item): item is Extract<TopicListItem, { type: 'replyQuoteContent' }> => item.type === 'replyQuoteContent'
         );
 
-      expect(lastFlashListItemTypes.indexOf('replyStart')).toBeGreaterThan(
-        lastFlashListItemTypes.indexOf('replyControls')
-      );
+      expect(lastFlashListItemTypes.filter((type) => type === 'replyStart' || type === 'replyControls')).toEqual([
+        'replyControls',
+        'replyStart'
+      ]);
       expect(lastFlashListItemTypes.filter((type) => type === 'replyQuoteContent')).toHaveLength(2);
       const coldKeys = quoteContentKeys();
       expect(quoteContentRows().map(({ last }) => last)).toEqual([false, false]);
@@ -5282,10 +5459,11 @@ describe('Topic reply filters', () => {
       const changedReply = { ...quotedReply, contentHtml: `${quotedReply.contentHtml}<p>changed content</p>` };
       await view.rerender(<TopicFilterHarness {...props} loadedQuotedReplies={{ 'linuxdo:342888:1': changedReply }} />);
       expect(quoteContentKeys()).toHaveLength(2);
+      const framesBeforeLayout = pendingFrames.length;
       await fireEvent(view.getAllByTestId(/^reply-quote-materialization-/)[0], 'layout', {
         nativeEvent: { layout: { height: 300, width: 720, x: 0, y: 0 } }
       });
-      const obsoleteFrames = pendingFrames.splice(0);
+      const obsoleteFrames = pendingFrames.splice(framesBeforeLayout);
       expect(obsoleteFrames).toHaveLength(1);
       const replacementReply = { ...quotedReply, contentHtml: `${quotedReply.contentHtml}<p>current replacement</p>` };
       await view.rerender(
@@ -5492,9 +5670,19 @@ describe('Topic reply filters', () => {
     expect(view.getByText('CyrilXu')).toBeTruthy();
     expect(answerCard.getByText(/采纳答案正文/)).toBeTruthy();
     expect(view.getByText('查看完整答案 · #2')).toBeTruthy();
-    const rendered = JSON.stringify(view.toJSON(), ['children', 'props', 'testID']);
-    expect(rendered.indexOf('提问正文')).toBeLessThan(rendered.indexOf('topic-accepted-answer'));
-    expect(rendered.indexOf('topic-accepted-answer')).toBeLessThan(rendered.indexOf('回复列表'));
+    const opening = view.getByText(/提问正文/);
+    const accepted = view.getByTestId('topic-accepted-answer');
+    const replies = view.getByText(/^回复列表(?:\s+\d+ 条)?$/);
+    const sections = new Map([
+      [opening, 'opening'],
+      [accepted, 'accepted'],
+      [replies, 'replies']
+    ]);
+    expect(view.root?.queryAll((node) => sections.has(node)).map((node) => sections.get(node))).toEqual([
+      'opening',
+      'accepted',
+      'replies'
+    ]);
 
     await fireEvent.press(view.getByLabelText('收起已采纳答案'));
     expect(answerCard.queryByText(/采纳答案正文/)).toBeNull();
@@ -5699,31 +5887,39 @@ describe('Topic reply filters', () => {
     const linuxdoTopic: TopicDetail = {
       ...topic,
       source: 'linuxdo',
+      reactionSummary: [{ id: 'heart', count: 1 }],
       url: 'https://linux.do/t/topic-1'
     };
-    mockGetDiscourseSourceEmojiUrls.mockClear();
-    mockGetDiscourseSourceEmojiUrls
-      .mockRejectedValueOnce(new Error('temporary emoji failure'))
-      .mockResolvedValue({ heart: 'https://linux.do/heart.png' });
+    const recovered = Promise.withResolvers<DiscourseEmojiUrlMap>();
+    const getDiscourseEmojiUrls = jest
+      .fn(() => recovered.promise)
+      .mockRejectedValueOnce(new Error('temporary emoji failure'));
     const onRefreshWholeTopic = jest.fn();
     const queryKey = forumQueryKeys.emojiUrls('linuxdo');
     appQueryClient.removeQueries({ queryKey, exact: true });
+    const view = await render(
+      <TopicFilterHarness
+        getDiscourseEmojiUrls={getDiscourseEmojiUrls}
+        onRefreshWholeTopic={onRefreshWholeTopic}
+        selectedTopic={linuxdoTopic}
+        topicDetail={linuxdoTopic}
+        topicError={{ kind: 'ordinary', message: 'temporary topic failure', retryable: true }}
+      />
+    );
     try {
-      const view = await render(
-        <TopicFilterHarness
-          onRefreshWholeTopic={onRefreshWholeTopic}
-          selectedTopic={linuxdoTopic}
-          topicDetail={linuxdoTopic}
-          topicError={{ kind: 'ordinary', message: 'temporary topic failure', retryable: true }}
-        />
-      );
-      await waitFor(() => expect(mockGetDiscourseSourceEmojiUrls).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(getDiscourseEmojiUrls).toHaveBeenCalledTimes(1));
 
       await fireEvent.press(view.getByText('重试'));
 
       expect(onRefreshWholeTopic).toHaveBeenCalledTimes(1);
-      await waitFor(() => expect(mockGetDiscourseSourceEmojiUrls).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(getDiscourseEmojiUrls).toHaveBeenCalledTimes(2));
+      expect(view.getByTestId('reaction-heart').props.children).not.toContain('https://linux.do/heart.png');
+      await act(async () => recovered.resolve({ heart: 'https://linux.do/heart.png' }));
+      await waitFor(() =>
+        expect(view.getByTestId('reaction-heart').props.children).toContain('https://linux.do/heart.png')
+      );
     } finally {
+      await view.unmount();
       appQueryClient.removeQueries({ queryKey, exact: true });
     }
   });
@@ -6299,8 +6495,6 @@ describe('Topic reply filters', () => {
   });
 
   it('hides the topic reply action while reading down and reveals it on a deliberate upward scroll', async () => {
-    // Measure scrolling after the unrelated emoji catalog is ready.
-    appQueryClient.setQueryData(forumQueryKeys.emojiUrls('linuxdo'), {});
     const writableTopic: TopicDetail = { ...topic, source: 'linuxdo', url: 'https://linux.do/t/1' };
     const screen = (item = writableTopic) => (
       <TopicFilterHarness canUseLinuxDoActions selectedTopic={item} topicDetail={item} />
@@ -6948,6 +7142,32 @@ describe('Topic reply filters', () => {
     }
   });
 
+  it.each(['new cycle', 'clamped layout correction'])('loads on the first real drag after a %s', async (change) => {
+    const onLoadMoreReplies = jest.fn<() => void>();
+    await render(<TopicFilterHarness replyHasMore onLoadMoreReplies={onLoadMoreReplies} />);
+    await act(() => lastFlashListProps.onScrollBeginDrag(replyListScrollEvent(9000, 0, 1)));
+    if (change === 'new cycle') {
+      await act(() =>
+        lastFlashListProps.onScrollPositionSync({
+          offset: 8900,
+          previousOffset: 9000,
+          correction: 0,
+          viewportLength: 800,
+          cycleId: 2,
+          requestId: 7,
+          newCycle: true
+        })
+      );
+      expect(onLoadMoreReplies).not.toHaveBeenCalled();
+      await act(() => lastFlashListProps.onScroll(replyListScrollEvent(8912, 0, 2)));
+    } else {
+      await act(() => lastFlashListProps.onScroll(replyListScrollEvent(9012, 12, 1)));
+      expect(onLoadMoreReplies).not.toHaveBeenCalled();
+      await act(() => lastFlashListProps.onScroll(replyListScrollEvent(9024, 12, 1)));
+    }
+    expect(onLoadMoreReplies).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps a new drag active when the previous momentum end arrives late', async () => {
     const onLoadPreviousReplies = jest.fn<() => void>();
     await render(<TopicFilterHarness replyHasPrevious onLoadPreviousReplies={onLoadPreviousReplies} />);
@@ -7236,7 +7456,6 @@ describe('Topic reply filters', () => {
     expect(manager.getIsFirstLayoutComplete()).toBe(true);
     manager.isFirstPaintOnUiComplete = true;
     let nativeOffset = manager.getLayout(prefix.length + 3).y + 16;
-    let correction = 0;
     manager.updateScrollOffset(nativeOffset);
     measure();
     const visible = manager
@@ -7264,21 +7483,13 @@ describe('Topic reply filters', () => {
     const nativeScroll = jest.spyOn(mountedScroller, 'scrollTo').mockImplementation((options) => {
       if (typeof options === 'object') nativeOffset = options.y ?? nativeOffset;
     });
+    const nativeAnchor = createNativeScrollAnchor((delta) => {
+      nativeOffset += delta;
+    });
     const hook = await renderHook(() =>
-      useRecyclerViewController(
-        manager,
-        null,
-        { current: mountedScroller },
-        {
-          current: {
-            scrollBy: (delta: number) => {
-              nativeOffset += delta;
-              correction += delta;
-            }
-          }
-        }
-      )
+      useRecyclerViewController(manager, null, { current: mountedScroller }, nativeAnchor.ref)
     );
+    nativeAnchor.connect(hook.result.current);
     try {
       if (change !== 'no-anchor') await act(() => hook.result.current.computeFirstVisibleIndexForOffsetCorrection());
       if (delayedViewability) manager.computeItemViewability();
@@ -7348,9 +7559,11 @@ describe('Topic reply filters', () => {
       const movement = change === 'prepend-with-reader-movement' ? -10 : 0;
       if (movement || change === 'prepend-with-new-drag') {
         await act(() => {
-          expect(hook.result.current.beginScrollInteraction('drag', 1, nativeOffset, 0)).toBe(true);
+          expect(hook.result.current.beginScrollInteraction('drag', 1, nativeOffset, nativeAnchor.stamp(0))).toBe(true);
           nativeOffset += movement;
-          expect(hook.result.current.acceptScrollOffset(nativeOffset, 1, manager.getMaxScrollOffset(), 0)).toBe(true);
+          expect(
+            hook.result.current.acceptScrollOffset(nativeOffset, 1, manager.getMaxScrollOffset(), nativeAnchor.stamp(0))
+          ).toBe(true);
           manager.updateScrollOffset(nativeOffset);
           hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
         });
@@ -7368,7 +7581,12 @@ describe('Topic reply filters', () => {
         capture(`correction-${pass}`);
         await act(() => {
           expect(
-            hook.result.current.acceptScrollOffset(nativeOffset, pass, manager.getMaxScrollOffset(), correction)
+            hook.result.current.acceptScrollOffset(
+              nativeOffset,
+              pass,
+              manager.getMaxScrollOffset(),
+              nativeAnchor.stamp()
+            )
           ).toBe(true);
           manager.updateScrollOffset(nativeOffset);
           hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
@@ -7492,7 +7710,6 @@ describe('Topic reply filters', () => {
     expect(manager.getIsFirstLayoutComplete()).toBe(true);
     manager.isFirstPaintOnUiComplete = true;
     let nativeOffset = manager.getLayout(5).y + 16;
-    let correction = 0;
     manager.updateScrollOffset(nativeOffset);
     measure();
     const visible = manager
@@ -7536,21 +7753,13 @@ describe('Topic reply filters', () => {
     const nativeScroll = jest.spyOn(mountedScroller, 'scrollTo').mockImplementation((options) => {
       if (typeof options === 'object') nativeOffset = options.y ?? nativeOffset;
     });
+    const nativeAnchor = createNativeScrollAnchor((delta) => {
+      nativeOffset += delta;
+    });
     const hook = await renderHook(() =>
-      useRecyclerViewController(
-        manager,
-        null,
-        { current: mountedScroller },
-        {
-          current: {
-            scrollBy: (delta: number) => {
-              nativeOffset += delta;
-              correction += delta;
-            }
-          }
-        }
-      )
+      useRecyclerViewController(manager, null, { current: mountedScroller }, nativeAnchor.ref)
     );
+    nativeAnchor.connect(hook.result.current);
     try {
       await act(() => hook.result.current.computeFirstVisibleIndexForOffsetCorrection());
       await projectionView.rerender(tree(false, finalReplies));
@@ -7583,7 +7792,12 @@ describe('Topic reply filters', () => {
         capture(`correction-${pass}`);
         await act(() => {
           expect(
-            hook.result.current.acceptScrollOffset(nativeOffset, pass, manager.getMaxScrollOffset(), correction)
+            hook.result.current.acceptScrollOffset(
+              nativeOffset,
+              pass,
+              manager.getMaxScrollOffset(),
+              nativeAnchor.stamp()
+            )
           ).toBe(true);
           manager.updateScrollOffset(nativeOffset);
           hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
@@ -7659,19 +7873,19 @@ describe('Topic reply filters', () => {
         change === 'replace-control' ? 'reply-31' : manager.getDataKey(manager.computeVisibleIndices().startIndex);
       const anchorScreenY = () => manager.getLayout(data.findIndex((item) => item.key === anchorKey)).y - screenOffset;
       const initialScreenY = anchorScreenY();
-      let correction = 0;
       const scrollBy = jest.fn((delta: number) => {
         screenOffset += delta;
-        correction += delta;
       });
+      const nativeAnchor = createNativeScrollAnchor(scrollBy);
       const hook = await renderHook(() =>
         useRecyclerViewController(
           manager,
           null,
           { current: null } as unknown as Parameters<typeof useRecyclerViewController>[2],
-          { current: { scrollBy } }
+          nativeAnchor.ref
         )
       );
+      nativeAnchor.connect(hook.result.current);
       try {
         await act(() => hook.result.current.computeFirstVisibleIndexForOffsetCorrection());
         await act(() => {
@@ -7685,7 +7899,9 @@ describe('Topic reply filters', () => {
           manager.processDataUpdate();
           measure();
           screenOffset += movement;
-          expect(hook.result.current.acceptScrollOffset(screenOffset, 1, manager.getMaxScrollOffset(), 0)).toBe(true);
+          expect(
+            hook.result.current.acceptScrollOffset(screenOffset, 1, manager.getMaxScrollOffset(), nativeAnchor.stamp(0))
+          ).toBe(true);
           manager.updateScrollOffset(screenOffset);
           hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
           hook.result.current.applyOffsetCorrection();
@@ -7695,7 +7911,7 @@ describe('Topic reply filters', () => {
         expect(anchorScreenY()).toBe(initialScreenY - movement);
         await act(() => {
           expect(
-            hook.result.current.acceptScrollOffset(screenOffset, 2, manager.getMaxScrollOffset(), correction)
+            hook.result.current.acceptScrollOffset(screenOffset, 2, manager.getMaxScrollOffset(), nativeAnchor.stamp())
           ).toBe(true);
           manager.updateScrollOffset(screenOffset);
           hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
@@ -7761,14 +7977,16 @@ describe('Topic reply filters', () => {
       const scrollBy = jest.fn((delta: number) => {
         screenOffset += delta;
       });
+      const nativeAnchor = createNativeScrollAnchor(scrollBy);
       const hook = await renderHook(() =>
         useRecyclerViewController(
           manager,
           null,
           { current: null } as unknown as Parameters<typeof useRecyclerViewController>[2],
-          { current: { scrollBy } }
+          nativeAnchor.ref
         )
       );
+      nativeAnchor.connect(hook.result.current);
       try {
         await act(() => hook.result.current.computeFirstVisibleIndexForOffsetCorrection());
         await act(() => {
@@ -7919,6 +8137,7 @@ describe('Topic reply filters', () => {
       animationOptimizationsEnabled: false,
       setOffsetProjectionEnabled: () => undefined
     };
+    const nativeAnchor = createNativeScrollAnchor(scrollBy);
     const hook = await renderHook(() =>
       useRecyclerViewController(
         manager as unknown as Parameters<typeof useRecyclerViewController>[0],
@@ -7930,9 +8149,10 @@ describe('Topic reply filters', () => {
             }
           }
         } as unknown as Parameters<typeof useRecyclerViewController>[2],
-        { current: { scrollBy } }
+        nativeAnchor.ref
       )
     );
+    nativeAnchor.connect(hook.result.current);
     hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
     expect(shouldAnchorItem.mock.calls.length).toBeLessThanOrEqual(3);
     if (firstVisibleType === 'controls-only') {
@@ -7960,7 +8180,7 @@ describe('Topic reply filters', () => {
           delayedInteraction === 'idle' ? 'drag' : delayedInteraction,
           1,
           screenOffset,
-          0
+          nativeAnchor.stamp(0)
         )
       ).toBe(true);
       if (delayedInteraction === 'idle') {
@@ -7976,7 +8196,12 @@ describe('Topic reply filters', () => {
       );
       nativeScrollDelta = 0;
       if (firstVisibleType !== 'native-ack-order') {
-        hook.result.current.acceptScrollOffset(screenOffset, 0, manager.getMaxScrollOffset() + footerHeight);
+        hook.result.current.acceptScrollOffset(
+          screenOffset,
+          100,
+          manager.getMaxScrollOffset() + footerHeight,
+          nativeAnchor.stamp()
+        );
       }
       if (firstVisibleType === 'footer-padding') expect(offset).toBe(screenOffset);
       offset = screenOffset;
@@ -8006,7 +8231,6 @@ describe('Topic reply filters', () => {
         hook.result.current.applyOffsetCorrection();
         expect(nativeScrollDelta).toBe(264);
         screenOffset += nativeScrollDelta - 10;
-        let correction = nativeScrollDelta;
         nativeScrollDelta = 0;
         initialScreenY += 10;
         await view.rerender(
@@ -8018,18 +8242,17 @@ describe('Topic reply filters', () => {
           />
         );
         layouts = measureRows();
-        expect(hook.result.current.acceptScrollOffset(screenOffset, 1, manager.getMaxScrollOffset(), correction)).toBe(
-          true
-        );
+        expect(
+          hook.result.current.acceptScrollOffset(screenOffset, 1, manager.getMaxScrollOffset(), nativeAnchor.stamp())
+        ).toBe(true);
         offset = screenOffset;
         hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
         hook.result.current.applyOffsetCorrection();
         screenOffset += nativeScrollDelta;
-        correction += nativeScrollDelta;
         nativeScrollDelta = 0;
-        expect(hook.result.current.acceptScrollOffset(screenOffset, 2, manager.getMaxScrollOffset(), correction)).toBe(
-          true
-        );
+        expect(
+          hook.result.current.acceptScrollOffset(screenOffset, 2, manager.getMaxScrollOffset(), nativeAnchor.stamp())
+        ).toBe(true);
         offset = screenOffset;
         hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
         expect(anchorScreenY()).toBe(initialScreenY);
@@ -8044,22 +8267,25 @@ describe('Topic reply filters', () => {
         initialScreenY += 10;
       }
       if (firstVisibleType === 'prepend-before-apply-new-drag') {
-        expect(hook.result.current.beginScrollInteraction('drag', 1, screenOffset, 0)).toBe(true);
+        expect(hook.result.current.beginScrollInteraction('drag', 1, screenOffset, nativeAnchor.stamp(0))).toBe(true);
       } else {
-        expect(hook.result.current.acceptScrollOffset(screenOffset, 1, manager.getMaxScrollOffset(), 0)).toBe(true);
+        expect(
+          hook.result.current.acceptScrollOffset(screenOffset, 1, manager.getMaxScrollOffset(), nativeAnchor.stamp(0))
+        ).toBe(true);
         offset = screenOffset;
         hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
       }
     }
     if (delayedInteraction) {
       let nativeCorrectionOffset = 0;
+      let mountedRequestId = 0;
       let timestamp = 3;
-      const nativeScroll = (value: number, timestamp: number, correctionOffset = nativeCorrectionOffset) => {
+      const nativeScroll = (value: number, timestamp: number, requestId = mountedRequestId) => {
         const accepted = hook.result.current.acceptScrollOffset(
           value,
           timestamp,
           manager.getMaxScrollOffset(),
-          correctionOffset
+          nativeAnchor.stamp(requestId)
         );
         if (accepted) {
           manager.updateScrollOffset(value);
@@ -8076,10 +8302,11 @@ describe('Topic reply filters', () => {
       if (firstVisibleType.endsWith('-ack')) {
         screenOffset += nativeScrollDelta;
         nativeCorrectionOffset += nativeScrollDelta;
+        mountedRequestId = nativeAnchor.requestId;
         nativeScrollDelta = 0;
       }
       if (firstVisibleType.endsWith('-takeover')) {
-        expect(hook.result.current.beginScrollInteraction('drag', 2, screenOffset, 0)).toBe(true);
+        expect(hook.result.current.beginScrollInteraction('drag', 2, screenOffset, nativeAnchor.stamp(0))).toBe(true);
       }
       expect(nativeScroll(oldNativeOffset, timestamp++, 0)).toBe(false);
 
@@ -8088,6 +8315,7 @@ describe('Topic reply filters', () => {
       hook.result.current.applyOffsetCorrection();
       screenOffset += nativeScrollDelta;
       nativeCorrectionOffset += nativeScrollDelta;
+      mountedRequestId = nativeAnchor.requestId;
       nativeScrollDelta = 0;
       expect(nativeScroll(screenOffset, timestamp++)).toBe(true);
       expect(anchorScreenY()).toBe(initialScreenY);
@@ -8100,6 +8328,7 @@ describe('Topic reply filters', () => {
         expect(nativeScroll(screenOffset, timestamp++)).toBe(false);
         screenOffset += nativeScrollDelta;
         nativeCorrectionOffset += nativeScrollDelta;
+        mountedRequestId = nativeAnchor.requestId;
         nativeScrollDelta = 0;
         expect(nativeScroll(screenOffset, timestamp++)).toBe(true);
         expect(hook.result.current.getPendingScroll()).toBeUndefined();
@@ -8120,7 +8349,12 @@ describe('Topic reply filters', () => {
       // A new drag can immediately take over the newly inserted comment.
       screenOffset = layouts[lastFlashListItemKeys.indexOf(anchorKey)].y + 16;
       expect(
-        hook.result.current.beginScrollInteraction('drag', timestamp++, screenOffset, nativeCorrectionOffset)
+        hook.result.current.beginScrollInteraction(
+          'drag',
+          timestamp++,
+          screenOffset,
+          nativeAnchor.stamp(mountedRequestId)
+        )
       ).toBe(true);
       expect(nativeScroll(screenOffset - 12, timestamp++)).toBe(true);
       screenOffset -= 12;
@@ -8129,7 +8363,7 @@ describe('Topic reply filters', () => {
       layouts = measureRows();
       hook.result.current.applyOffsetCorrection();
       screenOffset += nativeScrollDelta;
-      nativeCorrectionOffset += nativeScrollDelta;
+      mountedRequestId = nativeAnchor.requestId;
       nativeScrollDelta = 0;
       expect(nativeScroll(screenOffset, timestamp++)).toBe(true);
       expect(anchorScreenY()).toBe(initialScreenY);
@@ -8174,22 +8408,28 @@ describe('Topic reply filters', () => {
         expect(screenOffset).toBe(0);
         expect(offset).toBe(0);
       } else {
-        expect(hook.result.current.acceptScrollOffset(100, 401)).toBe(true);
+        expect(
+          hook.result.current.acceptScrollOffset(100, 401, manager.getMaxScrollOffset(), nativeAnchor.stamp())
+        ).toBe(true);
         offset = screenOffset = 100;
         hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
         prefixExpansion = 100;
         layouts = measureRows();
         hook.result.current.applyOffsetCorrection();
         expect(scrollBy).not.toHaveBeenCalled();
-        expect(hook.result.current.acceptScrollOffset(0, 402)).toBe(true);
+        expect(hook.result.current.acceptScrollOffset(0, 402, manager.getMaxScrollOffset(), nativeAnchor.stamp())).toBe(
+          true
+        );
         offset = screenOffset = 0;
         hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
       }
       return;
     }
     if (firstVisibleType === 'interrupted-momentum') {
-      expect(hook.result.current.beginScrollInteraction('momentum', 200)).toBe(true);
-      expect(hook.result.current.beginScrollInteraction('drag', 300)).toBe(true);
+      expect(hook.result.current.beginScrollInteraction('momentum', 200, screenOffset, nativeAnchor.stamp())).toBe(
+        true
+      );
+      expect(hook.result.current.beginScrollInteraction('drag', 300, screenOffset, nativeAnchor.stamp())).toBe(true);
       hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
       // Android cancels the old fling after BeginDrag and emits its End with a newer timestamp.
       expect(hook.result.current.endScrollInteraction('momentum', 301)).toBe(false);
@@ -8197,7 +8437,9 @@ describe('Topic reply filters', () => {
       expect(hook.result.current.beginScrollInteraction('momentum', 302)).toBe(false);
       prefixExpansion = 60;
       settleCorrection();
-      expect(hook.result.current.acceptScrollOffset(offset + 32, 303)).toBe(true);
+      expect(
+        hook.result.current.acceptScrollOffset(offset + 32, 303, manager.getMaxScrollOffset(), nativeAnchor.stamp())
+      ).toBe(true);
       expect(hook.result.current.endScrollInteraction('drag', 304)).toBe(true);
       return;
     }
@@ -8212,8 +8454,13 @@ describe('Topic reply filters', () => {
       )
     ) {
       if (firstVisibleType === 'native-ack-order') {
-        expect(hook.result.current.acceptScrollOffset(offset - 200, 10)).toBe(false);
-        expect(hook.result.current.acceptScrollOffset(offset + 0.001, 20)).toBe(false);
+        const oldLayout = nativeAnchor.stamp(0);
+        expect(hook.result.current.acceptScrollOffset(offset - 200, 10, manager.getMaxScrollOffset(), oldLayout)).toBe(
+          false
+        );
+        expect(
+          hook.result.current.acceptScrollOffset(offset + 0.001, 20, manager.getMaxScrollOffset(), oldLayout)
+        ).toBe(false);
       }
       if (firstVisibleType === 'native-offset-rounding') {
         offset += 0.001;
@@ -8227,18 +8474,28 @@ describe('Topic reply filters', () => {
       earlierExpansion = 60;
       settleCorrection();
       if (firstVisibleType === 'native-ack-order') {
-        expect(hook.result.current.acceptScrollOffset(offset - 60, 170)).toBe(false);
-        expect(hook.result.current.acceptScrollOffset(offset + 0.001, 180)).toBe(false);
+        const oldLayout = nativeAnchor.stamp(0);
+        expect(hook.result.current.acceptScrollOffset(offset - 60, 170, manager.getMaxScrollOffset(), oldLayout)).toBe(
+          false
+        );
+        expect(
+          hook.result.current.acceptScrollOffset(offset + 0.001, 180, manager.getMaxScrollOffset(), oldLayout)
+        ).toBe(false);
       }
       earlierExpansion = -40;
       settleCorrection();
       if (firstVisibleType === 'native-ack-order') {
-        hook.result.current.beginScrollInteraction('drag', 300);
-        expect(hook.result.current.acceptScrollOffset(offset - 100, 299)).toBe(false);
+        const currentLayout = nativeAnchor.stamp();
+        hook.result.current.beginScrollInteraction('drag', 300, screenOffset, currentLayout);
+        expect(
+          hook.result.current.acceptScrollOffset(offset - 100, 299, manager.getMaxScrollOffset(), currentLayout)
+        ).toBe(false);
         anchorKey = 'comment:999';
         offset = screenOffset = layouts[lastFlashListItemKeys.indexOf(anchorKey)].y + 16;
         initialScreenY = -16;
-        expect(hook.result.current.acceptScrollOffset(offset, 301)).toBe(true);
+        expect(hook.result.current.acceptScrollOffset(offset, 301, manager.getMaxScrollOffset(), currentLayout)).toBe(
+          true
+        );
         hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
         expect(hook.result.current.endScrollInteraction('drag', 299)).toBe(false);
         expect(hook.result.current.beginScrollInteraction('drag', 298)).toBe(false);

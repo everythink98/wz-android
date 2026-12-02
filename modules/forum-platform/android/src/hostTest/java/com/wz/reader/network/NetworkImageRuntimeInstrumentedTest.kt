@@ -97,7 +97,10 @@ class NetworkImageRuntimeInstrumentedTest {
                 override fun onFinalImageSet(id: String?, info: ImageInfo?, animatable: android.graphics.drawable.Animatable?) { if (info != null) displayed.incrementAndGet(); done.countDown() }
                 override fun onFailure(id: String?, error: Throwable?) { failures.incrementAndGet(); done.countDown() }
               }).build()
-            val source: expo.modules.image.records.Source = expo.modules.image.records.SourceMap(uri = fixture.url("/glide.png"))
+            val source: expo.modules.image.records.Source = expo.modules.image.records.SourceMap(
+              uri = fixture.url("/glide.png"),
+              headers = if (scenario == "retired") mapOf(FORUM_MEDIA_SOURCE_HEADER to "nodeseek", "User-Agent" to "fixture") else null
+            )
             val model = source.createGlideModelProvider(context)!!.getGlideModel() as GlideUrlWrapper
             Glide.with(activity).load(if (blocked) model else model.glideUrl)
               .diskCacheStrategy(com.bumptech.glide.load.engine.DiskCacheStrategy.NONE).skipMemoryCache(true)
@@ -113,14 +116,14 @@ class NetworkImageRuntimeInstrumentedTest {
           }
           val remaining = 15_000 - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
           assertTrue("real Fresco/Glide images must display inside 15s", remaining > 0 && done.await(remaining, TimeUnit.MILLISECONDS))
+          assertEquals(0, failures.get())
+          assertEquals(2, displayed.get())
+          instrumentation.runOnMainSync { assertNotNull(glide.drawable) }
+          fixture.assertFreshConnection(start)
           if (scenario == "retired") {
-            assertEquals("both consumers must receive a failure, not silent cancellation", 2, failures.get())
-            assertEquals(0, displayed.get())
-            fixture.assertNoReplay()
+            assertTrue(NetworkProxyRuntime.currentReadNetworkGeneration() > generation)
+            fixture.assertBothImagesDelivered()
           } else {
-            assertEquals(0, failures.get()); assertEquals(2, displayed.get())
-            instrumentation.runOnMainSync { assertNotNull(glide.drawable) }
-            fixture.assertFreshConnection(start)
             assertEquals("recovery must not replace the runtime", generation, NetworkProxyRuntime.currentReadNetworkGeneration())
           }
           instrumentation.sendStatus(0, android.os.Bundle().apply {

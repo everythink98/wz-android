@@ -4,6 +4,7 @@ import { elementText, parseHtml, textContentFromHtml } from '@/domain/forum/html
 import {
   YAOHUO_BASE_URL as BASE_URL,
   YAOHUO_LOGIN_URL,
+  isYaohuoLoginUrl,
   extractYaohuoUserIdFromHref as extractUserIdFromHref,
   yaohuoUserUrl as userUrl
 } from './protocol';
@@ -17,21 +18,7 @@ function hasYaohuoContentSurface(html: string) {
 }
 
 function isYaohuoLoginFormHtml(html: string, responseUrl = '') {
-  try {
-    const expected = new URL(YAOHUO_LOGIN_URL);
-    const actual = new URL(responseUrl);
-    if (
-      actual.username ||
-      actual.password ||
-      actual.origin !== expected.origin ||
-      actual.pathname !== expected.pathname ||
-      actual.search !== expected.search
-    ) {
-      return false;
-    }
-  } catch {
-    return false;
-  }
+  if (!isYaohuoLoginUrl(responseUrl)) return false;
   const form = parseHtml(html).querySelector('form[name="login"]');
   return (
     String(form?.getAttribute('method') || '').toLowerCase() === 'post' &&
@@ -51,10 +38,13 @@ function isYaohuoLoginRequiredHtml(html: string, responseUrl = '') {
 }
 
 function isYaohuoVerificationRequiredHtml(html: string) {
+  if (hasYaohuoContentSurface(html)) return false;
   return (
     /<title\b[^>]*>[^<]*(?:访问验证|请开启JavaScript并刷新该页)[^<]*<\/title>/i.test(html) ||
     /<script\b[^>]*(?:ImageCaptcha|Gocaptcha|CAPTCHA_CONFIG)[^>]*>/i.test(html) ||
-    /<script\b[^>]*>[\s\S]*?(?:ImageCaptcha|Gocaptcha|CAPTCHA_CONFIG)[\s\S]*?<\/script>/i.test(html) ||
+    /<script\b[^>]*>(?:(?!<\/script>)[\s\S])*?(?:ImageCaptcha|Gocaptcha|CAPTCHA_CONFIG)(?:(?!<\/script>)[\s\S])*?<\/script>/i.test(
+      html
+    ) ||
     /<(?:form|input|img|iframe|div)\b[^>]*(?:id|class|name|src)=["'][^"']*(?:captcha|Gocaptcha|ImageCaptcha)[^"']*["'][^>]*>/i.test(
       html
     )

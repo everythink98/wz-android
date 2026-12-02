@@ -1,7 +1,13 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { nativeTestTasks, relatedNativeTasks, verifyNativeTestReports } from './native-test-plan.mjs';
+import {
+  beginNativeTestReportRun,
+  nativeTestTasks,
+  nativeUnitTestCases,
+  relatedNativeTasks,
+  verifyNativeTestReports
+} from './native-test-plan.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
@@ -18,7 +24,9 @@ const files =
       : [...git('diff', '--name-only', 'HEAD', '--'), ...git('ls-files', '--others', '--exclude-standard')];
 for (const task of relatedNativeTasks(files)) {
   const plan = nativeTestTasks[task];
-  const startedAt = Date.now();
+  const expected = nativeUnitTestCases(root, plan);
+  const reports = path.join(root, plan.reports);
+  const run = beginNativeTestReportRun(reports);
   const result = spawnSync(
     process.platform === 'win32' ? 'gradlew.bat' : './gradlew',
     [task, ...plan.args, '--rerun', '--no-daemon', '--console=plain'],
@@ -26,7 +34,6 @@ for (const task of relatedNativeTasks(files)) {
   );
   if (result.error) throw result.error;
   if (result.status !== 0) process.exit(result.status ?? 1);
-  console.log(
-    `${task}: ${verifyNativeTestReports(path.join(root, plan.reports), startedAt, plan.classes)} tests (${((Date.now() - startedAt) / 1000).toFixed(1)}s)`
-  );
+  const count = verifyNativeTestReports(reports, run, expected, { exactCases: true });
+  console.log(`${task}: ${count} tests (${((Date.now() - run.startedAt) / 1000).toFixed(1)}s)`);
 }

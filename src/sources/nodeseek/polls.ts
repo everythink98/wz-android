@@ -20,6 +20,8 @@ const NODESEEK_NON_POLL_CONTENT_TAGS = new Set([
   'img',
   'video',
   'audio',
+  'iframe',
+  'a',
   'table',
   'pre',
   'code',
@@ -34,15 +36,14 @@ export function nodeSeekPollPlaceholderHtml(id: string) {
   return `<${NODESEEK_POLL_PLACEHOLDER_TAG} id="${encodeURIComponent(id)}"></${NODESEEK_POLL_PLACEHOLDER_TAG}>`;
 }
 
-type PollShellText = { length: number; prefix: string; last: string; parentheses: number };
+type PollShellText = { length: number; prefix: string };
+const MAX_POLL_LABEL_LENGTH = 16;
 
 function pollShellText(value: string): PollShellText {
   const text = value.replace(/\s/g, '');
   return {
     length: text.length,
-    prefix: text.slice(0, 8),
-    last: text.slice(-1),
-    parentheses: text.match(/[()（）]/g)?.length || 0
+    prefix: text.slice(0, MAX_POLL_LABEL_LENGTH)
   };
 }
 
@@ -59,9 +60,6 @@ function pollMarkerShellIndex(root: HTMLElement) {
         let query = queries.get(segment.tape);
         if (!query) {
           const { text: source, nonWhitespacePrefix: counts } = segment.tape;
-          const parentheses = new Uint32Array(source.length + 1);
-          for (let index = 0; index < source.length; index++)
-            parentheses[index + 1] = parentheses[index] + Number(/[()（）]/.test(source[index]));
           const character = (rank: number) => {
             let low = 0;
             let high = source.length;
@@ -75,34 +73,23 @@ function pollMarkerShellIndex(root: HTMLElement) {
           query = (start, end) => {
             const length = counts[end] - counts[start];
             let prefix = '';
-            for (let offset = 1; offset <= Math.min(8, length); offset++) prefix += character(counts[start] + offset);
-            return {
-              length,
-              prefix,
-              last: length ? character(counts[end]) : '',
-              parentheses: parentheses[end] - parentheses[start]
-            };
+            for (let offset = 1; offset <= Math.min(MAX_POLL_LABEL_LENGTH, length); offset++)
+              prefix += character(counts[start] + offset);
+            return { length, prefix };
           };
           queries.set(segment.tape, query);
         }
         const part = query(segment.start, segment.end);
         summary = {
           length: summary.length + part.length,
-          prefix: (summary.prefix + part.prefix).slice(0, 8),
-          last: part.last || summary.last,
-          parentheses: summary.parentheses + part.parentheses
+          prefix: (summary.prefix + part.prefix).slice(0, MAX_POLL_LABEL_LENGTH)
         };
       }
       leaves.set(node, summary);
     }
-    let prefixLength = summary.prefix.startsWith('">') ? 2 : Number(summary.prefix.startsWith('>'));
-    if (summary.prefix.slice(prefixLength).startsWith('提交投票')) prefixLength += 4;
     return (
-      summary.length === prefixLength ||
-      (summary.length >= prefixLength + 2 &&
-        summary.parentheses === 2 &&
-        /[（(]/.test(summary.prefix[prefixLength] || '') &&
-        /[)）]/.test(summary.last))
+      summary.length <= MAX_POLL_LABEL_LENGTH &&
+      /^(?:"?>)?(?:提交投票)?(?:[（(](?:可多选|多选|单选)[）)])?$/.test(summary.prefix)
     );
   };
 }
@@ -137,7 +124,8 @@ function pollMarkupSnapshot(root: HTMLElement) {
       paragraph: tag === 'p' ? node : paragraph,
       div: tag === 'div' ? node : div,
       polls: Number(tag === NODESEEK_POLL_PLACEHOLDER_TAG),
-      protected: NODESEEK_NON_POLL_CONTENT_TAGS.has(tag),
+      protected:
+        NODESEEK_NON_POLL_CONTENT_TAGS.has(tag) || (tag.startsWith('forum-') && tag !== NODESEEK_POLL_PLACEHOLDER_TAG),
       protectedChildren: false
     };
     nodes.set(node, record);
@@ -268,7 +256,7 @@ export function normalizeNodeSeekPollPlaceholderNodes(root: HTMLElement, pollIds
     if (
       adjacentPrefix &&
       snapshot.nodes.get(adjacentPrefix as HTMLElement)?.tag !== NODESEEK_POLL_PLACEHOLDER_TAG &&
-      !snapshot.nodes.get(adjacentPrefix as HTMLElement)?.protectedChildren &&
+      !snapshot.nodes.get(adjacentPrefix as HTMLElement)?.protected &&
       markerShell(adjacentPrefix)
     ) {
       if (snapshot.nodes.get(adjacentPrefix as HTMLElement)?.polls) deferredShells.add(adjacentPrefix);
@@ -284,7 +272,7 @@ export function normalizeNodeSeekPollPlaceholderNodes(root: HTMLElement, pollIds
     if (
       previous &&
       snapshot.nodes.get(previous)?.tag !== NODESEEK_POLL_PLACEHOLDER_TAG &&
-      !snapshot.nodes.get(previous)?.protectedChildren &&
+      !snapshot.nodes.get(previous)?.protected &&
       markerShell(previous)
     ) {
       if (snapshot.nodes.get(previous)?.polls) deferredShells.add(previous);
@@ -385,7 +373,7 @@ export function normalizeNodeSeekVoteMarkers(root: HTMLElement, pollIds: Iterabl
   return [...discoveredIds];
 }
 
-export function normalizeNodeSeekVoteInfo(value: unknown, fallbackId: string): TopicPoll | null {
+export function normalizeNodeSeekVoteInfo(value: unknown, fallbackId = ''): TopicPoll | null {
   const source =
     isRecord(value) && isRecord(value.vote)
       ? value.vote

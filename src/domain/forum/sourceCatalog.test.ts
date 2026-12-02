@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
 import {
-  aggregateSearchSources,
   isFeedFilterSource,
   isDiscourseSource,
   isSessionSource,
@@ -27,6 +26,15 @@ describe('source capability catalog', () => {
     expect(sourceSupportsTopicAction('v2ex', 'like')).toBe(false);
   });
 
+  it('supports image uploads only where an upload path is known', () => {
+    expect(sourceValues.filter((source) => sourceSupportsTopicAction(source, 'upload'))).toEqual([
+      'nodeseek',
+      'linuxdo',
+      'yaohuo'
+    ]);
+    expect(sourceSupportsTopicAction(undefined, 'upload')).toBe(false);
+  });
+
   it('advertises only confirmed NodeSeek management capabilities', () => {
     expect(sourceSupportsTopicAction('nodeseek', 'edit')).toBe(true);
     expect(sourceSupportsTopicAction('nodeseek', 'delete')).toBe(false);
@@ -36,9 +44,8 @@ describe('source capability catalog', () => {
     expect(sourceSupportsTopicAction('linuxdo', 'pay')).toBe(false);
   });
 
-  it('keeps the canonical source and aggregate search order', () => {
+  it('keeps the canonical source and session order', () => {
     expect(sourceValues).toEqual(['nodeseek', 'linuxdo', 'v2ex', 'yaohuo']);
-    expect(aggregateSearchSources).toEqual(['v2ex', 'linuxdo', 'nodeseek', 'yaohuo']);
     expect(sessionSources).toEqual(['nodeseek', 'linuxdo', 'yaohuo']);
   });
 

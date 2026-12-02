@@ -101,6 +101,9 @@ describe('topic action controller helpers', () => {
     expect(marked[1]).not.toHaveProperty('canDelete');
     expect(marked[1]).not.toHaveProperty('canLike');
     expect(replies[0]).not.toHaveProperty('canDelete');
+    expect(
+      markCurrentNodeSeekOwnRepliesUnlikable([{ ...replies[0]!, canEdit: false }], currentUser)[0]?.canEdit
+    ).not.toBe(true);
   });
 
   it('does not show NodeSeek edit on own replies without edit source data', () => {
@@ -228,6 +231,16 @@ describe('topic action controller helpers', () => {
         'linuxdo'
       )
     ).toBe(replies);
+  });
+
+  it('retains the exact NodeSeek edit and its indented code block in the immediate cache', () => {
+    const original = { author: 'alice', commentId: 9, contentHtml: '<p>旧稿</p>', createdAt: '' };
+    const markdown = '    code()  \n';
+    const [edited] = applyEditedReplyContent([original], { commentId: 9, contentMarkdown: markdown }, 'nodeseek');
+    expect(edited.contentMarkdown).toBe(markdown);
+    expect(edited.contentHtml).toContain('<pre>');
+    expect(edited.preparedContent?.contentHtml).toBe(edited.contentHtml);
+    expect(applyEditedReplyContent([original], { commentId: 9, contentMarkdown: ' \n' }, 'nodeseek')[0]).toBe(original);
   });
 
   it('does not override refreshed edited replies that already came back from the source', () => {

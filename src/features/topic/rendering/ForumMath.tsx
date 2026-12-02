@@ -1,40 +1,82 @@
 import { useEffect, useState } from 'react';
 import { Text, View, type ViewStyle } from 'react-native';
 import { SvgXml } from 'react-native-svg';
+import { LRUCache } from 'lru-cache';
 import type { MathJaxSvgResult } from './mathJaxSvg';
+
+type FormulaDisplay = 'block' | 'inline';
 
 type ForumMathProps = {
   boundarySpacing?: Pick<ViewStyle, 'marginBottom' | 'marginTop'>;
+  cache?: ReturnType<typeof createTopicFormulaCache>;
   color: string;
   contentWidth: number;
-  display: 'block' | 'inline';
+  display: FormulaDisplay;
   fontScale: number;
   source: string;
 };
 
-export function ForumMath({ boundarySpacing, color, contentWidth, display, fontScale, source }: ForumMathProps) {
+function convertFormula(source: string, display: FormulaDisplay) {
+  // Defer module evaluation, including font registration, until a formula mounts.
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { renderMathJaxSvg } = require('./mathJaxSvg') as typeof import('./mathJaxSvg');
+  return renderMathJaxSvg(source, display === 'block');
+}
+
+export function createTopicFormulaCache(scope: string) {
+  let completed: LRUCache<string, MathJaxSvgResult> | undefined;
+  const pending = new Map<string, Promise<MathJaxSvgResult>>();
+  return {
+    scope,
+    peek: (key: string) => completed?.peek(key),
+    convert(key: string, source: string, display: FormulaDisplay) {
+      const current = completed?.get(key) ?? pending.get(key);
+      if (current) return current;
+      const conversion = convertFormula(source, display)
+        .then((svg) => {
+          // Bound TeX and SVG text in UTF-16 units. Oversized formulas still render in their requesting cells.
+          completed ??= new LRUCache<string, MathJaxSvgResult>({
+            maxSize: 1024 * 1024,
+            sizeCalculation: (result, formulaKey) => formulaKey.length + result.xml.length
+          });
+          completed.set(key, svg);
+          return svg;
+        })
+        .finally(() => pending.delete(key));
+      pending.set(key, conversion);
+      return conversion;
+    }
+  };
+}
+
+export function ForumMath({ boundarySpacing, cache, color, contentWidth, display, fontScale, source }: ForumMathProps) {
   const key = `${display}\0${source}`;
-  const [rendered, setRendered] = useState<{ key: string; svg: MathJaxSvgResult } | null>(null);
+  const cachedSvg = cache?.peek(key);
+  const [rendered, setRendered] = useState<{
+    scope?: string;
+    key: string;
+    svg: MathJaxSvgResult;
+  } | null>(() => (cachedSvg ? { scope: cache?.scope, key, svg: cachedSvg } : null));
   useEffect(() => {
     let active = true;
     Promise.resolve()
-      .then(() => {
-        if (!active) return null;
-        // Defer module evaluation, including font registration, until a formula mounts.
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        const { renderMathJaxSvg } = require('./mathJaxSvg') as typeof import('./mathJaxSvg');
-        return renderMathJaxSvg(source, display === 'block');
-      })
+      .then(() => (active ? (cache?.convert(key, source, display) ?? convertFormula(source, display)) : null))
       .then((svg) => {
-        if (active && svg) setRendered({ key, svg });
+        if (active && svg) {
+          setRendered((current) =>
+            current?.svg === svg && current.key === key && current.scope === cache?.scope
+              ? current
+              : { scope: cache?.scope, key, svg }
+          );
+        }
       })
       .catch(() => undefined);
     return () => {
       active = false;
     };
-  }, [display, key, source]);
+  }, [cache, display, key, source]);
 
-  const svg = rendered?.key === key ? rendered.svg : null;
+  const svg = cachedSvg ?? (rendered?.key === key && rendered.scope === cache?.scope ? rendered.svg : null);
   const fontSize = Math.round((display === 'block' ? 16 : 15) * fontScale);
   if (!svg) {
     return (

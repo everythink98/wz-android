@@ -78,6 +78,59 @@ describe('Linux Do packet covers', () => {
       }
     }
   );
+  it('exports only requested pixels of the displayed image, bounds its size, and declines an unloaded cover', async () => {
+    const page = packetCoverDocument(cover, 'reader');
+    const { window } = new JSDOM(page.html, { url: page.baseUrl });
+    const { document } = window;
+    const image = document.querySelector('img')!;
+    const report = vi.fn();
+    const drawImage = vi.fn();
+    const png = 'data:image/png;base64,iVBORw0KGgo=';
+    Object.defineProperties(image, {
+      complete: { value: true },
+      naturalWidth: { value: 10_000 },
+      naturalHeight: { value: 5_000 }
+    });
+    Object.defineProperties(window.HTMLCanvasElement.prototype, {
+      getContext: { value: () => ({ drawImage }) },
+      toDataURL: {
+        value: (type: string) => {
+          expect(type).toBe('image/png');
+          return png;
+        }
+      }
+    });
+    const send = (data: string) => document.dispatchEvent(new window.MessageEvent('message', { data }));
+    try {
+      await runInNewContext(document.querySelector('script')!.textContent, {
+        document,
+        fetch: async () => Response.json({ user: { username: 'reader' } }),
+        AbortController,
+        setTimeout,
+        clearTimeout,
+        URL,
+        window: { ReactNativeWebView: { postMessage: report } }
+      });
+      send('packet-save-7');
+      expect(report).toHaveBeenLastCalledWith('packet-save-7:error');
+      expect(drawImage).not.toHaveBeenCalled();
+      image.dispatchEvent(new window.Event('load'));
+      send('unknown');
+      expect(report).toHaveBeenLastCalledWith('displayed');
+      expect(drawImage).not.toHaveBeenCalled();
+      send('packet-save-8');
+      expect(report).toHaveBeenLastCalledWith('packet-save-8:' + png);
+      const [displayed, x, y, width, height] = drawImage.mock.calls[0];
+      expect(displayed).toBe(image);
+      expect([x, y]).toEqual([0, 0]);
+      expect(width).toBeLessThanOrEqual(4096);
+      expect(width * height).toBeLessThanOrEqual(4_194_304);
+      expect(width / height).toBeCloseTo(2);
+    } finally {
+      window.close();
+    }
+  });
+
   it('keeps the displayed cover until its replacement loads and drops a private cover after an account change', async () => {
     const page = packetCoverDocument(cover, 'reader');
     const { window } = new JSDOM(page.html, { url: page.baseUrl });

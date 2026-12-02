@@ -9,32 +9,34 @@ import {
 import type { Topic } from '@/domain/forum/models';
 
 describe('reader JSON backup', () => {
-  it.each([undefined, 0, 12, -1, 1.2, '12'])(
-    'exports only a trustworthy optional reply watermark %s',
-    (replyWatermark) => {
-      const data = createEmptyReaderData();
-      data.history['nodeseek:1'] = {
-        topic: {
-          source: 'nodeseek',
-          id: '1',
-          title: 'topic',
-          author: 'alice',
-          url: 'https://www.nodeseek.com/post-1-1',
-          createdAt: '2026-01-01T00:00:00Z',
-          replyCount: 2,
-          replyWatermark
-        } as Topic,
-        savedAt: '2026-01-02T00:00:00Z'
-      };
-      const exported = JSON.parse(exportReaderBackupJson(data));
-      expect(exported.history['nodeseek:1'].topic.replyWatermark).toBe(
-        typeof replyWatermark === 'number' && Number.isSafeInteger(replyWatermark) && replyWatermark >= 0
-          ? replyWatermark
-          : undefined
-      );
-      expect(exported.history['nodeseek:1'].topic.replyCount).toBe(2);
-    }
-  );
+  it.each([
+    [undefined, undefined],
+    [0, 0],
+    [12, 12],
+    [-1, undefined],
+    [1.2, undefined],
+    ['12', undefined],
+    [Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER],
+    [Number.MAX_SAFE_INTEGER + 1, undefined]
+  ] as const)('exports an optional reply watermark of %o as %o', (replyWatermark, expected) => {
+    const data = createEmptyReaderData();
+    data.history['nodeseek:1'] = {
+      topic: {
+        source: 'nodeseek',
+        id: '1',
+        title: 'topic',
+        author: 'alice',
+        url: 'https://www.nodeseek.com/post-1-1',
+        createdAt: '2026-01-01T00:00:00Z',
+        replyCount: 2,
+        replyWatermark
+      } as Topic,
+      savedAt: '2026-01-02T00:00:00Z'
+    };
+    const exported = JSON.parse(exportReaderBackupJson(data));
+    expect(exported.history['nodeseek:1'].topic.replyWatermark).toBe(expected);
+    expect(exported.history['nodeseek:1'].topic.replyCount).toBe(2);
+  });
   it.each(['sidney', 'session-user', 'proxy-reader', 'token-owner'])(
     'preserves the %s identity and deletion key through export and parsing',
     (id) => {

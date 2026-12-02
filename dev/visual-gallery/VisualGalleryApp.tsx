@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { BackHandler, Pressable, ScrollView, StatusBar, StyleSheet, Text, TextInput, View } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
+import { KeyboardProvider } from 'react-native-keyboard-controller';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { visualScenarioCatalog, VisualScenarioView } from '../../tests/ui/visual/catalog';
 import type { VisualAppearance } from '../../tests/ui/visual/types';
@@ -39,6 +40,14 @@ function Choice({
 }
 
 export function VisualGalleryApp() {
+  return (
+    <KeyboardProvider statusBarTranslucent navigationBarTranslucent preload={false}>
+      <Gallery />
+    </KeyboardProvider>
+  );
+}
+
+function Gallery() {
   const [appearance, setAppearance] = useState<VisualAppearance>({
     fontScale: 1,
     listDensity: 'standard',
@@ -167,7 +176,11 @@ export function VisualGalleryApp() {
           ) : null}
           <View style={styles.scene} testID="visual-gallery-ready">
             {selected ? (
-              <VisualScenarioView appearance={appearance} id={selected.id} insetContent={fullScreen} />
+              <VisualScenarioView
+                appearance={{ ...appearance, uiFontScale: appearance.fontScale ?? 1 }}
+                id={selected.id}
+                insetContent={fullScreen}
+              />
             ) : null}
           </View>
         </SafeAreaView>

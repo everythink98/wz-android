@@ -17,11 +17,13 @@ import android.view.MenuItem
 import android.view.View
 import android.view.textclassifier.TextClassification
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.filters.SdkSuppress
 import androidx.test.platform.app.InstrumentationRegistry
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -105,7 +107,7 @@ class ForumSelectionPlatformActionsTest {
     val enabled = RemoteAction(icon, "Enabled", "Enabled", sharedIntent)
     val secondary = RemoteAction(icon, "Secondary", "Secondary", secondaryIntent)
 
-    val actions = TextClassifierApi28.fromRemoteActions(context, listOf(disabled, enabled, secondary))
+    val actions = TextClassifierApi28.fromRemoteActions(View(context), listOf(disabled, enabled, secondary))
 
     assertEquals(listOf("Enabled", "Secondary"), actions.map { it.title.toString() })
     assertEquals(listOf(0, 50), actions.map { it.order })
@@ -114,6 +116,17 @@ class ForumSelectionPlatformActionsTest {
       actions.map { it.showAsAction }
     )
     assertTrue(actions.all { it.enabled && it.finishSelectionOnSuccess })
+    assertTrue(actions.first().invoke())
+  }
+
+  @Test
+  @SdkSuppress(minSdkVersion = 34)
+  fun detachedClassifierHostRejectsAnActivityAction() {
+    val instrumentation = InstrumentationRegistry.getInstrumentation()
+    val context = instrumentation.targetContext
+    val action = testClassifierActivityAction(context, instrumentation.context.packageName)
+
+    assertFalse(TextClassifierApi28.fromRemoteActions(View(context), listOf(action)).single().invoke())
   }
 
   @Suppress("DEPRECATION")
@@ -127,7 +140,7 @@ class ForumSelectionPlatformActionsTest {
       .setOnClickListener { clicked = true }
       .build()
 
-    val action = TextClassifierApi28.fromClassification(hostView, context, classification) { false }.single()
+    val action = TextClassifierApi28.fromClassification(hostView, classification) { false }.single()
 
     assertEquals("", action.title.toString())
     assertNotNull(action.icon)
@@ -145,6 +158,14 @@ class ForumSelectionPlatformActionsTest {
       context.registerReceiver(receiver, filter)
     }
   }
+}
+
+internal fun testClassifierActivityAction(context: Context, testPackage: String): RemoteAction {
+  val intent = Intent(TEST_CLASSIFIER_ACTION)
+    .setComponent(ComponentName(testPackage, ForumSelectionProcessTextTestActivity::class.java.name))
+  val pending = PendingIntent.getActivity(context, 3, intent, PendingIntent.FLAG_IMMUTABLE)
+  val icon = Icon.createWithResource(context, android.R.drawable.ic_menu_view)
+  return RemoteAction(icon, "Open classified text", "Open classified text", pending)
 }
 
 class ForumSelectionProcessTextTestActivity : Activity() {
@@ -172,9 +193,10 @@ private data class ReceivedProcessText(
 )
 
 private const val EXACT_SELECTED_TEXT = "Alpha 中文 \uD83D\uDE00\nBeta"
-private const val ACTION_PROCESS_TEXT_RESULT =
+internal const val TEST_CLASSIFIER_ACTION = "expo.modules.forumcontentselection.test.action.CLASSIFIED_TEXT"
+internal const val ACTION_PROCESS_TEXT_RESULT =
   "expo.modules.forumcontentselection.test.action.PROCESS_TEXT_RESULT"
-private const val EXTRA_RECEIVED_ACTION = "receivedAction"
+internal const val EXTRA_RECEIVED_ACTION = "receivedAction"
 private const val EXTRA_RECEIVED_TYPE = "receivedType"
 private const val EXTRA_RECEIVED_TEXT = "receivedText"
 private const val EXTRA_RECEIVED_READ_ONLY = "receivedReadOnly"

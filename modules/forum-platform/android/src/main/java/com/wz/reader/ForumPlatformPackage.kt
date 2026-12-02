@@ -17,7 +17,6 @@ class ForumPlatformPackage : BaseReactPackage() {
   private val bridges = mapOf(
     "ApkInstallerModule" to Bridge(ApkInstallerModule::class.java, ::ApkInstallerModule),
     "ForumSearchCustomTabModule" to Bridge(ForumSearchCustomTabModule::class.java, ::ForumSearchCustomTabModule),
-    "SecureRandomModule" to Bridge(SecureRandomModule::class.java, ::SecureRandomModule),
     "NotificationDigestModule" to Bridge(NotificationDigestModule::class.java, ::NotificationDigestModule),
   )
 

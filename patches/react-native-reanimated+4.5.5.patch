@@ -1,0 +1,208 @@
+diff --git a/node_modules/react-native-reanimated/Common/cpp/reanimated/Events/UIEventHandlerRegistry.cpp b/node_modules/react-native-reanimated/Common/cpp/reanimated/Events/UIEventHandlerRegistry.cpp
+index d7007699..747e6970 100644
+--- a/node_modules/react-native-reanimated/Common/cpp/reanimated/Events/UIEventHandlerRegistry.cpp
++++ b/node_modules/react-native-reanimated/Common/cpp/reanimated/Events/UIEventHandlerRegistry.cpp
+@@ -87,6 +87,10 @@ void UIEventHandlerRegistry::processEvent(
+ 
+ bool UIEventHandlerRegistry::isAnyHandlerWaitingForEvent(const std::string &eventName, const int emitterReactTag) {
+   const std::lock_guard<std::mutex> lock(instanceMutex);
++  const auto globalIt = eventMappingsWithoutTag.find(eventName);
++  if (globalIt != eventMappingsWithoutTag.end() && !globalIt->second.empty()) {
++    return true;
++  }
+   const auto eventHash = std::make_pair(emitterReactTag, eventName);
+   auto it = eventMappingsWithTag.find(eventHash);
+   return it != eventMappingsWithTag.end() && !it->second.empty();
+diff --git a/node_modules/react-native-reanimated/Common/cpp/reanimated/Fabric/updates/AnimatedPropsRegistry.cpp b/node_modules/react-native-reanimated/Common/cpp/reanimated/Fabric/updates/AnimatedPropsRegistry.cpp
+index 89323e23..87eac4ff 100644
+--- a/node_modules/react-native-reanimated/Common/cpp/reanimated/Fabric/updates/AnimatedPropsRegistry.cpp
++++ b/node_modules/react-native-reanimated/Common/cpp/reanimated/Fabric/updates/AnimatedPropsRegistry.cpp
+@@ -37,18 +37,16 @@ void AnimatedPropsRegistry::update(jsi::Runtime &rt, const jsi::Value &operation
+       addUpdatesToBatch(shadowNode->getFamilyShared(), jsi::dynamicFromValue(rt, updates));
+     }
+ 
+-    // When USE_ANIMATION_BACKEND is enabled, updates bypass `updatesRegistry_`,
+-    // so entries added to `timestampMap_` would never be synced and thus never
+-    // evicted, leaking until view unmount.
++    // The animation backend bypasses `updatesRegistry_`, so it must not register
++    // settlement records that can never be collected.
+     if constexpr (
+         StaticFeatureFlags::getFlag("FORCE_REACT_RENDER_FOR_SETTLED_ANIMATIONS") &&
+         !StaticFeatureFlags::getFlag("USE_ANIMATION_BACKEND")) {
+       const auto tag = shadowNode->getTag();
+-      timestampMap_[tag] = timestamp;
+-      // If JS already has a `settledProps` snapshot for this tag, it is now
+-      // stale — schedule a refresh on the next `collectSettledUpdates`.
+-      if (syncedTags_.erase(tag) > 0) {
+-        invalidatedTags_.insert(tag);
++      const auto &settlement = *settlementByTag_.insert(Settlement{timestamp, tag}).first;
++      settlement.timestamp = timestamp;
++      if (settlement.phase == SettlementPhase::Synced) {
++        settlement.phase = SettlementPhase::Invalidated;
+       }
+     }
+   }
+@@ -62,37 +60,29 @@ jsi::Value AnimatedPropsRegistry::collectSettledUpdates(jsi::Runtime &rt, const
+   for (auto it = updatesRegistry_.begin(); it != updatesRegistry_.end();) {
+     const auto viewTag = it->first;
+ 
+-    if (syncedTags_.contains(viewTag)) {
+-      // React already has the latest value for this tag (synced on a previous
+-      // call, so the `settledProps` state is committed by now) — the registry
+-      // entry is redundant. `syncedTags_` is intentionally retained to detect
+-      // re-animation staleness. Note that `syncedTags_` and `invalidatedTags_`
+-      // are disjoint — `update()` moves tags from the former to the latter.
+-      timestampMap_.erase(viewTag);
+-      it = updatesRegistry_.erase(it);
++    const auto settlementIt = settlementByTag_.find(Settlement{0, viewTag});
++    if (settlementIt == settlementByTag_.end()) {
++      ++it;
+       continue;
+     }
+-
+-    const auto timestampIt = timestampMap_.find(viewTag);
+-    if (timestampIt == timestampMap_.end()) {
+-      ++it;
++    const auto &settlement = *settlementIt;
++    if (settlement.phase == SettlementPhase::Synced) {
++      // Keep the record after eviction to detect a later stale React snapshot.
++      it = updatesRegistry_.erase(it);
+       continue;
+     }
+-    const bool isSettled = timestampIt->second < settledTimestamp;
+-    const auto invalidatedIt = invalidatedTags_.find(viewTag);
+-    const bool isInvalidated = invalidatedIt != invalidatedTags_.end();
++
++    const bool isSettled = settlement.timestamp < settledTimestamp;
++    const bool isInvalidated = settlement.phase == SettlementPhase::Invalidated;
+     if (isSettled || isInvalidated) {
+       updates.emplace_back(viewTag, std::cref(it->second.second));
+       if (isSettled) {
+         // Only settled-path tags are tracked as "synced" so that an ongoing
+         // animation doesn't re-trigger an invalidation/sync on every GC tick.
+-        syncedTags_.insert(viewTag);
+-      }
+-      if (isInvalidated) {
+-        // Only erase serviced invalidations; if a tag was invalidated but the
+-        // matching update batch hasn't been flushed into updatesRegistry_ yet,
+-        // we leave the entry so the next sync picks it up.
+-        invalidatedTags_.erase(invalidatedIt);
++        settlement.phase = SettlementPhase::Synced;
++      } else if (isInvalidated) {
++        // Consume the invalidation for the props emitted by this collection.
++        settlement.phase = SettlementPhase::Animating;
+       }
+     }
+     ++it;
+@@ -112,9 +102,7 @@ jsi::Value AnimatedPropsRegistry::collectSettledUpdates(jsi::Runtime &rt, const
+ 
+ void AnimatedPropsRegistry::removeTag(const Tag tag) {
+   updatesRegistry_.erase(tag);
+-  timestampMap_.erase(tag);
+-  syncedTags_.erase(tag);
+-  invalidatedTags_.erase(tag);
++  settlementByTag_.erase(Settlement{0, tag});
+ }
+ 
+ } // namespace reanimated
+diff --git a/node_modules/react-native-reanimated/Common/cpp/reanimated/Fabric/updates/AnimatedPropsRegistry.h b/node_modules/react-native-reanimated/Common/cpp/reanimated/Fabric/updates/AnimatedPropsRegistry.h
+index a9cb24ce..3d7885d9 100644
+--- a/node_modules/react-native-reanimated/Common/cpp/reanimated/Fabric/updates/AnimatedPropsRegistry.h
++++ b/node_modules/react-native-reanimated/Common/cpp/reanimated/Fabric/updates/AnimatedPropsRegistry.h
+@@ -4,7 +4,7 @@
+ 
+ #include <react/renderer/uimanager/UIManager.h>
+ 
+-#include <unordered_map>
++#include <functional>
+ #include <unordered_set>
+ 
+ namespace reanimated {
+@@ -21,13 +21,19 @@ class AnimatedPropsRegistry : public UpdatesRegistry {
+   jsi::Value collectSettledUpdates(jsi::Runtime &rt, double settledTimestamp);
+ 
+  private:
+-  std::unordered_map<Tag, double> timestampMap_;
+-  // Tags whose latest values have already been pushed to React `settledProps`.
+-  // Intentionally retained after eviction to detect re-animation staleness.
+-  std::unordered_set<Tag> syncedTags_;
+-  // Tags that were synced to React but received a fresh worklet update since;
+-  // their `settledProps` are stale and need to be refreshed on the next sync.
+-  std::unordered_set<Tag> invalidatedTags_;
++  enum class SettlementPhase { Animating, Synced, Invalidated };
++  struct Settlement {
++    mutable double timestamp;
++    Tag tag;
++    mutable SettlementPhase phase = SettlementPhase::Animating;
++    // Only the immutable tag participates in container identity.
++    bool operator==(const Settlement &other) const noexcept { return tag == other.tag; }
++  };
++  struct SettlementHash {
++    size_t operator()(const Settlement &settlement) const noexcept { return std::hash<Tag>{}(settlement.tag); }
++  };
++  // Synced records survive props eviction to detect re-animation staleness.
++  std::unordered_set<Settlement, SettlementHash> settlementByTag_;
+ 
+   void removeTag(Tag tag) override;
+ };
+diff --git a/node_modules/react-native-reanimated/android/src/main/java/com/swmansion/reanimated/NativeProxy.kt b/node_modules/react-native-reanimated/android/src/main/java/com/swmansion/reanimated/NativeProxy.kt
+index 48e37714..0e3e2b17 100644
+--- a/node_modules/react-native-reanimated/android/src/main/java/com/swmansion/reanimated/NativeProxy.kt
++++ b/node_modules/react-native-reanimated/android/src/main/java/com/swmansion/reanimated/NativeProxy.kt
+@@ -245,6 +245,10 @@ open class NativeProxy {
+             }.apply { isAccessible = true }
+     }
+ 
++    private val getViewExistsMethod by lazy {
++        runCatching { mountingManager.javaClass.getMethod("getViewExists", Int::class.javaPrimitiveType) }.getOrNull()
++    }
++
+     @DoNotStrip
+     fun synchronouslyUpdateUIProps(
+         intBuffer: IntArray,
+@@ -253,9 +257,13 @@ open class NativeProxy {
+         SynchronousPropsBufferParser.parse(intBuffer, doubleBuffer) { viewTag, props ->
+             if (BuildConfig.IS_REACT_NATIVE_86_OR_NEWER) {
+                 try {
++                    // The props stay in the registry, and the commit hook applies them to the shadow tree.
++                    if (getViewExistsMethod?.invoke(mountingManager, viewTag) == false) {
++                        return@parse
++                    }
+                     updatePropsSynchronouslyMethod.invoke(mountingManager, viewTag, props)
+                 } catch (e: Exception) {
+-                    Log.w("Reanimated", "synchronouslyUpdateUIProps failed for tag $viewTag", e)
++                    Log.w("Reanimated", "synchronouslyUpdateUIProps failed for tag $viewTag: ${e.cause ?: e}")
+                 }
+             } else {
+                 mFabricUIManager.synchronouslyUpdateViewOnUIThread(viewTag, props)
+diff --git a/node_modules/react-native-reanimated/android/src/main/java/com/swmansion/reanimated/NodesManager.kt b/node_modules/react-native-reanimated/android/src/main/java/com/swmansion/reanimated/NodesManager.kt
+index 67a85b8e..dcbe001b 100644
+--- a/node_modules/react-native-reanimated/android/src/main/java/com/swmansion/reanimated/NodesManager.kt
++++ b/node_modules/react-native-reanimated/android/src/main/java/com/swmansion/reanimated/NodesManager.kt
+@@ -199,21 +199,22 @@ class NodesManager(
+                 Trace.beginSection("onEventDispatch")
+             }
+ 
+-            if (mNativeProxy == null) {
+-                return
+-            }
++            val nativeProxy = mNativeProxy ?: return
+             // Events can be dispatched from any thread so we have to make sure handleEvent is run from
+             // the UI thread.
+             if (UiThreadUtil.isOnUiThread()) {
+                 // Ensure draw-pass tracking is attached before event handling; the backend reads
+                 // isInDrawPass during receiveEvent.
+                 mDrawPassDetector.initialize()
++                val eventName = mCustomEventNamesResolver.resolveCustomEventName(event.eventName) ?: event.eventName
++                // Unhandled native layout events must not replay retained animated props during draw.
++                if (!nativeProxy.isAnyHandlerWaitingForEvent(eventName, event.viewTag)) return
+                 handleEvent(event)
+                 performOperationsRespectingDrawPass()
+             } else {
+                 val eventName = mCustomEventNamesResolver.resolveCustomEventName(event.eventName) ?: return
+                 val viewTag = event.viewTag
+-                val shouldSaveEvent = mNativeProxy!!.isAnyHandlerWaitingForEvent(eventName, viewTag)
++                val shouldSaveEvent = nativeProxy.isAnyHandlerWaitingForEvent(eventName, viewTag)
+                 if (shouldSaveEvent) {
+                     mEventQueue.offer(CopiedEvent(event))
+                 }

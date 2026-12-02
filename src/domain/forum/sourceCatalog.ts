@@ -11,7 +11,6 @@ export const sourceCatalog = {
     notifications: false,
     searchFilter: 'v2ex',
     topicActions: [],
-    searchOrder: 1,
     sortOrder: 3
   },
   linuxdo: {
@@ -23,7 +22,6 @@ export const sourceCatalog = {
     notifications: true,
     searchFilter: 'discourse',
     topicActions: ['reply', 'like', 'boost', 'bookmark', 'edit', 'delete', 'vote', 'upload'],
-    searchOrder: 2,
     sortOrder: 2
   },
   nodeseek: {
@@ -35,7 +33,6 @@ export const sourceCatalog = {
     notifications: true,
     searchFilter: 'nodeseek',
     topicActions: ['reply', 'like', 'bookmark', 'edit', 'vote', 'manage-poll', 'upload', 'pay'],
-    searchOrder: 3,
     sortOrder: 1
   },
   yaohuo: {
@@ -47,12 +44,15 @@ export const sourceCatalog = {
     notifications: true,
     searchFilter: 'yaohuo',
     topicActions: ['reply', 'bookmark', 'delete', 'vote', 'upload'],
-    searchOrder: 4,
     sortOrder: 4
   }
 } as const;
 
 export type Source = keyof typeof sourceCatalog;
+
+export function isTopicCreationSource(source: string) {
+  return source === 'nodeseek' || source === 'linuxdo' || source === 'yaohuo';
+}
 export type DiscourseSource = {
   [Site in Source]: (typeof sourceCatalog)[Site]['family'] extends 'discourse' ? Site : never;
 }[Source];
@@ -68,10 +68,6 @@ export type NotificationSource = {
 
 export const sourceValues = (Object.keys(sourceCatalog) as Source[]).sort(
   (left, right) => sourceCatalog[left].sortOrder - sourceCatalog[right].sortOrder
-);
-
-export const aggregateSearchSources = [...sourceValues].sort(
-  (left, right) => sourceCatalog[left].searchOrder - sourceCatalog[right].searchOrder
 );
 
 export const sessionSources = sourceValues.filter(

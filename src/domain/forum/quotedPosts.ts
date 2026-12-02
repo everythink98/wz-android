@@ -4,8 +4,6 @@ import { isDiscourseSource, sourceCatalog, type DiscourseSource } from './source
 import { parseForumTopicLink, parseForumUserLink } from './links';
 import { absoluteUrl, createForumTextIndex, textContentFromHtml } from './html';
 
-export type { QuotedPostReference } from './models';
-
 export interface ToggleTopicBodyQuoteOptions {
   instanceKey: string;
   prefetch?: 'author' | 'accepted-answer';
@@ -16,6 +14,7 @@ export interface ToggleTopicBodyQuoteOptions {
 export interface ToggleReplyQuoteOptions {
   replyKey: string;
   reference: QuotedPostReference;
+  occurrence?: number;
   quotedReply?: Reply;
 }
 
@@ -103,11 +102,15 @@ export function discourseQuotedPostMetadataFromNode(
     topicId
   );
   if (!reference) return null;
-  const title = node.querySelector('.title');
+  const title = node.querySelectorAll('.title').find((item) => item.closest('aside') === node) ?? null;
   const topicLink = [
-    ...node.querySelectorAll('.quote-title__text-content a'),
+    ...(title?.querySelectorAll('.quote-title__text-content a') || []),
     ...(title?.querySelectorAll('a') || [])
-  ].find((link) => !parseForumUserLink(discourseQuoteNodeAttribute(link, 'href'), sourceCatalog[source].baseUrl));
+  ].find(
+    (link) =>
+      link.closest('aside') === node &&
+      !parseForumUserLink(discourseQuoteNodeAttribute(link, 'href'), sourceCatalog[source].baseUrl)
+  );
   const username = discourseQuoteNodeAttribute(node, 'data-username');
   const rawAvatar = discourseQuoteNodeAttribute(title?.querySelector('img'), 'src');
   const avatarUrl = absoluteUrl(rawAvatar, sourceCatalog[source].baseUrl);
@@ -165,13 +168,15 @@ export function quotedPostReferenceKey(reference: QuotedPostReference) {
 }
 
 export function quotedPostsForSource(reply: Pick<Reply, 'quotedPosts'>, source: Source | undefined) {
-  const unique = new Map<string, QuotedPostMetadata>();
-  (reply.quotedPosts || []).forEach((quote) => {
-    if (quote.reference.source === source) {
-      unique.set(quotedPostReferenceKey(quote.reference), quote);
-    }
-  });
-  return [...unique.values()];
+  const counts = new Map<string, number>();
+  return (reply.quotedPosts || [])
+    .filter((quote) => quote.reference.source === source)
+    .map((quote) => {
+      const key = quotedPostReferenceKey(quote.reference);
+      const occurrence = counts.get(key) ?? 0;
+      counts.set(key, occurrence + 1);
+      return occurrence ? { ...quote, occurrence } : quote;
+    });
 }
 
 export function replyForQuotedPost(
@@ -208,12 +213,14 @@ export function replyTargetPost(
   );
 }
 
-export function replyQuotedPostInstanceKey(replyKey: string, reference: QuotedPostReference) {
-  return `reply:${replyKey}:${quotedPostReferenceKey(reference)}`;
+export function replyQuotedPostInstanceKey(replyKey: string, reference: QuotedPostReference, occurrence = 0) {
+  const key = `reply:${replyKey}:${quotedPostReferenceKey(reference)}`;
+  return occurrence ? `${key}:occurrence-${occurrence}` : key;
 }
 
-export function topicQuotedPostInstanceKey(ownerTopicId: string, reference: QuotedPostReference) {
-  return `topic:${ownerTopicId}:${quotedPostReferenceKey(reference)}`;
+export function topicQuotedPostInstanceKey(ownerTopicId: string, reference: QuotedPostReference, occurrence = 0) {
+  const key = `topic:${ownerTopicId}:${quotedPostReferenceKey(reference)}`;
+  return occurrence ? `${key}:occurrence-${occurrence}` : key;
 }
 
 export function topicOpeningPostAsReply(topic: TopicDetail): Reply {

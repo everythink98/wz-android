@@ -5,8 +5,30 @@ import { editNodeSeekTopic, loadNodeSeekTopicEditContext } from './topicEditing'
 import { loadNodeSeekTopicCreationContext } from './topicCreation';
 
 describe('NodeSeek own opening edits', () => {
+  it.each([null, '  ', false, [], [1]])('requires a real user rank in original edit permissions (%j)', async (rank) => {
+    const config = Buffer.from(
+      JSON.stringify({
+        user: { id: '42', rank },
+        postData: {
+          postId: 123,
+          title: 'Topic',
+          rank: 0,
+          category: 'tech',
+          comments: [{ floorIndex: 0, commentId: 789, markdown: 'Body', poster: { id: '42', isMe: true } }]
+        }
+      })
+    ).toString('base64');
+    await expect(
+      loadNodeSeekTopicEditContext({
+        topicId: '123',
+        identityKey: 'nodeseek:42',
+        userAgent: 'test',
+        fetcher: async () => new Response("<script>decode('" + config + "')</script>")
+      })
+    ).rejects.toThrow();
+  });
   it.each([loadNodeSeekTopicCreationContext, loadNodeSeekTopicEditContext])(
-    'keeps verification distinct from malformed permissions',
+    '%o keeps verification distinct from malformed permissions',
     async (load) => {
       const fetcher = async () =>
         new Response('verification', { status: 403, headers: { 'cf-mitigated': 'challenge' } });

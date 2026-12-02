@@ -40,6 +40,29 @@ const reply: Reply = {
 };
 
 describe('topic action state patches', () => {
+  it('updates embedded replies before a new sort first seeds its cache', () => {
+    const poll = {
+      id: 'p1',
+      title: '投票',
+      multiple: false,
+      options: [
+        { id: 'a', label: 'A', count: 0 },
+        { id: 'b', label: 'B', count: 0 }
+      ]
+    };
+    const opening = { ...topic, replies: [{ ...reply, polls: [poll] }] };
+    const liked = applyInteractionToTopic(opening, { commentId: reply.commentId!, type: 'like', mode: 'remove' });
+    expect(liked.replies[0]).toMatchObject({ liked: false, likeCount: 2 });
+    expect(liked.liked).toBe(opening.liked);
+    const voted = applyPollVoteToTopic(liked, { pollId: 'p1', optionIds: ['a'] });
+    expect(voted.replies[0]?.polls?.[0]).toMatchObject({
+      voted: true,
+      options: [
+        { id: 'a', selected: true, count: 1 },
+        { id: 'b', selected: false, count: 0 }
+      ]
+    });
+  });
   it('adds and removes a linux.do topic like locally without replacing the whole topic', () => {
     const liked = applyInteractionToTopic(topic, {
       commentId: 101,

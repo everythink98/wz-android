@@ -1,6 +1,7 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
+import { XMLParser, XMLValidator } from 'fast-xml-parser';
 
 export const MIN_AGENT_DEVICE_VERSION = '0.19.0';
 
@@ -82,6 +83,56 @@ export function runAgentDevice(
     throw error;
   }
   return String(result.stdout || '');
+}
+
+export function androidGestureCommands(serial) {
+  const run = (...args) =>
+    runAgentDevice([...args, '--platform', 'android', '--serial', serial], { capture: true, echoCapture: false });
+  return { run, snapshot: () => JSON.parse(run('snapshot', '--json')).data.nodes };
+}
+
+export function assertCompleteDeviceReplay(junit, replayFile, session) {
+  const sourceSteps = readFileSync(replayFile, 'utf8')
+    .split(/\r?\n/u)
+    .filter((line) => !/^\s*(?:$|#|(?:context|env)\s)/u.test(line)).length;
+  if (XMLValidator.validate(junit) !== true) throw new Error('Invalid agent-device JUnit report');
+  const parser = new XMLParser({
+    ignoreAttributes: false,
+    attributeNamePrefix: '',
+    isArray: (name) => name === 'testsuite' || name === 'testcase'
+  });
+  const suites = parser.parse(junit).testsuites?.testsuite;
+  const suite = suites?.[0];
+  const test = suite?.testcase?.[0];
+  const evidence = Object.fromEntries(
+    String(test?.['system-out'] ?? '')
+      .split(/\r?\n/u)
+      .flatMap((line) => {
+        const match = /^(status|attempts|session|replayed|healed): (.+)$/u.exec(line);
+        return match ? [[match[1], match[2]]] : [];
+      })
+  );
+  if (
+    suites?.length !== 1 ||
+    suite.tests !== '1' ||
+    suite.failures !== '0' ||
+    suite.skipped !== '0' ||
+    (suite.errors !== undefined && suite.errors !== '0') ||
+    suite.testcase?.length !== 1 ||
+    ['failure', 'skipped', 'error'].some((tag) => Object.hasOwn(test, tag)) ||
+    typeof test.file !== 'string' ||
+    path.resolve(test.file) !== path.resolve(replayFile) ||
+    evidence.status !== 'passed' ||
+    !evidence.session?.startsWith(`${session}:test:`) ||
+    evidence.attempts !== '1' ||
+    evidence.healed !== '0' ||
+    sourceSteps === 0 ||
+    evidence.replayed !== String(sourceSteps)
+  ) {
+    throw new Error(
+      `Incomplete Replay ${path.basename(replayFile)}: ${evidence.replayed ?? 'unknown'}/${sourceSteps} steps; expected the selected file, session and a single passed attempt`
+    );
+  }
 }
 
 function versionParts(version) {

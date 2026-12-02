@@ -3,7 +3,6 @@ import { TextNode, HTMLElement } from 'node-html-parser';
 
 import {
   nodeTagName,
-  decodeHtml,
   decodeHtmlAttribute,
   createForumTextIndex,
   elementText,
@@ -65,6 +64,15 @@ function sanitizedHttpMediaUrl(value: unknown, baseUrl?: string) {
 
 type PictureCandidate = { url: string; descriptor: string };
 
+function resolvedImageCandidates(value: string, baseUrl: string): PictureCandidate[] {
+  return parseSrcsetCandidates(value).flatMap((candidate) => {
+    const [rawUrl, descriptor = '1x', extra] = candidate.trim().split(/\s+/);
+    if (extra || !/^(?:[1-9]\d*w|(?:\d*\.)?\d+x)$/.test(descriptor) || parseFloat(descriptor) <= 0) return [];
+    const url = sanitizedUrlAttribute('src', rawUrl, baseUrl);
+    return url ? [{ url, descriptor: descriptor.startsWith('.') ? `0${descriptor}` : descriptor }] : [];
+  });
+}
+
 function resolvePictureSources(root: HTMLElement, baseUrl: string) {
   const svgCandidates = new WeakMap<HTMLElement, PictureCandidate[]>();
   for (const picture of root.querySelectorAll('picture')) {
@@ -92,12 +100,7 @@ function resolvePictureSources(root: HTMLElement, baseUrl: string) {
       if (media && media !== 'all') continue;
       type = htmlElementAttribute(child, 'type')?.trim().toLowerCase();
       if (type && !/^image\/(?:avif|bmp|gif|jpeg|png|svg\+xml|webp)$/.test(type)) continue;
-      candidates = parseSrcsetCandidates(htmlElementAttribute(child, 'srcset') || '').flatMap((candidate) => {
-        const [rawUrl, descriptor = '1x', extra] = candidate.trim().split(/\s+/);
-        if (extra || !/^(?:[1-9]\d*w|(?:\d*\.)?\d+x)$/.test(descriptor) || parseFloat(descriptor) <= 0) return [];
-        const url = sanitizedUrlAttribute('src', rawUrl, baseUrl);
-        return url ? [{ url, descriptor: descriptor.startsWith('.') ? `0${descriptor}` : descriptor }] : [];
-      });
+      candidates = resolvedImageCandidates(htmlElementAttribute(child, 'srcset') || '', baseUrl);
     }
   }
   return svgCandidates;
@@ -112,7 +115,7 @@ function decodedCloudflareEmail(value: string) {
     encoded += `%${byte.toString(16).padStart(2, '0')}`;
   }
   try {
-    return decodeHtml(decodeURIComponent(encoded));
+    return decodeHtmlAttribute(decodeURIComponent(encoded));
   } catch {
     return undefined;
   }
@@ -347,7 +350,8 @@ const imageDimensionPattern = /\d{2,5}\s*[x×]\s*\d{2,5}\b/i;
 
 const imageFileSizePattern = /\b\d+(?:\.\d+)?\s*(?:bytes?|[KMGT]?B)\b/i;
 
-const imageMetadataPrefixPattern = /^(?:图片|image)\s*\d{2,5}\s*[x×]/i;
+const imageMetadataCaptionPattern =
+  /^(?:图片|image)\s*\d{2,5}\s*[x×]\s*\d{2,5}(?:\s|&nbsp;)*\d+(?:\.\d+)?\s*(?:bytes?|[KMGT]?B)$/i;
 
 function classTokens(value: string | undefined) {
   return String(value || '')
@@ -431,6 +435,7 @@ function imageMetadataTextIndex(text: string) {
 
 function removeForumImageMetadata(root: HTMLElement) {
   const candidates: { node: HTMLElement; imageStart: number; hasImage: boolean }[] = [];
+  const imageParents = new Set<HTMLElement>();
   const pending: { node: HTMLElement; candidate?: (typeof candidates)[number]; exit: boolean }[] = [
     { node: root, exit: false }
   ];
@@ -443,7 +448,10 @@ function removeForumImageMetadata(root: HTMLElement) {
       continue;
     }
     const tag = entry.node.rawTagName?.toLowerCase();
-    if (tag === 'img') images++;
+    if (tag === 'img') {
+      images++;
+      if (entry.node.parentNode) imageParents.add(entry.node.parentNode);
+    }
     const candidate = tag === 'div' ? { node: entry.node, imageStart: images, hasImage: false } : undefined;
     if (candidate) candidates.push(candidate);
     pending.push({ ...entry, candidate, exit: true });
@@ -475,7 +483,9 @@ function removeForumImageMetadata(root: HTMLElement) {
       );
       const looksLikeImageMetadata =
         classTokens(node.getAttribute('class')).includes('meta') ||
-        imageMetadataPrefixPattern.test(summary.prefix.trimStart());
+        (node.parentNode !== null &&
+          imageParents.has(node.parentNode) &&
+          Boolean(summary.full && imageMetadataCaptionPattern.test(summary.full.trim())));
       const prefix = summary.full ?? `${summary.prefix}_`;
       const suffix = summary.full ?? `_${summary.suffix}`;
       if (
@@ -962,8 +972,7 @@ function sanitizeNodeSeekMagicTabs(root: HTMLElement) {
   });
 }
 
-function terminalTextFromAnsiCodeHtml(value: string) {
-  const root = parseForumContentHtml(value);
+function terminalTextFromAnsiCode(root: HTMLElement) {
   transformForumElements(root, root.querySelectorAll('span[data-ansicode]'), (node) => {
     const code = node.getAttribute('data-ansicode') || '';
     if (/^\d+$/.test(code) && node.childNodes.every((child) => child instanceof TextNode && !child.rawText.trim()))
@@ -972,15 +981,19 @@ function terminalTextFromAnsiCodeHtml(value: string) {
   return normalizeTerminalText(forumNodeText(root));
 }
 
-function sanitizeNodeSeekAnsiCodeBlocksHtml(html: unknown) {
-  const source = String(html || '');
-  return source
-    .replace(/<pre\b[^>]*>\s*<code\b(?=[^>]*\blanguage-ansi\b)[^>]*>([\s\S]*?)<\/code>\s*<\/pre>/gi, (_match, body) =>
-      terminalCodeBlockHtml(terminalTextFromAnsiCodeHtml(body))
-    )
-    .replace(/<code\b(?=[^>]*\blanguage-ansi\b)[^>]*>([\s\S]*?)<\/code>/gi, (_match, body) =>
-      terminalCodeBlockHtml(terminalTextFromAnsiCodeHtml(body))
-    );
+function sanitizeNodeSeekAnsiCodeBlocks(root: HTMLElement) {
+  const codes = new Map<HTMLElement, HTMLElement>();
+  for (const code of root.querySelectorAll('code.language-ansi')) {
+    const pre = code.parentNode;
+    const wholeBlock =
+      pre &&
+      nodeTagName(pre) === 'pre' &&
+      pre.childNodes.every((node) => node === code || (node instanceof TextNode && !node.rawText.trim()));
+    codes.set(wholeBlock ? pre : code, code);
+  }
+  transformForumElements(root, [...codes.keys()], (owner) =>
+    replacementNodes(terminalCodeBlockHtml(terminalTextFromAnsiCode(codes.get(owner)!)))
+  );
 }
 
 function sanitizeNodeSeekAnsiReportSections(root: HTMLElement) {
@@ -1054,10 +1067,11 @@ export function sanitizeContentHtmlWithRoot(
   baseUrl: string,
   transformRoot?: (root: HTMLElement) => void
 ) {
-  const normalizedHtml = sanitizeNodeSeekAnsiCodeBlocksHtml(normalizeForumMarkupForSanitization(html));
+  const normalizedHtml = normalizeForumMarkupForSanitization(html);
   const root = parseForumContentHtml(normalizedHtml);
   removeAutoClosedLightboxParagraphs(root, normalizedHtml);
   removeHiddenContent(root);
+  if (normalizedHtml.includes('language-ansi')) sanitizeNodeSeekAnsiCodeBlocks(root);
   sanitizeNodeSeekAnsiReportSections(root);
   transformRoot?.(root);
   const markup = root.toString().toLowerCase();
@@ -1119,6 +1133,7 @@ export function sanitizeContentHtmlWithRoot(
       if (
         lower === 'href' ||
         lower === 'src' ||
+        ((lower === 'data-src' || lower === 'data-original') && tagName === 'img') ||
         lower === 'data-fallback-src' ||
         lower === 'image-src' ||
         lower === 'icon-src'
@@ -1133,6 +1148,17 @@ export function sanitizeContentHtmlWithRoot(
         } else {
           node.removeAttribute(name);
         }
+        continue;
+      }
+      if (lower === 'srcset' && (tagName === 'img' || tagName === 'source')) {
+        const candidates = resolvedImageCandidates(value, baseUrl);
+        if (candidates.length)
+          setHtmlElementAttribute(
+            node,
+            name,
+            candidates.map(({ url, descriptor }) => `${url} ${descriptor}`).join(', ')
+          );
+        else node.removeAttribute(name);
         continue;
       }
       if (lower === 'poster') {

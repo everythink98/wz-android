@@ -81,9 +81,9 @@ export function AcceptedAnswerPreview({
               {quotedPosts.length ? (
                 <View style={styles.topicAcceptedAnswerPreview}>
                   <View style={styles.quoteStack}>
-                    {quotedPosts.slice(0, 3).map((quote) => (
+                    {quotedPosts.slice(0, 3).map((quote, index) => (
                       <View
-                        key={`accepted-quote-${quotedPostReferenceKey(quote.reference)}`}
+                        key={`accepted-quote-${quotedPostReferenceKey(quote.reference)}-${index}`}
                         style={[styles.quoteBox, styles.replyQuoteBox]}
                       >
                         <View style={styles.quoteHeader}>

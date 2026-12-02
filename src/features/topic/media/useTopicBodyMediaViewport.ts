@@ -26,6 +26,7 @@ type ViewportSnapshot = {
 type ViewportItemMetadata = {
   indexByKey: ReadonlyMap<string, number>;
   regionMembership: ReadonlyMap<string, readonly string[]>;
+  regionsByIndex: ReadonlyMap<number, readonly string[]>;
 };
 
 function contentScope(item: TopicListItem) {
@@ -67,21 +68,24 @@ function dynamicRegionIdentities(item: TopicListItem) {
       identities.push(`${scope}:terminal:${frame.reportSemanticId}`);
     }
   });
-  return [...new Set(identities)];
+  return identities.length > 1 ? [...new Set(identities)] : identities;
 }
 
 function createViewportItemMetadata(items: readonly TopicListItem[]): ViewportItemMetadata {
   const indexByKey = new Map<string, number>();
   const membership = new Map<string, string[]>();
+  const regionsByIndex = new Map<number, readonly string[]>();
   items.forEach((item, index) => {
     indexByKey.set(item.key, index);
-    dynamicRegionIdentities(item).forEach((identity) => {
+    const regions = dynamicRegionIdentities(item);
+    if (regions.length) regionsByIndex.set(index, regions);
+    regions.forEach((identity) => {
       const rowKeys = membership.get(identity) || [];
       rowKeys.push(item.key);
       membership.set(identity, rowKeys);
     });
   });
-  return { indexByKey, regionMembership: membership };
+  return { indexByKey, regionMembership: membership, regionsByIndex };
 }
 
 function sameSnapshot(left: ViewportSnapshot, right: ViewportSnapshot) {
@@ -129,19 +133,20 @@ function reconcileSnapshot(
 ): ViewportSnapshot {
   if (snapshot.sessionIdentity !== sessionIdentity) return emptySnapshot(sessionIdentity);
 
-  const { indexByKey, regionMembership: membership } = metadata;
-  const stableRowKeys = snapshot.rowKeys.filter((key) => indexByKey.has(key));
-  const stableVisibleRowKeys = snapshot.visibleRowKeys.filter((key) => indexByKey.has(key));
-  if (!snapshot.regions.length) {
-    const next = { ...snapshot, rowKeys: stableRowKeys, visibleRowKeys: stableVisibleRowKeys };
-    return sameSnapshot(snapshot, next) ? snapshot : next;
-  }
+  const { indexByKey, regionMembership: membership, regionsByIndex } = metadata;
   const changedRegions = snapshot.regions.filter(
     (region) => !sameMediaSequence(region.rowKeys, membership.get(region.identity) || [])
   );
+  if (
+    !changedRegions.length &&
+    snapshot.rowKeys.every((key) => indexByKey.has(key)) &&
+    snapshot.visibleRowKeys.every((key) => indexByKey.has(key))
+  )
+    return snapshot;
+  const stableRowKeys = snapshot.rowKeys.filter((key) => indexByKey.has(key));
+  const stableVisibleRowKeys = snapshot.visibleRowKeys.filter((key) => indexByKey.has(key));
   if (!changedRegions.length) {
-    const next = { ...snapshot, rowKeys: stableRowKeys, visibleRowKeys: stableVisibleRowKeys };
-    return sameSnapshot(snapshot, next) ? snapshot : next;
+    return { ...snapshot, rowKeys: stableRowKeys, visibleRowKeys: stableVisibleRowKeys };
   }
 
   const projectedVisibleRowKeys = new Set(stableVisibleRowKeys);
@@ -170,7 +175,7 @@ function reconcileSnapshot(
     };
   }
 
-  const changedRegionRowKeys = new Set(changedRegions.flatMap((region) => membership.get(region.identity) || []));
+  const changedRegionIds = new Set(changedRegions.map((region) => region.identity));
   const stableRowKeySet = new Set(stableRowKeys);
   // Expansion leaves the rows above it in place but can push the following row far beyond the measured window.
   const projectedVisibleIndexes = candidateIndexes.filter(
@@ -178,14 +183,15 @@ function reconcileSnapshot(
   );
   const visibleRowKeys = projectedVisibleIndexes.map((index) => items[index].key);
   const rowKeys = directionalWindowIndexes(projectedVisibleIndexes, snapshot.scrollingForward, items.length)
-    .map((index) => items[index]?.key)
-    .filter((key): key is string => Boolean(key && (stableRowKeySet.has(key) || changedRegionRowKeys.has(key))));
-  const regions = snapshot.regions.flatMap((region): RegionSnapshot[] => {
-    const currentRegionRowKeys = membership.get(region.identity) || [];
-    return visibleRowKeys.some((key) => currentRegionRowKeys.includes(key))
-      ? [{ identity: region.identity, rowKeys: currentRegionRowKeys }]
-      : [];
-  });
+    .filter(
+      (index) =>
+        stableRowKeySet.has(items[index].key) || regionsByIndex.get(index)?.some((id) => changedRegionIds.has(id))
+    )
+    .map((index) => items[index].key);
+  const visibleRegions = new Set(projectedVisibleIndexes.flatMap((index) => regionsByIndex.get(index) || []));
+  const regions = snapshot.regions
+    .filter((region) => visibleRegions.has(region.identity))
+    .map((region) => ({ identity: region.identity, rowKeys: membership.get(region.identity) || [] }));
   return { ...snapshot, regions, rowKeys, visibleRowKeys };
 }
 
@@ -212,7 +218,7 @@ export function useTopicBodyMediaViewport({
 
   const observeViewableItems = useCallback(
     ({ viewableItems }: { viewableItems: readonly ViewableTopicListItem[] }) => {
-      const { indexByKey, regionMembership: membership } = itemMetadata;
+      const { indexByKey, regionMembership: membership, regionsByIndex } = itemMetadata;
       const visibleIndexes = [
         ...new Set(
           viewableItems.flatMap(({ index, isViewable, item }) => {
@@ -245,9 +251,7 @@ export function useTopicBodyMediaViewport({
       const rowKeys = directionalWindowIndexes(visibleIndexes, scrollingForward, items.length)
         .map((index) => items[index]?.key)
         .filter((key): key is string => Boolean(key));
-      const activeRegionIdentities = [
-        ...new Set(visibleIndexes.flatMap((index) => (items[index] ? dynamicRegionIdentities(items[index]) : [])))
-      ];
+      const activeRegionIdentities = [...new Set(visibleIndexes.flatMap((index) => regionsByIndex.get(index) || []))];
       const nextSnapshot = {
         regions: activeRegionIdentities.map((identity) => ({ identity, rowKeys: membership.get(identity) || [] })),
         rowKeys,

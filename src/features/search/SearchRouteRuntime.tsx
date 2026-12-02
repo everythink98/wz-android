@@ -1,5 +1,5 @@
 import type { Source, SessionSource } from '@/domain/forum/sourceCatalog';
-import { createContext, useContext, type ReactNode } from 'react';
+import { createRouteRuntime } from '@/ui/navigation/createRouteRuntime';
 import type { Category } from '@/domain/forum/models';
 import type { TopicListItemStateSource } from '@/domain/forum/topicListItemState';
 import type { AccountReconcileResult } from '@/domain/session/sessionContracts';
@@ -25,20 +25,5 @@ export type SearchRouteRuntimeValue = {
   topicStateIndex: TopicListItemStateSource;
 };
 
-const SearchRouteRuntimeContext = createContext<SearchRouteRuntimeValue | null>(null);
-
-export function SearchRouteRuntimeProvider({
-  children,
-  value
-}: {
-  children: ReactNode;
-  value: SearchRouteRuntimeValue;
-}) {
-  return <SearchRouteRuntimeContext.Provider value={value}>{children}</SearchRouteRuntimeContext.Provider>;
-}
-
-export function useSearchRouteRuntime() {
-  const runtime = useContext(SearchRouteRuntimeContext);
-  if (!runtime) throw new Error('SearchRouteRuntimeProvider is required');
-  return runtime;
-}
+export const { Provider: SearchRouteRuntimeProvider, useRuntime: useSearchRouteRuntime } =
+  createRouteRuntime<SearchRouteRuntimeValue>('SearchRouteRuntimeProvider');

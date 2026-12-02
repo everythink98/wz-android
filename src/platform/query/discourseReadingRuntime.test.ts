@@ -35,6 +35,40 @@ function setup() {
 }
 
 describe('Discourse reading lifecycle', () => {
+  it('delivers whole milliseconds while carrying a fractional clock across visibility events', async () => {
+    vi.useFakeTimers();
+    let time = 0;
+    const delivered: ReadingBatch[] = [];
+    const queryClient = new QueryClient();
+    const runtime = createDiscourseReadingRuntime({
+      queryClient,
+      scope: () => 'alice',
+      now: () => time,
+      send: async (batch) => {
+        delivered.push(batch);
+      }
+    });
+    try {
+      const session = runtime.begin('1');
+      session.visible([1]);
+      session.active(true);
+      time = 1000.25;
+      session.visible([1, 2]);
+      time = 1000.75;
+      session.visible([1]);
+      time = 1001.25;
+      session.end();
+      time += 12_000;
+      await vi.advanceTimersByTimeAsync(12_000);
+      expect(delivered.map(({ topicTime, timings }) => [topicTime, timings[1]])).toEqual([
+        [1000, 1000],
+        [1, 1]
+      ]);
+    } finally {
+      runtime.dispose();
+      queryClient.clear();
+    }
+  });
   it('keeps an ended reading session retired when a scope callback ends activation', async () => {
     vi.useFakeTimers();
     const { now, advance } = createDiscourseReadingClock();

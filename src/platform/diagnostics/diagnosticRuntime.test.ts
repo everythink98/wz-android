@@ -1,3 +1,4 @@
+import { captureDiagnosticEvents } from '../../../tests/helpers/diagnosticEvents';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { setDiagnosticWriter } from './diagnostics';
 import { installDiagnosticExceptionHandlers } from './diagnosticRuntime';
@@ -11,10 +12,7 @@ describe('release exception diagnostics', () => {
   it('observes renderer exceptions once without suppressing RN handling or exposing private data', () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-09-12T05:02:45.999Z'));
-    const events: Record<string, unknown>[] = [];
-    setDiagnosticWriter((line) => {
-      events.push(JSON.parse(line));
-    });
+    const events = captureDiagnosticEvents();
     let listener: ((exception: Record<string, unknown>) => void) | undefined;
     const register = vi.fn((callback) => {
       listener = callback;
@@ -49,10 +47,7 @@ describe('release exception diagnostics', () => {
   });
 
   it('observes the legacy manager for direct renderer and ErrorUtils calls even when a native listener exists', () => {
-    const events: Record<string, unknown>[] = [];
-    setDiagnosticWriter((line) => {
-      events.push(JSON.parse(line));
-    });
+    const events = captureDiagnosticEvents();
     let listener: ((exception: Record<string, unknown>) => void) | undefined;
     const register = vi.fn((callback) => {
       listener = callback;
@@ -93,10 +88,7 @@ describe('release exception diagnostics', () => {
   });
 
   it('falls back to ErrorUtils, delegates thrown errors, and does not duplicate a later manager hook', () => {
-    const events: Record<string, unknown>[] = [];
-    setDiagnosticWriter((line) => {
-      events.push(JSON.parse(line));
-    });
+    const events = captureDiagnosticEvents();
     const error = new Error('PRIVATE_THROWN');
     const original = vi.fn((_value: unknown, _fatal?: boolean) => {
       throw error;
@@ -137,10 +129,7 @@ describe('release exception diagnostics', () => {
   });
 
   it('tracks release Promise failures without replacing the development tracker', () => {
-    const events: Record<string, unknown>[] = [];
-    setDiagnosticWriter((line) => {
-      events.push(JSON.parse(line));
-    });
+    const events = captureDiagnosticEvents();
     const enable = vi.fn();
     installDiagnosticExceptionHandlers(() => undefined, {
       __DEV__: true,

@@ -1,4 +1,9 @@
 import { positiveInteger } from '@/domain/forum/numericValues';
+import {
+  NodeSeekNotificationSearchIncomplete,
+  NodeSeekReplySearchIncomplete
+} from '@/domain/forum/replySearchContinuation';
+import type { Reply } from '@/domain/forum/models';
 import { accessRequirementFromObject } from '@/domain/forum/accessRequirements';
 import { absoluteUrl, isRecord, recordText as text, toIsoString } from '@/domain/forum/html';
 import { notificationPageQuality } from '@/domain/notifications/notificationQuality';
@@ -91,8 +96,9 @@ function findRows(value: unknown, keys: readonly string[]): Record<string, unkno
 function count(value: unknown, ...keys: string[]): number | undefined {
   if (!isRecord(value)) return undefined;
   for (const key of keys) {
-    if (value[key] === null || value[key] === '' || !['string', 'number'].includes(typeof value[key])) continue;
-    const number = Number(value[key]);
+    const raw = value[key];
+    if (typeof raw !== 'number' && !(typeof raw === 'string' && /^\d+$/.test(raw.trim()))) continue;
+    const number = Number(raw);
     if (Number.isSafeInteger(number) && number >= 0) return number;
   }
   for (const child of Object.values(value)) {
@@ -100,6 +106,19 @@ function count(value: unknown, ...keys: string[]): number | undefined {
     if (nested !== undefined) return nested;
   }
   return undefined;
+}
+
+function notificationResponseError(data: unknown) {
+  if (!isRecord(data)) return '';
+  // On the unread endpoint the same field carries a message count.
+  const message = typeof data.message === 'string' ? data.message.trim() : '';
+  if (message && !/^\d+$/.test(message)) return message;
+  return (
+    (Array.isArray(data.errors) &&
+      data.errors.find((value): value is string => typeof value === 'string' && Boolean(value.trim()))) ||
+    (typeof data.error === 'string' && data.error.trim()) ||
+    ''
+  );
 }
 
 async function fetchJson(path: string, options: NotificationAdapterAccess) {
@@ -133,7 +152,7 @@ async function fetchJson(path: string, options: NotificationAdapterAccess) {
     parsedJson = false;
   }
   if (!response.ok) {
-    const message = isRecord(data) ? text(data, 'message', 'error') : '';
+    const message = notificationResponseError(data);
     const ownUserRequest =
       path === '/api/notification/unread-count' ||
       /^\/api\/notification\/(?:at-me|reply-to-me|message)\/list$/.test(path);
@@ -159,6 +178,19 @@ async function fetchJson(path: string, options: NotificationAdapterAccess) {
     throw error;
   }
   if (!parsedJson) throw new Error('NodeSeek 消息返回内容格式不正确');
+  if (
+    isRecord(data) &&
+    (data.success === false ||
+      data.error === true ||
+      (typeof data.error === 'number' && data.error !== 0) ||
+      (typeof data.error === 'string' && Boolean(data.error.trim())) ||
+      (Array.isArray(data.errors) && data.errors.length > 0))
+  ) {
+    throw new Error(
+      notificationResponseError(data) ||
+        (path.startsWith('/api/notification/message/with/') ? 'NodeSeek 私信会话读取失败' : 'NodeSeek 消息请求失败')
+    );
+  }
   return data;
 }
 
@@ -232,7 +264,7 @@ function rowNotification(group: NodeSeekGroup, row: Record<string, unknown>, own
   const target =
     group === 'message'
       ? ({ type: 'private-conversation', conversationId: actorId } as const)
-      : commentId
+      : commentId && floorValue !== '0'
         ? ({
             type: 'topic-post',
             topicId: postId,
@@ -347,22 +379,33 @@ export const nodeSeekNotificationAdapter = {
   },
 
   async loadDetail(item: ForumNotification, options: NotificationAdapterAccess): Promise<NotificationDetail> {
+    const continuation = options.nodeSeekScan;
+    if (
+      continuation &&
+      (continuation.identityKey !== options.identityKey ||
+        continuation.itemId !== item.id ||
+        item.target.type !== 'topic-post' ||
+        continuation.cursor.topicId !== item.target.topicId ||
+        continuation.cursor.commentId !== positiveInteger(item.target.postId || ''))
+    )
+      throw new Error('NodeSeek 继续查找与当前消息或账号不匹配');
     if (item.target.type === 'private-conversation') {
       const conversationId = String(privateReceiverUid(item));
       const data = await fetchJson(`/api/notification/message/with/${encodeURIComponent(conversationId)}`, options);
-      if (isRecord(data) && data.success === false) {
-        throw new Error(text(data, 'message', 'error') || 'NodeSeek 私信会话读取失败');
-      }
       const rows = findRows(data, ['msgArray', 'messageList', 'list', 'data']);
       if (!rows) throw new Error('NodeSeek 消息返回内容格式不正确');
       const messages = rows
         .flatMap((row, index) => {
           const id = text(row, 'id', 'message_id', 'msg_id') || `${conversationId}:${index}`;
-          const content = text(row, 'content', 'message');
+          const isMarkdown = bool(row, 'is_markdown', 'markdown') ?? true;
+          const content = isMarkdown
+            ? [row.content, row.message].find(
+                (value): value is string => typeof value === 'string' && Boolean(value.trim())
+              )
+            : text(row, 'content', 'message');
           if (!content) return [];
           const senderId = text(row, 'sender_id', 'from', 'member_id', 'uid');
           const createdValue = text(row, 'created_at', 'time', 'sent_at');
-          const isMarkdown = bool(row, 'is_markdown', 'markdown') ?? true;
           return [
             {
               id,
@@ -402,28 +445,43 @@ export const nodeSeekNotificationAdapter = {
       signal: options.signal,
       timeoutMs: options.timeoutMs
     };
-    const topic = await getNodeSeekTopic(item.target.topicId, readerOptions);
     if (item.target.type === 'topic') {
+      const topic = await getNodeSeekTopic(item.target.topicId, readerOptions);
       return { notification: item, title: topic.title, contentHtml: topic.contentHtml, topic };
     }
+    const initial = continuation ? undefined : await getNodeSeekTopic(item.target.topicId, readerOptions);
+    const topic = initial || continuation!.topic;
     const floor = item.target.postNumber;
     const commentId = positiveInteger(item.target.postId || '');
-    const matchesTarget = (candidate: (typeof topic.replies)[number]) =>
+    const matchesTarget = (candidate: Reply) =>
       commentId ? candidate.commentId === commentId : candidate.floor === floor;
-    let reply = topic.replies.find(matchesTarget);
+    let reply = initial?.replies.find(matchesTarget);
     if (!reply) {
-      const pageResult = await getNodeSeekReplies(item.target.topicId, {
-        ...readerOptions,
-        order: 'oldest',
-        position: {
-          kind: 'target',
-          target: {
-            ...(commentId ? { commentId } : {}),
-            ...(floor ? { floor } : {})
+      try {
+        const pageResult = await getNodeSeekReplies(item.target.topicId, {
+          ...readerOptions,
+          initialTopicPageRead: Boolean(initial),
+          order: 'oldest',
+          position: {
+            kind: 'target',
+            target: {
+              ...(commentId ? { commentId } : {}),
+              ...(continuation ? { nodeSeekScan: continuation.cursor } : {}),
+              ...(floor ? { floor } : {})
+            }
           }
-        }
-      });
-      reply = pageResult.items.find(matchesTarget);
+        });
+        reply = pageResult.items.find(matchesTarget);
+      } catch (error) {
+        if (!(error instanceof NodeSeekReplySearchIncomplete)) throw error;
+        const { source, id, title, author, url, createdAt } = topic;
+        throw new NodeSeekNotificationSearchIncomplete(
+          error.cursor,
+          { source, id, title, author, url, createdAt },
+          item.id,
+          options.identityKey
+        );
+      }
     }
     if (!reply) throw new Error('NodeSeek 消息对应的帖子内容未找到');
     return { notification: item, title: topic.title, contentHtml: reply.contentHtml, topic };
@@ -466,14 +524,13 @@ export const nodeSeekNotificationAdapter = {
     options: NotificationAdapterAccess
   ): Promise<NotificationReplyResult> {
     const receiverUid = privateReceiverUid(item);
-    const raw = content.trim();
-    if (!raw) throw new Error('请输入回复内容');
+    if (!content.trim()) throw new Error('请输入回复内容');
     const data = await runNodeSeekAction({
       request: {
         path: '/api/notification/message/send',
         method: 'POST',
         headers: {},
-        body: JSON.stringify({ receiverUid, content: raw, markdown: true })
+        body: JSON.stringify({ receiverUid, content, markdown: true })
       },
       fetcher: options.fetcher,
       signal: options.signal,

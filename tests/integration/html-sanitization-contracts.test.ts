@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { decodeHtml, parseHtml, textContentFromHtml } from '@/domain/forum/html';
+import { decodeHtmlAttribute, parseHtml, textContentFromHtml } from '@/domain/forum/html';
 import { sanitizeContentHtml, sanitizeContentHtmlWithRoot } from '@/domain/forum/contentSanitizer';
 import { sanitizeLinuxDoContentHtml } from '@/sources/linuxdo/parser';
 import { withHtmlDecodedInputBudget, withHtmlWorkBudget } from '../helpers/htmlWorkBudget';
@@ -76,7 +76,8 @@ describe('Android local HTML helpers', () => {
     [' \t<span>image</span> 12<br>×34 &amp;nbsp;1 KB ', false, true],
     ['12×34 1 KB<img src="https://example.com/proof.png">', true, false]
   ] as const)('retains image metadata matching boundaries for %s', (body, meta, removed) => {
-    const html = `<div id="candidate"${meta ? ' class="meta"' : ''}>${body}</div>`;
+    const caption = `<div id="candidate"${meta ? ' class="meta"' : ''}>${body}</div>`;
+    const html = meta ? caption : `<figure><img src="https://example.com/p.png">${caption}</figure>`;
     const result = sanitizeContentHtml(html, 'https://example.com/');
 
     expect(result.includes('id="candidate"')).toBe(!removed);
@@ -115,7 +116,7 @@ describe('Android local HTML helpers', () => {
 
     expect(result).toContain(shallow);
     expect(textContentFromHtml(result)).toBe('before & <literal> 😀 unsafe link safe link after');
-    expect(result).toContain('SRC="https://example.com/proof.png"');
+    expect(parseHtml(result).querySelector('#safe-image')?.getAttribute('src')).toBe('https://example.com/proof.png');
     expect(result).toContain('href="https://example.com/safe?q=1&amp;x=2"');
     expect(result).toContain('data-label="&quot; &amp; &lt; &gt;"');
     expect(result).not.toMatch(/onclick|onerror|javascript:|<script|comment sentinel/i);
@@ -649,14 +650,14 @@ three &lt; four</code></pre>
   });
 
   it('decodes apostrophe entities', () => {
-    expect(decodeHtml('A&apos;B')).toBe("A'B");
+    expect(decodeHtmlAttribute('A&apos;B')).toBe("A'B");
   });
 
   it('decodes each HTML entity only once', () => {
-    expect(decodeHtml('&amp;lt;script&amp;gt;')).toBe('&lt;script&gt;');
+    expect(decodeHtmlAttribute('&amp;lt;script&amp;gt;')).toBe('&lt;script&gt;');
   });
 
   it('decodes numeric entities outside the BMP', () => {
-    expect(decodeHtml('&#128512; &#x1F600;')).toBe('😀 😀');
+    expect(decodeHtmlAttribute('&#128512; &#x1F600;')).toBe('😀 😀');
   });
 });

@@ -1,14 +1,18 @@
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vitest/config';
 
+const root = fileURLToPath(new URL('./', import.meta.url));
+
 export default defineConfig({
+  root,
+  server: { fs: { allow: [root] } },
   resolve: {
     alias: {
       '@': fileURLToPath(new URL('./src', import.meta.url))
     }
   },
   test: {
-    setupFiles: ['tests/unit/setup.ts'],
+    setupFiles: [fileURLToPath(new URL('./tests/unit/setup.ts', import.meta.url))],
     environment: 'node',
     pool: 'forks',
     maxWorkers: 2,

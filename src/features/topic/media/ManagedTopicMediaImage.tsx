@@ -4,7 +4,7 @@ import { View, type ImageURISource } from 'react-native';
 import type { MediaReferrerPolicy } from '@/domain/forum/mediaReferrer';
 import { compatibleImageRequestIdentity } from '@/platform/media/compatibleImageSources';
 import { useImageLoadDiagnostics } from '@/platform/media/imageLoadDiagnostics';
-import { imageSourceFromUrl, normalizeImagePreviewUrl } from '@/platform/media/imageRequestSource';
+import { imageSourceFromUrl } from '@/platform/media/imageRequestSource';
 import type { ForumMediaRequestContext } from '@/platform/media/mediaRequestContext';
 import type { ForumStickerImageRenderProps } from '@/ui/content/ForumStickerContent';
 import { useTopicBodyMediaLease } from './TopicBodyMediaCoordinator';
@@ -28,24 +28,23 @@ export function ManagedTopicMediaImage({
   nodeSeekMediaUserAgent?: string;
   referrerPolicy?: MediaReferrerPolicy;
 }) {
-  const normalizedSrc = normalizeImagePreviewUrl(src).trim();
   const source = useMemo(
     () =>
-      imageSourceFromUrl(normalizedSrc, {
+      imageSourceFromUrl(src, {
         mediaContext,
         nodeSeekUserAgent: nodeSeekMediaUserAgent,
         referrerPolicy
       }) as ImageURISource,
-    [mediaContext, nodeSeekMediaUserAgent, normalizedSrc, referrerPolicy]
+    [mediaContext, nodeSeekMediaUserAgent, referrerPolicy, src]
   );
-  const requestIdentity = compatibleImageRequestIdentity(source);
-  const lease = useTopicBodyMediaLease({ enabled: Boolean(normalizedSrc), kind, requestIdentity });
+  const requestIdentity = useMemo(() => compatibleImageRequestIdentity(source), [source]);
+  const lease = useTopicBodyMediaLease({ enabled: Boolean(source.uri), kind, requestIdentity });
   const attemptedSource = useMemo(() => {
     void lease.attemptId;
     return { ...source };
   }, [lease.attemptId, source]);
   const diagnostic = useImageLoadDiagnostics(attemptedSource, lease.attemptId, 'glide', lease.admitted);
-  if (!normalizedSrc || !lease.admitted) {
+  if (!source.uri || !lease.admitted) {
     return <View pointerEvents="none" style={style} />;
   }
   return (

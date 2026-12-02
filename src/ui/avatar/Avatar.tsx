@@ -86,10 +86,12 @@ function AvatarImage({
   const source = useMemo(() => imageSourceFromUrl(uri, { mediaContext }), [mediaContext, uri]);
   const currentImageRef = useRef(image);
   const mountedRef = useRef(false);
+  const fallbackRequest = useRef<AbortController | null>(null);
   useLayoutEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      fallbackRequest.current?.abort();
     };
   }, []);
   const publishImage = useCallback((next: AvatarImageState) => {
@@ -103,9 +105,12 @@ function AvatarImage({
       return;
     }
     const fallback: AvatarImageState = { kind: 'fallback' };
+    const request = new AbortController();
+    fallbackRequest.current = request;
     publishImage(fallback);
-    void loadRemoteAvatarSvgText(uri, undefined, { mediaContext }).then((xml) => {
-      if (!mountedRef.current || currentImageRef.current !== fallback) return;
+    void loadRemoteAvatarSvgText(uri, undefined, { mediaContext, signal: request.signal }).then((xml) => {
+      if (fallbackRequest.current === request) fallbackRequest.current = null;
+      if (request.signal.aborted || !mountedRef.current || currentImageRef.current !== fallback) return;
       publishImage(xml ? { kind: 'svg', xml } : { kind: 'text' });
     });
   }, [image, mediaContext, publishImage, uri]);

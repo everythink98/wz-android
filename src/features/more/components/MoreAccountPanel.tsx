@@ -13,7 +13,7 @@ import type { ForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { ExpandableContent, MenuButton } from '@/ui/controls/ExpandableControls';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
-import type { CredentialSummaries } from '../accountCenter';
+import type { CredentialSummaries } from '@/platform/storage/credentialVault';
 import { createMoreScreenStyles } from '../styles';
 import { AccountCenterPanel } from './AccountCenterPanel';
 import { AccountOverviewPanel } from './AccountOverviewPanel';
@@ -40,7 +40,7 @@ export type MoreAccountCapabilities = {
     openCredits: (currency: NodeSeekCreditCurrency) => void;
     openLinuxDoCredit: () => void;
     linuxDoCredit: {
-      open: () => void | Promise<void>;
+      open: (originIsFocused?: () => boolean) => void | Promise<void>;
       connectSilently: () => void | Promise<void>;
       busy: boolean;
     };
@@ -60,7 +60,7 @@ export type MoreAccountCapabilities = {
       authorized: boolean;
       busy: boolean;
       clear: () => unknown;
-      save: (value: string) => unknown;
+      save: (value: string) => Promise<boolean>;
       saved: boolean;
     };
     nodeSeek: {
@@ -139,22 +139,19 @@ export function MoreAccountPanel({
     connecting: runtime.center.linuxDoCredit.busy
   });
   const observeBoard = useLatestCallback(runtime.center.nodeSeek.observeBoard);
-  const refreshData = useLatestCallback(data.refresh);
-  const refreshLevel = useLatestCallback(() => {
-    if (
-      dataActive &&
-      site === 'linuxdo' &&
-      linuxDoLevelExpanded &&
-      linuxDoSession.canWrite &&
-      !runtime.center.linuxDoLevel.busy
-    ) {
-      return runtime.center.linuxDoLevel.refresh();
-    }
+  const refreshVisibleSite = useLatestCallback(() => {
+    if (!dataActive) return;
+    if (site !== 'linuxdo') return data.refresh();
+    const level = runtime.center.linuxDoLevel;
+    return Promise.all([
+      data.refresh(),
+      credit.refresh(),
+      linuxDoLevelExpanded && linuxDoSession.canWrite && !level.busy ? level.refresh() : undefined
+    ]);
   });
   const handleCommand = useLatestCallback(async (command: AccountCenterCommand) => {
     await runtime.center.command(command);
-    if (command.type === 'refresh')
-      await Promise.all([refreshData(), refreshLevel(), ...(site === 'linuxdo' ? [credit.refresh()] : [])]);
+    if (command.type === 'refresh') await refreshVisibleSite();
   });
   useEffect(() => {
     if (dataActive && data.board) observeBoard(data.board);
@@ -304,7 +301,7 @@ export function MoreAccountPanel({
                 onAuthorizeApiKey={() => void runtime.center.nodeImageKey.authorize()}
                 onClearApiKey={() => void runtime.center.nodeImageKey.clear()}
                 onRecoveryThresholdChange={onNodeSeekRecoveryThresholdChange}
-                onSaveApiKey={(value) => void runtime.center.nodeImageKey.save(value)}
+                onSaveApiKey={runtime.center.nodeImageKey.save}
               />
             )
           : undefined

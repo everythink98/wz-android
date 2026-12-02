@@ -9,12 +9,12 @@ export type CredentialFillTraceState = { site: CredentialSite; attempt: number; 
 
 type CredentialSummaryLoadResult =
   | { ok: true; summaries: CredentialSummaries }
-  | { ok: false; stale: true }
+  | { ok: false; stale: true; summaries?: Partial<CredentialSummaries> }
   | { ok: false; error: unknown; summaries: Partial<CredentialSummaries> };
 
 export async function loadCredentialSummariesWithTrace(
   loadSummary: (site: CredentialSite) => Promise<CredentialSummary>,
-  options: { generation?: number; isCurrent?: () => boolean } = {}
+  options: { generation?: number; isCurrent?: () => boolean; isSiteCurrent?: (site: CredentialSite) => boolean } = {}
 ): Promise<CredentialSummaryLoadResult> {
   const generation = options.generation ?? 0;
   const trace = beginDiagnosticTrace('credential', 'load-summary', {
@@ -33,7 +33,7 @@ export async function loadCredentialSummariesWithTrace(
           hasCredential: summary.hasCredential,
           isInvalidated: summary.state === 'invalidated'
         });
-        return { ok: true as const, summary };
+        return { ok: true as const, site, summary };
       } catch (error) {
         markDiagnosticStage(trace, 'credential', {
           site,
@@ -41,19 +41,24 @@ export async function loadCredentialSummariesWithTrace(
           state: 'failure',
           reason: 'storage_error'
         });
-        return { ok: false as const, error };
+        return { ok: false as const, site, error };
       }
     })
   );
-  const failures = results.filter((result) => !result.ok);
   if (options.isCurrent && !options.isCurrent()) {
     finishDiagnosticTrace(trace, 'stale', { source: 'all', reason: 'stale', generation });
     return { ok: false, stale: true };
   }
-  if (failures.length) {
+  const current = results.filter(({ site }) => options.isSiteCurrent?.(site) !== false);
+  const failures = current.filter((result) => !result.ok);
+  if (failures.length || current.length !== results.length) {
     const summaries = Object.fromEntries(
-      results.flatMap((result) => (result.ok ? [[result.summary.site, result.summary] as const] : []))
+      current.flatMap((result) => (result.ok ? [[result.site, result.summary] as const] : []))
     ) as Partial<CredentialSummaries>;
+    if (!failures.length) {
+      finishDiagnosticTrace(trace, 'stale', { source: 'all', reason: 'stale', generation });
+      return { ok: false, stale: true, summaries };
+    }
     finishDiagnosticTrace(trace, 'partial', {
       source: 'all',
       reason: 'storage_error',

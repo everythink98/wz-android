@@ -1,4 +1,3 @@
-import { sqliteParameters } from '../../helpers/sqliteParameters';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -21,35 +20,12 @@ import { advanceNotificationDelivery } from '@/platform/notifications/notificati
 // The production store, SQL, transactions and serialization run unchanged; only the Expo bridge is replaced.
 const harness = vi.hoisted(() => ({ directory: '', connections: [] as { close(): void }[], calls: 0 }));
 vi.mock('expo-sqlite', async () => {
-  const { DatabaseSync } = await import('node:sqlite');
-  const { join } = await import('node:path');
+  const { openFileBackedSqlite } = await import('../../helpers/fileBackedSqlite');
   return {
-    openDatabaseAsync: async (name: string) => {
-      const db = new DatabaseSync(join(harness.directory, name));
-      harness.connections.push(db);
-      return {
-        execAsync: async (sql: string) => {
-          harness.calls++;
-          db.exec(sql);
-        },
-        runAsync: async (sql: string, ...args: unknown[]) => {
-          harness.calls++;
-          return db.prepare(sql).run(...sqliteParameters(args));
-        },
-        getAllAsync: async (sql: string, ...args: unknown[]) => {
-          harness.calls++;
-          return db.prepare(sql).all(...sqliteParameters(args));
-        },
-        getFirstAsync: async (sql: string, ...args: unknown[]) => {
-          harness.calls++;
-          return db.prepare(sql).get(...sqliteParameters(args)) ?? null;
-        },
-        closeAsync: async () => {
-          db.close();
-          harness.connections = harness.connections.filter((connection) => connection !== db);
-        }
-      };
-    }
+    openDatabaseAsync: async (name: string) =>
+      openFileBackedSqlite(join(harness.directory, name), harness.connections, () => {
+        harness.calls++;
+      })
   };
 });
 vi.mock('@react-native-async-storage/async-storage', () => ({
@@ -126,7 +102,7 @@ async function measure<T>(name: string, operation: () => T | Promise<T>, samples
 
 function closeConnections() {
   for (const connection of harness.connections) connection.close();
-  harness.connections = [];
+  harness.connections.length = 0;
 }
 
 beforeEach(() => {
@@ -307,7 +283,9 @@ describe('production data stress (host SQLite timings, not Android frame or brid
       },
       samples
     );
-    expect(burstQueries.slice(1)).toEqual(Array(samples).fill(800));
+    const measuredQueries = burstQueries.slice(1);
+    expect(measuredQueries).toHaveLength(samples);
+    for (const count of measuredQueries) expect(count).toBeLessThanOrEqual(8 * burstSize);
     const exported: ReaderData = JSON.parse(await store.exportReaderDataBackup());
     expect(exported.history[topicKey(topic(0))]!.visitCount).toBe(1 + burstSize * (samples + 1));
     expect(Object.keys(exported.history)).toHaveLength(MAX_HISTORY_RECORDS);

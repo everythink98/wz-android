@@ -13,6 +13,82 @@ import {
 } from './topicParser';
 
 describe('rendered nested reply rows', () => {
+  it.each(['', '<div class="loading"><br></div>'])(
+    'keeps the matched embedded reply when its rendered row is still an empty shell (%s)',
+    (shell) => {
+      const id = '12';
+      const rendered = parseRenderedNodeSeekTopicHtml(
+        parseNodeSeekPageDocument(
+          '<h1>Topic</h1><div class="content-item" data-comment-id="1"><article class="post-content">Opening</article></div>' +
+            '<div class="content-item" data-comment-id="2"><article class="post-content">' +
+            shell +
+            '</article></div>'
+        ),
+        id
+      )!;
+      const embedded = normalizePostData(
+        {
+          title: 'Topic',
+          comments: [
+            { commentId: 1, content: 'Opening' },
+            { commentId: 2, markdown: 'Actual **reply**', floorIndex: 1 }
+          ]
+        },
+        id,
+        'https://www.nodeseek.com/post-12-1',
+        30,
+        rendered
+      );
+      const reply = mergeRenderedNodeSeekTopic(rendered, embedded).replies[0]!;
+      expect(reply.contentHtml).toContain('<strong>reply</strong>');
+      expect(reply.preparedContent?.contentHtml).toBe(reply.contentHtml);
+      expect(reply.contentMarkdown).toBe('Actual **reply**');
+    }
+  );
+
+  it('preserves a Markdown code span in content and editable source inside an HTML details block', () => {
+    const markdown = '<details><summary>Example</summary>\n\n**Body**\n\n</details>';
+    const topic = normalizePostData(
+      {
+        title: 'Topic',
+        comments: [
+          { commentId: 1, content: 'Use `<div>` here' },
+          { commentId: 2, markdown }
+        ]
+      },
+      '12',
+      'https://www.nodeseek.com/post-12-1'
+    );
+    expect(topic.contentHtml).toContain('<code>&lt;div&gt;</code>');
+    expect(topic.replies[0]?.contentMarkdown).toBe(markdown);
+    expect(topic.replies[0]?.contentHtml).toContain('<details>');
+    expect(topic.replies[0]?.contentHtml).toContain('<strong>Body</strong>');
+  });
+  it('keeps editable Markdown source, generic notation and code indentation on a Markdown-only refresh', () => {
+    const code = '    Vector<T>  \n';
+    const topic = normalizePostData(
+      {
+        title: '语法',
+        comments: [
+          { commentId: 1, markdown: code },
+          { commentId: 2, poster: { isMe: true }, markdown: code, signature: '签名 `Vector<T>`' },
+          { commentId: 3, poster: { isMe: true }, content: '<p>渲染结果</p>', markdown: '我的 Vector<T> 原文' },
+          { commentId: 4, poster: { isMe: true }, content: '<p>只有渲染结果</p>' },
+          { commentId: 5, poster: { isMe: false }, markdown: code }
+        ]
+      },
+      '12',
+      'https://www.nodeseek.com/post-12-1'
+    );
+    expect(topic.contentHtml).toContain('<pre>');
+    expect(topic.replies[0]).toMatchObject({ contentMarkdown: code, canEdit: true });
+    expect(topic.replies[0].contentHtml).toContain('<pre>');
+    expect(topic.replies[0].contentHtml).toContain('Vector&lt;T&gt;');
+    expect(topic.replies[0].signatureHtml).toContain('<code>Vector&lt;T&gt;</code>');
+    expect(topic.replies[1]).toMatchObject({ contentMarkdown: '我的 Vector<T> 原文', contentHtml: '<p>渲染结果</p>' });
+    expect(topic.replies[2]).not.toHaveProperty('contentMarkdown');
+    expect(topic.replies[3].canEdit).toBe(false);
+  });
   it('retains embedded creation and reply dates when HTML has no timestamps', () => {
     const rendered = parseRenderedNodeSeekTopicHtml(
       parseNodeSeekPageDocument(
@@ -401,7 +477,7 @@ describe('NodeSeek rendered restricted notices', () => {
       'first'
     ],
     ['<div class="post-content">generic</div><section class="post-detail post-content">own</section>', 'generic']
-  ])('retains body context priority without treating the content node as its own ancestor', (content, expected) => {
+  ])('selects $1 as the opening body using its ancestor context', (content, expected) => {
     const document = parseNodeSeekPageDocument('<h1>Body priority</h1>' + content);
     const body = document.root
       .querySelectorAll('.post-content, .content')
@@ -433,6 +509,20 @@ describe('NodeSeek rendered restricted notices', () => {
 });
 
 describe('NodeSeek rendered poll content', () => {
+  it('keeps the body after nested poll panels and the marker for each original form', () => {
+    const second = pollForm.replace('data-vote-id="7"', 'data-vote-id="8"');
+    const body =
+      '<section class="vote-panel">' +
+      pollForm +
+      '<section class="vote-panel">' +
+      second +
+      '</section></section><p>Normal text after polls</p>';
+    const topic = parseRenderedNodeSeekTopicHtml(topicDocument(body), '42')!;
+    expect(topic.contentHtml).toBe(
+      placeholder + placeholder.replace('id="7"', 'id="8"') + '<p>Normal text after polls</p>'
+    );
+    expect(topic.polls?.map((poll) => poll.id)).toEqual(['7', '8']);
+  });
   it('keeps the loaded poll when its source marker is repeated within one paragraph', () => {
     const content = prepareNodeSeekForumContent('<p>nsapp://vote?id=7 nsapp://vote?id=7 </p>', {
       role: 'opening',
@@ -716,9 +806,7 @@ describe('NodeSeek rendered poll work', () => {
     ).join('');
     expect(topic?.contentHtml).toBe(
       controls +
-        (panel === 'distant'
-          ? '<forum-nodeseek-poll id="128"></forum-nodeseek-poll>'
-          : '<section>'.repeat(depth) + placeholders + '</section>'.repeat(depth))
+        (panel === 'distant' ? placeholders : '<section>'.repeat(depth) + placeholders + '</section>'.repeat(depth))
     );
   });
 

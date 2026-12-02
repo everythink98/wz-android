@@ -215,4 +215,12 @@ describe('Android search site filters', () => {
       items
     );
   });
+
+  it('preserves Discourse title search phrases and inline filters', () => {
+    const items = [{ title: 'red fox today' }, { title: 'different topic' }];
+    const filter = { ...DEFAULT_SEARCH_FILTERS.linuxdo, scope: 'title' as const };
+    for (const query of ['red fox', '"red fox"', '"red fox" before:2026-01-01']) {
+      expect(filterSearchResponseItems(items, filter, query)).toEqual(items.slice(0, 1));
+    }
+  });
 });

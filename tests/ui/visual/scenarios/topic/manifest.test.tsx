@@ -112,8 +112,11 @@ describe('topic visual scenarios', () => {
         .every(({ capabilityIds }) => capabilityIds.includes('WRITE-03'))
     ).toBe(true);
     expect(new Set(topicVisualScenarios.flatMap(({ capabilityIds }) => capabilityIds))).toEqual(
-      new Set(['TOPIC-01', 'TOPIC-02', 'TOPIC-03', 'TOPIC-04', 'WRITE-01', 'WRITE-02', 'WRITE-03'])
+      new Set(['TOPIC-01', 'TOPIC-02', 'TOPIC-03', 'TOPIC-04', 'WRITE-01', 'WRITE-02', 'WRITE-03', 'WRITE-06'])
     );
+    expect(topicVisualScenarios.find(({ id }) => id === 'topic.stardust.payment-records')?.capabilityIds).toEqual([
+      'WRITE-06'
+    ]);
   });
 
   it('renders the real NodeSeek four-button chain and its selected, pending, and disabled states', async () => {

@@ -109,8 +109,8 @@ export function applyEditedReplyContent(
   if (source !== 'nodeseek') {
     return replies;
   }
-  const contentMarkdown = edit.contentMarkdown.trim();
-  if (!contentMarkdown) {
+  const { contentMarkdown } = edit;
+  if (!contentMarkdown.trim()) {
     return replies;
   }
   let changed = false;
@@ -161,7 +161,7 @@ export function markCurrentNodeSeekOwnRepliesUnlikable(
     if (!isCurrentNodeSeekReply(reply, currentUser, cleanCurrentUserId)) {
       return reply;
     }
-    const canEdit = Boolean(reply.commentId && reply.contentMarkdown);
+    const canEdit = canEditNodeSeekReply(reply, cleanCurrentUserId);
     if (reply.canLike === false && reply.canEdit === canEdit) {
       return reply;
     }
@@ -170,10 +170,19 @@ export function markCurrentNodeSeekOwnRepliesUnlikable(
       return { ...reply, canEdit: true, canLike: false };
     }
     const nextReply = { ...reply };
-    delete nextReply.canEdit;
+    if (reply.canEdit !== false) delete nextReply.canEdit;
     return { ...nextReply, canLike: false };
   });
   return changed ? next : replies;
+}
+
+export function canEditNodeSeekReply(reply: Reply, memberId?: string | number | null) {
+  return Boolean(
+    reply.commentId &&
+    reply.contentMarkdown &&
+    reply.canEdit !== false &&
+    (reply.canEdit === true || (positiveId(memberId) && String(reply.authorId) === positiveId(memberId)))
+  );
 }
 
 function isCurrentNodeSeekReply(reply: Reply, currentUser: UserIdentity | undefined, currentUserId: string) {

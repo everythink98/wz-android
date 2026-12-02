@@ -62,7 +62,7 @@ describe('topic navigation intent', () => {
     { floor: 1, commentId: 0 },
     { pageHint: 1 },
     {}
-  ])('does not reinterpret invalid or incomplete identities as the opening post: %j', (target) => {
+  ])('does not reinterpret %o as the opening post', (target) => {
     expect(topicLocationForReply('linuxdo', target, topic)).toEqual({ kind: 'reply', target });
   });
 });

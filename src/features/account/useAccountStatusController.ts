@@ -23,7 +23,7 @@ import {
 } from '@/platform/network/managedCookies';
 import { cancelForumSourceQueries, removeUnconfirmedForumSourceQueries } from './sessionQueryOwnership';
 import { sessionSources, sourceCatalog, type SessionSource } from '@/domain/forum/sourceCatalog';
-import { useCommittedRef, useCommitRefValue } from '@/ui/hooks/useCommittedRef';
+import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import type { AccountReconcileResult } from '@/domain/session/sessionContracts';
 import {
   loadAccountSessionMigrationCompleted,
@@ -74,7 +74,7 @@ type AccountProbeState =
       generation: number;
       controller: AbortController;
       promise: Promise<AccountReconcileResult>;
-      policy: { publishAnonymous: boolean; afterHandoff: boolean };
+      policy: { publishAnonymous: boolean; afterHandoff: boolean; protectedRead: boolean };
       surfaceGeneration: number;
       trace: DiagnosticTrace;
     };
@@ -130,8 +130,7 @@ export function useAccountStatusController({
     () => new Set<StatusSource>(enabledMembershipKey ? (enabledMembershipKey.split(',') as StatusSource[]) : []),
     [enabledMembershipKey]
   );
-  const enabledSourcesRef = useRef(enabledSourceSet);
-  useCommitRefValue(enabledSourcesRef, enabledSourceSet);
+  const enabledSourcesRef = useCommittedRef(enabledSourceSet);
   const lifetimeRef = useRef(new AbortController());
 
   const nodeSeekStatus = useQuery(snapshotQueryDefinition('nodeseek'));
@@ -232,7 +231,9 @@ export function useAccountStatusController({
   const beginAccountSessionClear = useCallback(
     (source: StatusSource) => {
       const owner = lifetimeRef.current.signal;
+      const wasProbing = probesRef.current[source].kind === 'running';
       supersedeProbe(source);
+      if (wasProbing) commitAccountSnapshot(source, (snapshot) => ({ ...snapshot, isVerifying: false }));
       const generation = probesRef.current[source].generation;
       return () =>
         !owner.aborted &&
@@ -240,7 +241,7 @@ export function useAccountStatusController({
         probesRef.current[source].generation === generation &&
         enabledSourcesRef.current.has(source);
     },
-    [supersedeProbe]
+    [commitAccountSnapshot, supersedeProbe]
   );
 
   const applyAccountSessionEvent = useCallback(
@@ -329,7 +330,8 @@ export function useAccountStatusController({
       if (
         activeProbe.kind === 'running' &&
         requestedSurfaceGeneration <= activeProbe.surfaceGeneration &&
-        (!options.beforeProbe || activeProbe.policy.afterHandoff)
+        (!options.beforeProbe || activeProbe.policy.afterHandoff) &&
+        (!options.prepareReadRecheck || activeProbe.policy.protectedRead)
       ) {
         if (options.publishAnonymous !== false) activeProbe.policy.publishAnonymous = true;
         markDiagnosticStage(activeProbe.trace, 'guard', {
@@ -369,7 +371,8 @@ export function useAccountStatusController({
       const controller = new AbortController();
       const policy = {
         publishAnonymous: options.publishAnonymous !== false,
-        afterHandoff: Boolean(options.beforeProbe)
+        afterHandoff: Boolean(options.beforeProbe),
+        protectedRead: Boolean(options.prepareReadRecheck)
       };
       const isCurrent = () =>
         !owner.aborted &&

@@ -1353,6 +1353,7 @@ describe('创建主题发布控制器', () => {
     });
     const draft = test.result.current.draft!;
     test.result.current.editorRef.current = {
+      requestCloseSnapshot: async () => undefined,
       requestSnapshot: async () => ({
         ...snapshot(draft.body, [{ code: 'poll-invalid', message: '请补充投票选项' }]),
         revision: 0
@@ -2453,6 +2454,7 @@ describe('创建主题发布控制器', () => {
       )
     );
     test.result.current.editorRef.current = {
+      requestCloseSnapshot: async () => undefined,
       requestSnapshot: async () => snapshot('旧模板\n刚刚输入的最后一个字'),
       insertMarkup: async () => undefined,
       beginImageUpload: async () => 'upload-placeholder',
@@ -2467,6 +2469,7 @@ describe('创建主题发布控制器', () => {
     const test = await setup();
     await ready(test);
     test.result.current.editorRef.current = {
+      requestCloseSnapshot: async () => undefined,
       requestSnapshot: async () => snapshot('最后输入的中文字符字'),
       insertMarkup: async () => undefined,
       beginImageUpload: async () => 'upload-placeholder',
@@ -2530,6 +2533,7 @@ describe('创建主题发布控制器', () => {
     const test = await setup();
     await ready(test);
     test.result.current.editorRef.current = {
+      requestCloseSnapshot: async () => undefined,
       requestSnapshot: async () => snapshot('尚未完成的投票', [{ code: 'poll-invalid', message: '请补充投票选项' }]),
       insertMarkup: async () => undefined,
       beginImageUpload: async () => 'upload-placeholder',

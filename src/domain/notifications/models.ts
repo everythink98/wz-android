@@ -46,9 +46,14 @@ export interface NotificationPage {
   historyNotice?: string;
 }
 
+export type NotificationDeliveryRow = Pick<ForumNotification, 'source' | 'id' | 'kind' | 'unread' | 'createdAt'> & {
+  actor: Pick<ForumNotification['actor'], 'name'>;
+};
+
 export interface NotificationUnreadSnapshot {
   total: number;
   checkedAt: string;
+  deliveryRows?: readonly NotificationDeliveryRow[];
 }
 
 export interface NotificationMessage {

@@ -11,12 +11,12 @@ function isV2exHost(hostname: string) {
 
 export function safeV2exTopicUrl(id: string, raw?: unknown) {
   const fallback = `${V2EX_BASE_URL}/t/${id}`;
-  const url = absoluteUrl(raw, V2EX_BASE_URL) || fallback;
-  try {
-    return isV2exHost(new URL(url).hostname) ? url : fallback;
-  } catch {
-    return fallback;
-  }
+  const href = absoluteUrl(raw, V2EX_BASE_URL);
+  if (!href) return fallback;
+  const { protocol, hostname, username, password } = new URL(href);
+  return (protocol === 'https:' || protocol === 'http:') && isV2exHost(hostname) && !username && !password
+    ? href
+    : fallback;
 }
 
 export function v2exMemberUrl(username: string) {

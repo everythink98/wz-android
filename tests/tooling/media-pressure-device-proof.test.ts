@@ -31,7 +31,8 @@ it('leaves the screen and unknown session alone after the first session open fai
       if (command !== 'adb') throw new Error('Unexpected program');
       const shell = args.slice(2).join(' ');
       commands.push(shell);
-      if (shell === 'emu avd name') return 'WZ_ImageRuntime_Test_API35';
+      if (shell === 'emu avd name') return 'WZ_Performance_Isolated_20261201';
+      if (shell === 'shell getprop ro.build.version.sdk') return '35';
       if (shell.startsWith('shell pm path ')) return 'package:/data/app/fixture/base.apk';
       if (shell.startsWith('shell sha256sum ')) return digest;
       if (shell.startsWith('shell dumpsys package '))
@@ -53,6 +54,10 @@ it('leaves the screen and unknown session alone after the first session open fai
       ])
     ).rejects.toThrow('synthetic open failure');
     expect(open).toHaveBeenCalledTimes(1);
+    expect(open).toHaveBeenCalledWith(
+      expect.arrayContaining(['--device', 'WZ Performance Isolated 20261201']),
+      expect.anything()
+    );
     expect(
       commands.filter((command) => command.startsWith('exec-out screencap') || command.startsWith('shell input'))
     ).toEqual([]);
@@ -63,26 +68,18 @@ it('leaves the screen and unknown session alone after the first session open fai
     rmSync(directory, { recursive: true, force: true });
   }
 });
-const complete = () => ({
-  ...expected,
-  processSessionId: `process-${'b'.repeat(32)}`,
-  isDev: false,
-  isHermes: true,
-  rounds: 20,
-  minSeconds: 180,
-  externalEvery: 5,
-  errors: [],
-  phase: 'passed',
-  completedRounds: 20,
-  elapsedMs: 180_100,
-  roundResults: Array.from({ length: 20 }, (_, index) => ({
-    index,
-    created: (index + 1) * 3,
-    released: (index + 1) * 3,
-    fullscreenRetention:
-      index % 5 === 0 || index === 19
+function complete() {
+  let created = 0;
+  const roundResults = Array.from({ length: 20 }, (_, index) => {
+    const external = index % 5 === 0 || index === 19;
+    created += external ? 4 : 3;
+    return {
+      index,
+      created,
+      released: created,
+      fullscreenRetention: external
         ? {
-            serial: index + 1,
+            serial: created - 1,
             retainedMs: 750,
             startPosition: 3,
             startedPlaying: true,
@@ -90,18 +87,33 @@ const complete = () => ({
             endedPlaying: false
           }
         : undefined
-  })),
-  created: 60,
-  released: 60,
-  peakPlayers: 2,
-  livePlayers: 0,
-  players: [],
-  observerSubscriptions: 0,
-  fullscreenEntries: 5,
-  fullscreenExits: 5,
-  backgroundEntries: 5,
-  foregroundReturns: 5
-});
+    };
+  });
+  return {
+    ...expected,
+    processSessionId: `process-${'b'.repeat(32)}`,
+    isDev: false,
+    isHermes: true,
+    rounds: 20,
+    minSeconds: 180,
+    externalEvery: 5,
+    errors: [],
+    phase: 'passed',
+    completedRounds: 20,
+    elapsedMs: 180_100,
+    roundResults,
+    created,
+    released: created,
+    peakPlayers: 2,
+    livePlayers: 0,
+    players: [],
+    observerSubscriptions: 0,
+    fullscreenEntries: 5,
+    fullscreenExits: 5,
+    backgroundEntries: 5,
+    foregroundReturns: 5
+  };
+}
 
 const fullscreenButton = (label = 'Enter fullscreen', y = 1084) => ({
   identifier: 'com.wz.reader:id/exo_fullscreen',
@@ -285,6 +297,7 @@ it('never invents a fullscreen tap when no visible native target was observed', 
 });
 
 it('restricts driving to the dedicated AVD and a complete installed APK identity', () => {
+  expect(() => assertMediaPressureAvd('WZ_Performance_Isolated_20261201')).not.toThrow();
   expect(() => assertMediaPressureAvd('WZ_ImageRuntime_Test_API35')).not.toThrow();
   expect(() => assertMediaPressureAvd('WZ_ImageRuntime_Test_API35\r\r\nOK\r\r\n')).not.toThrow();
   expect(() => assertMediaPressureAvd('WZ_ReaderStorage_Test_API35')).toThrow('Refusing');
@@ -338,13 +351,13 @@ it('requires the same release process and settled real playback/fullscreen/backg
   ).toThrow('restarted');
   const late = complete();
   late.completedRounds = 21;
-  late.created = late.released = 63;
+  late.created = late.released = late.created + 4;
   late.roundResults.push({
     index: 20,
-    created: 63,
-    released: 63,
+    created: late.created,
+    released: late.released,
     fullscreenRetention: {
-      serial: 21,
+      serial: late.created - 1,
       retainedMs: 750,
       startPosition: 3,
       startedPlaying: true,
@@ -360,6 +373,44 @@ it('requires the same release process and settled real playback/fullscreen/backg
       true
     )
   ).not.toThrow();
+});
+
+it('rejects frozen counters and missing allocations for recycled audio/video rounds', () => {
+  const frozen = complete();
+  for (const round of frozen.roundResults) round.created = round.released = 4;
+  frozen.created = frozen.released = 4;
+  expect(() => assertMediaPressureReceipt(frozen, expected, true)).toThrow('round');
+  for (const [index, insufficient] of [
+    [1, 1],
+    [1, 2],
+    [5, 3]
+  ]) {
+    const result = complete();
+    const round = result.roundResults[index];
+    round.created = round.released = result.roundResults[index - 1].created + insufficient;
+    if (round.fullscreenRetention) round.fullscreenRetention.serial = round.created - 1;
+    expect(() => assertMediaPressureReceipt(result, expected, true)).toThrow('round');
+  }
+});
+
+it('requires the retained fullscreen player to come from the current recycle and precede the post-exit player', () => {
+  const result = complete();
+  const external = result.roundResults[5];
+  for (const serial of [
+    result.roundResults[0].fullscreenRetention!.serial,
+    result.roundResults[4].created + 2,
+    external.created
+  ]) {
+    external.fullscreenRetention!.serial = serial;
+    expect(() => assertMediaPressureReceipt(result, expected, true)).toThrow('round');
+  }
+  const unexpected = complete();
+  unexpected.roundResults[1].fullscreenRetention = unexpected.roundResults[0].fullscreenRetention;
+  expect(() => assertMediaPressureReceipt(unexpected, expected, true)).toThrow('round');
+  const extra = complete();
+  extra.roundResults[19].created = extra.roundResults[19].released = ++extra.created;
+  extra.released = extra.created;
+  expect(() => assertMediaPressureReceipt(extra, expected, true)).not.toThrow();
 });
 
 it.runIf(process.platform === 'win32')('bounds a stalled local agent CLI without contacting a device', () => {

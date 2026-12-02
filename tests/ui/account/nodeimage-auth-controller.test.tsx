@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals
 import { act, renderHook, waitFor } from '@testing-library/react-native';
 import * as SecureStore from 'expo-secure-store';
 import { useState } from 'react';
+import { Alert } from 'react-native';
 import type { AuthSurfaceCloseReason } from '@/domain/session/authSurfaceCoordinator';
 import type { SessionRuntimeSnapshot } from '@/domain/session/writableSessionGate';
 
@@ -199,6 +200,7 @@ async function sendBridgeMessage(
     hook.result.current.panel.handleMessage({
       nativeEvent: {
         data: JSON.stringify({
+          ...(type === 'nodeimage-session-key' ? { nodeSeekUserId: '42' } : {}),
           ...data,
           documentUrl,
           nonce,
@@ -336,8 +338,8 @@ describe('NodeImage auth controller', () => {
   it('serializes manual save and clear commands and releases the busy state after failure', async () => {
     const write = Promise.withResolvers<string | undefined>();
     jest.mocked(nodeImageCredentials.saveNodeImageApiKeyForGeneration).mockReturnValueOnce(write.promise);
-    const { hook, notify } = await createControllerHarness();
-    let saved = Promise.resolve();
+    const { hook, notify } = await createControllerHarness({ initialRuntime: { authSurfaceOpen: false } });
+    let saved = Promise.resolve(false);
     await act(async () => {
       saved = hook.result.current.key.save('first-key');
       void hook.result.current.key.save('duplicate-key');
@@ -358,6 +360,83 @@ describe('NodeImage auth controller', () => {
     });
     expect(nodeImageCredentials.clearNodeImageApiKey).toHaveBeenCalledTimes(1);
     expect(hook.result.current.key.busy).toBe(false);
+  });
+
+  it.each(['cancel', 'changed-owner'] as const)(
+    'does not save or start Connect for an unverifiable NodeImage session after %s',
+    async (outcome) => {
+      const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+      const harness = await openController();
+      try {
+        await sendBridgeMessage(
+          harness.hook,
+          'https://www.nodeimage.com',
+          'https://www.nodeimage.com/',
+          'nodeimage-session-owner-unconfirmed'
+        );
+        expect(alert).toHaveBeenCalledTimes(1);
+        if (outcome === 'changed-owner') await harness.updateRuntime({ identityKey: 'nodeseek:99' });
+        const choice = outcome === 'cancel' ? '取消' : '重新授权';
+        await act(async () => alert.mock.calls[0][2]?.find((button) => button.text === choice)?.onPress?.());
+        expect(harness.hook.result.current.panel.document).toBeNull();
+        expect(nodeImageCredentials.saveNodeImageApiKeyForGeneration).not.toHaveBeenCalled();
+      } finally {
+        await harness.hook.unmount();
+        alert.mockRestore();
+      }
+    }
+  );
+
+  it('keeps user consent independent of the completed session probe deadline', async () => {
+    jest.useFakeTimers();
+    const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+    const { hook } = await openController();
+    await sendBridgeMessage(
+      hook,
+      'https://www.nodeimage.com',
+      'https://www.nodeimage.com/',
+      'nodeimage-session-owner-unconfirmed'
+    );
+    await act(async () => jest.advanceTimersByTime(90_000));
+    expect(hook.result.current.panel.error).toBe('');
+    await act(async () => alert.mock.calls[0][2]?.find((button) => button.text === '重新授权')?.onPress?.());
+    expect(hook.result.current.panel.document?.key).toBe('7:nodeseek-cauth');
+    await hook.unmount();
+  });
+
+  it('waits for a NodeSeek account handoff before admitting a manual key', async () => {
+    const { hook, updateRuntime } = await createControllerHarness();
+    await updateRuntime({ authSurfaceOpen: true });
+    let saved: boolean | undefined;
+    await act(async () => {
+      saved = await hook.result.current.key.save('sample');
+    });
+    expect(saved).toBe(false);
+    expect(nodeImageCredentials.saveNodeImageApiKeyForGeneration).not.toHaveBeenCalled();
+    await hook.unmount();
+  });
+
+  it('revokes a pending manual key write even if the same account completes a handoff before storage returns', async () => {
+    const store = useRealNodeImageCredentials({ pauseWriteMatching: 'sample-manual' });
+    const { hook, updateRuntime } = await createControllerHarness({ initialRuntime: { authSurfaceOpen: false } });
+    let saving!: Promise<boolean>;
+    try {
+      await act(async () => {
+        saving = hook.result.current.key.save('sample-manual');
+      });
+      await store.writeStarted.promise;
+      await updateRuntime({ authSurfaceOpen: true });
+      await updateRuntime({ authSurfaceOpen: false });
+      await act(async () => {
+        store.allowWriteFinish.resolve();
+        expect(await saving).toBe(false);
+      });
+      expect(store.values.has(store.storageKey)).toBe(false);
+      expect(hook.result.current.key.saved).toBe(false);
+    } finally {
+      store.allowWriteFinish.resolve();
+      await hook.unmount();
+    }
   });
 
   it('keeps one authorization while the successful surface is reconciling and saving', async () => {
@@ -1460,7 +1539,7 @@ describe('NodeImage auth controller', () => {
     await harness.updateRuntime({ sourceEnabled: false });
     await harness.updateRuntime({ sourceEnabled: true });
 
-    let newerSave = Promise.resolve();
+    let newerSave = Promise.resolve(false);
     await act(async () => {
       newerSave = harness.hook.result.current.key.save('newer-manual-key');
       await Promise.resolve();
@@ -1809,7 +1888,7 @@ describe('NodeImage auth controller', () => {
       initialRuntime: { authSurfaceOpen: false, sourceEnabled: true }
     });
 
-    let manualSave = Promise.resolve();
+    let manualSave = Promise.resolve(false);
     await act(async () => {
       manualSave = harness.hook.result.current.key.save('microtask-gap-manual-key');
       await Promise.resolve();
@@ -1923,7 +2002,8 @@ describe('NodeImage auth controller', () => {
       { data: 'auth-data', sign: 'auth-sign', wtf: 'auth-wtf' }
     );
     await sendBridgeMessage(hook, 'https://www.nodeimage.com', 'https://www.nodeimage.com/', 'nodeimage-api-key', {
-      apiKey: 'connect-verified-key'
+      apiKey: 'connect-verified-key',
+      nodeSeekUserId: '42'
     });
 
     await waitFor(() => {

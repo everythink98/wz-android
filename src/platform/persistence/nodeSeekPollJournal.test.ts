@@ -1,5 +1,4 @@
 // @vitest-environment node
-import { sqliteParameters } from '../../../tests/helpers/sqliteParameters';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -8,49 +7,24 @@ import { join } from 'node:path';
 
 const harness = vi.hoisted(() => ({
   directory: '',
-  connections: [] as { close(): void }[],
+  connections: [] as DatabaseSync[],
   legacy: new Map<string, string>(),
   queries: [] as string[],
   fail: ''
 }));
 
 vi.mock('expo-sqlite', async () => {
-  const { DatabaseSync } = await import('node:sqlite');
-  const { join } = await import('node:path');
+  const { openFileBackedSqlite } = await import('../../../tests/helpers/fileBackedSqlite');
   return {
-    openDatabaseAsync: vi.fn(async (name: string) => {
-      const db = new DatabaseSync(join(harness.directory, name));
-      harness.connections.push(db);
-      const check = (sql: string) => {
+    openDatabaseAsync: vi.fn(async (name: string) =>
+      openFileBackedSqlite(join(harness.directory, name), harness.connections, (sql) => {
         harness.queries.push(sql);
         if (harness.fail && sql.includes(harness.fail)) {
           harness.fail = '';
           throw new Error('injected storage failure');
         }
-      };
-      return {
-        execAsync: async (sql: string) => {
-          check(sql);
-          db.exec(sql);
-        },
-        runAsync: async (sql: string, ...args: unknown[]) => {
-          check(sql);
-          return db.prepare(sql).run(...sqliteParameters(args));
-        },
-        getAllAsync: async (sql: string, ...args: unknown[]) => {
-          check(sql);
-          return db.prepare(sql).all(...sqliteParameters(args));
-        },
-        getFirstAsync: async (sql: string, ...args: unknown[]) => {
-          check(sql);
-          return db.prepare(sql).get(...sqliteParameters(args)) ?? null;
-        },
-        closeAsync: async () => {
-          db.close();
-          harness.connections = harness.connections.filter((item) => item !== db);
-        }
-      };
-    })
+      })
+    )
   };
 });
 
@@ -89,7 +63,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals();
   harness.connections.forEach((db) => db.close());
-  harness.connections = [];
+  harness.connections.length = 0;
   rmSync(harness.directory, { recursive: true, force: true });
 });
 
@@ -341,7 +315,7 @@ describe('NodeSeek poll journal', () => {
       { local_id: pending.localId, remote_id: null }
     ]);
     harness.connections.forEach((db) => db.close());
-    harness.connections = [];
+    harness.connections.length = 0;
     vi.resetModules();
     const reopened = await load();
     await expect(reopened.readNodeSeekPollJournalEntry(identity, known.localId)).resolves.toEqual(known);
@@ -401,7 +375,7 @@ describe('NodeSeek poll journal', () => {
     const second = await load();
     await second.readNodeSeekPollJournalEntry(identity, 'poll_warm_0001');
     // The synchronous test engine cannot release a writer during busy_timeout; a loser may reject safely.
-    harness.connections.forEach((db) => (db as DatabaseSync).exec('PRAGMA busy_timeout = 1'));
+    harness.connections.forEach((db) => db.exec('PRAGMA busy_timeout = 1'));
     const intent = entry('poll_compete_001', null);
     const results = await Promise.allSettled([
       first.claimNodeSeekPollJournalEntry(identity, intent),

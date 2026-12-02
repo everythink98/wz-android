@@ -1,3 +1,4 @@
+import { captureDiagnosticEvents } from '../../../tests/helpers/diagnosticEvents';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
@@ -18,6 +19,7 @@ import {
   defaultNotificationState,
   loadNotificationState,
   markAndroidNotificationPermissionRequestStarted,
+  NOTIFICATION_STORAGE_KEY,
   normalizeNotificationState,
   readNotificationDeliveryScope,
   recordNotificationDelivery,
@@ -46,10 +48,7 @@ describe('notification delivery state', () => {
 
   it('rejects invalid stored JSON and blocks writes without exposing the saved value', async () => {
     storage.set('wz.notifications.v1', 'PRIVATE_CORRUPT_JSON');
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const recordedEvents = captureDiagnosticEvents();
     try {
       await expect(loadNotificationState()).rejects.toThrow('通知存储格式损坏');
       await expect(setGlobalNotificationIntent(true)).rejects.toThrow('通知存储格式损坏');
@@ -57,10 +56,10 @@ describe('notification delivery state', () => {
       setDiagnosticWriter(null);
     }
     expect(storage.get('wz.notifications.v1')).toBe('PRIVATE_CORRUPT_JSON');
-    expect(lines.map((line) => JSON.parse(line))).toContainEqual(
+    expect(recordedEvents).toContainEqual(
       expect.objectContaining({ operation: 'notification-state-load', outcome: 'failure', reason: 'invalid_response' })
     );
-    expect(lines.join('')).not.toContain('PRIVATE_CORRUPT_JSON');
+    expect(JSON.stringify(recordedEvents)).not.toContain('PRIVATE_CORRUPT_JSON');
   });
   it('enables only the three launch sources on first opt-in when another source gains notifications', async () => {
     const catalog: { readonly notificationSources: readonly sourceCatalog.Source[] } = sourceCatalog;
@@ -109,6 +108,56 @@ describe('notification delivery state', () => {
     }
   });
 
+  it('skips byte-identical delivery and snapshot writes while preserving success time, ID order and unread changes', async () => {
+    const state = defaultNotificationState();
+    const scope = legacyNodeSeekScope;
+    const lastSuccessAt = '2026-08-03T00:00:00.000Z';
+    const later = '2026-08-03T00:01:00.000Z';
+    state.globalEnabled = true;
+    state.sources.nodeseek = {
+      intentEnabled: true,
+      identityKey: scope.identityKey,
+      baselineReady: true,
+      deliveredIds: ['a', 'b'],
+      lastSuccessAt,
+      unreadCount: 2
+    };
+    await saveNotificationState(state);
+    const writes = vi.mocked(AsyncStorage.setItem);
+    writes.mockClear();
+    const repeat = (at: string) => recordNotificationDelivery('nodeseek', scope, ['a', 'b'], { lastSuccessAt: at });
+    const [delivery] = await Promise.all([
+      repeat(lastSuccessAt),
+      recordNotificationSnapshot('nodeseek', scope.identityKey, 2, lastSuccessAt)
+    ]);
+    expect(delivery).toMatchObject({ committed: true, newIds: [] });
+    expect(writes).toHaveBeenCalledTimes(0);
+
+    await Promise.all([repeat(later), repeat(later)]);
+    expect((await loadNotificationState()).sources.nodeseek.lastSuccessAt).toBe(later);
+    expect(writes).toHaveBeenCalledTimes(1);
+    await recordNotificationDelivery('nodeseek', scope, ['b', 'a'], { lastSuccessAt: later });
+    expect((await loadNotificationState()).sources.nodeseek.deliveredIds).toEqual(['b', 'a']);
+    expect(writes).toHaveBeenCalledTimes(2);
+    await recordNotificationSnapshot('nodeseek', scope.identityKey, 3, later);
+    expect((await loadNotificationState()).sources.nodeseek.unreadCount).toBe(3);
+    expect(writes).toHaveBeenCalledTimes(3);
+  });
+
+  it('persists a legacy ledger normalization once when the same snapshot is replayed', async () => {
+    const at = '2026-08-03T00:00:00.000Z';
+    const current = await recordNotificationSnapshot('nodeseek', legacyNodeSeekScope.identityKey, 2, at);
+    const legacy: Partial<typeof current> = { ...current };
+    delete legacy.androidPermissionRequestStarted;
+    storage.set(NOTIFICATION_STORAGE_KEY, JSON.stringify(legacy));
+    const writes = vi.mocked(AsyncStorage.setItem);
+    writes.mockClear();
+    await recordNotificationSnapshot('nodeseek', legacyNodeSeekScope.identityKey, 2, at);
+    expect(storage.get(NOTIFICATION_STORAGE_KEY)).toBe(JSON.stringify(current));
+    await recordNotificationSnapshot('nodeseek', legacyNodeSeekScope.identityKey, 2, at);
+    expect(writes).toHaveBeenCalledTimes(1);
+  });
+
   it('builds a silent baseline, delivers only new ids, and caps retained ids at 200', () => {
     const baseline = advanceNotificationDelivery(undefined, 'nodeseek:7', ['a', 'b']);
     expect(baseline.newIds).toEqual([]);
@@ -147,23 +196,29 @@ describe('notification delivery state', () => {
     expect(advanced.state.deliveredIds).toEqual([retainedId, 'new']);
   });
 
-  it('drops message content and credentials from persisted state', () => {
-    const normalized = normalizeNotificationState({
+  it('drops message content and credentials from persisted state', async () => {
+    const state = defaultNotificationState();
+    const nodeSeek = {
+      ...state.sources.nodeseek,
+      intentEnabled: true,
+      identityKey: 'nodeseek:7',
+      deliveredIds: ['public-id'],
+      preview: 'private body',
+      cookie: 'secret',
+      token: 'secret'
+    };
+    await saveNotificationState({
+      ...state,
       globalEnabled: true,
-      sources: {
-        nodeseek: {
-          intentEnabled: true,
-          identityKey: 'nodeseek:7',
-          deliveredIds: ['public-id'],
-          preview: 'private body',
-          cookie: 'secret',
-          token: 'secret'
-        }
-      }
+      sources: { ...state.sources, nodeseek: nodeSeek }
     });
 
-    expect(JSON.stringify(normalized)).toContain('public-id');
-    expect(JSON.stringify(normalized)).not.toMatch(/private body|cookie|token|secret/);
+    const raw = storage.get(NOTIFICATION_STORAGE_KEY);
+    expect(raw).toBeDefined();
+    const persisted = JSON.parse(raw!).sources.nodeseek;
+    expect(persisted).toMatchObject({ identityKey: 'nodeseek:7', deliveredIds: ['public-id'] });
+    for (const field of ['preview', 'cookie', 'token']) expect(persisted).not.toHaveProperty(field);
+    expect(raw).not.toMatch(/private body|secret/);
   });
 
   it('rebuilds a silent baseline after global notifications are re-enabled', async () => {
@@ -259,6 +314,39 @@ describe('notification delivery state', () => {
     });
     expect(advanceNotificationDelivery(disabled.sources.nodeseek, 'nodeseek:7', ['while-disabled']).newIds).toEqual([]);
   });
+
+  it.each(['preference', 'other-account', 'returning-account'] as const)(
+    'keeps content cleanup bound to the same identity across %s changes',
+    async (change) => {
+      const initial = defaultNotificationState();
+      initial.globalEnabled = true;
+      initial.hasOptedIn = true;
+      initial.sources.nodeseek = {
+        ...initial.sources.nodeseek,
+        intentEnabled: true,
+        identityKey: 'nodeseek:7',
+        unreadCount: 5,
+        notificationIdentifier: 'fixture-digest'
+      };
+      await saveNotificationState(initial);
+      const cleanup = { ...legacyNodeSeekScope, identityGeneration: 0 };
+      await setGlobalNotificationIntent(false);
+      if (change !== 'preference') {
+        await resetNotificationSourceIdentity('nodeseek', 'nodeseek:8');
+        if (change === 'returning-account') await resetNotificationSourceIdentity('nodeseek', 'nodeseek:7');
+        await recordNotificationSnapshot(
+          'nodeseek',
+          change === 'returning-account' ? 'nodeseek:7' : 'nodeseek:8',
+          7,
+          'fixture-time'
+        );
+      }
+      const cleared = await clearNotificationSourceForContentDisable('nodeseek', cleanup);
+      expect(cleared.sources.nodeseek.unreadCount).toBe(change === 'preference' ? undefined : 7);
+      expect(cleared.sources.nodeseek.notificationIdentifier).toBeUndefined();
+      expect(cleared.globalEnabled).toBe(false);
+    }
+  );
 
   it.each(['global', 'source'] as const)(
     'keeps the disabled %s baseline clear when an old delivery rolls back',

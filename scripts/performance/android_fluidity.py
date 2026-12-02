@@ -1,4 +1,4 @@
-"""Read-only Android return/scroll analysis. Pass a trace_processor executable or its Python launcher."""
+"""Read-only Android return, scroll and per-window FrameTimeline analysis."""
 
 import argparse
 from bisect import bisect_left, bisect_right
@@ -56,14 +56,14 @@ def target_cadence(samples, period):
             "intervalMsCounts": dict(counts), "expectedBudgetMsCounts": dict(budgets), "fixedPeriodVerified": verified}
 
 
-def measured_cadence(processor, trace, bounds, period):
+def measured_cadence(processor, trace, bounds, period, *, window_ns=1_100_000_000):
     if not bounds:
         return {}
     values = ",".join(f"({integer(i)},{integer(back)},{integer(pid)})" for i, back, pid in bounds)
     rows = query(processor, trace, f"""
         WITH inputs(n,back,pid) AS (VALUES {values})
         SELECT DISTINCT i.n, CASE WHEN e.surface_frame_token IS NULL THEN 'display' ELSE 'app' END kind,e.ts,e.dur
-        FROM inputs i JOIN expected_frame_timeline_slice e ON e.ts>=i.back AND e.ts<i.back+1100000000
+        FROM inputs i JOIN expected_frame_timeline_slice e ON e.ts>=i.back AND e.ts<i.back+{integer(window_ns)}
         JOIN process p USING(upid)
         WHERE (p.name GLOB '*surfaceflinger' AND e.surface_frame_token IS NULL)
            OR (p.pid=i.pid AND p.name='com.wz.reader' AND e.layer_name GLOB '*MainActivity*')
@@ -72,7 +72,12 @@ def measured_cadence(processor, trace, bounds, period):
     samples = defaultdict(list)
     for row in rows:
         samples[int(row["n"]), row["kind"]].append((int(row["ts"]), int(row["dur"])))
-    return {n: {k: target_cadence(samples[n, k], period) for k in ("display", "app")} for n, *_ in bounds}
+    results = {}
+    for n, start, _pid in bounds:
+        results[n] = {kind: target_cadence(samples[n, kind], period) for kind in ("display", "app")}
+        display_times = [start, *sorted({ts for ts, _ in samples[n, "display"]}), start + window_ns]
+        results[n]["display"]["maxTargetGapNs"] = max(b-a for a, b in zip(display_times, display_times[1:]))
+    return results
 
 
 def missed_target_pairs(ordered, period):
@@ -403,16 +408,104 @@ def analyze_scroll(data, period, trace, processor):
     return {"visits": visits}
 
 
+def analyze_windows(data, trace, processor):
+    """Count display updates inside [startNs, endNs) and drops of submissions started there."""
+    windows = []
+    values = []
+    for i, record in enumerate(data["records"]):
+        lo, hi, pid = (integer(record[key]) for key in ("startNs", "endNs", "pid"))
+        layer = record["layerName"]
+        if hi <= lo or not pid or not isinstance(layer, str) or not layer.strip():
+            raise ValueError("Each window needs startNs < endNs, a producer PID and an exact layerName")
+        windows.append({"name": record["name"], "pid": pid, "layerName": layer, "startNs": lo, "endNs": hi})
+        # Pass the exact UTF-8 layer name as data, including quotes and wildcard characters.
+        values.append(f"({i},{lo},{hi},{pid},CAST(X'{layer.encode('utf-8').hex()}' AS TEXT))")
+    if not windows:
+        raise ValueError("No frame windows")
+    rows = query(processor, trace, f"""
+      WITH windows(n,lo,hi,pid,layer) AS (VALUES {",".join(values)}),
+      display AS (
+        SELECT a.display_frame_token, COUNT(*) matches, MIN(a.dur) display_dur,
+               MIN(a.ts+a.dur) shown, MAX(a.ts+a.dur) last_shown, MIN(a.present_type) display_type
+        FROM actual_frame_timeline_slice a JOIN process p USING (upid)
+        WHERE p.name IN ('/system/bin/surfaceflinger','surfaceflinger') AND a.surface_frame_token IS NULL
+        GROUP BY a.display_frame_token
+      ), surface AS (
+        SELECT a.id, p.pid, a.upid, a.layer_name, a.ts, a.dur, a.surface_frame_token token, a.present_type,
+               d.matches, d.display_dur, d.shown, d.last_shown, d.display_type
+        FROM actual_frame_timeline_slice a JOIN process p USING (upid)
+        LEFT JOIN display d USING (display_frame_token)
+        WHERE a.layer_name IS NOT NULL
+      ), loss AS (
+        SELECT EXISTS(SELECT 1 FROM stats WHERE value>0 AND
+          (severity='data_loss' OR (severity='error' AND name GLOB '*frame*timeline*'))) lost
+      )
+      SELECT w.n, b.start_ts, b.end_ts, loss.lost, s.*
+      FROM windows w CROSS JOIN trace_bounds b CROSS JOIN loss
+      LEFT JOIN surface s ON s.pid=w.pid AND s.layer_name=w.layer AND s.ts<w.hi AND
+        (s.ts>=w.lo OR (s.display_dur>0 AND s.shown<w.hi AND s.last_shown>=w.lo)
+         OR s.dur<0 OR s.ts+s.dur>w.lo)
+    """)
+    grouped = defaultdict(list)
+    for row in rows:
+        grouped[int(row["n"])].append(row)
+    return {"windows": [window_presentations(window, grouped[i]) for i, window in enumerate(windows)]}
+
+
+def window_presentations(window, rows):
+    lo, hi = window["startNs"], window["endNs"]
+    unknown = {**window, "status": "unknown", "confirmedPresentations": None, "confirmedDroppedFrames": None,
+               "unresolvedFrames": None, "droppedFrames": None, "firstPresentationOffsetMs": None,
+               "p95PresentationGapMs": None, "maxPresentationGapMs": None}
+    if not rows or int(rows[0]["start_ts"]) > lo or int(rows[0]["end_ts"]) < hi:
+        return {**unknown, "reason": "Action window outside trace coverage"}
+    if int(rows[0]["lost"]):
+        return {**unknown, "reason": "Trace data loss or FrameTimeline errors"}
+    frames = [row for row in rows if optional_int(row["id"]) is not None]
+    if not frames:
+        return {**unknown, "reason": "No FrameTimeline evidence for this producer, layer and window"}
+    tokens = [optional_int(row["token"]) for row in frames]
+    if len({row["upid"] for row in frames}) != 1 or None in tokens or len(set(tokens)) != len(tokens):
+        return {**unknown, "reason": "Ambiguous producer or surface frame token"}
+
+    shown = set()
+    dropped = unresolved = 0
+    present_types = {"Early Present", "On-time Present", "Late Present"}
+    for row in frames:
+        started = int(row["ts"])
+        at = optional_int(row["shown"])
+        if row["present_type"] == "Dropped Frame":
+            dropped += lo <= started < hi
+        elif (optional_int(row["dur"]) or 0) <= 0 or optional_int(row["matches"]) != 1:
+            unresolved += 1
+        elif row["display_type"] == "Dropped Frame":
+            dropped += lo <= started < hi
+        elif ((optional_int(row["display_dur"]) or 0) <= 0 or at is None or at < started
+              or row["present_type"] not in present_types or row["display_type"] not in present_types):
+            unresolved += 1
+        elif lo <= at < hi:
+            shown.add(at)
+    times = sorted(shown)
+    gaps_ms = [(b - a) / 1e6 for a, b in zip(times, times[1:])]
+    result = {**unknown, "status": "partial" if unresolved else "complete", "confirmedPresentations": len(times),
+              "confirmedDroppedFrames": dropped, "unresolvedFrames": unresolved}
+    if unresolved:
+        return {**result, "reason": "Missing, unfinished or ambiguous presentation"}
+    return {**result, "droppedFrames": dropped, "firstPresentationOffsetMs": round((times[0]-lo)/1e6, 3) if times else None,
+            "p95PresentationGapMs": percentile(gaps_ms, .95), "maxPresentationGapMs": round(max(gaps_ms), 3) if gaps_ms else None}
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("scenario", choices=["returns", "scroll"])
+    cli.add_argument("scenario", choices=["returns", "scroll", "windows"],
+                     help="windows records require name, PID (pid), exact layerName and BOOTTIME startNs/endNs")
     cli.add_argument("actions", type=Path, help="Capture JSON containing APK SHA, Hz, PID and action markers")
     cli.add_argument("--trace", type=Path, help="Matching Perfetto trace. Required for returns and scroll phase attribution")
     cli.add_argument("--processor", type=Path, help="Perfetto trace_processor executable or Python launcher")
     args = cli.parse_args()
     processor = args.processor or shutil.which("trace_processor")
-    if args.scenario == "returns" and not args.trace:
-        cli.error("returns requires --trace")
+    if args.scenario in ("returns", "windows") and not args.trace:
+        cli.error(f"{args.scenario} requires --trace")
     if args.trace and not processor:
         cli.error("pass --processor or provide trace_processor on PATH")
     if args.trace:
@@ -423,7 +516,12 @@ def main():
     if not (math.isfinite(data["hz"]) and data["hz"] > 0 and data["records"]):
         cli.error("missing refresh rate or action records")
     period = 1e9 / data["hz"]
-    report = analyze_returns(data, period, args.trace, processor) if args.scenario == "returns" else analyze_scroll(data, period, args.trace, processor)
+    if args.scenario == "windows":
+        report = analyze_windows(data, args.trace, processor)
+    elif args.scenario == "returns":
+        report = analyze_returns(data, period, args.trace, processor)
+    else:
+        report = analyze_scroll(data, period, args.trace, processor)
     if args.trace:
         report["traceErrors"] = query(processor, args.trace, "SELECT name,value FROM stats WHERE value>0 AND severity IN ('data_loss','error')")
     print(json.dumps({"apkSha256": data["apkSha256"], "refreshHz": data["hz"], **report}, indent=2))

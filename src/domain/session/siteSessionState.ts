@@ -2,7 +2,6 @@ import { sessionSources, type SessionSource } from '@/domain/forum/sourceCatalog
 import type { UserIdentity } from '@/domain/forum/models';
 
 export type SessionSite = SessionSource;
-export { sessionSources };
 export type IdentityTrust = 'confirmed' | 'unknown' | 'none';
 export type SiteSessionStatus =
   'anonymous' | 'verified' | 'logged-in' | 'verification-required' | 'verifying' | 'authorizing' | 'expired';
@@ -147,12 +146,10 @@ export function accountSessionSnapshotFromObservation(
 ): AccountSessionSnapshot {
   const session = observation.session;
   if (session.site !== previous.site || (session.status === 'logged-in' && !hasValidAccountUser(session))) {
-    return {
-      ...previous,
-      isVerifying: false,
-      identityTrust: 'unknown',
-      lastError: session.lastError || '账号状态缺少有效的当前用户'
-    };
+    return accountSessionSnapshotFromEvent(previous, {
+      type: 'check-failed',
+      message: session.lastError || '账号状态缺少有效的当前用户'
+    });
   }
   if (session.status === 'logged-in') {
     return { ...session, identityTrust: 'confirmed', ...(previous.handoffPending ? { handoffPending: true } : {}) };
@@ -165,7 +162,7 @@ export function accountSessionSnapshotFromObservation(
       ...(previous.handoffPending ? { handoffPending: true } : {})
     };
   }
-  return { ...session, identityTrust: 'unknown' };
+  return { ...session, identityTrust: 'unknown', ...(previous.handoffPending ? { handoffPending: true } : {}) };
 }
 
 export function accountSessionSnapshotFromEvent(
@@ -173,20 +170,18 @@ export function accountSessionSnapshotFromEvent(
   event: SiteSessionEvent
 ): AccountSessionSnapshot {
   if (event.type === 'authorization-started' || event.type === 'verification-started') {
-    return { ...previous, isVerifying: true, lastError: undefined };
+    const stage = previous.status === 'logged-in' ? previous : reduceSiteSessionState(previous, event);
+    return { ...previous, ...stage, isVerifying: true, lastError: undefined };
   }
   if (event.type === 'verification-required') {
+    return { ...previous, ...reduceSiteSessionState(previous, event) };
+  }
+  if (event.type === 'check-failed' || event.type === 'recovery-failed') {
     return {
       ...previous,
-      isVerifying: false,
-      ...(event.message ? { lastError: event.message } : {})
+      ...reduceSiteSessionState(previous, event),
+      identityTrust: event.type === 'check-failed' ? 'unknown' : previous.identityTrust
     };
-  }
-  if (event.type === 'check-failed') {
-    return { ...previous, isVerifying: false, identityTrust: 'unknown', lastError: event.message };
-  }
-  if (event.type === 'recovery-failed') {
-    return { ...previous, isVerifying: false, lastError: event.message };
   }
   if ((event.type === 'cookie-loaded' || event.type === 'session-updated') && event.loggedIn === undefined) {
     return {
@@ -328,18 +323,15 @@ export function reduceSiteSessionState(state: SiteSessionState, event: SiteSessi
       ...(event.message ? { lastError: event.message } : {})
     };
   }
-  if (event.type === 'check-failed') {
+  if (event.type === 'check-failed' || event.type === 'recovery-failed') {
     return {
       ...state,
-      status: state.status === 'authorizing' ? 'anonymous' : state.status,
-      isVerifying: false,
-      ...(state.status === 'authorizing' ? { currentUser: undefined } : {}),
-      lastError: event.message
-    };
-  }
-  if (event.type === 'recovery-failed') {
-    return {
-      ...state,
+      status:
+        state.status === 'verifying'
+          ? 'verification-required'
+          : state.status === 'authorizing'
+            ? 'anonymous'
+            : state.status,
       isVerifying: false,
       lastError: event.message
     };

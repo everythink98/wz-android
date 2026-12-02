@@ -1,8 +1,8 @@
 import 'react-native-gesture-handler/jestSetup';
-import { notifyManager } from '@tanstack/react-query';
-import { act } from 'react';
 import { NativeModules } from 'react-native';
 import { appQueryClient } from '@/platform/query/serverState';
+
+jest.mock('react-native-keyboard-controller', () => require('./keyboardControllerMock').default);
 
 jest.mock('@react-native-async-storage/async-storage', () => require('@react-native-async-storage/async-storage/jest'));
 
@@ -52,18 +52,6 @@ jest.mock('react-native-webview', () => {
   return { WebView };
 });
 
-notifyManager.setNotifyFunction((callback) => {
-  const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT;
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  try {
-    act(() => {
-      callback();
-    });
-  } finally {
-    globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment;
-  }
-});
-
 const defaultOptions = appQueryClient.getDefaultOptions();
 appQueryClient.setDefaultOptions({
   ...defaultOptions,
@@ -77,7 +65,12 @@ appQueryClient.setDefaultOptions({
   }
 });
 
-afterEach(() => {
+afterEach(async () => {
+  // Each suite registers its native and scheduler mocks before the renderer loads.
+  const { cleanup } = jest.requireActual<typeof import('@testing-library/react-native/pure')>(
+    '@testing-library/react-native/pure'
+  );
+  await cleanup();
   appQueryClient.clear();
 });
 

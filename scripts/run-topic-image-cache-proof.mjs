@@ -1,11 +1,13 @@
+import { resolveNewScratchOutput } from './scratch-output.mjs';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { PNG } from 'pngjs';
 import { assertMediaPressureAvd, mediaPressureIdentity } from './run-media-pressure-device-proof.mjs';
+import { readProofAvd } from './isolated-proof-avd.mjs';
 
 const { values } = parseArgs({
   options: {
@@ -25,10 +27,9 @@ check(
 );
 const cycles = Number(values.cycles);
 check(Number.isSafeInteger(cycles) && cycles > 0, 'Use a positive integer for --cycles');
-const output = path.resolve(values.output);
-const relative = path.relative(path.resolve('.codex-tmp'), output);
-check(
-  relative && !relative.startsWith('..') && !path.isAbsolute(relative) && !existsSync(output),
+const output = resolveNewScratchOutput(
+  path.resolve('.codex-tmp'),
+  values.output,
   'Use a new directory inside .codex-tmp'
 );
 const pkg = 'com.wz.reader';
@@ -41,7 +42,7 @@ const adb = (args, binary = false) =>
     maxBuffer: 16 * 1024 * 1024
   });
 const shell = (...args) => adb(['shell', ...args]).trim();
-assertMediaPressureAvd(adb(['emu', 'avd', 'name']));
+assertMediaPressureAvd(readProofAvd((...args) => adb(args)));
 const identity = () => {
   const apkPath = shell('pm', 'path', '--user', '0', pkg)
     .split(/\r?\n/)
@@ -60,19 +61,45 @@ mkdirSync(output, { recursive: true });
 const result = { before, token: randomUUID(), cycles, visits: [], idle: [], passed: false };
 const save = () => writeFileSync(path.join(output, 'summary.json'), JSON.stringify(result, null, 2));
 let step = 0;
-let pid;
+let workloadProcess;
 let buildId;
 let processSessionId;
-function meminfo() {
-  const current = shell('pidof', pkg);
-  check(/^\d+$/.test(current) && (!pid || current === pid), 'Process identity changed during workload');
-  pid = current;
-  const dump = shell('dumpsys', 'meminfo', pid);
+function currentProcess(expectedPid) {
+  const pid = shell('pidof', pkg);
+  check(/^\d+$/.test(pid), 'Missing or ambiguous proof process');
+  check(!expectedPid || pid === expectedPid, 'Process identity changed during workload');
+  const stat = shell('cat', `/proc/${pid}/stat`);
+  // Field 22 is the kernel start time. The parenthesized process name can contain spaces.
+  const startTicks = stat.slice(stat.lastIndexOf(')') + 2).split(/\s+/)[19];
+  check(stat.startsWith(`${pid} (`) && /^\d+$/.test(startTicks), 'Missing kernel process identity');
+  return { pid, startTicks };
+}
+function checkWorkloadProcess() {
+  const current = currentProcess(workloadProcess.pid);
+  check(current.startTicks === workloadProcess.startTicks, 'Process identity changed during workload');
+}
+function meminfo(kind = 'natural') {
+  checkWorkloadProcess();
+  const { pid } = workloadProcess;
+  const requestGc = kind === 'app-gc-request';
+  const dump = requestGc ? shell('dumpsys', 'meminfo', pid) : shell('dumpsys', 'meminfo', '--local', '-s', pid);
+  checkWorkloadProcess();
+  check(dump.includes(`** MEMINFO in pid ${pid} [${pkg}] **`), 'Memory dump belongs to another process');
   const number = (pattern) => {
     const found = dump.match(pattern);
     check(found, 'Incomplete process memory sample');
     return Number(found[1].replaceAll(',', ''));
   };
+  const summary = {
+    kind,
+    pid,
+    uptimeMs: number(/\bUptime:\s*([\d,]+)/),
+    pssKiB: number(/TOTAL PSS:\s*([\d,]+)/),
+    nativePssKiB: number(/^\s*Native Heap:\s*([\d,]+)/m),
+    javaPssKiB: number(/^\s*Java Heap:\s*([\d,]+)/m),
+    graphicsPssKiB: number(/^\s*Graphics:\s*([\d,]+)/m)
+  };
+  if (!requestGc) return summary;
   // In API 35's detailed heap rows the final three columns are heap size, allocated and free.
   const allocated = (pattern) => {
     const values = dump.match(pattern)?.[1].trim().split(/\s+/);
@@ -80,10 +107,9 @@ function meminfo() {
     return Number(values.at(-2).replaceAll(',', ''));
   };
   return {
-    pssKiB: number(/TOTAL PSS:\s*([\d,]+)/),
-    nativePssKiB: number(/^\s*Native Heap:\s*([\d,]+)/m),
-    javaPssKiB: number(/^\s*Java Heap:\s*([\d,]+)/m),
-    graphicsPssKiB: number(/^\s*Graphics:\s*([\d,]+)/m),
+    ...summary,
+    views: number(/\bViews:\s*([\d,]+)/),
+    viewRoots: number(/\bViewRootImpl:\s*([\d,]+)/),
     nativeHeapAllocatedKiB: allocated(/^\s*Native Heap[ \t]+([\d, \t]+)\r?$/m),
     dalvikHeapAllocatedKiB: allocated(/^\s*Dalvik Heap[ \t]+([\d, \t]+)\r?$/m)
   };
@@ -233,16 +259,34 @@ async function runCycle(cycle) {
 try {
   const initial = await select(0);
   check(initial.cached === 0 && initial.loads === 0, 'Expected fresh query ownership');
+  workloadProcess = currentProcess();
   result.initialMemory = meminfo();
   for (let cycle = 1; cycle <= cycles; cycle++) await runCycle(cycle);
+  // ActivityManager collects PSS before ActivityThread requests GC and counts allocated objects.
+  result.finalGcRequest = meminfo('app-gc-request');
+  result.afterGcRequest = meminfo('after-app-gc-request');
   result.after = identity();
   check(JSON.stringify(before) === JSON.stringify(result.after), 'Installation identity changed');
   result.passed = true;
 } catch (error) {
   result.error = error instanceof Error ? error.message : String(error);
 } finally {
-  Object.assign(result, { buildId, processSessionId, pid });
+  Object.assign(result, {
+    buildId,
+    processSessionId,
+    pid: workloadProcess?.pid,
+    processStartTicks: workloadProcess?.startTicks
+  });
   save();
 }
 check(result.passed, result.error || 'Image pressure proof failed');
-console.log(JSON.stringify({ passed: true, visits: result.visits.length, pid, idle: result.idle }));
+console.log(
+  JSON.stringify({
+    passed: true,
+    visits: result.visits.length,
+    pid: result.pid,
+    idle: result.idle,
+    finalGcRequest: result.finalGcRequest,
+    afterGcRequest: result.afterGcRequest
+  })
+);

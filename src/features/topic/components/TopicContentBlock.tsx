@@ -24,7 +24,11 @@ import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { createTopicStyles } from '../styles';
 import { TopicContentPresentationProvider } from '../rendering/TopicContentPresentation';
 import { useTopicSplitDisclosure, useTopicTerminalReport } from '../rendering/TopicSplitDisclosure';
-import { TopicHorizontalScroll, TopicTableSemanticBoundary } from '../rendering/topicTableRenderers';
+import {
+  TopicHorizontalScroll,
+  TopicTableRowKeyContext,
+  TopicTableSemanticBoundary
+} from '../rendering/topicTableRenderers';
 import { useTopicSelectionRowActive } from '../selection/TopicSelectionSurface';
 import { ForumContentWidthBoundary, useForumContentWidth } from '@/ui/content/ForumContentWidth';
 import { DisclosureChevron } from '@/ui/controls/ExpandableControls';
@@ -466,7 +470,7 @@ function ContentLeaf({ html, query = '', row, selectable, trimTrailingBlockSpaci
           {rendered}
         </TopicTableSemanticBoundary>
       ) : (
-        rendered
+        <TopicTableRowKeyContext.Provider value={row.keySuffix}>{rendered}</TopicTableRowKeyContext.Provider>
       );
   }
   return <>{content}</>;

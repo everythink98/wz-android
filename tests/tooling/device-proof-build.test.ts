@@ -1,10 +1,11 @@
 // @vitest-environment node
 import { afterEach, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { createRequire } from 'node:module';
 import path from 'node:path';
-import { buildDeviceProof } from '../../scripts/device-proof-build.mjs';
+import { buildDeviceProof, deviceProofFixture } from '../../scripts/device-proof-build.mjs';
 
 vi.mock('node:child_process', () => ({ execFileSync: vi.fn() }));
 const directories: string[] = [];
@@ -35,6 +36,7 @@ it('builds a normal proof with its own entry and identity, without signing crede
   const init = readFileSync(path.join(directory, 'init.gradle'), 'utf8');
   expect(manifest).toContain('android:scheme="wzcomposerproof"');
   expect(manifest).not.toContain('DiagnosticsProofFaultActivity');
+  expect(manifest).not.toContain('PRIVATE_STORAGE_PROOF');
   expect(init).toContain('dev/composer-proof/index.tsx');
   expect(init).toContain(buildId);
   expect(init).not.toContain('diagnostics-proof');
@@ -51,4 +53,28 @@ it('builds a normal proof with its own entry and identity, without signing crede
   expect(options.env).not.toHaveProperty('ENTRY_FILE');
   expect(options.env).not.toHaveProperty('WZ_ANDROID_KEYSTORE_PASSWORD');
   expect(process.env.ENTRY_FILE).toBe('unexpected-entry.ts');
+});
+
+it.each([
+  'dev/reader-storage-proof/index.tsx',
+  'dev/review-remediation-proof/index.tsx',
+  'dev/visual-gallery/index.ts'
+])('selects a private native sidecar and redirects SQLite for %s', (entryFile) => {
+  const root = process.cwd();
+  const fixture = deviceProofFixture(path.join(root, 'android'), path.join(root, '.codex-tmp/fixture'), {
+    entryFile,
+    scheme: 'wzfixturev2'
+  });
+  expect(fixture.privateStorage).toBe(true);
+  expect(fixture.manifest).toContain('android:name="com.wz.reader.PRIVATE_STORAGE_PROOF" android:value="true"');
+  const config = createRequire(import.meta.url)('../../dev/reader-storage-proof/metro.config.cjs');
+  const native = { type: 'sourceFile', filePath: 'native-module' };
+  const resolveFrom = (originModulePath: string, name: string) =>
+    config.resolver.resolveRequest({ originModulePath, resolveRequest: () => native }, name, 'android');
+  const sql = resolveFrom(path.join(root, 'src/platform/storage/readerDataStore.ts'), 'expo-sqlite');
+  const wrapper = path.join(root, 'dev/reader-storage-proof/sqlite.ts');
+  expect(sql.filePath).toBe(realpathSync(wrapper));
+  expect(resolveFrom(wrapper, 'expo-sqlite')).toEqual(native);
+  expect(resolveFrom(sql.filePath, 'expo-sqlite')).toEqual(native);
+  expect(resolveFrom(path.join(root, entryFile), '@react-native-async-storage/async-storage')).toEqual(native);
 });

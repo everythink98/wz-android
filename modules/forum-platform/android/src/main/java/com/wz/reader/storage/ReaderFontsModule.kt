@@ -164,7 +164,18 @@ internal object ReaderFontFiles {
     fun descriptor() = mapOf("family" to family, "name" to name)
   }
 
-  private fun directory(context: Context) = File(context.noBackupFilesDir, "reader-fonts")
+  private val checkedDirectories = mutableSetOf<File>()
+  private val temporaryFontName = Regex("""import-[0-9]+\.tmp""")
+
+  @Synchronized
+  private fun directory(context: Context): File {
+    val folder = File(context.noBackupFilesDir, "reader-fonts")
+    // This process inspects the directory before it can create any import files of its own.
+    if (checkedDirectories.add(folder)) {
+      folder.listFiles()?.filter { it.isFile && temporaryFontName.matches(it.name) }?.forEach { it.delete() }
+    }
+    return folder
+  }
 
   fun entries(context: Context): List<Entry> = entries(directory(context))
 

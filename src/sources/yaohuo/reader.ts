@@ -12,7 +12,7 @@ import type {
   TopicDetail
 } from '@/domain/forum/models';
 import { checkYaohuoLoginHtml, ensureYaohuoHtmlLoggedIn } from './sessionParser';
-import { parseYaohuoListHtml, parseYaohuoSearchHtml } from './feedParser';
+import { parseYaohuoListDocument, parseYaohuoSearchDocument } from './feedParser';
 import { parseYaohuoFavoriteRecordId, parseYaohuoRepliesDocument, parseYaohuoTopicHtml } from './topicParser';
 import {
   YAOHUO_BASE_URL,
@@ -62,13 +62,12 @@ function yaohuoRequestInit(userAgent: string): RequestInit {
   };
 }
 
-export async function fetchYaohuoHtml(url: string, fetcher: Fetcher = fetch, options: YaohuoHtmlRequestOptions = {}) {
-  const { validateLogin = true, ...requestOptions } = options;
+async function requestYaohuoHtml(url: string, fetcher: Fetcher | undefined, options: DirectRequestOptions) {
   const safeUrl = requireYaohuoRequestUrl(url);
   const response = await fetchWithTimeout(
     safeUrl,
     yaohuoRequestInit(await resolveWebViewUserAgent(undefined, options.signal)),
-    { fetcher, ...requestOptions }
+    { fetcher, ...options }
   );
   const html = await response.text();
   const responseUrl = requireYaohuoRequestUrl(response.url || safeUrl, safeUrl);
@@ -80,24 +79,37 @@ export async function fetchYaohuoHtml(url: string, fetcher: Fetcher = fetch, opt
     });
     throw error;
   }
-  if (validateLogin) {
-    ensureYaohuoHtmlLoggedIn(html, responseUrl);
-    const root = parseHtml(html);
-    if (
-      /^提示信息(?:\s*-\s*妖火茶馆)?$/.test(elementText(root.querySelector('title'))) &&
-      !root.querySelector('.bbscontent, .listdata, .recontent')
-    ) {
-      const notice = elementText(root.querySelector('body > .tip'));
-      if (notice) {
-        throw Object.assign(new Error(`妖火提示：${notice}`), { source: 'yaohuo', reason: 'site-notice' });
-      }
-    }
-  }
   return {
     html,
     referrerPolicy: normalizeMediaReferrerPolicyHeader(response.headers.get('referrer-policy')),
+    returnedUrl: response.url ? responseUrl : undefined,
     url: responseUrl
   };
+}
+
+export async function fetchYaohuoDocument(url: string, fetcher: Fetcher | undefined, options: DirectRequestOptions) {
+  const page = await requestYaohuoHtml(url, fetcher, options);
+  ensureYaohuoHtmlLoggedIn(page.html, page.url);
+  const root = parseHtml(page.html);
+  if (
+    /^提示信息(?:\s*-\s*妖火茶馆)?$/.test(elementText(root.querySelector('title'))) &&
+    !root.querySelector('.bbscontent, .listdata, .recontent')
+  ) {
+    const notice = elementText(root.querySelector('body > .tip'));
+    if (notice) {
+      throw Object.assign(new Error(`妖火提示：${notice}`), { source: 'yaohuo', reason: 'site-notice' });
+    }
+  }
+  return { page, root };
+}
+
+export async function fetchYaohuoHtml(
+  url: string,
+  fetcher: Fetcher = fetch,
+  { validateLogin = true, ...options }: YaohuoHtmlRequestOptions = {}
+) {
+  if (!validateLogin) return requestYaohuoHtml(url, fetcher, options);
+  return (await fetchYaohuoDocument(url, fetcher, options)).page;
 }
 
 function topicIdValue(id: string) {
@@ -132,7 +144,7 @@ export async function getYaohuoFeedDirect({
   timeoutMs?: number;
 }): Promise<FeedResponse> {
   const classId = category?.trim();
-  const pageResult = await fetchYaohuoHtml(
+  const { page: pageResult, root } = await fetchYaohuoDocument(
     classId
       ? yaohuoUrl('/bbs/book_list.aspx', {
           action: 'new',
@@ -149,8 +161,7 @@ export async function getYaohuoFeedDirect({
     { signal, timeoutMs }
   );
 
-  return parseYaohuoListHtml(pageResult.html, {
-    url: pageResult.url,
+  return parseYaohuoListDocument(root, pageResult.html, {
     classId: classId || undefined,
     page,
     limit
@@ -175,7 +186,7 @@ export async function searchYaohuoDirect({
   timeoutMs?: number;
 }): Promise<SearchResponse> {
   const searchPath = page > 1 ? '/bbs/book_list_search.aspx' : '/bbs/book_list.aspx';
-  const pageResult = await fetchYaohuoHtml(
+  const { page: pageResult, root } = await fetchYaohuoDocument(
     yaohuoUrl(searchPath, {
       action: 'search',
       type: 'title',
@@ -189,9 +200,8 @@ export async function searchYaohuoDirect({
     { signal, timeoutMs }
   );
 
-  return parseYaohuoSearchHtml(pageResult.html, {
+  return parseYaohuoSearchDocument(root, pageResult.html, {
     classId: category,
-    url: pageResult.url,
     page,
     limit
   });
@@ -304,7 +314,7 @@ export async function getYaohuoRepliesDirect({
   if (targetFloor !== undefined && (!Number.isSafeInteger(targetFloor) || targetFloor <= 0)) {
     throw new Error('妖火目标楼层不正确');
   }
-  const pageResult = await fetchYaohuoHtml(
+  const { page: pageResult, root: pageRoot } = await fetchYaohuoDocument(
     yaohuoUrl('/bbs/book_re.aspx', {
       id: topicIdValue(id),
       classid: categoryId || DEFAULT_CLASS_ID,
@@ -314,19 +324,15 @@ export async function getYaohuoRepliesDirect({
     { signal, timeoutMs }
   );
   assertYaohuoTopicIdentity(pageResult.url, id);
-  const pageRoot = parseHtml(pageResult.html);
 
-  const confirmedPage = (() => {
-    try {
-      const value = Number(new URL(pageResult.url).searchParams.get('page'));
-      if (Number.isSafeInteger(value) && value > 0) return value;
-    } catch {}
-    return parsePositiveInteger(
-      pageRoot
-        .querySelector('input[name="page"], input#Action_page, input[name="replyPage"], input#Action_replyPage')
-        ?.getAttribute('value')
-    );
-  })();
+  const urlPage = pageResult.returnedUrl ? Number(new URL(pageResult.returnedUrl).searchParams.get('page')) : undefined;
+  const pageField = parsePositiveInteger(
+    pageRoot
+      .querySelector('input[name="page"], input#Action_page, input[name="replyPage"], input#Action_replyPage')
+      ?.getAttribute('value')
+  );
+  if (pageField && urlPage && urlPage > 0 && pageField !== urlPage) throw new Error('妖火未确认请求的回复页');
+  const confirmedPage = pageField || (urlPage && Number.isSafeInteger(urlPage) && urlPage > 0 ? urlPage : undefined);
   const resolvedPage = confirmedPage || page;
   const result = parseYaohuoRepliesDocument(pageRoot, {
     url: pageResult.url,
@@ -366,7 +372,7 @@ export async function getYaohuoRepliesDirect({
   if (targetFloor !== undefined && !confirmedPage) {
     throw new Error('妖火未确认目标楼层所在页');
   }
-  if (position.kind === 'cursor' && resolvedPage !== page) {
+  if (position.kind === 'cursor' && confirmedPage !== page) {
     throw new Error('妖火未确认请求的回复页');
   }
   if (position.kind === 'start' && order === 'newest' && confirmedPage !== 1) {

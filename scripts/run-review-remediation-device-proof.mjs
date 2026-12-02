@@ -1,3 +1,4 @@
+import { resolveNewScratchOutput } from './scratch-output.mjs';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -47,10 +48,11 @@ if (values['exercise-failure'] === 'cancel-import' && !recovery)
   throw new Error('cancel-import requires recovery acceptance');
 if (values['resume-restore'] && (values.apk || values.build || values.acceptance || values['exercise-failure']))
   throw new Error('Resume cannot install or run new acceptance');
-const output = path.resolve(values.output);
-const relative = path.relative(path.join(root, '.codex-tmp'), output);
-if (relative.startsWith('..') || path.isAbsolute(relative) || existsSync(output))
-  throw new Error('Use a new receipt file under .codex-tmp');
+const output = resolveNewScratchOutput(
+  path.join(root, '.codex-tmp'),
+  values.output,
+  'Use a new receipt file under .codex-tmp'
+);
 const sdk =
   coldRecovery || values['resume-restore']
     ? Number(
@@ -74,7 +76,7 @@ if (values.build) {
   values.apk = buildDeviceProof(root, {
     name: 'review-remediation-proof',
     entryFile: 'dev/review-remediation-proof/index.tsx',
-    scheme: 'wzreviewproof'
+    scheme: 'wzreviewproofv2'
   }).apk;
   console.log(`Proof APK: ${values.apk}`);
 }
@@ -82,6 +84,13 @@ const install = () => installDeviceApk({ adb, pkg, apk: path.resolve(values.apk)
 let context;
 
 function writeSuccessfulProof(outcome) {
+  try {
+    const after = checkpointDevice.identity();
+    if (after.uid !== before.uid || after.firstInstallTime !== before.firstInstallTime)
+      throw new Error('Installation identity changed');
+  } catch (cause) {
+    throw Object.assign(cause instanceof Error ? cause : new Error(String(cause)), { checkpoint: outcome.checkpoint });
+  }
   writeFileSync(
     output,
     JSON.stringify({ ...context, business: outcome.result, restoration: outcome.checkpoint, passed: true }, null, 2)
@@ -135,6 +144,7 @@ if (values.acceptance) {
   }
   try {
     const outcome = await withProofCheckpoint({
+      privateStorage: true,
       directory: checkpointDirectory,
       device: checkpointDevice,
       prepare: install,
@@ -155,7 +165,7 @@ if (values.acceptance) {
             '-a',
             'android.intent.action.VIEW',
             '-d',
-            `wzreviewproof://${mode}/${token}`
+            `wzreviewproofv2://${mode}/${token}`
           );
           await waitForReceipt();
           if (values['exercise-failure'] === 'app-stop') {
@@ -255,6 +265,7 @@ if (values.acceptance) {
 } else {
   try {
     const outcome = await withProofCheckpoint({
+      privateStorage: true,
       directory: checkpointDirectory,
       device: checkpointDevice,
       prepare: install,
@@ -273,7 +284,7 @@ if (values.acceptance) {
             '-a',
             'android.intent.action.VIEW',
             '-d',
-            `wzreviewproof://run/${token}`
+            `wzreviewproofv2://run/${token}`
           );
           mkdirSync(path.dirname(output), { recursive: true });
           let count = -1;
@@ -366,6 +377,3 @@ if (values.acceptance) {
     throw error;
   }
 }
-const after = checkpointDevice.identity();
-if (after.uid !== before.uid || after.firstInstallTime !== before.firstInstallTime)
-  throw new Error('Installation identity changed');

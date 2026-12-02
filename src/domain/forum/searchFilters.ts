@@ -373,12 +373,11 @@ export function searchFilterSummary(
   return parts.length ? parts.join(' · ') : '默认';
 }
 
-function positiveTerms(query: string) {
-  return query
-    .trim()
-    .split(/\s+/)
-    .filter((term) => term && !term.startsWith('-'))
-    .map((term) => term.toLowerCase());
+function titleSearchTerms(query: string) {
+  const tokens = query.match(/(?:[^\s"]|"[^"]*")+/g) || [];
+  return tokens
+    .filter((term) => !/^[-@#]|^[a-z_]+:/i.test(term))
+    .map((term) => term.replace(/^"|"$/g, '').toLowerCase());
 }
 
 export function filterSearchResponseItems<T extends { categoryId?: string; category?: string; title: string }>(
@@ -386,14 +385,14 @@ export function filterSearchResponseItems<T extends { categoryId?: string; categ
   filter: SourceSearchFilter | undefined,
   query = ''
 ) {
-  const titleTerms = positiveTerms(query);
   if (!filter) {
     return items;
   }
+  const titleTerms = 'scope' in filter && filter.scope === 'title' ? titleSearchTerms(query) : [];
   return items.filter((item) => {
-    if ('scope' in filter && filter.scope === 'title') {
+    if (titleTerms.length) {
       const title = item.title.toLowerCase();
-      if (!titleTerms.length || !titleTerms.every((term) => title.includes(term))) {
+      if (!titleTerms.every((term) => title.includes(term))) {
         return false;
       }
     }

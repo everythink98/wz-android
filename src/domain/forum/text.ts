@@ -1,8 +1,6 @@
 import { decodeHtmlAttribute, decodeHtmlEntities } from './html';
 import { htmlTagAttribute, transformHtmlSegments } from './htmlSegments';
 
-export { transformHtmlSegments };
-
 export function escapeSearchTerm(value: string) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }

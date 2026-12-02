@@ -1,7 +1,7 @@
 import { decodeHTMLAttribute } from 'entities';
 import { DecodingMode, EntityDecoder, htmlDecodeTree } from 'entities/decode';
 import { parse, HTMLElement, TextNode, type Node } from 'node-html-parser';
-import { htmlTagAttribute, transformHtmlSegments } from './htmlSegments';
+import { canonicalForumMarkupTag, htmlTagAttribute, transformHtmlSegments } from './htmlSegments';
 
 export const FORUM_AUDIO_TAG = 'forum-audio';
 
@@ -69,10 +69,6 @@ export function decodeHtmlAttribute(value: unknown) {
   const text = String(value || '');
   if (!text.includes('&')) return text;
   return decodeHTMLAttribute(text);
-}
-
-export function decodeHtml(value: unknown) {
-  return decodeHtmlAttribute(value);
 }
 
 export type HtmlTextSegmentKind = 'text' | 'decoded-reference' | 'literal-reference';
@@ -227,6 +223,8 @@ function preserveForumHtmlText(text: string) {
 }
 
 function preserveHtmlTagAttributes(tag: string, trailingUnquotedValueStart?: number) {
+  if (/^<\/[a-z][\w:-]*[\t\n\f\r ]*>$/i.test(tag)) return tag.toLowerCase().replace(/[\t\n\f\r ]+>$/, '>');
+  tag = tag.replace(/^<[a-z][\w:-]*/i, (opening) => opening.toLowerCase());
   if (trailingUnquotedValueStart !== undefined) {
     // The DOM parser treats the last slash as a self-closing delimiter even inside an unquoted value.
     const opening = tag.slice(0, trailingUnquotedValueStart).replace(/>/g, '&gt;');
@@ -236,25 +234,20 @@ function preserveHtmlTagAttributes(tag: string, trailingUnquotedValueStart?: num
   return `${tag.slice(0, -1).replace(/>/g, '&gt;')}>`;
 }
 
-export function escapeQuotedHtmlTagDelimiters(value: unknown) {
+export function escapeQuotedHtmlTagDelimiters(value: unknown, { stripReplyReferences = false } = {}) {
   return transformHtmlSegments(
     String(value || ''),
     preserveForumHtmlText,
-    preserveHtmlTagAttributes,
+    (tag, valueStart) =>
+      stripReplyReferences && /^<\/?forum-reply-reference(?=[\s/>])/i.test(tag)
+        ? ''
+        : preserveHtmlTagAttributes(tag, valueStart),
     escapeLiteralHtmlLessThan
   );
 }
 
 export function normalizeForumMarkupForSanitization(value: unknown) {
-  return transformHtmlSegments(
-    String(value || ''),
-    preserveForumHtmlText,
-    (tag, trailingUnquotedValueStart) =>
-      tag.startsWith('<![') || /^<\/?(?:script|style)(?=[\s/>])/i.test(tag)
-        ? ''
-        : preserveHtmlTagAttributes(tag, trailingUnquotedValueStart),
-    () => ''
-  );
+  return transformHtmlSegments(String(value || ''), preserveForumHtmlText, canonicalForumMarkupTag, () => '');
 }
 
 const HTML_TEXT_BLOCK_BOUNDARY =
@@ -304,17 +297,68 @@ const HTML_BLOCK_TEXT_ELEMENTS = {
   style: true
 };
 
-export function parseHtml(value: unknown) {
-  return parse(String(value || ''), {
-    blockTextElements: {
-      ...HTML_BLOCK_TEXT_ELEMENTS,
-      pre: true
+const sourceBlockTextElements = { ...HTML_BLOCK_TEXT_ELEMENTS, pre: true, textarea: true };
+const sourceBlockTags = new Set(Object.keys(sourceBlockTextElements));
+const contentBlockTags = new Set(Object.keys(HTML_BLOCK_TEXT_ELEMENTS));
+
+function parseForumDocument(
+  value: unknown,
+  blockTextElements: Record<string, boolean>,
+  blockTags: ReadonlySet<string>
+) {
+  const input = String(value || '');
+  // Most source pages already use the exact tag spellings expected by the parser.
+  if (!/<\/?[A-Za-z\d:-]*[A-Z]|<\/(?:pre|textarea|noscript|script|style)[\t\n\f\r ]+>/.test(input))
+    return parse(input, { blockTextElements });
+  const shifts: { at: number; removed: number }[] = [];
+  let removed = 0;
+  const unchanged = (part: string) => part;
+  const normalized = transformHtmlSegments(
+    input,
+    unchanged,
+    (tag, _raw, offset) => {
+      const name = /^<(\/?)([A-Za-z][\w:-]*)/.exec(tag);
+      if (!name) return tag;
+      const lower = name[2].toLowerCase();
+      const result =
+        name[1] && blockTags.has(lower) ? `</${lower}>` : `<${name[1]}${lower}${tag.slice(name[0].length)}`;
+      // Raw text closes only on an exact end tag in node-html-parser. Preserve original offsets for source slicing.
+      if (result.length !== tag.length) {
+        removed += tag.length - result.length;
+        shifts.push({ at: offset + tag.length - removed, removed });
+      }
+      return result;
+    },
+    unchanged,
+    blockTags
+  );
+  const root = parse(normalized, { blockTextElements });
+  if (!shifts.length) return root;
+  const originalOffset = (offset: number) => {
+    let lo = 0,
+      hi = shifts.length;
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (shifts[mid].at <= offset) lo = mid + 1;
+      else hi = mid;
     }
-  });
+    return offset + (lo ? shifts[lo - 1].removed : 0);
+  };
+  const pending: Node[] = [root];
+  while (pending.length) {
+    const node = pending.pop()!;
+    node.range = [originalOffset(node.range[0]), originalOffset(node.range[1])];
+    for (const child of node.childNodes) pending.push(child);
+  }
+  return root;
+}
+
+export function parseHtml(value: unknown) {
+  return parseForumDocument(value, sourceBlockTextElements, sourceBlockTags);
 }
 
 export function parseForumContentHtml(value: unknown) {
-  return parse(String(value || ''), { blockTextElements: HTML_BLOCK_TEXT_ELEMENTS });
+  return parseForumDocument(value, HTML_BLOCK_TEXT_ELEMENTS, contentBlockTags);
 }
 
 // Reuse the node's native parser options without copying or replacing its existing siblings.

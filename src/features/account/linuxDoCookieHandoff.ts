@@ -11,7 +11,7 @@ export function createLinuxDoCookieHandoff() {
   let mount: MountReceipt = { phase: 'unmounted' };
   let preparation: CookiePreparation | null = null;
   let handoff: Promise<void> | null = null;
-  let credit: Promise<void> | null = null;
+  let companion: Promise<void> | null = null;
   const releaseWaiters = () => {
     if (mount.phase !== 'mounted') return;
     const waiters = [...mount.waiters];
@@ -85,21 +85,21 @@ export function createLinuxDoCookieHandoff() {
       handoff = null;
       return nativeOwned;
     },
-    reconcileCredit(operation: () => Promise<void>) {
+    reconcileCompanions(operation: () => Promise<void>) {
       const next = Promise.resolve(handoff).then(operation);
-      credit = next;
+      companion = next;
       void next
         .catch(() => undefined)
         .finally(() => {
-          if (credit === next) credit = null;
+          if (companion === next) companion = null;
         });
     },
     async settled() {
-      await Promise.all([handoff, credit]);
+      await Promise.all([handoff, companion]);
     },
     release() {
       handoff = null;
-      credit = null;
+      companion = null;
       releaseWaiters();
     }
   };

@@ -158,7 +158,7 @@ describe('Yaohuo topic creation', () => {
     ['<div class="tip">妖晶不足</div>', 'rejected'],
     ['<div class="tip">发表成功，但发生错误，等待审核</div>', 'rejected'],
     ['<div class="tip">发表成功，等待审核</div>', 'enqueued']
-  ])('requires explicit outcome evidence in a submission response', async (html, status) => {
+  ])('classifies submission response %s as %s', async (html, status) => {
     const fetcher = vi.fn(
       async (_url: string, init?: RequestInit) => new Response(init?.method === 'GET' ? form('normal') : html)
     );

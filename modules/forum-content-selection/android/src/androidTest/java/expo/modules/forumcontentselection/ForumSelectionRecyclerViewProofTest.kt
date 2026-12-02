@@ -166,7 +166,7 @@ class ForumSelectionRecyclerViewProofTest {
     }
 
     init {
-      surface.addReactChild(recycler, 0)
+      surface.addView(recycler, 0)
       surface.pendingRevision = "recycler-proof-v1"
       surface.pendingRows = rows.indices.map { index ->
         ForumSelectionRowDefinition(

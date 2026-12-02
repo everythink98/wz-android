@@ -416,22 +416,17 @@ export async function getFeed({
           updatesByKey.set(key, existing ? applyFeedTopicUpdate(existing, update) : update);
         }
         const matchedUpdateKeys = new Set<string>();
-        const updatedBufferedItems = bufferedItems.map((topic) => {
+        const applyMatchingUpdate = (topic: Topic) => {
           const key = topicKey(topic);
           const update = updatesByKey.get(key);
           if (!update) return topic;
           matchedUpdateKeys.add(key);
           return applyFeedTopicUpdate(topic, update);
-        });
+        };
+        const updatedBufferedItems = bufferedItems.map(applyMatchingUpdate);
         const candidates = [...updatedBufferedItems, ...incomingItems];
         const unpinnedCandidates = excludePinnedTopics(candidates, pinnedKeys);
-        const mergedCandidates = mergeTopicsWithLinuxDoMetadata([], unpinnedCandidates).map((topic) => {
-          const key = topicKey(topic);
-          const update = updatesByKey.get(key);
-          if (!update) return topic;
-          matchedUpdateKeys.add(key);
-          return applyFeedTopicUpdate(topic, update);
-        });
+        const mergedCandidates = mergeTopicsWithLinuxDoMetadata([], unpinnedCandidates).map(applyMatchingUpdate);
         const items = sortTopicsByTime(excludePinnedTopics(mergedCandidates, pinnedKeys));
         const balanced = balanceTopicsBySource(items).slice(0, limit);
         const balancedKeys = new Set(balanced.map(topicKey));

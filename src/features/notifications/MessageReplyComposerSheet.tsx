@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { createMessageComposerClose } from './messageComposerClose';
+import { useEffect, useRef, useState, type Ref } from 'react';
 import { StyleSheet } from 'react-native';
 import type { Source } from '@/domain/forum/models';
 import type { DiscourseEmojiUrlMap } from '@/sources/discourse/reactions';
 import { YaohuoReplyComposer } from '@/ui/composer/YaohuoReplyComposer';
 import { ComposerBottomSheet } from '@/ui/sheets/ComposerBottomSheet';
+import type { ComposerDismissal } from '@/ui/sheets/composerDismissal';
+import { type ComposerCloseRequest, useComposerDismissal } from '@/ui/sheets/useComposerDismissal';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { readerRadii, type ReaderStyleSettings, type ReaderTheme } from '@/ui/theme/tokens';
 import { StructuredReplyComposer, type StructuredReplyComposerHandle } from '@/ui/composer/StructuredReplyComposer';
@@ -31,8 +32,11 @@ function createStyles(theme: ReaderTheme, _settings: ReaderStyleSettings) {
 
 export function MessageReplyComposerSheet({
   busy,
+  closeRequestRef,
   content,
   conversationId,
+  dismissal,
+  editorEpoch,
   disabledReason,
   discourseEmojiUrls,
   error,
@@ -43,6 +47,7 @@ export function MessageReplyComposerSheet({
   source,
   status,
   visible,
+  onBackAfterClose,
   onChangeContent,
   onClose,
   onLoadLinuxDoPollCapabilities,
@@ -54,8 +59,11 @@ export function MessageReplyComposerSheet({
   onUseLinuxDoTemplate
 }: {
   busy: boolean;
+  closeRequestRef?: Ref<ComposerCloseRequest>;
   content: string;
   conversationId: string;
+  dismissal?: ComposerDismissal;
+  editorEpoch?: number;
   disabledReason?: string;
   discourseEmojiUrls?: DiscourseEmojiUrlMap;
   error?: string;
@@ -66,6 +74,7 @@ export function MessageReplyComposerSheet({
   source: Source;
   status?: string;
   visible: boolean;
+  onBackAfterClose?: () => void;
   onChangeContent: (content: string) => void;
   onClose: () => void;
   onSubmit: (snapshot?: ComposerSnapshot, settleSubmission?: ComposerSubmissionSettlement) => unknown;
@@ -80,32 +89,27 @@ export function MessageReplyComposerSheet({
   const structured = format === 'markdown' && (source === 'linuxdo' || source === 'nodeseek');
   const structuredRef = useRef<StructuredReplyComposerHandle>(null);
   const openingKey = JSON.stringify([source, conversationId, format]);
-  const [closing] = useState(() => createMessageComposerClose(visible, openingKey));
-  const [opening, setOpening] = useState(closing.opening);
+  const {
+    close,
+    backDuringClose,
+    closing,
+    error: closeError,
+    closeWithConfirmedDraft,
+    onPendingBodyChange
+  } = useComposerDismissal({
+    owner: dismissal,
+    document: openingKey,
+    editor: structuredRef,
+    visible,
+    routeActive,
+    closeRequestRef,
+    onClose,
+    onBackAfterClose
+  });
   const [presentation, setPresentation] = useState<ComposerPresentation>('sheet');
-  useLayoutEffect(() => {
-    closing.attach();
-    closing.observe(visible, openingKey);
-    setOpening(closing.opening);
-    return () => closing.detach();
-  }, [closing, openingKey, visible]);
-  const handleClose = useCallback(() => {
-    const request = closing.claim(opening);
-    if (!request) return;
-    if (!structured || !structuredRef.current) {
-      if (closing.settled(request)) onClose();
-      return;
-    }
-    void structuredRef.current
-      .requestSnapshot()
-      .catch(() => undefined)
-      .finally(() => {
-        if (closing.settled(request)) onClose();
-      });
-  }, [closing, onClose, opening, structured]);
   useEffect(() => {
-    if (!routeActive && visible) handleClose();
-  }, [handleClose, routeActive, visible]);
+    if (!routeActive && visible) close();
+  }, [close, openingKey, routeActive, visible]);
   return (
     <ComposerBottomSheet
       active={routeActive}
@@ -113,24 +117,27 @@ export function MessageReplyComposerSheet({
       containerStyle={styles.container}
       contentStyle={styles.content}
       dark={theme.dark}
+      dismissing={closing}
       fixedContent={structured}
       presentation={presentation}
       visible={visible}
+      onBackDuringClose={onBackAfterClose ? backDuringClose : undefined}
       onOpenChange={(open) => {
-        if (!open) handleClose();
+        if (!open) close();
       }}
       onPresentationChange={setPresentation}
     >
       {(focusSignal, awaitKeyboardSettled) =>
         structured ? (
           <StructuredReplyComposer
+            key={editorEpoch}
             ref={structuredRef}
             actionBusy={busy}
             closeLabel="取消"
             content={content}
             disabledReason={disabledReason}
             discourseEmojiUrls={discourseEmojiUrls}
-            error={error}
+            error={closeError ?? error}
             focusSignal={focusSignal}
             intent={{ kind: 'private-message', site: source, conversationId }}
             nodeSeekMemberId={nodeSeekMemberId}
@@ -139,13 +146,15 @@ export function MessageReplyComposerSheet({
             status={status}
             submitLabel="发送回复"
             title="回复私信"
-            visible={visible && routeActive}
+            visible={visible && routeActive && !closing}
             onLoadLinuxDoPollCapabilities={onLoadLinuxDoPollCapabilities}
             onResolveLinuxDoUpload={onResolveLinuxDoUpload}
             onLoadLinuxDoTemplates={onLoadLinuxDoTemplates}
             onOpenChange={(open) => {
-              if (!open) handleClose();
+              if (!open) close();
             }}
+            onCloseWithConfirmedDraft={closeWithConfirmedDraft}
+            onPendingBodyChange={onPendingBodyChange}
             onPresentationChange={setPresentation}
             onSnapshot={(snapshot) => {
               onChangeContent(snapshot.markdown);
@@ -158,6 +167,7 @@ export function MessageReplyComposerSheet({
           />
         ) : source === 'yaohuo' && format === 'plain-text' ? (
           <YaohuoReplyComposer
+            key={editorEpoch}
             actionBusy={busy}
             closeLabel="取消"
             content={content}
@@ -172,7 +182,7 @@ export function MessageReplyComposerSheet({
             title="回复私信"
             onContentChange={onChangeContent}
             onOpenChange={(open) => {
-              if (!open) onClose();
+              if (!open) close();
             }}
             onSubmit={() => onSubmit()}
             onUploadImage={onUploadImage}

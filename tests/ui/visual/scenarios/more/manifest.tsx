@@ -227,7 +227,7 @@ function ContentSourcesScenario() {
   }));
   return (
     <MoreScreenFrame>
-      <ContentSourcesPanel expanded preferences={preferences} onChange={noop} onExpandedChange={noop} />
+      <ContentSourcesPanel expanded reorderable preferences={preferences} onChange={noop} onExpandedChange={noop} />
     </MoreScreenFrame>
   );
 }

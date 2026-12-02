@@ -6,7 +6,12 @@ import { withBrowserFetchIntent } from '@/platform/network/browserFetchIntent';
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
 import { NODESEEK_ACTION_HEADERS, runNodeSeekAction, unconfirmedNodeSeekVerification } from './actionClient';
 import { randomNodeSeekContentToken } from './actionRequest';
-import { parseNodeSeekPageDocument, NODESEEK_BASE_URL, throwIfNodeSeekChallenge } from './protocol';
+import {
+  parseNodeSeekPageDocument,
+  NODESEEK_BASE_URL,
+  nodeSeekEditableUserRank,
+  throwIfNodeSeekChallenge
+} from './protocol';
 import { acceptForumReadResponse } from '@/sources/forumSourceReadAttempt';
 import { normalizeCategories } from './feedParser';
 
@@ -36,9 +41,9 @@ export async function loadNodeSeekTopicCreationContext({
   throwIfNodeSeekChallenge(response, html, `${NODESEEK_BASE_URL}/new-discussion`, document);
   const data = document.embedded;
   const user = data && isRecord(data.user) ? data.user : null;
-  const rank = user ? Number(user.rank) : NaN;
+  const rank = nodeSeekEditableUserRank(user?.rank);
   if (!response.ok) throw new Error(`NodeSeek 发帖规则读取失败：HTTP ${response.status}`);
-  if (!user || !Number.isSafeInteger(rank) || rank < 0 || rank >= 255)
+  if (!user || rank === undefined)
     throw Object.assign(new Error('请重新检测 NodeSeek 登录后读取发帖权限'), {
       source: 'nodeseek',
       loginRequired: true

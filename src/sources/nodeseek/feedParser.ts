@@ -97,13 +97,24 @@ function nodeSeekSearchTopicUrl(id: string, href: string) {
   }
 }
 
+function nodeSeekListTopicId(href: string) {
+  try {
+    const url = new URL(href, BASE_URL);
+    return url.protocol === 'https:' && isNodeSeekHost(url.hostname)
+      ? url.pathname.match(/^\/post-(\d+)-\d+\/?$/i)?.[1]
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function parseHtmlTopics(document: NodeSeekPageDocument) {
   const { root } = document;
   const renderedItems: Topic[] = [];
   for (const row of root.querySelectorAll('li.post-list-item')) {
     const link = row.querySelector('.post-title a[href*="post-"]') || row.querySelector('a[href*="post-"]');
     const href = link?.getAttribute('href') || '';
-    const id = href.match(/post-(\d+)/)?.[1];
+    const id = nodeSeekListTopicId(href);
     if (!link || !id) {
       continue;
     }
@@ -138,7 +149,9 @@ export function parseHtmlTopics(document: NodeSeekPageDocument) {
       lastReplyAt: lastReplyAt || undefined,
       displayTimeText: lastReplyAt ? undefined : visibleTime || undefined,
       replyCount: integerFromElement(row.querySelector('.info-comments-count')),
-      viewCount: integerFromElement(row.querySelector('.info-views')),
+      viewCount: parseViewCount(
+        elementText(row.querySelector('.info-views')) || row.querySelector('.info-views')?.getAttribute('title')
+      ),
       excerpt: '',
       ...(pinned ? { pinned: true } : {}),
       ...(accessRequirement ? { accessRequirement } : {})
@@ -154,7 +167,7 @@ export function parseHtmlTopics(document: NodeSeekPageDocument) {
       continue;
     }
     const href = link.getAttribute('href') || '';
-    const id = href.match(/post-(\d+)/)?.[1];
+    const id = nodeSeekListTopicId(href);
     const title = elementText(link.querySelector('h3')) || elementText(link);
     if (!id || !title || seen.has(id)) {
       continue;

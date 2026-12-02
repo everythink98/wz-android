@@ -200,30 +200,6 @@ async function database() {
   return db;
 }
 
-function decodeReceipt(value: unknown): TopicSubmissionReceipt {
-  const result = resultSchema.parse(value);
-  switch (result.status) {
-    case 'posted':
-      return { ...result, status: 'posted' };
-    case 'enqueued':
-      return { ...result, status: 'enqueued' };
-    case 'rejected':
-      return { ...result, status: 'rejected' };
-    case 'unknown':
-      return { ...result, status: 'unknown' };
-    case 'saved':
-      return { ...result, status: 'saved' };
-    case 'partial':
-      return { ...result, status: 'partial' };
-    case 'conflict':
-      return { ...result, status: 'conflict' };
-    default: {
-      const exhausted: never = result.status;
-      return exhausted;
-    }
-  }
-}
-
 function decodeStoredDraft(payload: string, source: TopicCreationSource, identityKey: string, target: string) {
   try {
     const draft = draftSchema.parse(JSON.parse(payload));
@@ -275,7 +251,7 @@ async function read(
       return { ...value, status: 'sending', result: undefined };
     }
     if (!value.result || value.status !== value.result.status) throw new Error('status mismatch');
-    return topicSubmissionWithReceipt(value, decodeReceipt(value.result));
+    return topicSubmissionWithReceipt(value, value.result);
   } catch {
     throw new Error('本机发帖记录已损坏，已保留原记录并阻止发送。');
   }
@@ -457,10 +433,10 @@ export function settleTopicSubmissionAttempt(
   attempt: TopicSubmissionAttempt,
   result: CreateTopicResult | TopicEditResult
 ) {
-  const savedResult = decodeReceipt(result);
-  if (savedResult.status === 'posted' && savedResult.topic && savedResult.topic.source !== attempt.source)
-    throw new Error('发布结果来源不匹配，未清理草稿。');
   return enqueue(async () => {
+    const savedResult: TopicSubmissionReceipt = resultSchema.parse(result);
+    if (savedResult.status === 'posted' && savedResult.topic && savedResult.topic.source !== attempt.source)
+      throw new Error('发布结果来源不匹配，未清理草稿。');
     const db = await database();
     const settled = await transaction(db, true, async () => {
       const previous = await read(

@@ -1,7 +1,8 @@
 import { useMemo, useRef, useState } from 'react';
 import { inactivePostInteractionActions } from '../../../topicInteractionFixture';
 import { createStardustPayments } from '@/features/topic/actions/stardustPayments';
-import { useWindowDimensions } from 'react-native';
+import { NodeSeekStardustCard } from '@/features/topic/components/NodeSeekStardustCard';
+import { findNodeHandle, Pressable, Text, useWindowDimensions, View } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import type { FlashListRef } from '@shopify/flash-list';
 
@@ -169,7 +170,7 @@ function createReplies(): Reply[] {
   ];
 }
 
-function createTopic(source: Source, state: ActionState, scene: TopicScene) {
+function createTopic(source: Source, state: ActionState, scene: TopicScene, boostReplyId?: number) {
   if (scene === 'entities') {
     const topic = parseRenderedNodeSeekTopicHtml(parseNodeSeekPageDocument(ENTITY_CONTENT), '424242');
     if (!topic) throw new Error('Entity scene did not produce a rendered NodeSeek topic');
@@ -202,6 +203,15 @@ function createTopic(source: Source, state: ActionState, scene: TopicScene) {
     replies[1].contentHtml =
       '<p>展开位置锚点：这条评论应随上方加电连续下移。</p>' +
       Array.from({ length: 16 }, (_, index) => `<p>后续阅读内容${index + 1}</p>`).join('');
+    if (boostReplyId !== undefined) {
+      const reply = replies[0];
+      reply.commentId = boostReplyId;
+      reply.siteExtension!.boosts = reply.siteExtension!.boosts!.map((boost, index) => ({
+        ...boost,
+        id: boostReplyId * 100 + index
+      }));
+      replies.splice(1);
+    }
   }
   if (scene === 'replies-long') {
     const sample = replies[0];
@@ -314,19 +324,21 @@ function decisionForScenario(
 }
 
 function TopicScenarioScreen({
+  boostReplyId,
   favorite = false,
   pendingTarget,
   scene = 'actions',
   source,
   state = 'default'
 }: {
+  boostReplyId?: number;
   favorite?: boolean;
   pendingTarget?: PendingTarget;
   scene?: TopicScene;
   source: Source;
   state?: ActionState;
 }) {
-  const topic = useMemo(() => createTopic(source, state, scene), [scene, source, state]);
+  const topic = useMemo(() => createTopic(source, state, scene, boostReplyId), [scene, source, state, boostReplyId]);
   const [stardustPayments] = useState(createStardustPayments);
   const decisionFor = useMemo(
     () => decisionForScenario(source, state, scene, pendingTarget),
@@ -352,14 +364,17 @@ function TopicScenarioScreen({
         },
         loadNodeSeekStardustStatus: async () => ({
           participantCount: 0,
+          paymentCount: 0,
           totalAmount: 0,
           paid: false,
           closed: false
         }),
+        loadNodeSeekStardustPaymentPage: async () => ({ records: [], continuation: { kind: 'end' } }),
         lockNodeSeekPoll: async () => undefined,
         payNodeSeekStardust: async () => 'canceled' as const,
         stardustPayments,
         stardustPayer: 'nodeseek:fixture',
+        stardustReadScope: null,
         submitReply: async () => undefined,
         uploadReplyImage: async () => undefined,
         uploadReplyImageMarkup: async () => undefined,
@@ -501,7 +516,123 @@ function actionScenario(
   };
 }
 
+type ProofElement = {
+  readonly childNodes: ArrayLike<ProofElement>;
+  readonly textContent: string | null;
+  readonly parentNode: ProofElement | null;
+  getBoundingClientRect?: () => { x: number; y: number; width: number; height: number };
+};
+
+function findBubbleLayout(node: ProofElement): ProofElement | undefined {
+  if (!node.textContent?.includes('检查评论展开位置01') || !node.textContent.includes('检查评论展开位置10')) return;
+  for (const child of Array.from(node.childNodes)) {
+    const result = findBubbleLayout(child);
+    if (result) return result;
+  }
+  return node.getBoundingClientRect ? node : undefined;
+}
+
+function BoostRecyclingScenario() {
+  const root = useRef<View>(null);
+  const previous = useRef<{ tag: number; frame: string } | null>(null);
+  const [postId, setPostId] = useState(201);
+  const [narrow, setNarrow] = useState(false);
+  const [report, setReport] = useState('滚到第一条回复，再采样布局。');
+  const sample = () => {
+    const node = root.current && findBubbleLayout(root.current as unknown as ProofElement);
+    const rect = node?.getBoundingClientRect?.();
+    const parent = node?.parentNode?.getBoundingClientRect?.();
+    const tag = node && findNodeHandle(node as unknown as Parameters<typeof findNodeHandle>[0]);
+    if (!rect || !parent || !tag) return setReport('尚未找到同含十个气泡的原生布局');
+    const frame = [rect.x - parent.x, rect.y - parent.y, rect.width, rect.height]
+      .map((value) => value.toFixed(2))
+      .join(',');
+    const old = previous.current;
+    setReport(
+      `${postId} tag=${tag} frame=${frame} ${old ? `same=${old.tag === tag}/${old.frame === frame}` : 'first'}`
+    );
+    previous.current = { tag, frame };
+  };
+  return (
+    <View style={{ flex: 1 }}>
+      <View style={{ flexDirection: 'row', justifyContent: 'space-evenly', height: 36 }}>
+        <Pressable accessibilityRole="button" onPress={sample}>
+          <Text>采样布局</Text>
+        </Pressable>
+        <Pressable accessibilityRole="button" onPress={() => setPostId((id) => (id === 201 ? 801 : 201))}>
+          <Text>切换合成回复</Text>
+        </Pressable>
+        <Pressable accessibilityRole="button" onPress={() => setNarrow((value) => !value)}>
+          <Text>调整对照宽度</Text>
+        </Pressable>
+      </View>
+      <Text testID="boost-recycle-layout" style={{ height: 40 }}>
+        {report}
+      </Text>
+      <View ref={root} collapsable={false} style={{ flex: 1, paddingRight: narrow ? 8 : 0 }}>
+        <TopicScenarioScreen scene="replies-boosts-inline" source="linuxdo" boostReplyId={postId} />
+      </View>
+    </View>
+  );
+}
+
+function StardustPaymentRecordsScenario() {
+  const [payments] = useState(createStardustPayments);
+  const { theme } = useReaderThemeStyles(createTopicStyles);
+  const records = (firstId: number, count: number) =>
+    Array.from({ length: count }, (_, index) => ({
+      id: firstId - index,
+      payerId: 610 + index,
+      amount: 7,
+      createdAt: '2026-12-03T06:00:00.000Z'
+    }));
+  return (
+    <View style={{ flex: 1, padding: 16, backgroundColor: theme.background }}>
+      <NodeSeekStardustCard
+        receive={{ receiverMemberId: '42', amount: 7, refId: 100, description: '付款记录分页预览', oneTime: false }}
+        actions={{
+          actionBusy: false,
+          decisionFor: () => ({ allowed: true, reason: 'allowed' }),
+          loadNodeSeekStardustStatus: async () => ({
+            participantCount: 10,
+            paymentCount: 10,
+            totalAmount: 70,
+            paid: false,
+            closed: false,
+            partial: true,
+            firstPage: { records: records(100, 10), continuation: { kind: 'next', beforeId: 91 } }
+          }),
+          loadNodeSeekStardustPaymentPage: async (_receive, beforeId) =>
+            beforeId === undefined
+              ? { records: records(100, 10), continuation: { kind: 'next', beforeId: 91 } }
+              : { records: [{ id: 90, payerId: 777, amount: 7, createdAt: '' }], continuation: { kind: 'end' } },
+          payNodeSeekStardust: async () => 'canceled',
+          stardustPayments: payments,
+          stardustPayer: 'nodeseek:fixture',
+          stardustReadScope: 'nodeseek:fixture:topic'
+        }}
+      />
+    </View>
+  );
+}
+
 export const topicVisualScenarios: readonly VisualScenarioDefinition[] = [
+  {
+    capabilityIds: ['WRITE-06'],
+    id: 'topic.stardust.payment-records',
+    kind: 'rendered',
+    tags: ['topic', 'nodeseek', 'stardust', 'payment-records'],
+    title: '星辰卡付款记录',
+    render: () => <StardustPaymentRecordsScenario />
+  },
+  {
+    capabilityIds: ['TOPIC-03', 'WRITE-03'],
+    id: 'topic.replies.boosts-recycle',
+    kind: 'rendered',
+    tags: ['topic', 'replies', 'boosts', 'recycle'],
+    title: '同尺寸回复加电回收',
+    render: () => <BoostRecyclingScenario />
+  },
   {
     capabilityIds: ['TOPIC-03', 'WRITE-01'],
     id: 'topic.replies.bottom-bar',

@@ -1,6 +1,7 @@
 import { File, Paths } from 'expo-file-system';
 import { androidShareDidNotStart } from '@/platform/android/shareChooserError';
 import { createDiagnosticExport } from './diagnosticExportFiles';
+import type { DiagnosticEvent } from './diagnosticPolicy';
 import { beginDiagnosticTrace, finishDiagnosticTrace, setDiagnosticWriter } from './diagnostics';
 import {
   normalizeNativeReadNetworkDiagnosticEvents,
@@ -237,7 +238,7 @@ function scheduleDiagnosticFlush() {
   }
 }
 
-function appendDiagnosticEvent(event: Record<string, unknown>) {
+export function appendDiagnosticEvent(event: DiagnosticEvent) {
   let contextual = event;
   try {
     contextual = { ...event, ...diagnosticBuildContext() };
@@ -256,19 +257,9 @@ function appendDiagnosticEvent(event: Record<string, unknown>) {
   enqueueDiagnosticLine(line);
 }
 
-export function appendDiagnosticLogLine(line: string) {
-  try {
-    const event = JSON.parse(line) as Record<string, unknown>;
-    if (event?.schemaVersion === 1 && typeof event.traceId === 'string') return appendDiagnosticEvent(event);
-  } catch {
-    /* Compatibility writer callers may provide a damaged legacy line. */
-  }
-  enqueueDiagnosticLine(line);
-}
-
 function enqueueDiagnosticLine(line: string) {
   try {
-    const bytes = encoder.encode(line.endsWith('\n') ? line : `${line}\n`);
+    const bytes = encoder.encode(line);
     // Keep the JS->Native queue bounded even while native storage is unavailable.
     const limit = nativeDiagnosticJournal()?.appendBatch ? MAX_PENDING_BYTES : 3 * MAX_LOG_BYTES;
     const pending = diagnosticFlush.pending;
@@ -579,7 +570,7 @@ export async function exportDiagnosticLog(metadata: DiagnosticExportMetadata) {
 export function initializeDiagnosticFileLogging() {
   if (!writerInstalled) {
     try {
-      setDiagnosticWriter({ writeEvent: appendDiagnosticEvent });
+      setDiagnosticWriter(appendDiagnosticEvent);
       writerInstalled = true;
       const trace = beginDiagnosticTrace('app', 'startup');
       finishDiagnosticTrace(trace, 'success');

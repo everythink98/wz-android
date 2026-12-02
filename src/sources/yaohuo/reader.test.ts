@@ -1,9 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
 
-vi.mock('@/platform/android/androidWebViewUserAgent', () => ({
-  getDefaultAndroidWebViewUserAgent: vi.fn(async () => 'native-provider-user-agent')
-}));
-
 import {
   checkYaohuoLoginDirect,
   getYaohuoFeedDirect,
@@ -13,6 +9,7 @@ import {
 } from './reader';
 import { parseYaohuoListDocument, parseYaohuoListHtml, parseYaohuoSearchHtml } from './feedParser';
 import { parseYaohuoCurrentUserHtml } from './sessionParser';
+import { parseYaohuoDate } from './normalization';
 import { parseYaohuoFavoriteRecordId, parseYaohuoRepliesDocument, parseYaohuoTopicHtml } from './topicParser';
 import { yaohuoUserReplyNextPageUrlFromRoot, yaohuoUserTopicNextPageUrlFromRoot } from './protocol';
 import { sourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
@@ -25,7 +22,147 @@ function parseReplies(html: string, options?: Parameters<typeof parseYaohuoRepli
 }
 
 describe('Android direct yaohuo API', () => {
-  it('preserves site notices for topic and reply reads without inventing a topic or fetching favorites', async () => {
+  it('does not use body links or bracketed numbers as reply author and floor metadata', () => {
+    const result = parseReplies(
+      '<div class="line1"><span class="renick"><a href="/userinfo.aspx?touserid=7">Alice</a></span><span class="retext">正文 [2026] <a href="/userinfo.aspx?touserid=21">Bob</a></span></div>'
+    );
+    expect(result.items[0]).toMatchObject({ author: 'Alice', authorId: '7' });
+    expect(result.confirmedFloors).toEqual([]);
+  });
+
+  it('rejects an adjacent reply page when the returned address and page field disagree', async () => {
+    const fetcher = async (input: string) => {
+      const response = new Response(
+        '<input name="page" value="1"><div class="line1" data-floor="1"><span class="retext">内容</span><span class="renick">Alice</span></div>'
+      );
+      Object.defineProperty(response, 'url', { value: input });
+      return response;
+    };
+    await expect(
+      getYaohuoRepliesDirect({
+        id: '123',
+        order: 'oldest',
+        position: { kind: 'cursor', page: 2, offset: null },
+        yaohuoFetcher: fetcher
+      })
+    ).rejects.toThrow('未确认请求的回复页');
+    await expect(
+      getYaohuoRepliesDirect({
+        id: '123',
+        order: 'oldest',
+        position: { kind: 'cursor', page: 2, offset: null },
+        yaohuoFetcher: async () =>
+          new Response('<div class="line1" data-floor="1"><span class="retext">内容</span></div>')
+      })
+    ).rejects.toThrow('未确认请求的回复页');
+  });
+  it('keeps a real legacy reply count separate from a count mentioned by the author', async () => {
+    const { parseYaohuoTopicHtml } = await import('./topicParser');
+    const body = '<title>计数</title><div class="bbscontent"><!--listS--><p>更多回帖(99)</p><!--listE--></div>';
+    expect(parseYaohuoTopicHtml(body, { id: '55' }).replyCount).toBeUndefined();
+    expect(parseYaohuoTopicHtml(body + '更多回帖(4)', { id: '55' }).replyCount).toBe(4);
+  });
+  it('selects the matching user activity link after unrelated links', async () => {
+    const { yaohuoUserProfileActivityUrl } = await import('./protocol');
+    const url = 'https://www.yaohuo.me/bbs/book_list.aspx?action=search&type=pub&key=7';
+    expect(
+      yaohuoUserProfileActivityUrl(
+        parseHtml('<a href="/bbs/book_list.aspx">发帖</a><a href="' + url + '">发帖</a>'),
+        '7',
+        'topics',
+        url
+      )
+    ).toBe(url);
+  });
+
+  it('restricts list topics and paging to real navigation', async () => {
+    const { extractYaohuoTopicParts, nextYaohuoPage } = await import('./protocol');
+    for (const href of ['/bbs/userinfo.aspx?id=23', 'http://www.yaohuo.me/bbs-23.html']) {
+      expect(extractYaohuoTopicParts(href).id).toBeUndefined();
+    }
+    expect(
+      nextYaohuoPage(parseHtml('<div class="bbscontent"><a href="?page=8">下一页</a></div>'), 1, 2, 30)
+    ).toBeNull();
+  });
+
+  it('keeps ordinary captcha discussions readable and incomplete time phrases unknown', async () => {
+    const { yaohuoLoginRequirementReason } = await import('./sessionParser');
+    expect(
+      yaohuoLoginRequirementReason(
+        '<title>访问验证心得</title><div class="bbscontent"><span class="captcha">CAPTCHA_CONFIG 教程</span></div>'
+      )
+    ).toBeUndefined();
+    expect(parseYaohuoDate('今天 下午茶')).toBe('');
+    expect(parseYaohuoDate('今天 晚上')).toBe('');
+    expect(parseYaohuoDate('今天 午夜')).toBeTruthy();
+  });
+
+  it('keeps punctuation in a topic title while removing the site suffix', async () => {
+    const { topicTitle } = await import('./normalization');
+    expect(topicTitle(parseHtml('<title>A-B_C - 妖火网</title>'), '')).toBe('A-B_C');
+  });
+  it('places an omitted year by the complete Beijing calendar date', () => {
+    const clock = { year: 2026, month: 12, day: 2, nowMs: Date.parse('2026-12-02T12:00:00+08:00') };
+    expect(parseYaohuoDate('12-20 15:00', clock)).toBe('2025-12-20T07:00:00.000Z');
+    expect(parseYaohuoDate('12-01 15:00', clock)).toBe('2026-12-01T07:00:00.000Z');
+    expect(parseYaohuoDate('2026-12-20 15:00', clock)).toBe('2026-12-20T07:00:00.000Z');
+  });
+
+  it.each(['feed', 'search', 'replies'] as const)('parses the full %s document once for 30 rows', async (kind) => {
+    const ids = Array.from({ length: 30 }, (_, index) => String(index + 1));
+    const rows = ids
+      .map((id) =>
+        kind === 'replies'
+          ? `<div class="list-reply" data-floor="${id}"><span class="retext">回复 ${id}</span></div>`
+          : `<div class="listdata"><a href="/bbs-${id}.html">主题 ${id}</a></div>`
+      )
+      .join('');
+    const html = `<html><body><input name="page" value="1" />${rows}</body></html>`;
+    const yaohuoFetcher = async () => new Response(html);
+    const forumHtml = await import('@/domain/forum/html');
+    const parse = vi.spyOn(forumHtml, 'parseHtml');
+    const visibleText = vi.spyOn(forumHtml, 'textContentFromHtml');
+    try {
+      if (kind === 'replies') {
+        const result = await getYaohuoRepliesDirect({
+          id: '123',
+          order: 'oldest',
+          position: { kind: 'start' },
+          yaohuoFetcher
+        });
+        expect(result.items.map((reply) => String(reply.floor))).toEqual(ids);
+      } else {
+        const result =
+          kind === 'feed'
+            ? await getYaohuoFeedDirect({ yaohuoFetcher })
+            : await searchYaohuoDirect({ query: '主题', yaohuoFetcher });
+        expect(result.items.map((item) => item.id)).toEqual(ids);
+      }
+      expect(parse.mock.calls.filter(([input]) => input === html).length).toBeLessThanOrEqual(1);
+      expect(visibleText.mock.calls.filter(([input]) => input === html).length).toBeLessThanOrEqual(1);
+    } finally {
+      parse.mockRestore();
+      visibleText.mockRestore();
+    }
+  });
+
+  it('recognizes a redirect to the login form and rejects foreign feed destinations', async () => {
+    const html =
+      '<form name="login" method="post"><input id="logname" name="logname"><input id="password" name="logpass"></form>';
+    const loginUrl = 'https://www.yaohuo.me/waplogin.aspx?siteid=1000';
+    const redirectedFeed = (url: string) => {
+      const response = new Response(html);
+      Object.defineProperty(response, 'url', { value: url });
+      return getYaohuoFeedDirect({ yaohuoFetcher: async () => response });
+    };
+    await expect(redirectedFeed(loginUrl)).rejects.toMatchObject({ reason: 'expired', loginRequired: true });
+    await expect(redirectedFeed('https://example.org/waplogin.aspx?siteid=1000')).rejects.toThrow('妖火链接不属于');
+    for (const parse of [parseYaohuoListHtml, parseYaohuoSearchHtml]) {
+      expect(() => parse(html, { url: loginUrl })).toThrow('妖火登录已失效');
+    }
+  });
+
+  it('preserves site notices for direct reads without inventing a topic or fetching favorites', async () => {
     const html =
       '<html><head><title>提示信息 - 妖火茶馆</title></head><body><div class="title">温馨提示</div><div class="tip">正在<strong>审核</strong>中！</div><div class="btBox">返回</div></body></html>';
     const yaohuoFetcher = vi.fn(async () => new Response(html));
@@ -41,6 +178,8 @@ describe('Android direct yaohuo API', () => {
       message: '妖火提示：正在审核中！',
       reason: 'site-notice'
     });
+    await expect(getYaohuoFeedDirect({ yaohuoFetcher })).rejects.toMatchObject({ reason: 'site-notice' });
+    await expect(searchYaohuoDirect({ query: '主题', yaohuoFetcher })).rejects.toMatchObject({ reason: 'site-notice' });
     const authored =
       '<title>提示信息 - 妖火茶馆</title><div class="bbscontent"><div class="title">温馨提示</div><div class="tip">正在审核中！</div></div>';
     await expect(
@@ -1481,7 +1620,9 @@ describe('Android direct yaohuo API', () => {
   });
 
   it('fetches later reply pages from Android using the topic category id', async () => {
-    const yaohuoFetcher = vi.fn(async () => new Response('<div class="line1">[1楼] reply</div>'));
+    const yaohuoFetcher = vi.fn(
+      async () => new Response('<input name="page" value="3"><div class="line1">[61楼] reply</div>')
+    );
 
     await getYaohuoRepliesDirect({
       id: '123',

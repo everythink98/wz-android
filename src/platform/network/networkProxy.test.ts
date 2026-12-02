@@ -1,3 +1,4 @@
+import { captureDiagnosticEvents } from '../../../tests/helpers/diagnosticEvents';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('expo-secure-store', () => ({
@@ -10,13 +11,14 @@ vi.mock('react-native', () => ({
 }));
 
 import * as SecureStore from 'expo-secure-store';
+import { NativeModules } from 'react-native';
 import { beginDiagnosticTrace, setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import {
   NETWORK_PROXY_STORAGE_KEY,
   applyNetworkProxy,
+  createEmptyNetworkProxyState,
   createNetworkProxyProfile,
   loadNetworkProxyState,
-  networkProxyModuleFromReactNativeImport,
   networkProxySummary,
   networkProxyWebViewBlockMessage,
   normalizeNetworkProxyState,
@@ -94,6 +96,26 @@ describe('network proxy settings', () => {
     });
   });
 
+  it('validates a host without its port and counts SOCKS5 authentication in UTF-8 bytes', () => {
+    for (const host of ['proxy.example:1080', '[::1]:1080', 'bad host', 'bad..host', 'host?query', '1234::invalid']) {
+      expect(validateNetworkProxyProfile({ ...socksProfile, host })).toHaveProperty('host');
+    }
+    for (const host of ['proxy.example', 'localhost', '127.0.0.1', '2001:db8::1', '[::1]', '例子.测试']) {
+      expect(validateNetworkProxyProfile({ ...socksProfile, host })).toEqual({});
+    }
+    const atLimit = '字'.repeat(85);
+    for (const field of ['username', 'password'] as const) {
+      expect(validateNetworkProxyProfile({ ...socksProfile, [field]: atLimit })).toEqual({});
+      expect(validateNetworkProxyProfile({ ...socksProfile, [field]: atLimit + 'a' })[field]).toContain('255 字节');
+      expect(validateNetworkProxyProfile({ ...socksProfile, protocol: 'http', [field]: atLimit + 'a' })).toEqual({});
+    }
+  });
+
+  it('shows the last confirmed system route together with a failed apply', () => {
+    expect(networkProxySummary(createEmptyNetworkProxyState(), 'failed', 'system')).toBe('代理异常 · 上次跟随系统');
+    expect(networkProxySummary(createEmptyNetworkProxyState(), '', 'system')).toBe('跟随系统');
+  });
+
   it('turns proxy off when deleting the active profile', () => {
     const state = {
       enabled: true,
@@ -142,10 +164,28 @@ describe('network proxy settings', () => {
     }
   );
 
+  it('sends an internationalized proxy hostname in its DNS form while preserving the saved address', async () => {
+    const profile = createNetworkProxyProfile({ ...socksProfile, host: '例子.test.' });
+    const applyProxy = vi.fn().mockResolvedValue({ ok: true });
+    expect(validateNetworkProxyProfile(profile)).toEqual({});
+    await applyNetworkProxy(profile, { applyProxy });
+    expect(applyProxy).toHaveBeenCalledWith({ ...profile, host: 'xn--fsqu00a.test.' });
+    expect(profile.host).toBe('例子.test.');
+  });
+
   it('rejects a corrupted saved proxy value instead of silently allowing direct traffic', async () => {
     vi.mocked(SecureStore.getItemAsync).mockResolvedValueOnce('{broken-json');
 
     await expect(loadNetworkProxyState()).rejects.toThrow('代理配置已损坏');
+  });
+
+  it('preserves older inactive profiles without rewriting them when a valid profile is active', async () => {
+    const older = { ...socksProfile, id: 'older', host: 'proxy.example:1080' };
+    const saved = { enabled: true, activeId: socksProfile.id, profiles: [socksProfile, older] };
+    vi.mocked(SecureStore.getItemAsync).mockResolvedValueOnce(JSON.stringify(saved));
+    await expect(loadNetworkProxyState()).resolves.toEqual(saved);
+    expect(validateNetworkProxyProfile(older).host).toBeDefined();
+    expect(SecureStore.setItemAsync).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -206,14 +246,15 @@ describe('network proxy settings', () => {
     await expect(applyNetworkProxy(null, undefined)).resolves.toEqual({ ok: true });
   });
 
-  it('uses the native module returned by React Native dynamic imports', async () => {
+  it('applies a proxy with the registered React Native module', async () => {
     const applyProxy = vi.fn().mockResolvedValue({ ok: true, port: 8123 });
-    const module = networkProxyModuleFromReactNativeImport({
-      default: { NativeModules: { NetworkProxyModule: { applyProxy } } }
-    });
-
-    await expect(applyNetworkProxy(socksProfile, module)).resolves.toEqual({ ok: true, port: 8123 });
-    expect(applyProxy).toHaveBeenCalledWith(socksProfile);
+    NativeModules.NetworkProxyModule = { applyProxy };
+    try {
+      await expect(applyNetworkProxy(socksProfile)).resolves.toEqual({ ok: true, port: 8123 });
+      expect(applyProxy).toHaveBeenCalledWith(socksProfile);
+    } finally {
+      delete NativeModules.NetworkProxyModule;
+    }
   });
 
   it('keeps read-channel recovery single-flight across sources for one generation', async () => {
@@ -273,10 +314,7 @@ describe('network proxy settings', () => {
   });
 
   it('reuses the initiating recovery trace across Native publication and JS state apply', async () => {
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const events = captureDiagnosticEvents();
     const trace = beginDiagnosticTrace('network', 'rotate-read-runtime', {
       source: 'nodeseek',
       reason: 'timeout'
@@ -291,7 +329,6 @@ describe('network proxy settings', () => {
       canceledRunning: 1
     }));
     const acknowledgeReadNetworkRuntimeApply = vi.fn(async () => {
-      const events = lines.map((line) => JSON.parse(line));
       expect(events.at(-1)?.phase).toBe('apply');
       return true;
     });
@@ -303,7 +340,6 @@ describe('network proxy settings', () => {
       });
 
       expect(recover).toHaveBeenCalledWith('nodeseek', before.generation, trace.traceId);
-      const events = lines.map((line) => JSON.parse(line));
       expect(new Set(events.map((event) => event.traceId))).toEqual(new Set([trace.traceId]));
       expect(events.map((event) => event.phase)).toEqual(['intent', 'apply']);
       expect(acknowledgeReadNetworkRuntimeApply).toHaveBeenCalledWith(
@@ -388,10 +424,7 @@ describe('network proxy settings', () => {
 
   it('rejects a native success claim that did not publish a newer generation', async () => {
     const before = getReadNetworkRuntimeSnapshot();
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const events = captureDiagnosticEvents();
     const module = {
       acknowledgeReadNetworkRuntimeApply: vi.fn(async () => true),
       recoverForumReadChannel: vi.fn(async () => ({
@@ -409,7 +442,6 @@ describe('network proxy settings', () => {
         '读取网络运行时自愈失败'
       );
       expect(getReadNetworkRuntimeSnapshot()).toEqual(before);
-      const events = lines.map((line) => JSON.parse(line));
       expect(events.map((event) => event.phase)).toEqual(['intent', 'finish']);
       expect(events.at(-1)).toEqual(expect.objectContaining({ outcome: 'failure', reason: 'invalid_response' }));
     } finally {

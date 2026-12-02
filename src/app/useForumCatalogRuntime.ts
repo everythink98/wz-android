@@ -68,5 +68,5 @@ export function useForumCatalogRuntime({
 
   useEffect(() => onSettled?.(settled), [onSettled, settled]);
 
-  return { categories, settled };
+  return { categories };
 }

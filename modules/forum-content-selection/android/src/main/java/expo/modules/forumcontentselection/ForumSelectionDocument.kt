@@ -192,11 +192,6 @@ internal class ForumSelectionDocument {
     return true
   }
 
-  fun extend(anchor: ForumSelectionAnchor): Boolean {
-    val current = selection() ?: return false
-    return select(current.start, anchor)
-  }
-
   fun canSelectAll(documentId: String): Boolean {
     val current = state as? DocumentState.Ready ?: return false
     val selection = current.selection
@@ -271,28 +266,6 @@ internal class ForumSelectionDocument {
     return anchor.takeIf(::isValid)
   }
 
-  fun selectedOffsets(documentId: String, rowKey: String, ownerOrdinal: Int): IntRange? {
-    val current = state as? DocumentState.Ready ?: return null
-    val normalized = current.selection.range?.let(::normalize) ?: return null
-    val candidate = anchor(documentId, rowKey, ownerOrdinal, 0, ForumSelectionAffinity.Downstream) ?: return null
-    val owner = current.document.rowsByKey.getValue(rowKey).token.owners[ownerOrdinal]
-    val ownerEnd = candidate.copy(utf16Offset = owner.text.length)
-    if ((compare(ownerEnd, normalized.start) ?: return null) <= 0) return null
-    if ((compare(candidate, normalized.end) ?: return null) >= 0) return null
-    val start = if (candidate.rowKey == normalized.start.rowKey && ownerOrdinal == normalized.start.ownerOrdinal) {
-      normalized.start.utf16Offset
-    } else {
-      0
-    }
-    val end = if (candidate.rowKey == normalized.end.rowKey && ownerOrdinal == normalized.end.ownerOrdinal) {
-      normalized.end.utf16Offset
-    } else {
-      owner.text.length
-    }
-    if (start >= end) return null
-    return start until end
-  }
-
   fun selectedSlice(documentId: String, rowKey: String, ownerOrdinal: Int): ForumOwnerSelectionSlice? {
     val current = state as? DocumentState.Ready ?: return null
     val normalized = current.selection.range?.let(::normalize) ?: return null
@@ -315,9 +288,9 @@ internal class ForumSelectionDocument {
       owner.text.length,
       ForumSelectionAffinity.Downstream
     ) ?: return null
-    val sliceStart = if ((compare(normalized.start, outerStart) ?: return null) >= 0) normalized.start else outerStart
-    val sliceEnd = if ((compare(normalized.end, outerEnd) ?: return null) <= 0) normalized.end else outerEnd
-    if ((compare(sliceStart, sliceEnd) ?: return null) >= 0) return null
+    val sliceStart = if ((compareAnchors(normalized.start, outerStart) ?: return null) >= 0) normalized.start else outerStart
+    val sliceEnd = if ((compareAnchors(normalized.end, outerEnd) ?: return null) <= 0) normalized.end else outerEnd
+    if ((compareAnchors(sliceStart, sliceEnd) ?: return null) >= 0) return null
     if (sliceStart.rowKey != rowKey || sliceStart.ownerOrdinal != ownerOrdinal ||
       sliceEnd.rowKey != rowKey || sliceEnd.ownerOrdinal != ownerOrdinal) return null
     return ForumOwnerSelectionSlice(
@@ -328,9 +301,9 @@ internal class ForumSelectionDocument {
     )
   }
 
-  fun compareAnchors(left: ForumSelectionAnchor, right: ForumSelectionAnchor): Int? = compare(left, right)
-
   fun normalizedSelection(): ForumSelectionRange? = selection()?.let(::normalize)
+
+  fun actionableText(): String? = copySelection()?.takeIf { it.isNotEmpty() }
 
   fun copySelection(): String? {
     val current = state as? DocumentState.Ready ?: return null
@@ -390,11 +363,11 @@ internal class ForumSelectionDocument {
   }
 
   private fun normalize(range: ForumSelectionRange): ForumSelectionRange? {
-    val comparison = compare(range.start, range.end) ?: return null
+    val comparison = compareAnchors(range.start, range.end) ?: return null
     return if (comparison <= 0) range else ForumSelectionRange(range.end, range.start)
   }
 
-  private fun compare(left: ForumSelectionAnchor, right: ForumSelectionAnchor): Int? {
+  fun compareAnchors(left: ForumSelectionAnchor, right: ForumSelectionAnchor): Int? {
     val document = (state as? DocumentState.Ready)?.document ?: return null
     if (left.documentId != right.documentId || left.revision != document.revision || right.revision != document.revision) return null
     val leftRow = rowIndex(left)

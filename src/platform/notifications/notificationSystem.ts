@@ -192,3 +192,10 @@ export async function dismissSourceNotification(source: NotificationSource, iden
       '无法撤销消息通知'
     );
 }
+
+export const notificationWorkerSystem = {
+  permissionGranted: notificationPermissionGranted,
+  reconcileDigests: reconcileSourceNotificationSlots,
+  presentDigest: presentSourceNotification,
+  dismissDigest: dismissSourceNotificationExact
+};

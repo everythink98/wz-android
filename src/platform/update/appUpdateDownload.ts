@@ -131,8 +131,14 @@ export async function restoreAppUpdateArtifact(): Promise<AppUpdateArtifact | nu
       artifact = { kind: 'partial', update, totalBytes, downloadedBytes: 0 };
     } catch {
       markDiagnosticStage(trace, 'parse', { state: 'invalid', reason: 'invalid_response' });
-      await AsyncStorage.removeItem(STORAGE_KEY);
-      pruneUpdateFiles();
+      try {
+        pruneUpdateFiles();
+        await AsyncStorage.removeItem(STORAGE_KEY);
+      } catch {
+        // Keep the obsolete record so the next restore can retry its cleanup.
+        finishDiagnosticTrace(trace, 'partial', { state: 'cleanup-pending', reason: 'storage_error' });
+        return null;
+      }
       finishDiagnosticTrace(trace, 'partial', { state: 'cleared', reason: 'invalid_response' });
       return null;
     }

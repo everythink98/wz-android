@@ -233,7 +233,9 @@ describe('Android user navigation helpers', () => {
         replies: []
       };
 
-      expect(topicWithAuthorFallback(detailTopic, listTopic)?.accessRequirement).toBeUndefined();
+      const merged = topicWithAuthorFallback(detailTopic, listTopic);
+      expect(merged).toMatchObject({ source, id, contentHtml });
+      expect(merged?.accessRequirement).toBeUndefined();
     }
   );
 

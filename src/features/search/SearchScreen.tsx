@@ -255,7 +255,7 @@ export const SearchScreen = memo(function SearchScreen({
   onOpenExternalSearch?: (url: string) => void;
   onOpenTopic: (topic: Topic) => void;
   onManageContentSources: () => void;
-  onLoadMoreSearchSource: (source: Source, page: number) => void | Promise<unknown>;
+  onLoadMoreSearchSource: (source: Source, page: number, explicitRetry?: boolean) => void | Promise<unknown>;
   onRemoveRecentSearch: (query: string) => void;
   onQueryChange: (value: string) => void;
   onRetrySearchSource: (source: Source) => void;
@@ -408,49 +408,58 @@ export const SearchScreen = memo(function SearchScreen({
   const showSearchGroups = hasSubmittedQuery && visibleSearchGroups.length > 0;
   const [historyVisible, setHistoryVisible] = useState(Platform.OS !== 'android');
   const showIdleRecentSearches = historyVisible && !allSourcesDisabled && !hasInputValue && recentSearches.length > 0;
-  const listItems = useMemo(() => {
-    if (showIdleRecentSearches) {
-      return [
-        { type: 'recentHeader' as const },
-        ...recentSearches.map((recentQuery) => ({ type: 'recentSearch' as const, query: recentQuery }))
-      ];
-    }
-    if (!showSearchGroups) {
-      return [];
-    }
-    const items = buildSearchListItems({
-      groups: visibleSearchGroups,
-      mode: visibleSearchSource === 'all' ? 'overview' : 'source'
-    });
-    if (completedPagination === 'none' || completedPagination.context !== readScope || visibleSearchSource === 'all') {
-      return items;
+  const resultItems = useMemo(
+    () =>
+      showSearchGroups
+        ? buildSearchListItems({
+            groups: visibleSearchGroups,
+            mode: visibleSearchSource === 'all' ? 'overview' : 'source'
+          })
+        : [],
+    [showSearchGroups, visibleSearchGroups, visibleSearchSource]
+  );
+  const resultItemsWithFeedback = useMemo(() => {
+    if (
+      !showSearchGroups ||
+      completedPagination === 'none' ||
+      completedPagination.context !== readScope ||
+      visibleSearchSource === 'all'
+    ) {
+      return resultItems;
     }
     const completedGroup = visibleSearchGroups.find((group) => group.source === completedPagination.source);
     if (!completedGroup) {
-      return items;
+      return resultItems;
     }
     let completedTopicCount = 0;
-    let insertionIndex = -1;
-    for (let index = 0; index < items.length; index += 1) {
-      const item = items[index];
+    let insertionIndex = resultItems.length;
+    for (let index = 0; index < resultItems.length; index += 1) {
+      const item = resultItems[index];
       if (item?.type !== 'topic' || item.groupSource !== completedPagination.source) continue;
       completedTopicCount += 1;
-      if (completedTopicCount !== completedPagination.previousItemCount) continue;
-      insertionIndex = index;
-      break;
+      if (completedTopicCount === completedPagination.previousItemCount) {
+        insertionIndex = index + 1;
+        break;
+      }
     }
-    const pageStatus = { type: 'groupPageStatus' as const, group: completedGroup, page: completedPagination.page };
-    const pageStatusIndex = insertionIndex >= 0 ? insertionIndex + 1 : items.length;
-    return [...items.slice(0, pageStatusIndex), pageStatus, ...items.slice(pageStatusIndex)];
-  }, [
-    completedPagination,
-    readScope,
-    recentSearches,
-    showIdleRecentSearches,
-    showSearchGroups,
-    visibleSearchGroups,
-    visibleSearchSource
-  ]);
+    const items = resultItems.slice();
+    items.splice(insertionIndex, 0, {
+      type: 'groupPageStatus',
+      group: completedGroup,
+      page: completedPagination.page
+    });
+    return items;
+  }, [completedPagination, readScope, resultItems, showSearchGroups, visibleSearchGroups, visibleSearchSource]);
+  const listItems = useMemo(
+    () =>
+      showIdleRecentSearches
+        ? [
+            { type: 'recentHeader' as const },
+            ...recentSearches.map((recentQuery) => ({ type: 'recentSearch' as const, query: recentQuery }))
+          ]
+        : resultItemsWithFeedback,
+    [recentSearches, resultItemsWithFeedback, showIdleRecentSearches]
+  );
   const settledSearchSources = visibleSearchSource === 'all' ? expectedSearchSources : [visibleSearchSource];
   const searchGroupsSettled = settledSearchSources.every((source) => {
     const group = visibleSearchGroups.find((candidate) => candidate.source === source);
@@ -489,13 +498,14 @@ export const SearchScreen = memo(function SearchScreen({
         pageAuthority.current.permission = 'unarmed';
         return;
       }
-      const orderedItems = [...viewableItems].sort(
-        (left, right) => (left.index ?? Number.MAX_SAFE_INTEGER) - (right.index ?? Number.MAX_SAFE_INTEGER)
-      );
-      for (const token of orderedItems) {
+      let firstIndex = Infinity;
+      let firstPage: SearchPageAttempt | undefined;
+      for (const token of viewableItems) {
         if (!token.isViewable || token.item.type !== 'groupLoadMore') {
           continue;
         }
+        const index = token.index ?? Number.MAX_SAFE_INTEGER;
+        if (index >= firstIndex) continue;
         const { group, page } = token.item;
         const currentGroup = state.groups.find((candidate) => candidate.source === group.source);
         if (
@@ -508,22 +518,23 @@ export const SearchScreen = memo(function SearchScreen({
         ) {
           continue;
         }
-        pageAuthority.current.permission = 'unarmed';
-        const pendingAutoLoad: SearchPageAttempt = {
+        firstIndex = index;
+        firstPage = {
           source: group.source,
           page,
           previousItemCount: currentGroup.items.length,
           phase: 'awaiting',
-          permission: pageAuthority.current.permission
+          permission: 'unarmed'
         };
-        pageAuthority.current = pendingAutoLoad;
-        const settle = () => {
-          // Keep page feedback until Query commits; only settle this request's lock.
-          pendingAutoLoad.phase = 'settled';
-        };
-        void Promise.resolve(state.onLoadMore(group.source, page)).then(settle, settle);
-        return;
       }
+      if (!firstPage) return;
+      const pendingAutoLoad = firstPage;
+      pageAuthority.current = pendingAutoLoad;
+      const settle = () => {
+        // Keep page feedback until Query commits; only settle this request's lock.
+        pendingAutoLoad.phase = 'settled';
+      };
+      void Promise.resolve(state.onLoadMore(pendingAutoLoad.source, pendingAutoLoad.page)).then(settle, settle);
     },
     []
   );
@@ -668,7 +679,7 @@ export const SearchScreen = memo(function SearchScreen({
               disabled={busy}
               onPress={() => {
                 if (retryPage) {
-                  onLoadMoreSearchSource(item.group.source, retryPage);
+                  onLoadMoreSearchSource(item.group.source, retryPage, true);
                   return;
                 }
                 onRetrySearchSource(item.group.source);
@@ -885,6 +896,7 @@ export const SearchScreen = memo(function SearchScreen({
         ItemSeparatorComponent={renderSearchListSeparator}
         keyboardShouldPersistTaps="handled"
         {...TOPIC_LIST_PERFORMANCE_PROPS}
+        maintainVisibleContentPosition={{ disabled: true }}
         onScrollBeginDrag={handleSearchScrollBeginDrag}
         onViewableItemsChanged={handleSearchViewableItemsChanged}
         viewabilityConfig={SEARCH_PAGINATION_VIEWABILITY_CONFIG}

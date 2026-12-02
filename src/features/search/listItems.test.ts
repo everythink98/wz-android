@@ -1,12 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import {
-  buildSearchListItems,
-  groupFromRemoteSearchResult,
-  nextSearchPage,
-  searchGroupEmptyText,
-  type RemoteSearchSourceResult,
-  type SearchGroup
-} from './listItems';
+import { buildSearchListItems, nextSearchPage, searchGroupEmptyText, type SearchGroup } from './listItems';
 import type { Topic } from '@/domain/forum/models';
 
 function topic(id: string, source: Topic['source'], category = '默认'): Topic {
@@ -32,19 +25,6 @@ describe('Android search list items', () => {
 
   it.each([1, -1, 2.5, Infinity])('rejects an invalid forward search page %s', (page) => {
     expect(nextSearchPage({ hasMore: true, nextPage: page }, 2)).toBeUndefined();
-  });
-
-  it('projects each remote result into its user-visible group', () => {
-    const results: RemoteSearchSourceResult[] = [
-      { kind: 'success', group: { source: 'v2ex', label: 'V2EX', items: [topic('1', 'v2ex')] } },
-      {
-        kind: 'action-required',
-        action: { type: 'yaohuo-login', message: '妖火需要登录后使用此功能。' },
-        group: { source: 'yaohuo', label: '妖火', items: [], error: '妖火需要登录后使用此功能。' }
-      }
-    ];
-
-    expect(results.map(groupFromRemoteSearchResult).map((group) => group.source)).toEqual(['v2ex', 'yaohuo']);
   });
 
   it('uses a two-topic non-paginating preview for the all-source overview', () => {

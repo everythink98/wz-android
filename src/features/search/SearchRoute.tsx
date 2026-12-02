@@ -1,11 +1,10 @@
 import { useCallback, useRef } from 'react';
-import { StackActions, useIsFocused, useNavigation, useScrollToTop } from '@react-navigation/native';
+import { useIsFocused, useNavigation, useScrollToTop } from '@react-navigation/native';
 import type { FlashListRef } from '@shopify/flash-list';
-import type { Topic } from '@/domain/forum/models';
 
 import { openForumSearchCustomTab } from '@/platform/android/forumSearchCustomTab';
 import { errorMessage } from '@/platform/network/errors';
-import { dispatchFocusedRoute, dispatchTopicRoute, manageContentSourcesAction } from '@/ui/navigation/appRouteActions';
+import { useTopicListNavigation } from '@/ui/navigation/appRouteActions';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 import type { SearchListItem } from './listItems';
 import { SearchScreen } from './SearchScreen';
@@ -109,14 +108,7 @@ export function SearchRoute() {
     [runControllerSearch]
   );
   const changeSearchSource = useLatestCallback(controller.setSearchSource);
-  const openTopic = useCallback(
-    (topic: Topic) => dispatchTopicRoute(() => dispatchFocusedRoute(navigation, StackActions.push('Topic', { topic }))),
-    [navigation]
-  );
-  const manageContentSources = useCallback(
-    () => dispatchFocusedRoute(navigation, manageContentSourcesAction()),
-    [navigation]
-  );
+  const { openTopic, manageContentSources } = useTopicListNavigation(navigation);
   return (
     <SearchScreen
       active={active}

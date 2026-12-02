@@ -46,6 +46,7 @@ type TopicAudioAdmission = {
 
 type TopicAudioSnapshot = Readonly<{
   duration: number;
+  ended: boolean;
   error: string | null;
   playing: boolean;
   playWhenReady: boolean;
@@ -66,6 +67,7 @@ type TopicAudioAttachment = {
 
 const IDLE_AUDIO_SNAPSHOT: TopicAudioSnapshot = Object.freeze({
   duration: 0,
+  ended: false,
   error: null,
   playing: false,
   playWhenReady: false,
@@ -80,6 +82,7 @@ function safeMediaTime(value: number) {
 function sameSnapshot(left: TopicAudioSnapshot, right: TopicAudioSnapshot) {
   return (
     left.duration === right.duration &&
+    left.ended === right.ended &&
     left.error === right.error &&
     left.playing === right.playing &&
     left.playWhenReady === right.playWhenReady &&
@@ -197,12 +200,10 @@ class TopicAudioSession {
     this.sources.set(id, descriptor);
     if (admission.admitted) {
       const snapshot = this.getSnapshot(id);
-      if (snapshot.status === 'error') {
-        if (this.retryRequested.delete(id)) {
-          this.load(id, false);
-        } else {
-          admission.settle('error');
-        }
+      if (this.retryRequested.delete(id)) {
+        this.load(id, false);
+      } else if (snapshot.status === 'error') {
+        admission.settle('error');
       } else if (this.currentRunId === id) {
         if (snapshot.status === 'ready') admission.settle('displayed');
         else if (snapshot.status === 'idle') this.load(id, false);
@@ -243,9 +244,9 @@ class TopicAudioSession {
     ) {
       state.handle.intent(true);
       state.run.pendingPlay = false;
-      if (snapshot.duration > 0 && snapshot.position >= snapshot.duration) {
+      if (snapshot.ended || (snapshot.duration > 0 && snapshot.position >= snapshot.duration)) {
         this.player.replay();
-        this.updateSnapshot(id, { position: 0 });
+        this.updateSnapshot(id, { ended: false, position: 0 });
       } else {
         this.player.play();
       }
@@ -268,7 +269,7 @@ class TopicAudioSession {
       state.handle.seek();
       this.player.currentTime = nextPosition;
     }
-    this.updateSnapshot(id, { position: nextPosition });
+    this.updateSnapshot(id, { ended: false, position: nextPosition });
   }
 
   requestRetry(id: string) {
@@ -315,17 +316,24 @@ class TopicAudioSession {
     this.rememberActivePosition();
     if (!this.retireSource()) return;
     const generation = this.runtimeGeneration;
+    const snapshot = this.getSnapshot(id);
     const run: AudioLoadRun = {
       id,
       descriptor,
-      restorePosition: this.getSnapshot(id).position,
+      restorePosition: snapshot.ended ? 0 : snapshot.position,
       pendingPlay: playWhenReady && this.active && !this.paused,
       cancelPreparation: null,
       diagnostic: playerLoadDiagnosticAttempt(descriptor.src, 'audio', generation)
     };
     this.sourceState = { phase: 'replacing', run };
     run.cancelPreparation = this.playback.prepare(id, 'audio', () => this.fail(run));
-    this.updateSnapshot(id, { error: null, playing: false, playWhenReady: run.pendingPlay, status: 'loading' });
+    this.updateSnapshot(id, {
+      ended: false,
+      error: null,
+      playing: false,
+      playWhenReady: run.pendingPlay,
+      status: 'loading'
+    });
     this.replaceQueue = this.replaceQueue.catch(() => undefined).then(() => this.replaceSource(run, generation));
   }
 
@@ -468,7 +476,7 @@ class TopicAudioSession {
     if (this.sourceState.phase !== 'active') return;
     const id = this.sourceState.run.id;
     const duration = this.getSnapshot(id).duration;
-    this.updateSnapshot(id, { playing: false, playWhenReady: false, position: duration });
+    this.updateSnapshot(id, { ended: true, playing: false, playWhenReady: false, position: duration });
   }
 
   private pauseActive() {

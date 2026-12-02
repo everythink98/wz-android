@@ -58,6 +58,7 @@ const TopicTableLayoutContext = createContext<{
 } | null>(null);
 const TopicTableSemanticContext = createContext<TopicTableSemanticIdentity | null>(null);
 const TopicTableScrollContext = createContext<TopicTableScrollStore | null>(null);
+export const TopicTableRowKeyContext = createContext('');
 
 export function TopicTableScrollProvider({ children }: { children: ReactNode }) {
   const store = useMemo<TopicTableScrollStore>(() => ({ offsets: new Map() }), []);
@@ -174,9 +175,15 @@ function frameContinuationStyle(part: ForumContentPart, style: ViewStyle): ViewS
 
 function useTopicHorizontalOffset(semanticId: string) {
   const scopeKey = useTopicSplitDisclosureScopeKey();
+  const rowKey = useContext(TopicTableRowKeyContext);
   const store = useContext(TopicTableScrollContext);
   const localOffset = useSharedValue(0);
   const syncKey = store && scopeKey && semanticId ? `${scopeKey}\u0000${semanticId}` : '';
+  useLayoutEffect(() => {
+    if (syncKey) return;
+    cancelAnimation(localOffset);
+    localOffset.set(0);
+  }, [localOffset, scopeKey, rowKey, syncKey, semanticId]);
   return useMemo(() => {
     if (!store || !syncKey) return localOffset;
     const current = store.offsets.get(syncKey) || makeMutable(0);
@@ -184,12 +191,6 @@ function useTopicHorizontalOffset(semanticId: string) {
     return current;
   }, [localOffset, store, syncKey]);
 }
-
-type HorizontalPanIntent = {
-  phase: 'unclaimed' | 'claimed';
-  startX: number;
-  startY: number;
-};
 
 export function TopicHorizontalScroll({
   accessibilityHint = '横向滑动查看更多',
@@ -221,19 +222,28 @@ export function TopicHorizontalScroll({
   const maximumOffset = useSharedValue(initialMaximum);
   const measuredWidth = useRef<number | null>(null);
   const selectionNativeId = useTopicSelectionHorizontalTarget(offset, maximumOffset);
-  const panIntent = useSharedValue<HorizontalPanIntent>({ phase: 'unclaimed', startX: 0, startY: 0 });
+  const claimed = useSharedValue(false);
+  const lastTouchX = useSharedValue(0);
+  const startTouchY = useSharedValue(0);
   const scrollViewRef = useAnimatedRef<ComponentRef<typeof Animated.ScrollView>>();
   const nativeContentGesture = useNativeGesture();
   const cancelNativeSelection = useTopicSelectionCancel();
 
   useAnimatedReaction(
-    () => offset.value,
+    () => Math.min(maximumOffset.value, offset.value),
     (currentOffset, previousOffset) => {
       if (currentOffset !== 0 || previousOffset !== null) scrollTo(scrollViewRef, currentOffset, 0, false);
     },
-    [offset, scrollViewRef]
+    [maximumOffset, offset, scrollViewRef]
   );
 
+  const followTouch = (event: { absoluteX: number }) => {
+    'worklet';
+    // Native pan translation can restart at zero when manual activation succeeds.
+    const delta = lastTouchX.value - event.absoluteX;
+    lastTouchX.value = event.absoluteX;
+    offset.value = Math.max(0, Math.min(maximumOffset.value, Math.min(maximumOffset.value, offset.value) + delta));
+  };
   const horizontalPan = usePanGesture({
     enabled,
     manualActivation: true,
@@ -241,35 +251,33 @@ export function TopicHorizontalScroll({
     block: nativeContentGesture,
     onTouchesDown: (event) => {
       'worklet';
-      panIntent.value = { ...panIntent.value, phase: 'unclaimed' };
+      claimed.value = false;
       const touch = event.allTouches[0];
       if (event.numberOfTouches !== 1 || maximumOffset.value <= 0 || !touch) {
         GestureStateManager.fail(event.handlerTag);
         return;
       }
-      const startX = touch.absoluteX;
-      panIntent.value = { ...panIntent.value, startX };
-      const startY = touch.absoluteY;
-      panIntent.value = { ...panIntent.value, startY };
+      lastTouchX.value = touch.absoluteX;
+      startTouchY.value = touch.absoluteY;
     },
     onTouchesMove: (event) => {
       'worklet';
       if (event.numberOfTouches !== 1 || maximumOffset.value <= 0) {
-        panIntent.value = { ...panIntent.value, phase: 'unclaimed' };
+        claimed.value = false;
         GestureStateManager.fail(event.handlerTag);
         return;
       }
-      if (panIntent.value.phase === 'claimed') return;
+      if (claimed.value) return;
       const touch = event.allTouches[0];
       if (!touch) {
         GestureStateManager.fail(event.handlerTag);
         return;
       }
-      const deltaX = touch.absoluteX - panIntent.value.startX;
-      const deltaY = touch.absoluteY - panIntent.value.startY;
+      const deltaX = touch.absoluteX - lastTouchX.value;
+      const deltaY = touch.absoluteY - startTouchY.value;
       if (Math.max(Math.abs(deltaX), Math.abs(deltaY)) < HORIZONTAL_INTENT_LOCK_DISTANCE) return;
       if (Math.abs(deltaX) > Math.abs(deltaY)) {
-        panIntent.value = { ...panIntent.value, phase: 'claimed' };
+        claimed.value = true;
         if (cancelNativeSelection) scheduleOnRN(cancelNativeSelection);
         GestureStateManager.activate(event.handlerTag);
         return;
@@ -280,10 +288,8 @@ export function TopicHorizontalScroll({
       'worklet';
       cancelAnimation(offset);
     },
-    onUpdate: (event) => {
-      'worklet';
-      offset.value = Math.max(0, Math.min(maximumOffset.value, offset.value - event.changeX));
-    },
+    onActivate: followTouch,
+    onUpdate: followTouch,
     onDeactivate: (event) => {
       'worklet';
       if (event.canceled) return;
@@ -295,9 +301,8 @@ export function TopicHorizontalScroll({
       measuredWidth.current = width;
       const maximum = Number.isFinite(width) ? Math.max(0, width - viewportWidth) : 0;
       maximumOffset.value = maximum;
-      if (offset.value > maximum) offset.value = maximum;
     },
-    [maximumOffset, offset, viewportWidth]
+    [maximumOffset, viewportWidth]
   );
   useLayoutEffect(() => {
     const width = contentWidth ?? measuredWidth.current;
@@ -308,7 +313,8 @@ export function TopicHorizontalScroll({
       const direction = nativeEvent.actionName === 'increment' ? 1 : nativeEvent.actionName === 'decrement' ? -1 : 0;
       if (!direction) return;
       const step = Math.max(48, viewportWidth * 0.8);
-      offset.value = Math.max(0, Math.min(maximumOffset.value, offset.value + direction * step));
+      const visible = Math.min(maximumOffset.value, offset.value);
+      offset.value = Math.max(0, Math.min(maximumOffset.value, visible + direction * step));
     },
     [maximumOffset, offset, viewportWidth]
   );

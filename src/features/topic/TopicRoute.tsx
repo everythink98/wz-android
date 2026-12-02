@@ -197,7 +197,7 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
   );
   const topicLayoutDetail = useStableTopicLayoutDetail(topicDetail);
   const mediaSessionIdentity = useForumMediaSessionIdentity(topic.source);
-  const packetScope = JSON.stringify([topic.source, topic.id, mediaSessionIdentity]);
+  const packetScope = JSON.stringify([topic.source, topic.id, runtime.account.sessionEpochs.linuxdo]);
   const [packetPage, setPacketPage] = useState<{ scope: string; url: string } | null>(null);
   const packetUrl = focused && packetPage?.scope === packetScope ? packetPage.url : null;
   useEffect(() => {
@@ -211,10 +211,11 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
       active: active && !runtime.networkProxyWebViewBlockMessage,
       username: packetUsername,
       revision: topicController.wholeTopicRevision + packetRefresh,
-      scope: packetScope
+      scope: JSON.stringify([packetScope, mediaSessionIdentity])
     }),
     [
       active,
+      mediaSessionIdentity,
       packetScope,
       packetRefresh,
       packetUsername,
@@ -463,6 +464,7 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
                   key={JSON.stringify([packetUrl, packetUsername, packetScope])}
                   url={packetUrl}
                   username={packetUsername}
+                  beginAuthorization={runtime.account.beginLinuxDoPacketAuthorization}
                   blockMessage={runtime.networkProxyWebViewBlockMessage}
                   onClose={() => {
                     setPacketPage(null);

@@ -25,7 +25,7 @@ export function resolveLoggedOutDevice(environment = process.env, resolveDevice 
   return device;
 }
 
-async function main() {
+export async function runLoggedOutDeviceReplay() {
   const device = resolveLoggedOutDevice();
   await runDeviceReplay({
     selectedDevice: device.id,
@@ -34,8 +34,8 @@ async function main() {
   });
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === scriptPath) {
-  main().catch((error) => {
+if (import.meta.main) {
+  runLoggedOutDeviceReplay().catch((error) => {
     console.error(error);
     process.exitCode = 1;
   });

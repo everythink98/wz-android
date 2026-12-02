@@ -132,6 +132,7 @@ open class ComposerKeyboardHost(context: ThemedReactContext) : ReactViewGroup(co
     fun resetHiddenLayout() { if (hiddenLayoutReady) hidePath = HidePath.FALLBACK_WAITING }
     var drawObserver: ViewTreeObserver? = null
     var drawListener: ViewTreeObserver.OnPreDrawListener? = null
+    var layoutDeadline: Runnable? = null
     sealed class CommitBinding(val observer: ViewTreeObserver?, val callback: Runnable?) {
       data object None : CommitBinding(null, null)
       class Registered(observer: ViewTreeObserver?, callback: Runnable) : CommitBinding(observer, callback)
@@ -522,7 +523,14 @@ open class ComposerKeyboardHost(context: ThemedReactContext) : ReactViewGroup(co
     }
     request.drawListener = listener
     request.drawObserver = viewTreeObserver.also { it.addOnPreDrawListener(listener) }
+    armLayoutDeadline(request) { fallback(request) }
     postInvalidateOnAnimation()
+  }
+
+  private fun armLayoutDeadline(request: HideRequest, onTimeout: () -> Unit) {
+    val deadline = Runnable { if (pending === request) onTimeout() }
+    request.layoutDeadline = deadline
+    postDelayed(deadline, LAYOUT_ACK_TIMEOUT_MS)
   }
 
   private fun clearFrameCommit(request: HideRequest) {
@@ -536,6 +544,8 @@ open class ComposerKeyboardHost(context: ThemedReactContext) : ReactViewGroup(co
   }
 
   private fun clearDrawWait(request: HideRequest) {
+    request.layoutDeadline?.let { removeCallbacks(it) }
+    request.layoutDeadline = null
     clearFrameCommit(request)
     request.drawListener?.let { listener ->
       request.drawObserver?.takeIf { it.isAlive }?.removeOnPreDrawListener(listener)
@@ -593,6 +603,7 @@ open class ComposerKeyboardHost(context: ThemedReactContext) : ReactViewGroup(co
     }
     request.drawListener = listener
     request.drawObserver = viewTreeObserver.also { it.addOnPreDrawListener(listener) }
+    armLayoutDeadline(request) { complete(request, false) }
     postInvalidateOnAnimation()
   }
 
@@ -639,6 +650,7 @@ open class ComposerKeyboardHost(context: ThemedReactContext) : ReactViewGroup(co
   }
 
   companion object {
+    private const val LAYOUT_ACK_TIMEOUT_MS = 1_000L
     private val HIDE_INTERPOLATOR = PathInterpolator(0.2f, 0f, 0f, 1f)
   }
 }

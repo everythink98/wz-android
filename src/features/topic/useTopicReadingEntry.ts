@@ -124,7 +124,11 @@ export function useTopicReadingEntry({
   useLayoutEffect(() => {
     if (!active || !ordinaryTopic || recorded.current === `${topic.source}:${topic.id}`) return;
     recorded.current = `${topic.source}:${topic.id}`;
-    commit({ type: 'visit', topic, at: new Date().toISOString() });
+    commit({
+      type: 'visit',
+      topic,
+      at: new Date().toISOString()
+    });
   }, [active, commit, ordinaryTopic, topic]);
 
   useEffect(() => {

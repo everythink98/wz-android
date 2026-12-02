@@ -89,11 +89,10 @@ function positiveInteger(value: string | number, name: string) {
 }
 
 function requiredText(value: string, message: string) {
-  const text = value.trim();
-  if (!text) {
+  if (!value.trim()) {
     throw new Error(message);
   }
-  return text;
+  return value;
 }
 
 export function buildDiscourseActionRequest(action: DiscourseAction): DiscourseActionRequest {
@@ -106,7 +105,7 @@ export function buildDiscourseActionRequest(action: DiscourseAction): DiscourseA
     };
   }
   if (action.type === 'create-boost') {
-    const content = requiredText(action.content, '请输入加电内容');
+    const content = requiredText(action.content.trim(), '请输入加电内容');
     if (content.length > 1000) throw new Error('加电内容过长');
     return {
       path: `/discourse-boosts/posts/${positiveInteger(action.postId, '帖子 id')}/boosts.json`,
@@ -140,7 +139,7 @@ export function buildDiscourseActionRequest(action: DiscourseAction): DiscourseA
     }
     const params = new URLSearchParams({
       post_id: positiveInteger(action.postId, '帖子 id'),
-      poll_name: requiredText(action.pollName, '投票名称不正确')
+      poll_name: requiredText(action.pollName.trim(), '投票名称不正确')
     });
     optionIds.forEach((id) => params.append('options[]', id));
     return {

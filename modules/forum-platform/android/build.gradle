@@ -16,6 +16,8 @@ android {
   testOptions {
     unitTests.returnDefaultValues = true
     unitTests.includeAndroidResources = true
+    // Host TLS and Robolectric's Android security providers have process-wide configuration.
+    unitTests.all { forkEvery = 1 }
   }
   sourceSets {
     test.java.srcDir('src/testShared/java')
@@ -24,6 +26,7 @@ android {
 }
 
 dependencies {
+  implementation(platform('com.squareup.okhttp3:okhttp-bom:4.12.1'))
   implementation('com.facebook.react:react-android')
   implementation project(':expo-image')
   implementation project(':expo-video')

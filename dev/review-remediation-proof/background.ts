@@ -1,4 +1,5 @@
 import { check } from '../proofCheck';
+import { assertProofStorageBindings } from '../reader-storage-proof/bindings';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as BackgroundTask from 'expo-background-task';
 import { File, Paths } from 'expo-file-system';
@@ -9,19 +10,13 @@ import { runNotificationBackgroundTask } from '@/app/notificationBackgroundTask'
 import { withReaderSettings } from '@/platform/storage/readerDataStore';
 import { diagnosticBuildContext } from '@/platform/diagnostics/nativeDiagnosticJournal';
 import {
-  clearNotificationSourceForContentDisable,
   defaultNotificationState,
   loadNotificationState,
-  recordNotificationDelivery,
+  notificationWorkerStore,
   saveNotificationState
 } from '@/platform/notifications/notificationStore';
 import { runNotificationBackgroundWorker } from '@/platform/notifications/notificationWorker';
-import {
-  dismissSourceNotificationExact,
-  notificationPermissionGranted,
-  presentSourceNotification,
-  reconcileSourceNotificationSlots
-} from '@/platform/notifications/notificationSystem';
+import { notificationWorkerSystem } from '@/platform/notifications/notificationSystem';
 
 const taskName = 'wz-isolated-headless-proof';
 const configFile = () => new File(Paths.cache, 'background-proof-config.json');
@@ -113,6 +108,7 @@ TaskManager.defineTask(taskName, async () => {
   const states = [AppState.currentState];
   const subscription = AppState.addEventListener('change', (state) => states.push(state));
   try {
+    await assertProofStorageBindings(config.token);
     check((await AsyncStorage.getItem('reader-storage-proof-owner')) === 'isolated', 'Unowned device');
     check(config.mode === 'success' || config.mode === 'deadline', 'Invalid mode');
     check(Number.isSafeInteger(config.run) && config.run > 0, 'Invalid periodic run sequence');
@@ -131,17 +127,8 @@ TaskManager.defineTask(taskName, async () => {
         probeAccess: async () => ({ identityKey: 'nodeseek:headless-proof', userId: 'headless-proof' }),
         listPage: async () => ({ items: [], quality: 'complete', hasMore: false, cursor: null })
       },
-      store: {
-        load: loadNotificationState,
-        record: recordNotificationDelivery,
-        clearForContentDisable: clearNotificationSourceForContentDisable
-      },
-      system: {
-        permissionGranted: notificationPermissionGranted,
-        reconcileDigests: reconcileSourceNotificationSlots,
-        presentDigest: presentSourceNotification,
-        dismissDigest: (_source, identifier) => dismissSourceNotificationExact(identifier)
-      }
+      store: notificationWorkerStore,
+      system: notificationWorkerSystem
     });
     const [result, settingsDeadline] = await Promise.all([
       worker,
@@ -173,6 +160,7 @@ TaskManager.defineTask(taskName, async () => {
 });
 
 export async function prepareBackgroundProof(mode: 'success' | 'deadline' | 'cleanup', token: string) {
+  await assertProofStorageBindings(token);
   check((await AsyncStorage.getItem('reader-storage-proof-owner')) === 'isolated', 'Unowned device');
   if (mode === 'cleanup') {
     await BackgroundTask.unregisterTaskAsync(taskName);

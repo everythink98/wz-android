@@ -10,7 +10,12 @@ import {
   type TopicEditableFields,
   type TopicEditResult
 } from '@/domain/forum/topicComposer';
-import { withRequestBeforeSend, type Fetcher, type RequestDispatchState } from '@/platform/network/request';
+import {
+  isDefinitiveHttpRejection,
+  withRequestBeforeSend,
+  type Fetcher,
+  type RequestDispatchState
+} from '@/platform/network/request';
 import { LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
 import { runLinuxDoAction } from './actionClient';
 import { loadLinuxDoTopicCreationContext } from './topicCreation';
@@ -44,6 +49,7 @@ export async function loadLinuxDoTopicEditContext(
       request: { path, method: 'GET', headers: {} }
     });
   const data = await read(`/t/${topicId}.json`);
+  if (!isRecord(data)) throw new Error('linux.do 未返回主帖身份');
   if (data.archetype === 'private_message') throw new Error('主帖编辑入口不支持私信');
   const stream = isRecord(data.post_stream) ? data.post_stream : {};
   const first = Array.isArray(stream.posts)
@@ -53,6 +59,7 @@ export async function loadLinuxDoTopicEditContext(
     throw new Error('linux.do 未返回主帖身份');
   const post = await read(`/posts/${first.id}.json`);
   if (
+    !isRecord(post) ||
     post.id !== first.id ||
     String(post.topic_id) !== topicId ||
     post.post_number !== 1 ||
@@ -82,7 +89,12 @@ export async function loadLinuxDoTopicEditContext(
     identityKey,
     permissions,
     rules,
-    original: { title: data.title, body: post.raw, categoryId: String(data.category_id), tags: tags(data.tags) }
+    original: {
+      title: data.title,
+      body: post.raw,
+      categoryId: /^[1-9]\d*$/.test(String(data.category_id)) ? String(data.category_id) : '',
+      tags: tags(data.tags)
+    }
   };
 }
 
@@ -140,8 +152,8 @@ export async function editLinuxDoTopic(
         context.permissions.title ? `/t/-/${draft.edit.topicId}.json` : `/t/${draft.edit.topicId}/tags`,
         payload
       );
-      const topic = isRecord(result.basic_topic) ? result.basic_topic : result;
-      if (String(topic.id) !== draft.edit.topicId)
+      const topic = isRecord(result) && isRecord(result.basic_topic) ? result.basic_topic : result;
+      if (!isRecord(result) || !isRecord(topic) || String(topic.id) !== draft.edit.topicId)
         return { status: 'unknown', message: 'linux.do 未确认主题属性的保存结果' };
       await record({
         ...metadata,
@@ -154,7 +166,12 @@ export async function editLinuxDoTopic(
       const result = await request(`/posts/${draft.edit.postId}.json`, {
         post: { raw: body, original_text: draft.edit.original.body }
       });
-      if (!isRecord(result.post) || result.post.id !== draft.edit.postId || typeof result.post.raw !== 'string')
+      if (
+        !isRecord(result) ||
+        !isRecord(result.post) ||
+        result.post.id !== draft.edit.postId ||
+        typeof result.post.raw !== 'string'
+      )
         return { status: 'unknown', message: 'linux.do 未确认正文的保存结果', confirmed: save.state.confirmed };
       await record({ body: result.post.raw });
     }
@@ -171,12 +188,15 @@ export async function editLinuxDoTopic(
         confirmed
       };
     }
+    const conflict = dispatch.mayHaveSent && isRecord(error) && error.editConflict === true;
     const known =
       save.state.kind !== 'checkpoint-failed' &&
-      (!dispatch.mayHaveSent || [400, 401, 403, 404, 409, 422, 429].includes(status));
+      (!dispatch.mayHaveSent ||
+        isDefinitiveHttpRejection(status) ||
+        (isRecord(error) && error.serverRejected === true));
     const message = error instanceof Error ? error.message : '保存失败';
     return {
-      status: !known ? 'unknown' : Object.keys(confirmed).length ? 'partial' : status === 409 ? 'conflict' : 'rejected',
+      status: !known ? 'unknown' : Object.keys(confirmed).length ? 'partial' : conflict ? 'conflict' : 'rejected',
       message: `${Object.keys(confirmed).length ? '部分修改已保存；' : ''}${!known ? '保存结果未知，请到原站核对' : message}`,
       confirmed
     };

@@ -1,3 +1,4 @@
+import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { createImageTouch } from '../imageTouchFixture';
 import { describe, expect, it, jest } from '@jest/globals';
 import { createStardustPayments } from '@/features/topic/actions/stardustPayments';
@@ -611,6 +612,7 @@ function ProductionContentList({
   active = true,
   actions,
   contentWidth = 320,
+  mediaSessionIdentity = 'selection-test',
   settings = selectionReaderData.settings,
   topic,
   quotedReplies,
@@ -624,6 +626,7 @@ function ProductionContentList({
   active?: boolean;
   actions?: Partial<React.ComponentProps<typeof TopicContentList>['actions']>;
   contentWidth?: number;
+  mediaSessionIdentity?: string;
   settings?: typeof selectionReaderData.settings;
   topic: ReturnType<typeof prepareTopicContent>;
   quotedReplies: Record<string, Reply>;
@@ -637,7 +640,7 @@ function ProductionContentList({
   const session = useTopicSessionController({ topic, notify: () => undefined });
   const topicScrollRef = React.useRef(null);
   const controller = useHtmlRenderingController({
-    mediaSessionIdentity: 'selection-test',
+    mediaSessionIdentity,
     onOpenExternalUrl,
     onOpenImagePreview,
     onOpenTopic: () => undefined,
@@ -673,10 +676,12 @@ function ProductionContentList({
         loadLinuxDoTemplates: unexpected,
         resolveLinuxDoUpload: unexpected,
         loadNodeSeekStardustStatus: unexpected,
+        loadNodeSeekStardustPaymentPage: unexpected,
         lockNodeSeekPoll: unexpected,
         payNodeSeekStardust: unexpected,
         stardustPayments,
         stardustPayer: 'nodeseek:fixture',
+        stardustReadScope: 'nodeseek:fixture:topic',
         submitReply: unexpected,
         uploadReplyImage: unexpected,
         uploadReplyImageMarkup: unexpected,
@@ -694,7 +699,7 @@ function ProductionContentList({
         ...controller,
         ...(renderers ? { htmlRenderers: { ...controller.htmlRenderers, ...renderers } } : {}),
         contentWidth,
-        mediaSessionIdentity: 'selection-test'
+        mediaSessionIdentity
       }}
       nodeSeekUserId={null}
       onImagePreviewDescriptors={() => undefined}
@@ -768,6 +773,59 @@ function ProductionContentList({
 }
 
 describe('topic rich-text selection', () => {
+  it('reuses opening selection rows when paging replies until a loaded floor fills the expanded quote', async () => {
+    const topic: TopicDetail = {
+      ...selectionTopic,
+      id: '42',
+      source: 'linuxdo',
+      url: 'https://linux.do/t/topic/42',
+      contentHtml:
+        '<p>opening body</p><aside class="quote" data-post="3" data-topic="42" data-username="reader">' +
+        '<div class="title">reader:</div><blockquote>quote preview</blockquote></aside>'
+    };
+    const reply = (floor: number): Reply => ({
+      author: 'reader',
+      floor,
+      createdAt: topic.createdAt,
+      contentHtml: `<p>full reply ${floor}</p>`
+    });
+    const tree = (replies: Reply[], width = 320) => (
+      <QueryTestWrapper>
+        <ProductionContentList
+          contentWidth={width}
+          topic={prepareTopicContent({ ...topic, replies, replyCount: 2 })}
+          quotedReplies={{}}
+        />
+      </QueryTestWrapper>
+    );
+    const screen = await render(tree([]));
+    const surface = () => screen.getByTestId('topic-selection-surface').props;
+    const selectionText = () =>
+      surface()
+        .rows.map((row: TopicSelectionItem) => row.selectionToken)
+        .join('\n');
+    await fireEvent.press(within(screen.getByTestId('topic-quote-42-3')).getByLabelText('展开'));
+    const preview = surface();
+    expect(selectionText()).toContain('quote preview');
+
+    const second = reply(2);
+    await screen.rerender(tree([second]));
+    expect(screen.getByText('full reply 2')).toBeTruthy();
+    expect(surface().rows === preview.rows).toBe(true);
+    expect(surface().revision).toBe(preview.revision);
+
+    const both = [second, reply(3)];
+    await screen.rerender(tree(both));
+    const expanded = surface();
+    expect(expanded.rows).not.toBe(preview.rows);
+    expect(expanded.revision).not.toBe(preview.revision);
+    expect(selectionText()).toContain('full reply 3');
+    expect(selectionText()).not.toContain('quote preview');
+    await screen.rerender(tree(both, 420));
+    expect(surface().rows[0].nativeId).not.toBe(expanded.rows[0].nativeId);
+    expect(surface().revision).not.toBe(expanded.revision);
+  });
+
   it('keeps unchanged reply text context stable as the visible window moves', async () => {
     const textCommits = jest.fn<(selectable: boolean | undefined) => void>();
     const Strong: CustomTextualRenderer = (props) => {
@@ -815,6 +873,33 @@ describe('topic rich-text selection', () => {
       }
       expect(textCommits).not.toHaveBeenCalled();
       expect(view.getByText('reply 4')).toBeTruthy();
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it('opens the authored destination when a large sticker in a text paragraph is pressed', async () => {
+    const href = 'https://example.org/original-sticker';
+    const topic = prepareTopicContent({
+      ...selectionTopic,
+      source: 'nodeseek',
+      url: 'https://www.nodeseek.com/post-42-1',
+      contentHtml: `<p>before <a href="${href}"><img class="sticker" width="100" height="100" src="https://www.nodeseek.com/static/image/sticker/ac/01.png" alt="大贴纸"></a> after</p>`
+    });
+    const onOpenExternalUrl = jest.fn();
+    const view = await render(
+      <QueryTestWrapper>
+        <ProductionContentList
+          topic={topic}
+          quotedReplies={{}}
+          contentWidth={360}
+          onOpenExternalUrl={onOpenExternalUrl}
+        />
+      </QueryTestWrapper>
+    );
+    try {
+      await fireEvent.press(within(view.getByTestId('forum-sticker-row')).getByRole('link'));
+      expect(onOpenExternalUrl).toHaveBeenCalledWith(href);
     } finally {
       await view.unmount();
     }
@@ -932,7 +1017,8 @@ describe('topic rich-text selection', () => {
     await fireEvent.press(view.getByRole('link', { name: '红包封面' }));
     const [opened, other] =
       kind === 'page' ? [onOpenExternalUrl, onOpenImagePreview] : [onOpenImagePreview, onOpenExternalUrl];
-    expect(opened).toHaveBeenCalledWith(href);
+    if (kind === 'image') expect(opened).toHaveBeenCalledWith(href, undefined, undefined, undefined, href);
+    else expect(opened).toHaveBeenCalledWith(href);
     expect(opened).toHaveBeenCalledTimes(1);
     expect(other).not.toHaveBeenCalled();
   });
@@ -1392,6 +1478,37 @@ describe('topic rich-text selection', () => {
     expect(onOpenImagePreview).toHaveBeenCalledWith(imageUrl, undefined, undefined, undefined, undefined);
   });
 
+  it('drops a pending local vote when the same topic is rebound to another account', async () => {
+    const topic = prepareTopicContent({
+      ...selectionTopic,
+      contentHtml: '<p>选择一个选项</p>',
+      polls: [
+        {
+          id: 'sample',
+          options: [
+            { id: 'a', label: '甲' },
+            { id: 'b', label: '乙' }
+          ]
+        }
+      ]
+    });
+    const tree = (owner: string) => (
+      <QueryTestWrapper>
+        <ProductionContentList
+          actions={{ decisionFor: () => ({ allowed: true, reason: 'allowed' }) }}
+          mediaSessionIdentity={owner}
+          quotedReplies={{}}
+          topic={topic}
+        />
+      </QueryTestWrapper>
+    );
+    const view = await render(tree('nodeseek:1'));
+    await fireEvent.press(view.getByRole('radio', { name: '甲' }));
+    expect(view.getByRole('radio', { name: '甲' }).props.accessibilityState.checked).toBe(true);
+    await view.rerender(tree('nodeseek:2'));
+    expect(view.getByRole('radio', { name: '甲' }).props.accessibilityState.checked).toBe(false);
+  });
+
   it('keeps Stardust status and payment guards while using the latest actions', async () => {
     const topic = prepareTopicContent({
       ...selectionTopic,
@@ -1405,6 +1522,7 @@ describe('topic rich-text selection', () => {
       decisionFor: () => ({ allowed: true, reason: 'allowed' as const }),
       loadNodeSeekStardustStatus: jest.fn(async () => ({
         participantCount: 2,
+        paymentCount: 2,
         totalAmount: 10,
         paid: false,
         closed: false
@@ -1428,7 +1546,7 @@ describe('topic rich-text selection', () => {
       if (active) expect(view.getByRole('button', { name: '支付 5 Stardust' })).toBeDisabled();
     }
     expect(actions.loadNodeSeekStardustStatus).toHaveBeenCalledTimes(1);
-    expect(view.getByText('2 人已付 · 累计 10 Stardust')).toBeTruthy();
+    expect(view.getByText('2 人已付 · 2 笔付款 · 累计 10 Stardust')).toBeTruthy();
     await view.rerender(tree({ ...actions, decisionFor: () => ({ allowed: false, reason: 'login-required' }) }));
     expect(view.getByRole('button', { name: '支付 5 Stardust' })).toBeDisabled();
     const latestPay = jest.fn(async () => 'unknown' as const);
@@ -1476,6 +1594,16 @@ describe('topic rich-text selection', () => {
     await view.rerender(tree(true));
     expect(view.getByRole('button', { name: policy.acceptLabel })).toBeDisabled();
     expect(view.getByText('尚未确认阅读当前版本')).toBeTruthy();
+    await view.rerender(
+      <QueryTestWrapper>
+        <ProductionContentList
+          topic={topic}
+          quotedReplies={{}}
+          actions={{ decisionFor: () => ({ allowed: false, reason: 'unsupported' }) }}
+        />
+      </QueryTestWrapper>
+    );
+    expect(view.getAllByTestId('discourse-policy-121')).toHaveLength(1);
   });
 
   it('keeps table hosts mounted across lifecycle and unrelated reading settings updates', async () => {
@@ -1518,10 +1646,7 @@ describe('topic rich-text selection', () => {
   });
 
   it.each([false, true])('owns a rejected native selection cancellation after unmount=%s', async (unmount) => {
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const recordedEvents = captureDiagnosticEvents();
     const row = compileForumContent({ html: '<p>private selection</p>', role: 'opening', source: 'linuxdo' }).rows[0]!;
     let rejectCancellation!: (error: Error) => void;
     const cancellation = new Promise<void>((_resolve, reject) => {
@@ -1574,7 +1699,7 @@ describe('topic rich-text selection', () => {
         expect(await observedRejection).toBe(error);
       });
       expect(mockCancelNativeSelection).toHaveBeenCalledTimes(1);
-      expect(lines.map((line) => JSON.parse(line))).toContainEqual(
+      expect(recordedEvents).toContainEqual(
         expect.objectContaining({
           operation: 'selection-error',
           phase: 'finish',
@@ -1583,7 +1708,9 @@ describe('topic rich-text selection', () => {
           outcome: 'failure'
         })
       );
-      expect(lines.join('')).not.toMatch(/PRIVATE_SELECTION_COMMAND|private-row|private-session|private selection/);
+      expect(JSON.stringify(recordedEvents)).not.toMatch(
+        /PRIVATE_SELECTION_COMMAND|private-row|private-session|private selection/
+      );
       if (view) {
         expect(view.getByText('selection content')).toBeTruthy();
         expect(mockPreventRemove).toBe(true);
@@ -1596,10 +1723,7 @@ describe('topic rich-text selection', () => {
   });
 
   it('records current native selection errors and ignores stale documents without exposing selection contents', async () => {
-    const lines: string[] = [];
-    setDiagnosticWriter((line) => {
-      lines.push(line);
-    });
+    const recordedEvents = captureDiagnosticEvents();
     try {
       const row = compileForumContent({ html: '<p>private selected text</p>', role: 'opening', source: 'nodeseek' })
         .rows[0]!;
@@ -1617,7 +1741,7 @@ describe('topic rich-text selection', () => {
       await fireEvent(surface, 'selectionError', {
         nativeEvent: { code: 'copy-mapping-mismatch', revision: 'old-document' }
       });
-      expect(lines).toHaveLength(0);
+      expect(recordedEvents).toHaveLength(0);
       await fireEvent(surface, 'selectionError', {
         nativeEvent: {
           code: 'copy-mapping-mismatch',
@@ -1626,7 +1750,7 @@ describe('topic rich-text selection', () => {
           text: 'private selected text'
         }
       });
-      expect(lines.map((line) => JSON.parse(line))).toContainEqual(
+      expect(recordedEvents).toContainEqual(
         expect.objectContaining({
           operation: 'selection-error',
           phase: 'finish',
@@ -1634,7 +1758,7 @@ describe('topic rich-text selection', () => {
           outcome: 'failure'
         })
       );
-      expect(lines.join('')).not.toMatch(/private selected text|private-row|private-session/);
+      expect(JSON.stringify(recordedEvents)).not.toMatch(/private selected text|private-row|private-session/);
     } finally {
       setDiagnosticWriter(null);
     }

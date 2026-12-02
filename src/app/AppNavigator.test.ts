@@ -4,7 +4,7 @@ import type { Topic, UserReference } from '@/domain/forum/models';
 
 const navigation = vi.hoisted(() => ({
   dispatch: vi.fn(),
-  getCurrentRoute: vi.fn(),
+  getRootState: vi.fn(),
   navigate: vi.fn(),
   isReady: vi.fn(() => true)
 }));
@@ -35,7 +35,6 @@ describe('navigation commands', () => {
     navigation.dispatch.mockClear();
     navigation.navigate.mockClear();
     navigation.isReady.mockReturnValue(true);
-    navigation.getCurrentRoute.mockReturnValue({ key: 'feed', name: 'feed' });
   });
 
   it('returns tab destinations through the existing MainTabs route', () => {
@@ -47,23 +46,39 @@ describe('navigation commands', () => {
   });
 
   it('leaves hardware back to every native stack route', () => {
+    const tabs = { key: 'tabs', name: 'MainTabs', state: { index: 0, routes: [{ name: 'more' }] } };
     for (const name of [
       'Topic',
+      'TopicComposer',
       'User',
       'Library',
       'NotificationDetail',
       'NotificationSettings',
       'ReadingSettings',
+      'NetworkSettings',
+      'NodeSeekCredits',
       'LinuxDoCredit'
     ]) {
-      navigation.getCurrentRoute.mockReturnValue({ key: name, name });
+      navigation.getRootState.mockReturnValue({ index: 1, routes: [tabs, { key: name, name }] });
       expect(isNativeStackScreen()).toBe(true);
     }
 
-    navigation.getCurrentRoute.mockReturnValue({ key: 'more', name: 'more' });
+    for (const name of ['feed', 'search', 'more', 'notifications']) {
+      navigation.getRootState.mockReturnValue({
+        index: 0,
+        routes: [{ ...tabs, state: { index: 0, routes: [{ name }] } }]
+      });
+      expect(isNativeStackScreen()).toBe(false);
+    }
+    navigation.getRootState.mockReturnValue(undefined);
     expect(isNativeStackScreen()).toBe(false);
-    navigation.getCurrentRoute.mockReturnValue({ key: 'notifications', name: 'notifications' });
+  });
+
+  it('leaves back to the system before the navigation container is mounted', () => {
+    navigation.isReady.mockReturnValue(false);
+    navigation.getRootState.mockClear();
     expect(isNativeStackScreen()).toBe(false);
+    expect(navigation.getRootState).not.toHaveBeenCalled();
   });
 
   it('pushes each detail route with its canonical data', () => {

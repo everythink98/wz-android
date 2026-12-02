@@ -75,10 +75,10 @@ type TopicBodyMediaEntry = {
   kind: TopicBodyMediaKind;
   listener: (snapshot: TopicBodyMediaSnapshot) => void;
   priority: TopicBodyMediaPriority;
+  published: { admitted: boolean; attachmentRevision: number; attempt: number; failure: TopicBodyMediaFailure };
   requestIdentity: string;
   rowKey: string;
   sequence: number;
-  snapshot: TopicBodyMediaSnapshot;
   state: TopicBodyMediaEntryState;
 };
 
@@ -88,15 +88,6 @@ const PRIORITY_ORDER: Record<TopicBodyMediaPriority, number> = {
   prefetch: 2,
   upgrade: 3
 };
-
-function sameSnapshot(left: TopicBodyMediaSnapshot, right: TopicBodyMediaSnapshot) {
-  return (
-    left.admitted === right.admitted &&
-    left.attachmentKey === right.attachmentKey &&
-    left.attemptId === right.attemptId &&
-    left.failure === right.failure
-  );
-}
 
 class TopicBodyMediaCoordinator {
   private active: boolean;
@@ -125,8 +116,8 @@ class TopicBodyMediaCoordinator {
   private timerDeadline: number | null = null;
   private timeoutCount = 0;
   private timerHighWater = 0;
-  private visibleRowKeys: readonly string[];
-  private viewportRowKeys: readonly string[];
+  private visibleRows: ReadonlySet<string>;
+  private viewportRowOrder: ReadonlyMap<string, number>;
   private viewportListeners = new Map<string, Set<() => void>>();
   private warmHighWater = 0;
   private warmKeys = new Set<string>();
@@ -142,8 +133,8 @@ class TopicBodyMediaCoordinator {
     this.onDiagnosticFinish = onDiagnosticFinish;
     this.paused = paused;
     this.runtimeGeneration = runtimeGeneration;
-    this.visibleRowKeys = visibleRowKeys;
-    this.viewportRowKeys = viewportRowKeys;
+    this.visibleRows = new Set(visibleRowKeys);
+    this.viewportRowOrder = new Map(viewportRowKeys.map((key, index) => [key, index]));
   }
 
   observeDisplayedRows(listener: ((rows: ReadonlySet<string>) => void) | undefined) {
@@ -173,15 +164,10 @@ class TopicBodyMediaCoordinator {
       kind: options.kind,
       listener,
       priority: options.priority,
+      published: { admitted: false, attachmentRevision: 0, attempt: 0, failure: null },
       requestIdentity: options.requestIdentity,
       rowKey: options.rowKey,
       sequence: this.sequence++,
-      snapshot: {
-        admitted: false,
-        attachmentKey: `${options.key}:attachment:0`,
-        attemptId: `${options.key}:0`,
-        failure: null
-      },
       state: { phase: 'waiting' }
     };
     const identityFailure = this.failedIdentities.get(entry.requestIdentity);
@@ -202,19 +188,21 @@ class TopicBodyMediaCoordinator {
   updateGate({ active, paused, visibleRowKeys, viewportRowKeys }: CoordinatorGate) {
     this.active = active;
     this.paused = paused;
-    this.visibleRowKeys = visibleRowKeys;
-    const previous = this.viewportRowKeys;
-    this.viewportRowKeys = viewportRowKeys;
-    if (previous !== viewportRowKeys) {
-      for (const [key, listeners] of this.viewportListeners) {
-        if (previous.includes(key) !== viewportRowKeys.includes(key)) listeners.forEach((listener) => listener());
-      }
+    this.visibleRows = new Set(visibleRowKeys);
+    const previous = this.viewportRowOrder;
+    const current = new Map(viewportRowKeys.map((key, index) => [key, index]));
+    this.viewportRowOrder = current;
+    for (const key of previous.keys()) {
+      if (!current.has(key)) this.viewportListeners.get(key)?.forEach((listener) => listener());
+    }
+    for (const key of current.keys()) {
+      if (!previous.has(key)) this.viewportListeners.get(key)?.forEach((listener) => listener());
     }
     this.recompute();
   }
 
   inViewport(key: string) {
-    return this.viewportRowKeys.includes(key);
+    return this.viewportRowOrder.has(key);
   }
 
   subscribeViewport(key: string, listener: () => void) {
@@ -257,10 +245,11 @@ class TopicBodyMediaCoordinator {
   restartRunningForRuntimeGeneration(generation: number) {
     if (!Number.isSafeInteger(generation) || generation <= this.runtimeGeneration) return;
     this.runtimeGeneration = generation;
-    const deadline = Date.now() + MEDIA_NO_PROGRESS_TIMEOUT_MS;
+    const deadline = monotonicNowMs() + MEDIA_NO_PROGRESS_TIMEOUT_MS;
     let restarted = false;
-    for (const entry of this.entries.values()) {
-      if (entry.state.phase !== 'running') continue;
+    for (const key of this.warmKeys) {
+      const entry = this.entries.get(key);
+      if (entry?.state.phase !== 'running') continue;
       this.cancelCount += 1;
       entry.attempt += 1;
       entry.attachmentRevision += 1;
@@ -287,10 +276,11 @@ class TopicBodyMediaCoordinator {
     } else {
       this.displayCount += 1;
       entry.state = { phase: 'displayed' };
-      this.failedIdentities.delete(entry.requestIdentity);
-      for (const duplicate of this.entries.values()) {
-        if (duplicate.requestIdentity === entry.requestIdentity && duplicate.state.phase === 'failed') {
-          duplicate.state = { phase: 'waiting' };
+      if (this.failedIdentities.delete(entry.requestIdentity)) {
+        for (const duplicate of this.entries.values()) {
+          if (duplicate.requestIdentity === entry.requestIdentity && duplicate.state.phase === 'failed') {
+            duplicate.state = { phase: 'waiting' };
+          }
         }
       }
     }
@@ -309,7 +299,7 @@ class TopicBodyMediaCoordinator {
       return;
     }
     const previousDeadline = entry.state.deadline;
-    const deadline = Date.now() + MEDIA_NO_PROGRESS_TIMEOUT_MS;
+    const deadline = monotonicNowMs() + MEDIA_NO_PROGRESS_TIMEOUT_MS;
     entry.state.lastProgressValue = value;
     entry.state.deadline = deadline;
     if (
@@ -343,10 +333,12 @@ class TopicBodyMediaCoordinator {
 
   dispose() {
     if (this.disposed) return;
-    for (const entry of this.entries.values()) {
-      if (entry.state.phase === 'running') this.cancelCount += 1;
+    let runningCount = 0;
+    for (const key of this.warmKeys) {
+      if (this.entries.get(key)?.state.phase === 'running') runningCount += 1;
     }
-    this.captureHighWater();
+    this.cancelCount += runningCount;
+    this.captureHighWater(runningCount);
     this.finishDiagnosticAggregate();
     this.disposed = true;
     this.recomputeScheduled = false;
@@ -358,19 +350,15 @@ class TopicBodyMediaCoordinator {
     this.explicitlyRetriedIdentities.clear();
     this.failedIdentities.clear();
     this.warmKeys.clear();
+    this.viewportListeners.clear();
+    this.displayedRowsListener = undefined;
   }
 
   isDisposed() {
     return this.disposed;
   }
 
-  private captureHighWater(runningCount?: number) {
-    if (runningCount === undefined) {
-      runningCount = 0;
-      for (const entry of this.entries.values()) {
-        if (entry.state.phase === 'running') runningCount += 1;
-      }
-    }
+  private captureHighWater(runningCount: number) {
     this.warmHighWater = Math.max(this.warmHighWater, this.warmKeys.size);
     this.runningHighWater = Math.max(this.runningHighWater, runningCount);
     this.timerHighWater = Math.max(this.timerHighWater, this.timer ? 1 : 0);
@@ -453,13 +441,25 @@ class TopicBodyMediaCoordinator {
       : `${entry.key}:${entry.sequence}:${entry.attempt}`;
   }
 
-  private snapshotFor(entry: TopicBodyMediaEntry): TopicBodyMediaSnapshot {
-    return {
-      admitted: entry.state.phase === 'displayed' || (this.warmKeys.has(entry.key) && entry.state.phase === 'running'),
+  private publishSnapshot(entry: TopicBodyMediaEntry) {
+    const admitted =
+      entry.state.phase === 'displayed' || (entry.state.phase === 'running' && this.warmKeys.has(entry.key));
+    const failure = entry.state.phase === 'failed' ? entry.state.failure : null;
+    const previous = entry.published;
+    if (
+      previous.admitted === admitted &&
+      previous.failure === failure &&
+      previous.attempt === entry.attempt &&
+      previous.attachmentRevision === entry.attachmentRevision
+    )
+      return;
+    entry.published = { admitted, attachmentRevision: entry.attachmentRevision, attempt: entry.attempt, failure };
+    entry.listener({
+      admitted,
       attachmentKey: `${entry.key}:attachment:${entry.attachmentRevision}`,
       attemptId: this.attemptIdFor(entry),
-      failure: entry.state.phase === 'failed' ? entry.state.failure : null
-    };
+      failure
+    });
   }
 
   private scheduleRecompute() {
@@ -474,75 +474,68 @@ class TopicBodyMediaCoordinator {
   private recompute() {
     if (this.disposed) return;
     this.recomputeScheduled = false;
-    const rowOrder = new Map(this.viewportRowKeys.map((rowKey, index) => [rowKey, index]));
-    const visibleRows = new Set(this.visibleRowKeys);
-    const eligible = [...this.entries.values()]
-      .filter(
-        (entry) =>
-          rowOrder.has(entry.rowKey) &&
-          (entry.kind !== 'audio' || visibleRows.has(entry.rowKey)) &&
-          entry.state.phase !== 'failed' &&
-          entry.state.phase !== 'displayed'
+    const rowOrder = this.viewportRowOrder;
+    const visibleRows = this.visibleRows;
+    const eligible: TopicBodyMediaEntry[] = [];
+    for (const entry of this.entries.values()) {
+      if (
+        rowOrder.has(entry.rowKey) &&
+        (entry.kind !== 'audio' || visibleRows.has(entry.rowKey)) &&
+        entry.state.phase !== 'failed' &&
+        entry.state.phase !== 'displayed'
       )
-      .sort((left, right) => {
-        const leftRunning = left.state.phase === 'running';
-        const rightRunning = right.state.phase === 'running';
-        const leftVisibleRunning = leftRunning && visibleRows.has(left.rowKey);
-        const rightVisibleRunning = rightRunning && visibleRows.has(right.rowKey);
-        return (
-          PRIORITY_ORDER[left.priority] - PRIORITY_ORDER[right.priority] ||
-          Number(rightVisibleRunning) - Number(leftVisibleRunning) ||
-          (rowOrder.get(left.rowKey) ?? 0) - (rowOrder.get(right.rowKey) ?? 0) ||
-          Number(rightRunning) - Number(leftRunning) ||
-          left.sequence - right.sequence
-        );
-      });
-    const scheduledKeys = new Set<string>();
+        eligible.push(entry);
+    }
+    eligible.sort((left, right) => {
+      const leftRunning = left.state.phase === 'running';
+      const rightRunning = right.state.phase === 'running';
+      const leftVisibleRunning = leftRunning && visibleRows.has(left.rowKey);
+      const rightVisibleRunning = rightRunning && visibleRows.has(right.rowKey);
+      return (
+        PRIORITY_ORDER[left.priority] - PRIORITY_ORDER[right.priority] ||
+        Number(rightVisibleRunning) - Number(leftVisibleRunning) ||
+        (rowOrder.get(left.rowKey) ?? 0) - (rowOrder.get(right.rowKey) ?? 0) ||
+        Number(rightRunning) - Number(leftRunning) ||
+        left.sequence - right.sequence
+      );
+    });
+    const scheduled = new Map<string, TopicBodyMediaEntry>();
     if (this.active) {
       const scheduledIdentities = new Set<string>();
       let scheduledOriginalCount = 0;
       for (const entry of eligible) {
-        if (scheduledKeys.size >= MAX_IN_FLIGHT_BODY_MEDIA) break;
+        if (scheduled.size >= MAX_IN_FLIGHT_BODY_MEDIA) break;
         if (this.paused && entry.state.phase !== 'running') continue;
         if (scheduledIdentities.has(entry.requestIdentity)) continue;
         if (entry.kind === 'original' && scheduledOriginalCount >= 1) continue;
-        scheduledKeys.add(entry.key);
+        scheduled.set(entry.key, entry);
         scheduledIdentities.add(entry.requestIdentity);
         if (entry.kind === 'original') scheduledOriginalCount += 1;
       }
     }
     // Every running request must also have a renderable warm instance, even after duplicates.
-    this.warmKeys = new Set(scheduledKeys);
+    const previousWarmKeys = this.warmKeys;
+    this.warmKeys = new Set(scheduled.keys());
     for (const entry of eligible) {
       if (this.warmKeys.size >= MAX_WARM_BLOCK_MEDIA) break;
       this.warmKeys.add(entry.key);
     }
 
-    let runningCount = 0;
-    let runningOriginalCount = 0;
-    const runningIdentities = new Set<string>();
-    for (const entry of this.entries.values()) {
-      if (entry.state.phase === 'running' && !scheduledKeys.has(entry.key)) {
+    for (const key of previousWarmKeys) {
+      const entry = this.entries.get(key);
+      if (entry?.state.phase === 'running' && !scheduled.has(key)) {
         this.cancelCount += 1;
         entry.state = { phase: 'waiting' };
       }
-      if (entry.state.phase === 'running') {
-        runningCount += 1;
-        runningIdentities.add(entry.requestIdentity);
-        if (entry.kind === 'original') runningOriginalCount += 1;
-      }
     }
 
-    if (this.active && !this.paused) {
-      for (const entry of eligible) {
-        if (runningCount >= MAX_IN_FLIGHT_BODY_MEDIA) break;
-        if (!scheduledKeys.has(entry.key) || entry.state.phase !== 'waiting') continue;
-        if (runningIdentities.has(entry.requestIdentity)) continue;
-        if (entry.kind === 'original' && runningOriginalCount >= 1) continue;
+    let nextDeadline: number | null = null;
+    for (const entry of scheduled.values()) {
+      if (entry.state.phase === 'waiting') {
         entry.attempt += 1;
         entry.state = {
           phase: 'running',
-          deadline: Date.now() + MEDIA_NO_PROGRESS_TIMEOUT_MS,
+          deadline: monotonicNowMs() + MEDIA_NO_PROGRESS_TIMEOUT_MS,
           lastProgressValue: null
         };
         const responseReadyAt = this.diagnosticSession?.responseReadyAt;
@@ -553,24 +546,19 @@ class TopicBodyMediaCoordinator {
         ) {
           this.firstMediaElapsedMs = Math.max(0, Math.floor(monotonicNowMs() - responseReadyAt));
         }
-        runningCount += 1;
-        if (entry.kind === 'original') runningOriginalCount += 1;
-        runningIdentities.add(entry.requestIdentity);
+      }
+      if (entry.state.phase === 'running') {
+        nextDeadline = nextDeadline === null ? entry.state.deadline : Math.min(nextDeadline, entry.state.deadline);
       }
     }
 
-    this.scheduleTimer();
-    this.captureHighWater(runningCount);
+    this.replaceTimer(nextDeadline);
+    this.captureHighWater(scheduled.size);
+    const displayedRows = new Set<string>();
     for (const entry of this.entries.values()) {
-      const next = this.snapshotFor(entry);
-      if (!sameSnapshot(entry.snapshot, next)) {
-        entry.snapshot = next;
-        entry.listener(next);
-      }
+      if (entry.state.phase === 'displayed') displayedRows.add(entry.rowKey);
+      this.publishSnapshot(entry);
     }
-    const displayedRows = new Set(
-      [...this.entries.values()].filter((entry) => entry.state.phase === 'displayed').map((entry) => entry.rowKey)
-    );
     if (
       displayedRows.size !== this.displayedRows.size ||
       [...displayedRows].some((key) => !this.displayedRows.has(key))
@@ -583,11 +571,16 @@ class TopicBodyMediaCoordinator {
   private scheduleTimer() {
     if (this.disposed) return;
     let nextDeadline: number | null = null;
-    for (const entry of this.entries.values()) {
-      if (entry.state.phase === 'running') {
+    for (const key of this.warmKeys) {
+      const entry = this.entries.get(key);
+      if (entry?.state.phase === 'running') {
         nextDeadline = nextDeadline === null ? entry.state.deadline : Math.min(nextDeadline, entry.state.deadline);
       }
     }
+    this.replaceTimer(nextDeadline);
+  }
+
+  private replaceTimer(nextDeadline: number | null) {
     if (nextDeadline === null) {
       if (this.timer) clearTimeout(this.timer);
       this.timer = null;
@@ -601,11 +594,12 @@ class TopicBodyMediaCoordinator {
       () => {
         this.timer = null;
         this.timerDeadline = null;
-        const now = Date.now();
+        const now = monotonicNowMs();
         const timedOutIdentities = new Map<string, boolean>();
         let timedOutCount = 0;
-        for (const entry of this.entries.values()) {
-          if (entry.state.phase === 'running' && entry.state.deadline <= now) {
+        for (const key of this.warmKeys) {
+          const entry = this.entries.get(key);
+          if (entry?.state.phase === 'running' && entry.state.deadline <= now) {
             if (entry.kind !== 'audio' && entry.kind !== 'video') {
               recordImageBudgetTimeout(entry.requestIdentity, MEDIA_NO_PROGRESS_TIMEOUT_MS);
             } else recordMediaBudgetTimeout(entry.requestIdentity, entry.kind, MEDIA_NO_PROGRESS_TIMEOUT_MS);
@@ -624,7 +618,7 @@ class TopicBodyMediaCoordinator {
         }
         this.recompute();
       },
-      Math.max(0, nextDeadline - Date.now())
+      Math.max(0, nextDeadline - monotonicNowMs())
     );
   }
 }
@@ -649,6 +643,8 @@ type CoordinatorGate = {
 };
 
 const TopicBodyMediaCoordinatorContext = createContext<TopicBodyMediaCoordinator | null>(null);
+const TopicBodyPlaybackEnabledContext = createContext(true);
+export const useTopicBodyPlaybackEnabled = () => useContext(TopicBodyPlaybackEnabledContext);
 const TopicBodyMediaRowContext = createContext('');
 
 export function TopicBodyMediaCoordinatorProvider({
@@ -745,7 +741,9 @@ function TopicBodyMediaCoordinatorSessionProvider({
     <TopicBodyMediaCoordinatorContext.Provider value={coordinator}>
       <MediaPlaybackSessionContext.Provider value={playback}>
         <TopicAudioSessionProvider active={active} paused={paused} runtimeGeneration={runtimeGeneration}>
-          {children}
+          <TopicBodyPlaybackEnabledContext.Provider value={active && !paused}>
+            {children}
+          </TopicBodyPlaybackEnabledContext.Provider>
         </TopicAudioSessionProvider>
       </MediaPlaybackSessionContext.Provider>
     </TopicBodyMediaCoordinatorContext.Provider>

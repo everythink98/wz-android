@@ -120,8 +120,8 @@ function parseV2exMemberReplies(
 ) {
   const referenceTimeMs = Date.now();
   const occurrences = new Map<string, number>();
-  const items = root
-    .querySelectorAll('.dock_area')
+  const rows = root.querySelectorAll('.dock_area');
+  const items = rows
     .map((element) => {
       const topicLink = element.querySelector('a[href*="/t/"]');
       const href = topicLink?.getAttribute('href') || '';
@@ -172,10 +172,16 @@ function parseV2exMemberReplies(
       };
     })
     .filter(Boolean) as UserReplyActivity[];
-  return {
-    items,
-    nextCursor: nextV2exMemberPageCursor(root, page, `${memberUrl(username)}/replies`)
-  };
+  return annotateSourceDiagnosticSummary(
+    { items, nextCursor: nextV2exMemberPageCursor(root, page, `${memberUrl(username)}/replies`) },
+    {
+      parserVariant: 'html-user-replies',
+      candidateCount: rows.length,
+      validCount: items.length,
+      droppedCount: rows.length - items.length,
+      isExpectedEmpty: rows.length === 0
+    }
+  );
 }
 
 function parseV2exAtomFeed(xml: string, username: string, avatar?: string) {
@@ -190,7 +196,8 @@ function parseV2exAtomFeed(xml: string, username: string, avatar?: string) {
       const link = links.find((item) => isRecord(item) && typeof item.href === 'string') || {};
       const href = isRecord(link) ? String(link.href || '') : '';
       const id = href.match(/\/t\/(\d+)/)?.[1] || String(entry.id || '').match(/\/t\/(\d+)/)?.[1];
-      const rawTitle = String(entry.title || '').trim();
+      const titleValue = isRecord(entry.title) ? (entry.title['#text'] ?? entry.title['#cdata']) : entry.title;
+      const rawTitle = typeof titleValue === 'string' ? titleValue.trim() : '';
       const titleMatch = rawTitle.match(/^\[([^\]]+)\]\s*(.+)$/);
       const category = titleMatch ? titleMatch[1].trim() : undefined;
       const title = (titleMatch ? titleMatch[2] : rawTitle).trim();
@@ -282,6 +289,8 @@ export async function getV2exUserDetails(
     `${BASE_URL}/api/members/show.json?username=${encodeURIComponent(key)}`,
     options
   );
+  if (!isRecord(data))
+    throw Object.assign(new Error('V2EX 用户资料返回内容无法解析，请重试'), { reason: 'parse_empty' });
   if (data.status === 'notfound') throw new Error('V2EX 用户不存在');
   const name = String(data.username || key);
   const levelLabel = v2exMemberLevelLabel(data);

@@ -39,6 +39,8 @@ interface ReaderMeta {
 }
 type RecordRow = { kind: ReaderCollection; key: string; value: string; time: number; ordinal: number; bytes: number };
 type CountRow = { kind: ReaderCollection; records: number; deleted: number };
+type SnapshotRow = Pick<RecordRow, 'kind' | 'key' | 'value' | 'ordinal'>;
+type SnapshotRows = { records: SnapshotRow[]; deleted: SnapshotRow[] };
 
 export const readerSchema = `
 CREATE TABLE IF NOT EXISTS reader_meta (
@@ -75,18 +77,28 @@ export function parseStoredReaderSettings(json: string) {
   return sanitizeReaderSettings(settings);
 }
 
-export async function readReaderSnapshot(sql: ReaderSql): Promise<ReaderData> {
+export async function readReaderSnapshotWithRows(sql: ReaderSql) {
   const meta = await readReaderMeta(sql);
   if (!meta) throw new Error('本机资料尚未完成迁移。');
   const data = createEmptyReaderData();
   data.settings = parseStoredReaderSettings(meta.settings);
-  for (const row of await sql.getAllAsync<RecordRow>('SELECT kind, key, value FROM reader_records ORDER BY ordinal')) {
+  const records = await sql.getAllAsync<SnapshotRow>(
+    'SELECT kind, key, value, ordinal FROM reader_records ORDER BY ordinal'
+  );
+  for (const row of records) {
     (data[row.kind] as Record<string, StoredReaderRecord>)[row.key] = JSON.parse(row.value);
   }
-  for (const row of await sql.getAllAsync<RecordRow>('SELECT kind, key, value FROM reader_deleted ORDER BY ordinal')) {
+  const deleted = await sql.getAllAsync<SnapshotRow>(
+    'SELECT kind, key, value, ordinal FROM reader_deleted ORDER BY ordinal'
+  );
+  for (const row of deleted) {
     data.deletedRecords[row.kind][row.key] = JSON.parse(row.value);
   }
-  return data;
+  return { data, rows: { records, deleted } };
+}
+
+export async function readReaderSnapshot(sql: ReaderSql): Promise<ReaderData> {
+  return (await readReaderSnapshotWithRows(sql)).data;
 }
 
 export async function readReaderBootstrap(sql: ReaderSql): Promise<ReaderState> {
@@ -364,6 +376,7 @@ export class ReaderTransaction {
 
   async apply(command: ReaderCommand) {
     if (command.type === 'topic-summary') {
+      if (command.topic.isSummaryPlaceholder) return;
       const topic = topicSummary(command.topic);
       for (const kind of ['history', 'favorites'] as const) {
         const existing = await this.row(kind, topicKey(topic));
@@ -380,21 +393,27 @@ export class ReaderTransaction {
       const key = topicKey(topic);
       const existing = await this.row('history', key);
       const previous: TopicRecord | undefined = existing ? JSON.parse(existing.value) : undefined;
+      const favorite = await this.row('favorites', key);
+      const savedFavorite: TopicRecord | undefined = favorite ? JSON.parse(favorite.value) : undefined;
+      const previousTopic = previous?.topic;
+      const knownTopic =
+        previousTopic && !previousTopic.isSummaryPlaceholder ? previousTopic : (savedFavorite?.topic ?? previousTopic);
+      const visitTopic = topic.isSummaryPlaceholder ? (knownTopic ?? topic) : topic;
       const limit = Math.max(MAX_HISTORY_RECORDS, this.counts.history.records);
       await this.put(
         'history',
         key,
         {
           ...previous,
-          topic,
+          topic: visitTopic,
           savedAt: command.at,
           visitCount: (previous?.visitCount || 0) + 1
         },
         existing
       );
       await this.remove('history', key, true);
-      const favorite = await this.row('favorites', key);
-      if (favorite) await this.put('favorites', key, { ...JSON.parse(favorite.value), topic }, favorite);
+      if (favorite && savedFavorite && !topic.isSummaryPlaceholder)
+        await this.put('favorites', key, { ...savedFavorite, topic }, favorite);
       await this.trim('history', limit);
       return;
     }
@@ -438,61 +457,103 @@ export class ReaderTransaction {
     if (readerCollections.some((kind) => this.counts[kind].records || this.counts[kind].deleted)) {
       throw new Error('拒绝覆盖已存在的迁移资料。');
     }
+    await this.writeSnapshot(snapshot, { records: [], deleted: [] });
+  }
+
+  // The isolated device fixtures restore a complete snapshot and its order.
+  async replaceBackupSnapshot(snapshot: ReaderData) {
+    await this.sql.execAsync('DELETE FROM reader_records; DELETE FROM reader_deleted;');
+    this.meta.nextOrdinal = 1;
+    await this.writeSnapshot(snapshot, { records: [], deleted: [] });
+  }
+
+  async writeSnapshot(snapshot: ReaderData, stored: SnapshotRows) {
+    this.setSettings(snapshot.settings);
     for (const kind of readerCollections) {
-      for (const deleted of [false, true]) {
-        const entries = Object.entries(deleted ? snapshot.deletedRecords[kind] : snapshot[kind]);
-        for (let offset = 0; offset < entries.length; offset += 50) {
-          const batch = entries.slice(offset, offset + 50);
-          const params: (string | number)[] = [];
-          for (const [key, value] of batch) {
-            const json = JSON.stringify(value);
-            const bytes = utf8ByteLength(JSON.stringify(key)) + 1 + utf8ByteLength(json);
-            const ordinal = this.meta.nextOrdinal++;
-            if (deleted) {
-              params.push(kind, key, json, Date.parse(value as string), ordinal, bytes);
-            } else {
-              const record = value as StoredReaderRecord;
-              const item = 'topic' in record ? record.topic : record.user;
-              const category = 'topic' in record ? record.topic.categoryId || record.topic.category || '' : '';
-              const label = 'topic' in record ? record.topic.category || '' : '';
-              params.push(
-                kind,
-                key,
-                json,
-                item.source,
-                `${item.source}:${category}`,
-                label,
-                Date.parse('savedAt' in record ? record.savedAt : record.followedAt),
-                ordinal,
-                bytes
-              );
-            }
-          }
-          const columns = deleted
-            ? 'kind,key,value,time,ordinal,bytes'
-            : 'kind,key,value,source,categoryKey,categoryLabel,time,ordinal,bytes';
-          const placeholders = `(${Array.from({ length: deleted ? 6 : 9 }, () => '?').join(',')})`;
-          await this.sql.runAsync(
-            `INSERT INTO ${deleted ? 'reader_deleted' : 'reader_records'}(${columns}) VALUES ${batch.map(() => placeholders).join(',')}`,
-            params
-          );
-        }
-        this.counts[kind][deleted ? 'deleted' : 'records'] = entries.length;
-        this.dirtyCounts.add(kind);
+      for (const column of ['records', 'deleted'] as const) {
+        await this.writeSnapshotCollection(kind, column, snapshot, stored);
       }
     }
     this.meta.bytes = utf8ByteLength(JSON.stringify(snapshot));
   }
 
-  async replaceBackupSnapshot(snapshot: ReaderData) {
-    await this.sql.execAsync('DELETE FROM reader_records; DELETE FROM reader_deleted;');
-    for (const kind of readerCollections) {
-      this.counts[kind].records = 0;
-      this.counts[kind].deleted = 0;
+  private async writeSnapshotCollection(
+    kind: ReaderCollection,
+    column: keyof SnapshotRows,
+    snapshot: ReaderData,
+    rows: SnapshotRows
+  ) {
+    const table = column === 'records' ? 'reader_records' : 'reader_deleted';
+    const values = column === 'records' ? snapshot[kind] : snapshot.deletedRecords[kind];
+    const stored = rows[column].filter((row) => row.kind === kind);
+    const removed = stored.filter((row) => !Object.hasOwn(values, row.key));
+    for (let offset = 0; offset < removed.length; offset += 50) {
+      const keys = removed.slice(offset, offset + 50).map((row) => row.key);
+      await this.sql.runAsync(`DELETE FROM ${table} WHERE kind = ? AND key IN (${keys.map(() => '?').join(',')})`, [
+        kind,
+        ...keys
+      ]);
     }
-    this.meta.nextOrdinal = 1;
-    this.setSettings(snapshot.settings);
-    await this.seed(snapshot);
+
+    const prior = new Map(stored.map((row) => [row.key, row]));
+    const entries = Object.entries(values);
+    // Allocate appended rows after every existing ordinal. Walking back from that bound
+    // keeps stable rows in place and permits a new first row just before its old neighbour.
+    let suffix = entries.length;
+    while (suffix > 0 && !prior.has(entries[suffix - 1]![0])) suffix--;
+    this.meta.nextOrdinal += entries.length - suffix;
+    let upperBound = this.meta.nextOrdinal;
+    const ordinals = new Array<number>(entries.length);
+    for (let index = entries.length - 1; index >= 0; index--) {
+      upperBound = Math.min(upperBound - 1, prior.get(entries[index]![0])?.ordinal ?? Infinity);
+      ordinals[index] = upperBound;
+    }
+    const columns =
+      column === 'records'
+        ? ['value', 'source', 'categoryKey', 'categoryLabel', 'time', 'ordinal', 'bytes']
+        : ['value', 'time', 'ordinal', 'bytes'];
+    const placeholders = `(${['kind', 'key', ...columns].map(() => '?').join(',')})`;
+    const update = stored.length
+      ? ` ON CONFLICT(kind,key) DO UPDATE SET ${columns.map((name) => `${name}=excluded.${name}`).join(',')}`
+      : '';
+    let params: (string | number)[] = [];
+    for (let index = 0; index < entries.length; index++) {
+      const [key, value] = entries[index]!;
+      const old = prior.get(key);
+      const ordinal = ordinals[index]!;
+      const json = JSON.stringify(value);
+      if (old?.ordinal !== ordinal || old.value !== json) {
+        const bytes = utf8ByteLength(JSON.stringify(key)) + 1 + utf8ByteLength(json);
+        params.push(kind, key, json);
+        if (typeof value === 'string') {
+          params.push(Date.parse(value), ordinal, bytes);
+        } else {
+          const item = 'topic' in value ? value.topic : value.user;
+          const category = 'topic' in value ? value.topic.categoryId || value.topic.category || '' : '';
+          const label = 'topic' in value ? value.topic.category || '' : '';
+          params.push(
+            item.source,
+            `${item.source}:${category}`,
+            label,
+            Date.parse('savedAt' in value ? value.savedAt : value.followedAt),
+            ordinal,
+            bytes
+          );
+        }
+      }
+      const batchSize = params.length / (columns.length + 2);
+      if (batchSize === 50 || (index === entries.length - 1 && batchSize)) {
+        await this.sql.runAsync(
+          `INSERT INTO ${table}(kind,key,${columns.join(',')}) VALUES ${Array<string>(batchSize).fill(placeholders).join(',')}${update}`,
+          params
+        );
+        params = [];
+      }
+    }
+    if (this.counts[kind][column] !== entries.length) {
+      this.counts[kind][column] = entries.length;
+      this.dirtyCounts.add(kind);
+    }
   }
 
   async finish(previousBytes = this.original.bytes) {

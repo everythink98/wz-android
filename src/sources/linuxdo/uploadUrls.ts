@@ -29,7 +29,14 @@ export async function resolveLinuxDoUpload({
     }
   });
   const match = Array.isArray(data) && data.find((row) => row?.short_url === shortUrl);
-  const url = match && typeof match.url === 'string' ? new URL(match.url, 'https://linux.do') : null;
-  if (!url || url.protocol !== 'https:' || url.username || url.password) throw new Error('无法解析图片显示地址');
-  return url.href;
+  const raw = match && typeof match.url === 'string' ? match.url.trim() : '';
+  if (raw && !/^[?#]/.test(raw)) {
+    try {
+      const url = new URL(raw, 'https://linux.do');
+      if (url.protocol === 'https:' && !url.username && !url.password && url.pathname !== '/') return url.href;
+    } catch {
+      /* The lookup did not return a resource URL. */
+    }
+  }
+  throw new Error('无法解析图片显示地址');
 }

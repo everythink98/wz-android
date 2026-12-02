@@ -77,7 +77,7 @@ export function createNotificationConversationHistory() {
     if (work.kind !== 'idle') work.request.controller.abort();
     work = { kind: 'idle' };
   };
-  const beginPage = (sessionEpoch: number, kind: PageRequest['kind']) => {
+  const beginPage = (sessionEpoch: number, kind: PageRequest['kind']): PageRequest | null => {
     if (work.kind !== 'idle' || !committed || committed !== history || committed.sessionEpoch !== sessionEpoch)
       return null;
     const edge =
@@ -184,6 +184,18 @@ export function createNotificationConversationHistory() {
             : !edge?.consumedCursors.includes(work.request.cursor))
         )
           cancel();
+      }
+      const tail = history.later;
+      const lastPage = tail?.consumedCursors.at(-1);
+      if (work.kind === 'idle' && tail && tail === current?.later && !tail.cursor && !tail.blocked && lastPage) {
+        const request: PageRequest = {
+          controller: new AbortController(),
+          kind: 'later',
+          cursor: lastPage,
+          consumedCursors: tail.consumedCursors.slice(0, -1)
+        };
+        work = { kind: 'loading', request };
+        return request;
       }
     },
     beginEarlier(sessionEpoch: number) {

@@ -23,6 +23,33 @@ class ReaderFontRenderingTest {
   @get:Rule val folder = TemporaryFolder()
 
   @Test
+  fun nextFontAccessRemovesOrphanedImportsAndPreservesUnrelatedFilesAndActiveCopies() {
+    val context = object : android.content.ContextWrapper(org.robolectric.RuntimeEnvironment.getApplication()) {
+      override fun getNoBackupFilesDir() = folder.root
+    }
+    val fonts = folder.newFolder("reader-fonts")
+    val orphan = File(fonts, "import-1729.tmp").apply { writeText("interrupted") }
+    val unrelated = File(fonts, "import-notes.tmp").apply { writeText("keep") }
+    ReaderFontFiles.entries(context)
+    assertTrue("A temporary import from a stopped process must be removed", !orphan.exists())
+    assertTrue(unrelated.isFile)
+    val source = checkNotNull(javaClass.getResourceAsStream("/fonts/Roboto-Regular.ttf"))
+    val interrupted = java.util.concurrent.CancellationException("end after verifying the active copy")
+    val thrown = org.junit.Assert.assertThrows(java.util.concurrent.CancellationException::class.java) {
+      source.use {
+        ReaderFontFiles.install(context, it, "Roboto.ttf", onInstalling = {
+          val active = fonts.listFiles().orEmpty().single { candidate -> candidate != unrelated }
+          ReaderFontFiles.entries(context)
+          assertTrue(active.length() > 0)
+          throw interrupted
+        }) {}
+      }
+    }
+    org.junit.Assert.assertSame(interrupted, thrown)
+    assertEquals(listOf(unrelated), fonts.listFiles().orEmpty().toList())
+  }
+
+  @Test
   fun rendersDistinctVariableWeights() {
     val font = File("src/main/res/font/noto_sans_sc.ttf")
     val ink = inkByWeight(font, "论坛字重阅读与排版")

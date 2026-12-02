@@ -1,6 +1,5 @@
 import { readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 const hasText = (value) => typeof value === 'string' && Boolean(value.trim());
 const textList = (value) => Array.isArray(value) && value.every(hasText);
@@ -89,6 +88,6 @@ export function checkStateModelReview(root = process.cwd()) {
   return review.rows.length;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (import.meta.main) {
   console.log(`State model review passed (${checkStateModelReview()} models).`);
 }

@@ -1,5 +1,6 @@
+import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { mockFetchSvgDocument } from '../svgDocumentFixture';
-import { beforeEach, describe, expect, it, jest } from '@jest/globals';
+import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { createRoot as createObservedRoot } from 'test-renderer';
 import { createEmptyReaderData as createObservedReaderData } from '@/domain/reader/readerData';
 import { ReaderStyleProvider as ObservedReaderStyles } from '@/ui/theme/ReaderStyleProvider';
@@ -35,7 +36,12 @@ let mockGestureNextToken = 0;
 let mockGestureHandlerTag = 0;
 const mockGestureStateManagers = new Map<number, { activate: () => void; fail: () => void }>();
 let mockDeferAnimations = false;
-const mockDeferredAnimationCallbacks: ((finished?: boolean) => void)[] = [];
+type DeferredPreviewAnimation = {
+  (finished?: boolean): void;
+  advance: (fraction: number) => void;
+  position: () => number;
+};
+const mockDeferredAnimationCallbacks: DeferredPreviewAnimation[] = [];
 let mockDeferRNCallbacks = false;
 const mockDeferredRNCallbacks: (() => void)[] = [];
 let mockZoomNextToken = 0;
@@ -51,13 +57,17 @@ const mockCommittedPreviewImages = new Map<number, string | null>();
 let mockWebViewMounts = 0;
 let mockWebViewUnmounts = 0;
 let mockWebViewNextToken = 0;
+const mockPacketMessage = jest.fn<(message: string) => void>();
 
 jest.mock('react-native-webview', () => {
   const ReactModule = require('react') as typeof React;
   const { View: NativeView } = require('react-native') as typeof import('react-native');
   const WebViewMock = NativeView as React.ComponentType<Record<string, unknown>>;
   return {
-    WebView: (props: Record<string, unknown>) => {
+    WebView: ({ ref, ...props }: Record<string, unknown>) => {
+      ReactModule.useImperativeHandle(ref as React.Ref<{ postMessage: typeof mockPacketMessage }>, () => ({
+        postMessage: mockPacketMessage
+      }));
       const token = ReactModule.useRef(0);
       if (token.current === 0) {
         token.current = ++mockWebViewNextToken;
@@ -136,23 +146,68 @@ jest.mock('expo-image', () => {
 jest.mock('react-native-reanimated', () => {
   const ReactModule = require('react') as typeof React;
   const actual = jest.requireActual('react-native-reanimated/mock') as Record<string, unknown>;
+  class Timing {
+    readonly target: number;
+    readonly finish: (finished: boolean) => void;
+
+    constructor(target: number, finish: (finished: boolean) => void) {
+      this.target = target;
+      this.finish = finish;
+    }
+  }
   return {
     ...actual,
-    useSharedValue<Value>(initialValue: Value) {
-      const sharedValue = ReactModule.useRef<{ value: Value } | null>(null);
+    useSharedValue(initialValue: unknown) {
+      const sharedValue = ReactModule.useRef<{ value: unknown } | null>(null);
       if (!sharedValue.current) {
-        sharedValue.current = { value: initialValue };
+        let current = initialValue;
+        let active: Timing | undefined;
+        sharedValue.current = {
+          get value() {
+            return current;
+          },
+          set value(next: unknown) {
+            const previous = active;
+            active = undefined;
+            previous?.finish(false);
+            if (!(next instanceof Timing)) {
+              current = next;
+              return;
+            }
+            if (!mockDeferAnimations) {
+              current = next.target;
+              next.finish(true);
+              return;
+            }
+            const from = Number(current);
+            active = next;
+            mockDeferredAnimationCallbacks.push(
+              Object.assign(
+                (finished = true) => {
+                  if (active === next) {
+                    active = undefined;
+                    if (finished) current = next.target;
+                  }
+                  next.finish(finished);
+                },
+                {
+                  advance: (fraction: number) => {
+                    if (active === next) current = from + (next.target - from) * fraction;
+                  },
+                  position: () => Number(current)
+                }
+              )
+            );
+          }
+        };
       }
       return sharedValue.current;
     },
-    withTiming: (value: unknown, _config?: unknown, callback?: (finished: boolean) => void) => {
-      if (callback && mockDeferAnimations) {
-        mockDeferredAnimationCallbacks.push((finished = true) => callback(finished));
-      } else {
-        callback?.(true);
-      }
-      return value;
-    }
+    cancelAnimation: (shared: { value: unknown }) => {
+      shared.value = shared.value;
+    },
+    withTiming: (value: number, _config?: unknown, callback?: (finished: boolean) => void) =>
+      callback ? new Timing(value, callback) : value
   };
 });
 
@@ -189,6 +244,8 @@ jest.mock('react-native-gesture-handler', () => {
         token.current = ++mockGestureNextToken;
       }
       const mockGesture = ({
+        afterUpdate,
+        holdRelease,
         pointers = 1,
         pointersOnMove = pointers,
         translationX = 0,
@@ -196,15 +253,7 @@ jest.mock('react-native-gesture-handler', () => {
         velocityX = 0,
         velocityY = 0,
         canceled = false
-      }: {
-        pointers?: number;
-        pointersOnMove?: number;
-        translationX?: number;
-        translationY?: number;
-        velocityX?: number;
-        velocityY?: number;
-        canceled?: boolean;
-      }) => {
+      }: PreviewGestureInput) => {
         let active = false;
         let failed = false;
         const state = {
@@ -238,13 +287,25 @@ jest.mock('react-native-gesture-handler', () => {
           value?.config.onTouchesDown?.(touchEvent(pointersOnMove, false));
         }
         value?.config.onTouchesMove?.(touchEvent(pointersOnMove, true));
-        const panEvent = { translationX, translationY, velocityX, velocityY };
+        const panEvent = {
+          absoluteX: 200 + translationX,
+          absoluteY: 400 + translationY,
+          translationX,
+          translationY,
+          velocityX,
+          velocityY
+        };
         if (active && !failed) {
           value?.config.onActivate?.(panEvent);
           value?.config.onUpdate?.(panEvent);
-          value?.config.onDeactivate?.({ ...panEvent, canceled });
+          afterUpdate?.();
         }
-        value?.config.onFinalize?.({ ...panEvent, canceled: canceled || !(active && !failed) });
+        const release = () => {
+          if (active && !failed) value?.config.onDeactivate?.({ ...panEvent, canceled });
+          value?.config.onFinalize?.({ ...panEvent, canceled: canceled || !(active && !failed) });
+        };
+        if (holdRelease) holdRelease(release);
+        else release();
         return { active, failed };
       };
       return ReactModule.createElement(
@@ -383,6 +444,8 @@ function callbacks(
 }
 
 type PreviewGestureInput = {
+  afterUpdate?: () => void;
+  holdRelease?: (release: () => void) => void;
   canceled?: boolean;
   pointers?: number;
   pointersOnMove?: number;
@@ -422,7 +485,9 @@ function svgReadyMessage(documentView: { props: Record<string, unknown> }) {
 }
 
 describe('Image preview', () => {
+  let svgRendererDescriptor: PropertyDescriptor | undefined;
   beforeEach(() => {
+    svgRendererDescriptor = Object.getOwnPropertyDescriptor(NativeModules, 'SvgRendererModule');
     mockZoomScale = 1;
     mockZoomTranslateX = 0;
     mockZoomTranslateY = 0;
@@ -445,10 +510,16 @@ describe('Image preview', () => {
     mockWebViewNextToken = 0;
     mockRenderSvgPoster.mockClear();
     mockGetImageCachePath.mockClear();
-    NativeModules.SvgRendererModule = {
-      fetchSvgDocument: mockFetchSvgDocument,
-      renderPoster: mockRenderSvgPoster
-    };
+    Object.defineProperty(NativeModules, 'SvgRendererModule', {
+      configurable: true,
+      enumerable: svgRendererDescriptor?.enumerable ?? true,
+      writable: true,
+      value: { fetchSvgDocument: mockFetchSvgDocument, renderPoster: mockRenderSvgPoster }
+    });
+  });
+  afterEach(() => {
+    if (svgRendererDescriptor) Object.defineProperty(NativeModules, 'SvgRendererModule', svgRendererDescriptor);
+    else delete NativeModules.SvgRendererModule;
   });
 
   it('keeps preview navigation and close available when the caller has no save action', async () => {
@@ -1139,7 +1210,7 @@ describe('Image preview', () => {
     expect(mockZoomResets.mock.calls.map(([index]) => Number(index))).toEqual([0, 1, 2, 3, 4, 5, 6, 5, 4, 3, 2, 1]);
   });
 
-  it('settles an immediate cache hit only after the image is displayed', async () => {
+  it('settles an immediate cache hit when its native callbacks arrive during mount', async () => {
     const view = await render(
       <ImagePreviewModal
         preview={previewProps([
@@ -1149,6 +1220,7 @@ describe('Image preview', () => {
       />
     );
 
+    expect(view.getByTestId('preview-image-0')).toBeVisible();
     expect(view.queryByText('图片加载中...')).toBeNull();
     expect(view.queryByText('图片加载失败')).toBeNull();
   });
@@ -1163,10 +1235,14 @@ describe('Image preview', () => {
     );
     const image = view.getByTestId('preview-image-0');
 
+    expect(view.getByText('图片加载中...')).toBeVisible();
     expect(originalImageDisplayRevision(image.props.source)).toBe(0);
     await fireEvent(image, 'load', { source: { height: 900, width: 1_600 } });
+    expect(view.getByText('图片加载中...')).toBeVisible();
     expect(originalImageDisplayRevision(image.props.source)).toBe(0);
     await fireEvent(image, 'display');
+    expect(view.queryByText('图片加载中...')).toBeNull();
+    expect(view.getByTestId('preview-image-0')).toBeVisible();
     expect(originalImageDisplayRevision(image.props.source)).toBe(1);
   });
 
@@ -1575,24 +1651,99 @@ describe('Image preview', () => {
     expect(view.getByText('4/4')).toBeTruthy();
   });
 
-  it('queues a rapid physical swipe without disturbing the active transition', async () => {
+  it('takes a turning page back under the finger, then catches its return without selecting the interrupted page', async () => {
+    const items = Array.from({ length: 5 }, (_, index) => previewItem(`https://example.com/takeover-${index}.png`));
+    const onSelect = jest.fn<(index: number) => void>();
+    const view = await render(<ImagePreviewModal preview={previewProps(items, 1)} {...callbacks({ onSelect })} />);
+    const width = Dimensions.get('window').width;
+    mockDeferAnimations = true;
+
+    await performPreviewGesture(view, { translationX: -0.2 * width });
+    const turning = mockDeferredAnimationCallbacks.shift()!;
+    turning.advance(0.5);
+    expect(turning.position()).toBeCloseTo(-0.6 * width);
+
+    await performPreviewGesture(view, {
+      translationX: 0.42 * width,
+      afterUpdate: () => expect(turning.position()).toBeCloseTo(-0.18 * width)
+    });
+    const returning = mockDeferredAnimationCallbacks.shift()!;
+    await act(() => turning(true));
+    expect(onSelect).not.toHaveBeenCalled();
+    returning.advance(0.5);
+
+    await performPreviewGesture(view, {
+      translationX: -0.22 * width,
+      afterUpdate: () => expect(returning.position()).toBeCloseTo(-0.31 * width)
+    });
+    await act(() => returning(true));
+    expect(onSelect).not.toHaveBeenCalled();
+    await flushNextPreviewAnimation();
+
+    expect(onSelect.mock.calls).toEqual([[2]]);
+    expect(view.getByText('3/5')).toBeTruthy();
+    expect(mockZoomResets.mock.calls).toEqual([['1']]);
+  });
+
+  it('continues across the next page when a second same-direction swipe starts nearer that page', async () => {
     const items = Array.from({ length: 5 }, (_, index) => previewItem(`https://example.com/rapid-${index}.png`));
+    let selected = 1;
+    const onSelect = jest.fn((index: number) => {
+      selected = index;
+    });
+    const saved: number[] = [];
+    const onSave = jest.fn(() => {
+      saved.push(selected);
+    });
+    const view = await render(
+      <ImagePreviewModal preview={previewProps(items, 1)} {...callbacks({ onSave, onSelect })} />
+    );
+    const width = Dimensions.get('window').width;
+    mockDeferAnimations = true;
+    await performPreviewGesture(view, { translationX: -0.24 * width });
+    const interrupted = mockDeferredAnimationCallbacks.shift()!;
+    interrupted.advance(0.7);
+    let release!: () => void;
+    await performPreviewGesture(view, {
+      translationX: -0.53 * width,
+      holdRelease: (finish) => {
+        release = finish;
+      }
+    });
+
+    await act(() => interrupted(true));
+    expect(interrupted.position()).toBeCloseTo(-0.302 * width);
+    expect(view.getAllByTestId(/^preview-physical-slot-/)).toHaveLength(3);
+    expect(view.getByTestId('preview-image-3')).toBeTruthy();
+    expect(view.getByLabelText('图片预览，第 2 张，共 5 张')).toBeTruthy();
+    await fireEvent.press(view.getByLabelText('保存图片'));
+    expect(saved).toEqual([1]);
+    expect(onSelect).not.toHaveBeenCalled();
+    await act(release);
+    await flushNextPreviewAnimation();
+    expect(onSelect.mock.calls).toEqual([[3]]);
+    expect(view.getByLabelText('图片预览，第 4 张，共 5 张')).toBeTruthy();
+    await fireEvent.press(view.getByLabelText('保存图片'));
+    expect(saved).toEqual([1, 3]);
+    expect(mockZoomResets.mock.calls).toEqual([['1']]);
+  });
+
+  it('returns to the selected image when an interrupted drag is canceled or becomes a pinch', async () => {
+    const items = Array.from({ length: 4 }, (_, index) => previewItem(`https://example.com/cancel-turn-${index}.png`));
     const onSelect = jest.fn<(index: number) => void>();
     const view = await render(<ImagePreviewModal preview={previewProps(items, 1)} {...callbacks({ onSelect })} />);
     mockDeferAnimations = true;
-
-    expect(await swipePreviewNext(view)).toEqual({ active: true, failed: false });
-    expect(await swipePreviewNext(view)).toEqual({ active: true, failed: false });
-    expect(onSelect).not.toHaveBeenCalled();
-    expect(mockZoomResets.mock.calls).toEqual([['1']]);
-
-    await flushNextPreviewAnimation();
-    expect(mockZoomResets.mock.calls).toEqual([['1'], ['2']]);
-    await flushNextPreviewAnimation();
-
-    expect(onSelect.mock.calls.map(([index]) => index)).toEqual([2, 3]);
-    expect(mockZoomResets.mock.calls).toEqual([['1'], ['2']]);
-    expect(view.getByText('4/5')).toBeTruthy();
+    for (const input of [{ canceled: true }, { pointersOnMove: 2 }]) {
+      await swipePreviewNext(view);
+      const interrupted = mockDeferredAnimationCallbacks.shift()!;
+      interrupted.advance(0.4);
+      await performPreviewGesture(view, { ...input, translationX: 100 });
+      await act(() => interrupted(true));
+      await flushNextPreviewAnimation();
+      expect(onSelect).not.toHaveBeenCalled();
+      expect(view.getByText('2/4')).toBeTruthy();
+      expect(interrupted.position()).toBe(0);
+    }
   });
 
   it('rebuilds to the latest external index only after the active transition settles', async () => {
@@ -1651,10 +1802,7 @@ describe('Image preview', () => {
   });
 
   it('settles a stalled active preview within the 30 second budget', async () => {
-    const diagnosticLines: string[] = [];
-    setDiagnosticWriter((line) => {
-      diagnosticLines.push(line);
-    });
+    const recordedEvents = captureDiagnosticEvents();
     jest.useFakeTimers();
     try {
       const view = await render(
@@ -1677,7 +1825,7 @@ describe('Image preview', () => {
       await act(lateDisplay);
       expect(view.getByText('图片加载失败')).toBeTruthy();
       expect(view.queryByTestId('preview-image-0')).toBeNull();
-      const events = diagnosticLines.map((line) => JSON.parse(line)).filter((event) => event.operation === 'load');
+      const events = recordedEvents.filter((event) => event.operation === 'load');
       expect(events).toContainEqual(expect.objectContaining({ area: 'media', phase: 'intent', surface: 'preview' }));
       const timeoutEvent = events.find((event) => event.outcome === 'failure' && event.terminalReason === 'timeout');
       expect(timeoutEvent).toBeTruthy();
@@ -1734,11 +1882,8 @@ describe('Image preview', () => {
   });
 
   it('summarizes active preview progress, cache and display timing without logging the URL', async () => {
-    const diagnosticLines: string[] = [];
     const privateUrl = 'https://secret.example/original.png?token=ULTRA_FAKE_SECRET_9';
-    setDiagnosticWriter((line) => {
-      diagnosticLines.push(line);
-    });
+    const recordedEvents = captureDiagnosticEvents();
     jest.useFakeTimers();
     jest.setSystemTime(1_000);
     try {
@@ -1761,7 +1906,7 @@ describe('Image preview', () => {
       jest.setSystemTime(1_030);
       await fireEvent(image, 'display');
 
-      const events = diagnosticLines.map((line) => JSON.parse(line)).filter((event) => event.operation === 'load');
+      const events = recordedEvents.filter((event) => event.operation === 'load');
       expect(events[0]).toEqual(
         expect.objectContaining({
           candidateKind: 'lightbox',
@@ -1781,8 +1926,8 @@ describe('Image preview', () => {
           totalBytes: 8192
         })
       );
-      expect(diagnosticLines.join('')).not.toContain(privateUrl);
-      expect(diagnosticLines.join('')).not.toContain('ULTRA_FAKE_SECRET_9');
+      expect(JSON.stringify(recordedEvents)).not.toContain(privateUrl);
+      expect(JSON.stringify(recordedEvents)).not.toContain('ULTRA_FAKE_SECRET_9');
     } finally {
       setDiagnosticWriter(null);
       jest.useRealTimers();
@@ -1790,10 +1935,7 @@ describe('Image preview', () => {
   });
 
   it('keeps adjacent preview warmup outside active media diagnostics', async () => {
-    const diagnosticLines: string[] = [];
-    setDiagnosticWriter((line) => {
-      diagnosticLines.push(line);
-    });
+    const recordedEvents = captureDiagnosticEvents();
     try {
       const view = await render(
         <ImagePreviewModal
@@ -1804,7 +1946,7 @@ describe('Image preview', () => {
           {...callbacks()}
         />
       );
-      const intentCount = diagnosticLines.filter((line) => JSON.parse(line).phase === 'intent').length;
+      const intentCount = recordedEvents.filter((event) => event.phase === 'intent').length;
       const adjacent = view.getByTestId('preview-image-1');
       await fireEvent(adjacent, 'loadStart');
       await fireEvent(adjacent, 'progress', { loaded: 10, total: 20 });
@@ -1814,17 +1956,14 @@ describe('Image preview', () => {
       });
       await fireEvent(adjacent, 'display');
 
-      expect(diagnosticLines.filter((line) => JSON.parse(line).phase === 'intent')).toHaveLength(intentCount);
+      expect(recordedEvents.filter((event) => event.phase === 'intent')).toHaveLength(intentCount);
     } finally {
       setDiagnosticWriter(null);
     }
   });
 
   it('starts user-visible timing when a warming adjacent page becomes active', async () => {
-    const diagnosticLines: string[] = [];
-    setDiagnosticWriter((line) => {
-      diagnosticLines.push(line);
-    });
+    const recordedEvents = captureDiagnosticEvents();
     jest.useFakeTimers();
     jest.setSystemTime(1_000);
     try {
@@ -1849,7 +1988,7 @@ describe('Image preview', () => {
       jest.setSystemTime(6_020);
       await fireEvent(view.getByTestId('preview-image-1'), 'display');
 
-      const successes = diagnosticLines.map((line) => JSON.parse(line)).filter((event) => event.outcome === 'success');
+      const successes = recordedEvents.filter((event) => event.outcome === 'success');
       expect(successes.at(-1)).toEqual(expect.objectContaining({ displayMs: 20, loadMs: 10 }));
     } finally {
       setDiagnosticWriter(null);
@@ -2228,6 +2367,82 @@ describe('Image preview', () => {
     }
   });
 
+  it('exports only the selected displayed packet when save is pressed and cancels an export on close', async () => {
+    const first = new URL('https://hb.lafi.sh/🧧/🍎/🖼.svg').href;
+    const second = new URL('https://hb.lafi.sh/🧧/🌙/🖼.svg').href;
+    const onSave = jest.fn<(image?: { cover: string; readPng: (signal: AbortSignal) => Promise<string> }) => void>();
+    const view = await render(
+      <ImagePreviewModal
+        preview={{ contentSource: 'linuxdo', index: 0, items: [previewItem(first), previewItem(second)] }}
+        {...callbacks({ onSave })}
+      />
+    );
+    await swipePreviewNext(view);
+    const selected = within(view.getByTestId('preview-page-1')).getByTestId('linuxdo-packet-cover');
+    await fireEvent(selected, 'message', { nativeEvent: { data: 'displayed' } });
+    await fireEvent.press(view.getByLabelText('保存图片'));
+    const image = onSave.mock.calls[0]?.[0];
+    expect(image?.cover).toBe(second);
+    const signal = new AbortController().signal;
+    const png = 'data:image/png;base64,iVBORw0KGgo=';
+    const pending = image!.readPng(signal);
+    const command = mockPacketMessage.mock.calls.at(-1)![0];
+    await fireEvent(selected, 'message', { nativeEvent: { data: command + ':' + png } });
+    await expect(pending).resolves.toBe(png);
+    const canceled = expect(image!.readPng(signal)).rejects.toThrow();
+    await view.unmount();
+    await canceled;
+  });
+
+  it('keeps an adjacent packet cover failure until the reader reopens it successfully', async () => {
+    const cover = 'https://hb.lafi.sh/🧧/🌙/🖼.svg';
+    const view = await render(
+      <ImagePreviewModal
+        preview={{
+          contentSource: 'linuxdo',
+          index: 0,
+          items: [previewItem('https://example.com/first.jpg'), previewItem(cover)]
+        }}
+        {...callbacks()}
+      />
+    );
+    await fireEvent(view.getByTestId('linuxdo-packet-cover'), 'error', {});
+    await swipePreviewNext(view);
+    await fireEvent.press(view.getByLabelText('重试加载图片'));
+    await fireEvent(view.getByTestId('linuxdo-packet-cover'), 'message', { nativeEvent: { data: 'displayed' } });
+    expect(view.queryByText('图片加载中...')).toBeNull();
+    expect(view.queryByText('图片加载失败')).toBeNull();
+  });
+
+  it('keeps an adjacent static SVG poster failure for the selected slot and retries it there', async () => {
+    const src = 'https://example.com/neighbor-poster.svg';
+    const fetch = jest.spyOn(global, 'fetch').mockResolvedValue(
+      new Response('<svg xmlns="http://www.w3.org/2000/svg" width="74" height="47"><text>neighbor</text></svg>', {
+        headers: { 'content-type': 'image/svg+xml' }
+      })
+    );
+    try {
+      const first = await render(<ImagePreviewModal preview={previewProps([previewItem(src)])} {...callbacks()} />);
+      await fireEvent(first.getByTestId('preview-image-0'), 'error');
+      await waitFor(() => first.getByTestId('preview-svg-poster-0'));
+      await first.unmount();
+      const view = await render(
+        <ImagePreviewModal
+          preview={previewProps([previewItem('https://example.com/first.jpg'), previewItem(src)])}
+          {...callbacks()}
+        />
+      );
+      await fireEvent(view.getByTestId('preview-svg-poster-1'), 'error');
+      await swipePreviewNext(view);
+      await fireEvent.press(view.getByLabelText('重试加载图片'));
+      await fireEvent(view.getByTestId('preview-svg-poster-1'), 'display');
+      expect(view.queryByText('图片加载中...')).toBeNull();
+      expect(view.queryByText('图片加载失败')).toBeNull();
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
   it('keeps a static incompatible SVG on its poster without mounting Chromium', async () => {
     const imageUrl = 'https://example.com/static-report.svg';
     const fetchSpy = jest
@@ -2407,6 +2622,21 @@ describe('Image preview', () => {
     expect(view.getByTestId('preview-zoom-0').props.mockZoomToken).not.toBe(epochFourZoomToken);
     await act(() => staleNextPage?.({ translationX: -500, translationY: 10, velocityX: -1_000 }));
     expect(sharedCallbacks.onSelect).not.toHaveBeenCalled();
+  });
+
+  it('delivers one pull-to-close when the parent acknowledges a new index before JS receives the close', async () => {
+    const items = [previewItem('https://example.com/a.png'), previewItem('https://example.com/b.png')];
+    const onClose = jest.fn<() => void>();
+    const modal = (index: number) => (
+      <ImagePreviewModal preview={previewProps(items, index)} {...callbacks({ onClose })} />
+    );
+    const view = await render(modal(0));
+    mockDeferRNCallbacks = true;
+    await performPreviewGesture(view, { translationY: 100, velocityY: 1_200 });
+    await view.rerender(modal(1));
+    await performPreviewGesture(view, { translationY: 100, velocityY: 1_200 });
+    for (const callback of mockDeferredRNCallbacks.splice(0)) await act(callback);
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 
   it('closes only after a quarter-screen pull or a fast release', async () => {
@@ -2702,6 +2932,7 @@ describe('Image preview', () => {
 
     await swipePreviewNext(view);
     const canceledAnimation = mockDeferredAnimationCallbacks.shift();
+    expect(canceledAnimation).toEqual(expect.any(Function));
     await act(() => canceledAnimation?.(false));
     while (mockDeferredRNCallbacks.length > 0) {
       await act(() => mockDeferredRNCallbacks.shift()?.());
@@ -2715,6 +2946,8 @@ describe('Image preview', () => {
     });
     const staleGroupAnimations = mockDeferredAnimationCallbacks.splice(0);
     const staleGroupRNCallbacks = mockDeferredRNCallbacks.splice(0);
+    expect(staleGroupAnimations.length).toBeGreaterThan(0);
+    expect(staleGroupRNCallbacks.length).toBeGreaterThan(0);
     onSelect.mockClear();
     mockZoomResets.mockClear();
 
@@ -2739,6 +2972,8 @@ describe('Image preview', () => {
     await swipePreviewNext(view);
     const staleCloseAnimations = mockDeferredAnimationCallbacks.splice(0);
     const staleCloseRNCallbacks = mockDeferredRNCallbacks.splice(0);
+    expect(staleCloseAnimations.length).toBeGreaterThan(0);
+    expect(staleCloseRNCallbacks.length).toBeGreaterThan(0);
     await view.rerender(<ImagePreviewModal preview={null} {...sharedCallbacks} />);
     await view.rerender(<ImagePreviewModal preview={previewProps(groupC, 0)} {...sharedCallbacks} />);
 
@@ -2995,6 +3230,22 @@ describe('Image preview', () => {
       fetchSpy.mockRestore();
       jest.useRealTimers();
     }
+  });
+
+  it('reenables a one-finger swipe and pull after a double-tap is interrupted by a same-index group reset', async () => {
+    const actions = callbacks();
+    const gallery = (name: string) => [
+      previewItem(`https://example.com/${name}0.png`),
+      previewItem(`https://example.com/${name}1.png`)
+    ];
+    const view = await render(<ImagePreviewModal preview={previewProps(gallery('first'))} {...actions} />);
+    await fireEvent(view.getByTestId('preview-zoom-0'), 'doubleTapStart', {});
+    expect((await swipePreviewNext(view))?.active).toBe(false);
+    await view.rerender(<ImagePreviewModal preview={previewProps(gallery('second'))} {...actions} />);
+    expect((await swipePreviewNext(view))?.active).toBe(true);
+    expect(actions.onSelect).toHaveBeenCalledWith(1);
+    await performPreviewGesture(view, { translationY: 300, velocityY: 1_200 });
+    expect(actions.onClose).toHaveBeenCalled();
   });
 
   it('updates maxScale, bitmap decode targets, and clamps zoom when only window scale changes', async () => {

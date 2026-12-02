@@ -17,6 +17,8 @@ import com.bumptech.glide.load.model.GlideUrl
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.OkHttpClient
+import okhttp3.ResponseBody.Companion.asResponseBody
+import okio.buffer
 import java.io.IOException
 import java.io.DataInputStream
 import java.io.InputStream
@@ -48,6 +50,63 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], manifest = Config.NONE)
 class NetworkProxyProfileTest {
+  @Test fun reactAbortAndInvalidationCancelTheActualCallsOnTheirRequestDispatcher() {
+    com.facebook.react.internal.featureflags.ReactNativeFeatureFlags.dangerouslyForceOverride(
+      object : com.facebook.react.internal.featureflags.ReactNativeFeatureFlagsDefaults() {
+        override fun enableNetworkEventReporting() = false
+      }
+    )
+    val entered = java.util.concurrent.LinkedBlockingQueue<Call>()
+    val release = java.util.concurrent.CountDownLatch(1)
+    val reading = java.util.concurrent.CountDownLatch(1)
+    val original = OkHttpClient.Builder().addInterceptor { chain ->
+      entered.put(chain.call())
+      if (chain.request().url.encodedPath == "/body") {
+        val source = object : okio.Source {
+          override fun timeout() = okio.Timeout.NONE
+          override fun close() = Unit
+          override fun read(sink: okio.Buffer, byteCount: Long): Long {
+            reading.countDown()
+            release.await(8, TimeUnit.SECONDS)
+            throw IOException("fixture completed")
+          }
+        }
+        return@addInterceptor okhttp3.Response.Builder().request(chain.request()).code(200).message("OK")
+          .protocol(okhttp3.Protocol.HTTP_1_1).body(source.buffer().asResponseBody()).build()
+      }
+      release.await(8, TimeUnit.SECONDS)
+      throw IOException("fixture completed")
+    }.build()
+    val networking = com.facebook.react.modules.network.NetworkingModule(
+      BridgeReactContext(RuntimeEnvironment.getApplication()), null, original, null
+    )
+    com.facebook.react.modules.network.NetworkingModule.setCustomClientBuilder { builder ->
+      NetworkProxyRuntime.configureManagedClient(builder)
+    }
+    fun request(id: Int, path: String = ""): Call {
+      networking.sendRequestInternal("GET", "https://offline.invalid/$path", id,
+        com.facebook.react.bridge.JavaOnlyArray(), null, "text", false, 0, false)
+      return requireNotNull(entered.poll(4, TimeUnit.SECONDS)) { "request failed to reach the local interceptor" }
+    }
+    try {
+      val first = request(17)
+      val other = request(18)
+      assertTrue(original.dispatcher.runningCalls().isEmpty())
+      networking.abortRequest(17.0)
+      assertTrue("abort must cancel the call created by the per-request builder", first.isCanceled())
+      assertFalse(other.isCanceled())
+      val body = request(19, "body")
+      assertTrue("the callback must already be consuming the body", reading.await(3, TimeUnit.SECONDS))
+      networking.abortRequest(19.0)
+      assertTrue("abort after headers must still reach the same call", body.isCanceled())
+      networking.invalidate()
+      assertTrue("bridge invalidation must cancel other outstanding calls", other.isCanceled())
+    } finally {
+      release.countDown()
+      com.facebook.react.modules.network.NetworkingModule.setCustomClientBuilder(null)
+    }
+  }
+
   @Test fun socketFailuresPreferBoundedPlatformErrnoWithoutExportingFunctionNames() {
     val client = NetworkProxyRuntime.configureManagedClient(okhttp3.OkHttpClient.Builder()).build()
     val call = client.newCall(okhttp3.Request.Builder().url("https://linux.do/private-token").build())
