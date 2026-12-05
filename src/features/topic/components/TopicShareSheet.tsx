@@ -583,7 +583,7 @@ export function TopicShareSheet({
                   </View>
                   <Text style={styles.title}>{topic.title}</Text>
                   <Text style={styles.date}>
-                    {topic.author} · {formatDateTime(topic.createdAt)}
+                    {[topic.author, topic.createdAt && formatDateTime(topic.createdAt)].filter(Boolean).join(' · ')}
                   </Text>
                   <ImageProgressContext.Provider value={progress}>
                     <RenderHTML

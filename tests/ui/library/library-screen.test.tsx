@@ -317,7 +317,7 @@ describe('Library presentation', () => {
       await act(async () => {
         jest.advanceTimersByTime(1100);
       });
-      expect(view.getByText('本周')).toBeTruthy();
+      expect(view.getByText('近 7 天')).toBeTruthy();
       expect(view.queryByText('今天')).toBeNull();
       await view.unmount();
     } finally {

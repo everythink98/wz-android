@@ -678,7 +678,7 @@ describe('Topic Route sharing', () => {
     const share = jest.spyOn(Share, 'share').mockResolvedValue({ action: Share.sharedAction, activityType: undefined });
     const subscribe = jest.spyOn(AppState, 'addEventListener');
     const view = await render(element());
-    await act(() => latestScreen().chrome.share());
+    await act(() => latestScreen().chrome.share!());
 
     await fireEvent.press(view.getByRole('button', { name: '分享链接' }));
     const button = view.getByRole('button', { name: '分享链接' });
@@ -709,7 +709,7 @@ describe('Topic Route sharing', () => {
     await fireEvent.press(view.getAllByRole('button', { name: '关闭分享' })[0]);
     expect(removeSecond).toHaveBeenCalledTimes(1);
     expect(view.queryByRole('header', { name: '分享帖子' })).toBeNull();
-    await act(() => latestScreen().chrome.share());
+    await act(() => latestScreen().chrome.share!());
     expect(view.getByRole('button', { name: '分享链接' })).toBeEnabled();
     await fireEvent.press(view.getByRole('button', { name: '分享链接' }));
     const thirdSubscription = subscribe.mock.results.at(-1);
@@ -729,7 +729,7 @@ describe('Topic Route sharing', () => {
     const copy = jest.spyOn(Clipboard, 'setStringAsync').mockResolvedValue(true);
     const subscribe = jest.spyOn(AppState, 'addEventListener');
     const view = await render(element());
-    await act(() => latestScreen().chrome.share());
+    await act(() => latestScreen().chrome.share!());
 
     await fireEvent.press(view.getByRole('button', { name: '分享链接' }));
     const subscription = subscribe.mock.results.at(-1);
@@ -755,7 +755,7 @@ describe('Topic Route sharing', () => {
     const copy = jest.spyOn(Clipboard, 'setStringAsync').mockResolvedValue(true);
     const subscribe = jest.spyOn(AppState, 'addEventListener');
     const view = await render(element());
-    await act(() => latestScreen().chrome.share());
+    await act(() => latestScreen().chrome.share!());
     await fireEvent.press(view.getByRole('button', { name: '分享链接' }));
     const subscription = subscribe.mock.results.at(-1);
     if (subscription?.type !== 'return') throw new Error('Missing pending chooser subscription');
@@ -780,7 +780,7 @@ describe('Topic Route sharing', () => {
       .mockResolvedValue({ action: Share.dismissedAction, activityType: undefined });
     const view = await render(element());
 
-    await act(() => latestScreen().chrome.share());
+    await act(() => latestScreen().chrome.share!());
     expect(view.getByRole('header', { name: '分享帖子' })).toBeTruthy();
     expect(view.queryByRole('header', { name: '正文长图' })).toBeNull();
     expect(share).not.toHaveBeenCalled();
@@ -813,7 +813,7 @@ describe('Topic Route sharing', () => {
     expect(view.queryByRole('header', { name: '正文长图' })).toBeNull();
     expect(view.queryByRole('header', { name: '分享帖子' })).toBeNull();
     expect(latestScreen().bodyMediaPaused).toBe(false);
-    await act(() => latestScreen().chrome.share());
+    await act(() => latestScreen().chrome.share!());
     await fireEvent.press(view.getAllByRole('button', { name: '关闭分享' })[0]);
     expect(view.queryByRole('header', { name: '分享帖子' })).toBeNull();
   });
@@ -831,7 +831,7 @@ describe('Topic Route sharing', () => {
   ])('keeps link sharing available when the body is $state', async ({ current }) => {
     const { element } = setup(current);
     const view = await render(element());
-    await act(() => latestScreen().chrome.share());
+    await act(() => latestScreen().chrome.share!());
 
     expect(view.getByRole('button', { name: '分享链接' })).toBeEnabled();
     expect(view.getByRole('button', { name: '复制链接' })).toBeEnabled();
@@ -841,7 +841,7 @@ describe('Topic Route sharing', () => {
   it('enables image sharing in the already open choices when the current body finishes loading', async () => {
     const { controller, element } = setup();
     const view = await render(element());
-    await act(() => latestScreen().chrome.share());
+    await act(() => latestScreen().chrome.share!());
     const choices = view.getByRole('header', { name: '分享帖子' });
     expect(view.getByRole('button', { name: '分享链接' })).toBeEnabled();
     expect(view.getByRole('button', { name: '复制链接' })).toBeEnabled();
@@ -879,7 +879,7 @@ describe('Topic Route sharing', () => {
   ])('dismisses %s after %s changes and never restores the old share surface', async (surface, change) => {
     const { element, runtime } = setup(detail);
     const view = await render(element());
-    await act(() => latestScreen().chrome.share());
+    await act(() => latestScreen().chrome.share!());
     if (surface === 'image') await fireEvent.press(view.getByRole('button', { name: '生成长图' }));
     const title = surface === 'image' ? '正文长图' : '分享帖子';
     expect(view.getByRole('header', { name: title })).toBeTruthy();
@@ -907,7 +907,7 @@ describe('Topic Route sharing', () => {
     async (surface) => {
       const { element, runtime } = setup(detail);
       const view = await render(element());
-      await act(() => latestScreen().chrome.share());
+      await act(() => latestScreen().chrome.share!());
       if (surface === 'image') await fireEvent.press(view.getByRole('button', { name: '生成长图' }));
       const title = surface === 'image' ? '正文长图' : '分享帖子';
       const header = view.getByRole('header', { name: title });

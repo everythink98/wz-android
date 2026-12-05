@@ -5,6 +5,7 @@ import { Linking, Pressable, Text } from 'react-native';
 import { NavigationContainer, createNavigationContainerRef } from '@react-navigation/native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import * as WebBrowser from 'expo-web-browser';
+import * as DocumentPicker from 'expo-document-picker';
 import { TopicRoute } from '@/features/topic/TopicRoute';
 import { TopicRouteRuntimeProvider, type TopicRouteRuntimeValue } from '@/features/topic/TopicRouteRuntime';
 import type { TopicScreen } from '@/features/topic/TopicScreen';
@@ -73,6 +74,7 @@ jest.mock('@/features/topic/TopicScreen', () => {
   };
 });
 jest.mock('@/ui/media/ImagePreviewModal', () => ({ ImagePreviewModal: () => null }));
+jest.mock('expo-document-picker', () => ({ getDocumentAsync: jest.fn() }));
 jest.mock('@/features/topic-composer/useTopicComposerController', () => ({
   useTopicComposerController: ({ onEdited }: { onEdited: (source: string, id: string) => void }) => ({
     leave: async () => true,
@@ -143,6 +145,7 @@ const body = {
   slug: 'linux-detail-topic',
   created_at: topic.createdAt,
   posts_count: 1,
+  details: { can_create_post: true },
   post_stream: {
     posts: [{ id: 100, post_number: 1, username: 'alice', cooked: '<p>body</p>', created_at: topic.createdAt }]
   }
@@ -178,7 +181,12 @@ async function mount(
   const fetcher: Fetcher = async (url, init) => {
     requests.push(url);
     if (url === 'https://linux.do/cdn-cgi/trace') return new Response('ip=192.0.2.17\nhttp=h2\n');
-    if (readInteraction && (url === 'https://linux.do/latest' || url === 'https://linux.do/session/csrf'))
+    if (
+      readInteraction &&
+      (url === 'https://linux.do/latest' ||
+        url === 'https://linux.do/session/csrf' ||
+        /^https:\/\/linux\.do\/(?:posts\/\d+|uploads)\.json$/.test(url))
+    )
       return readInteraction(url, init);
     if (/\/t\/\d+(?:\/\d+)?(?:\.json|\/posts\.json)/.test(url) && readTopic) return readTopic(url, init);
     if (url.includes('/t/42.json'))
@@ -304,7 +312,7 @@ async function mount(
 it('draws topic sharing glass from the current topic backdrop', async () => {
   const { view } = await mount(async () => Response.json(body));
   await waitFor(() => expect(view.getByText('Recovered topic')).toBeTruthy());
-  await act(() => mockTopicScreenProps!.chrome.share());
+  await act(() => mockTopicScreenProps!.chrome.share!());
   const glass = view.getByTestId('navigation-glass-surface');
   expect(glass.props.blurTarget?.current).toBeTruthy();
   expect(glass.props.blurMethod).toBe('dimezisBlurViewSdk31Plus');
@@ -587,7 +595,7 @@ it('cancels a long-image export when opening login revokes private topic reads a
     await waitFor(() => expect(view.getByText('Recovered topic')).toBeTruthy());
     expect(account().read.readGateway.getReadPlan('linuxdo', 'topic')).toMatchObject({ lane: 'authenticated' });
     const epoch = account().read.forumSessionEpochs.linuxdo;
-    await act(() => mockTopicScreenProps?.chrome.share());
+    await act(() => mockTopicScreenProps?.chrome.share!());
     await fireEvent.press(view.getByRole('button', { name: '生成长图' }));
     expect(view.getByText(privateText)).toBeTruthy();
     await fireEvent(view.getByTestId('topic-share-content'), 'contentSizeChange', 360, 1000);
@@ -722,6 +730,116 @@ it.each(['private_message', 'regular'])(
       await act(() => favorite?.());
       expect(readerCommit).toHaveBeenCalledWith(expect.objectContaining({ type: 'favorite', enabled: true }));
     }
+  }
+);
+
+it.each([
+  { name: 'private message became public', opening: 'private_message', current: 'regular', canEdit: true, writes: 0 },
+  {
+    name: 'exact post lost edit permission',
+    opening: 'private_message',
+    current: 'private_message',
+    canEdit: false,
+    writes: 0
+  },
+  {
+    name: 'confirmed private message',
+    opening: 'private_message',
+    current: 'private_message',
+    canEdit: true,
+    writes: 2
+  },
+  { name: 'closed public topic', opening: 'regular', current: 'regular', canEdit: true, writes: 2 }
+])(
+  'checks the topic and post before editing or uploading from Topic when $name',
+  async ({ opening, current, canEdit, writes }) => {
+    const edited = {
+      id: 101,
+      topic_id: 42,
+      post_number: 2,
+      username: 'alice',
+      can_edit: true,
+      cooked: '<p>Old text</p>',
+      raw: 'Old text',
+      created_at: topic.createdAt
+    };
+    const initialData = {
+      ...body,
+      archetype: opening,
+      closed: true,
+      details: {},
+      posts_count: 2,
+      highest_post_number: 2,
+      post_stream: { stream: [100, 101], posts: [...body.post_stream.posts, edited] }
+    };
+    const privateTopic = opening === 'private_message';
+    const preview = privateTopic
+      ? await notificationAdapters.linuxdo.loadDetail(
+          {
+            source: 'linuxdo',
+            id: 'pm:42',
+            kind: 'private-message',
+            actor: { name: 'alice' },
+            title: 'Private fixture',
+            unread: false,
+            createdAt: topic.createdAt,
+            target: { type: 'private-conversation', conversationId: '42' }
+          },
+          {
+            identityKey: 'linuxdo:alice',
+            userId: 'alice',
+            username: 'alice',
+            fetcher: async () => Response.json(initialData)
+          }
+        )
+      : undefined;
+    if (privateTopic && !preview?.topic) throw new Error('Missing notification topic fixture');
+    const entry = preview?.topic
+      ? { ...preview.topic, privateMessageScope: { identityKey: 'linuxdo:alice', sessionEpoch: 0 } }
+      : topic;
+    let topicData = initialData;
+    const dispatched: string[] = [];
+    const { view } = await mount(
+      async () => Response.json(topicData),
+      undefined,
+      async (url, init) => {
+        if (url.endsWith('/csrf')) return Response.json({ csrf: 'fixture' });
+        if (url.endsWith('/latest')) return new Response('<html></html>');
+        if (init?.method === 'GET' || !init?.method) return Response.json(edited);
+        dispatched.push(`${init.method} ${new URL(String(url)).pathname}`);
+        return Response.json(
+          init.method === 'PUT'
+            ? { post: { ...edited, cooked: '<p>Revised text</p>' } }
+            : { short_url: 'upload://edit.png' }
+        );
+      },
+      { topic: entry }
+    );
+    await view.findByText('Recovered topic');
+    const reply = await waitFor(() => {
+      const post = mockTopicScreenProps?.read.topicReplies.find(({ commentId }) => commentId === 101);
+      if (!post) throw new Error('Fixture reply is missing from Topic');
+      return post;
+    });
+    await act(async () => mockTopicScreenProps!.actions.editReply(reply));
+    expect(mockTopicScreenProps?.session.state.replyComposerIntent.kind).toBe('edit');
+    await act(() => mockTopicScreenProps!.session.commands.composer.changeContent('Revised text'));
+    const currentPost = { ...edited, can_edit: canEdit };
+    topicData = {
+      ...initialData,
+      archetype: current,
+      post_stream: { ...initialData.post_stream, posts: [...body.post_stream.posts, currentPost] }
+    };
+    jest.mocked(DocumentPicker.getDocumentAsync).mockResolvedValueOnce({
+      canceled: false,
+      assets: [{ uri: 'file:///edit.png', name: 'edit.png', mimeType: 'image/png', lastModified: 0 }]
+    });
+    await act(async () => {
+      await mockTopicScreenProps!.actions.uploadReplyImageMarkup();
+    });
+    await act(async () => mockTopicScreenProps!.actions.submitReply());
+    expect(dispatched).toEqual(writes ? ['POST /uploads.json', 'PUT /posts/101.json'] : []);
+    if (!writes) expect(mockTopicScreenProps?.session.state.replyContent).toBe('Revised text');
   }
 );
 

@@ -324,7 +324,7 @@ describe('notification runtime repeated lifecycle pressure', () => {
             source,
             {
               title: source === 'linuxdo' ? 'linux.do' : '妖火',
-              body: `actor-${id}${source === 'linuxdo' ? '回复了你的主题' : '发来了私信'}，另有 1 条新互动`,
+              body: `actor-${id}${source === 'linuxdo' ? '发表了回复' : '发来了私信'}，另有 1 条新互动`,
               data: { source }
             },
             expect.stringContaining(encodeURIComponent(`${source}:${42 + Math.floor(cycle / 5) * 5}`)),
@@ -381,7 +381,7 @@ describe('notification runtime repeated lifecycle pressure', () => {
       if (id > 1) {
         expect(presentSourceNotification).toHaveBeenLastCalledWith(
           'nodeseek',
-          { title: 'NodeSeek', body: `actor-${id}回复了你的主题`, data: { source: 'nodeseek' } },
+          { title: 'NodeSeek', body: `actor-${id}发表了回复`, data: { source: 'nodeseek' } },
           expect.stringContaining('nodeseek%3A42'),
           expect.any(Function)
         );

@@ -205,12 +205,13 @@ function cleanOptionalLabelString(value: unknown) {
   return clean && clean.length <= 32 ? clean : undefined;
 }
 
-function cleanNonNegativeInteger(value: unknown, fallback = 0) {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.round(value) : fallback;
+function cleanOptionalNonNegativeInteger(value: unknown) {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
 
-function cleanOptionalNonNegativeInteger(value: unknown) {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.round(value) : undefined;
+function cleanOptionalTopicDate(value: unknown) {
+  const date = cleanOptionalString(value);
+  return date && dateValue(date) > 0 ? date : undefined;
 }
 
 function sanitizePortableUrl(value: unknown, source?: Source) {
@@ -278,9 +279,9 @@ export function topicSummary(topic: Topic): Topic {
     categoryId: cleanOptionalString(topic.categoryId),
     category: cleanOptionalString(topic.category),
     url: canonicalTopicUrl(topic.source, topic.id),
-    createdAt: cleanString(topic.createdAt),
-    lastReplyAt: cleanOptionalString(topic.lastReplyAt),
-    replyCount: topic.replyCount === undefined ? undefined : cleanNonNegativeInteger(topic.replyCount),
+    createdAt: cleanOptionalTopicDate(topic.createdAt) ?? '',
+    lastReplyAt: cleanOptionalTopicDate(topic.lastReplyAt),
+    replyCount: cleanOptionalNonNegativeInteger(topic.replyCount),
     ...(topic.source !== 'linuxdo' && Number.isSafeInteger(topic.replyWatermark) && topic.replyWatermark! >= 0
       ? { replyWatermark: topic.replyWatermark }
       : {}),
@@ -297,7 +298,7 @@ function fallbackReaderTopicTitle(topic: Pick<Topic, 'source' | 'id'>) {
 
 type ReaderTopicTitle = Pick<Topic, 'source' | 'id' | 'title'> & { isSummaryPlaceholder?: unknown };
 
-export function hasKnownReaderTopicTitle(topic: ReaderTopicTitle) {
+function hasKnownReaderTopicTitle(topic: ReaderTopicTitle) {
   return (
     !topic.isSummaryPlaceholder &&
     topic.title !== fallbackReaderTopicTitle(topic) &&
@@ -317,6 +318,25 @@ function storedTitle(topic: Pick<Topic, 'source' | 'id'>, title: unknown, known:
 export function topicSummaryForStorage(topic: Topic, ...known: (Topic | undefined)[]): Topic {
   const summary = topicSummary(topic);
   summary.title = storedTitle(summary, summary.title, known);
+  for (const previous of known) {
+    if (!previous || previous.source !== topic.source || previous.id !== topic.id || previous.isPrivateMessage)
+      continue;
+    const other = topicSummary(previous);
+    summary.author ||= other.author;
+    summary.authorId ??= other.authorId;
+    summary.authorUrl ??= other.authorUrl;
+    summary.authorAvatar ??= other.authorAvatar;
+    summary.authorLevelLabel ??= other.authorLevelLabel;
+    summary.categoryId ??= other.categoryId;
+    if (summary.categoryId === other.categoryId) summary.category ??= other.category;
+    summary.createdAt ||= other.createdAt;
+    summary.lastReplyAt ??= other.lastReplyAt;
+    summary.replyCount ??= other.replyCount;
+    summary.replyWatermark ??= other.replyWatermark;
+    summary.viewCount ??= other.viewCount;
+    summary.excerpt ??= other.excerpt;
+    summary.accessRequirement ??= other.accessRequirement;
+  }
   if (!isTopic(summary)) throw new Error('本机主题记录缺少必填字段，未修改原资料。');
   return summary;
 }
@@ -490,7 +510,18 @@ function normalizeRecordMap(
       mode !== 'sanitize' && hasMissingStoredTopicTitle(raw)
         ? repairStoredTopicTitle(key, raw, counterparts[key])
         : raw;
-    const parsed = topicRecordSchema.safeParse(record);
+    const parsed = topicRecordSchema.safeParse(
+      mode !== 'migration' && isRecord(record) && isRecord(record.topic)
+        ? {
+            ...record,
+            topic: {
+              ...record.topic,
+              createdAt: cleanOptionalTopicDate(record.topic.createdAt) ?? '',
+              lastReplyAt: cleanOptionalTopicDate(record.topic.lastReplyAt)
+            }
+          }
+        : record
+    );
     if (!parsed.success) {
       if (mode !== 'sanitize') throw new Error('本机主题记录无法完整迁移，未修改原资料。');
       continue;
@@ -510,10 +541,7 @@ function normalizeRecordMap(
     next[topicKey(topic)] = {
       topic,
       savedAt: candidate.savedAt,
-      visitCount:
-        typeof candidate.visitCount === 'number' && Number.isFinite(candidate.visitCount) && candidate.visitCount > 0
-          ? Math.round(candidate.visitCount)
-          : undefined
+      visitCount: cleanOptionalNonNegativeInteger(candidate.visitCount)
     };
   }
   return next;
@@ -718,14 +746,16 @@ function dateValue(value: string | undefined) {
 function mergeTimedMap<T>(
   local: Record<string, T>,
   remote: Record<string, T>,
-  getTime: (record: T) => string | undefined
+  getTime: (record: T) => string | undefined,
+  mergeFields?: (preferred: T, fallback: T) => T
 ) {
   const merged = { ...local };
   for (const [key, remoteRecord] of Object.entries(remote)) {
     const localRecord = merged[key];
-    if (!localRecord || dateValue(getTime(remoteRecord)) > dateValue(getTime(localRecord))) {
-      merged[key] = remoteRecord;
-    }
+    if (!localRecord) merged[key] = remoteRecord;
+    else if (dateValue(getTime(remoteRecord)) > dateValue(getTime(localRecord))) {
+      merged[key] = mergeFields?.(remoteRecord, localRecord) ?? remoteRecord;
+    } else if (mergeFields) merged[key] = mergeFields(localRecord, remoteRecord);
   }
   return merged;
 }
@@ -745,9 +775,10 @@ function mergeTimedMapWithDeleted<T>(
   remote: Record<string, T>,
   localDeleted: Record<string, string>,
   remoteDeleted: Record<string, string>,
-  getTime: (record: T) => string | undefined
+  getTime: (record: T) => string | undefined,
+  mergeFields?: (preferred: T, fallback: T) => T
 ) {
-  const records = mergeTimedMap(local, remote, getTime);
+  const records = mergeTimedMap(local, remote, getTime, mergeFields);
   const deleted = mergeDeletedMap(localDeleted, remoteDeleted);
   for (const [key, record] of Object.entries(records)) {
     if (dateValue(deleted[key]) >= dateValue(getTime(record))) {
@@ -761,19 +792,26 @@ function mergeTimedMapWithDeleted<T>(
 
 export function mergeReaderData(localValue: unknown, remote: ReaderBackupContent): ReaderData {
   const local = sanitizeReaderData(localValue);
+  const mergeTopic = (preferred: TopicRecord, fallback: TopicRecord) => ({
+    ...preferred,
+    visitCount: preferred.visitCount ?? fallback.visitCount,
+    topic: topicSummaryForStorage(preferred.topic, fallback.topic)
+  });
   const favorites = mergeTimedMapWithDeleted(
     local.favorites,
     remote.favorites,
     local.deletedRecords.favorites,
     remote.deletedRecords.favorites,
-    (record) => record.savedAt
+    (record) => record.savedAt,
+    mergeTopic
   );
   const history = mergeTimedMapWithDeleted(
     local.history,
     remote.history,
     local.deletedRecords.history,
     remote.deletedRecords.history,
-    (record) => record.savedAt
+    (record) => record.savedAt,
+    mergeTopic
   );
   const followedUsers = mergeTimedMapWithDeleted(
     local.followedUsers,

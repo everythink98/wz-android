@@ -140,7 +140,7 @@ export function MoreUtilityPanels({
           </Text>
         ) : readerStatus === 'recovery' ? (
           <Text accessibilityRole="alert" style={styles.meta}>
-            本机资料读取失败，来源访问已暂停。请导入备份恢复；原设置、凭据和通知意图会保留。
+            本机资料读取失败，来源访问已暂停。请选择备份文件恢复。恢复会合并备份和仍可读取的收藏、关注、历史及删除记录。备份中明确保存的设置会覆盖对应本机设置，账号凭据和通知开关仍保存在设备上。
           </Text>
         ) : null}
         <ExpandablePanel
@@ -153,6 +153,11 @@ export function MoreUtilityPanels({
           onExpandedChange={setBackupExpanded}
         >
           <View style={styles.stack}>
+            {readerStatus !== 'recovery' ? (
+              <Text style={styles.meta}>
+                恢复会合并收藏、关注、历史和删除记录。备份中明确保存的设置会覆盖对应本机设置，账号凭据和通知开关保持原值。
+              </Text>
+            ) : null}
             <View style={styles.backupActions}>
               <AppButton
                 testID="more-backup-export"

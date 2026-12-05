@@ -1248,10 +1248,7 @@ export function TopicComposerScreen({
                           pickerRoute={routeFocus}
                           onUploadImage={(onPickerOpening) => c.pickAttachments('image', true, onPickerOpening)}
                           awaitKeyboardSettled={awaitKeyboardSettled}
-                          onLoadLinuxDoPollCapabilities={async () => {
-                            if (context?.source !== 'linuxdo') throw new Error('请先加载发帖设置');
-                            return context.pollCapabilities;
-                          }}
+                          onLoadLinuxDoPollCapabilities={c.editorServices.loadPollCapabilities}
                           onLoadLinuxDoTemplates={c.editorServices.loadTemplates}
                           onUseLinuxDoTemplate={c.editorServices.useTemplate}
                           onResolveLinuxDoUpload={c.editorServices.resolveUpload}

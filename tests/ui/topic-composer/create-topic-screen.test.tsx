@@ -279,6 +279,7 @@ function controllerFor(draft: TopicDraft, overrides: Partial<Controller> = {}): 
     removeAttachment: jest.fn(async () => undefined),
     insertMarkup: jest.fn(async () => undefined),
     editorServices: {
+      loadPollCapabilities: async () => ({ groups: [], canUseStaffResults: false }),
       loadTemplates: async () => [],
       resolveUpload: async () => '',
       useTemplate: async () => undefined
@@ -1787,6 +1788,38 @@ describe('Create topic screen', () => {
     expect(JSON.parse(view.getByTestId('draft-state', { includeHiddenElements: true }).props.children).tags).toEqual([
       { id: 2, name: '交流' }
     ]);
+  });
+
+  it.each([
+    { selected: false, serverTags: [{ id: 10, name: 'Infra', disabled: true, disabledReason: '此版块不可用' }] },
+    { selected: true, serverTags: [] }
+  ])(
+    'does not create infra when a result or the selection already contains Infra (selected $selected)',
+    async ({ selected, serverTags }) => {
+      const draft = draftFor('linuxdo');
+      if (draft.source !== 'linuxdo') throw new Error('Unexpected fixture');
+      if (selected) draft.tags = [{ id: 10, name: 'Infra' }];
+      const searchTags = jest.fn<Controller['searchTags']>(async () => ({ tags: serverTags }));
+      const view = await render(<Harness initialDraft={draft} overrides={{ searchTags }} />);
+      await press(view.getByLabelText(selected ? '标签 1' : '选择标签'));
+      await fireEvent.changeText(view.getByLabelText('搜索标签'), 'infra');
+      await waitFor(() => expect(searchTags.mock.calls.some(([query]) => query === 'infra')).toBe(true));
+      if (!selected) expect(await view.findByRole('checkbox', { name: '标签 Infra' })).toBeDisabled();
+      expect(view.queryByLabelText('创建标签“infra”')).toBeNull();
+    }
+  );
+
+  it('treats two result IDs with the same tag name as one selection', async () => {
+    const draft = draftFor('linuxdo');
+    if (draft.source !== 'linuxdo') throw new Error('Unexpected fixture');
+    draft.tags = [{ id: 10, name: 'Infra' }];
+    const searchTags = jest.fn<Controller['searchTags']>(async () => ({ tags: [{ id: 20, name: 'infra' }] }));
+    const view = await render(<Harness initialDraft={draft} overrides={{ searchTags }} />);
+    await press(view.getByLabelText('标签 1'));
+    expect(await view.findByRole('checkbox', { name: '标签 infra' })).toBeChecked();
+    await press(view.getByRole('checkbox', { name: '标签 infra' }));
+    expect(view.queryByLabelText('移除标签 infra')).toBeNull();
+    expect(view.queryByLabelText('移除标签 Infra')).toBeNull();
   });
 
   it('selects tags locally and refreshes stale rules once when reopening', async () => {

@@ -47,7 +47,7 @@ import {
 
 const actionText = {
   mention: '提到了你',
-  reply: '回复了你的主题',
+  reply: '发表了回复',
   'private-message': '发来了私信',
   chat: '有新聊天消息'
 } as const;

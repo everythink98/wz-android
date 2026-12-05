@@ -5,7 +5,7 @@ import { loadLinuxDoTopicEditContext } from '@/sources/linuxdo/topicEditing';
 import { loadNodeSeekTopicEditContext } from '@/sources/nodeseek/topicEditing';
 import { loadYaohuoTopicEditContext } from '@/sources/yaohuo/topicEditing';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
-import { act, renderHook, waitFor } from '@testing-library/react-native';
+import { act, renderHook as renderNativeHook, waitFor } from '@testing-library/react-native';
 import { Buffer } from 'node:buffer';
 import { Alert } from 'react-native';
 import type { DatabaseSync } from 'node:sqlite';
@@ -42,6 +42,9 @@ import { browserFetchIntentFromInit } from '@/platform/network/browserFetchInten
 import type { Fetcher } from '@/platform/network/request';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { render, fireEvent } from '../render';
+
+const renderHook: typeof renderNativeHook = (callback, options) =>
+  renderNativeHook(callback, { ...options, wrapper: QueryTestWrapper });
 
 jest.mock('react-native-safe-area-context', () => ({
   ...jest.requireActual<typeof import('react-native-safe-area-context')>('react-native-safe-area-context'),
@@ -141,6 +144,7 @@ async function setup(
   let postedResponse: () => Promise<Response> = async () =>
     new Response(JSON.stringify({ success: true, redirect: '/post-123-1' }));
   let requiredGroup = false;
+  let tagResult: (url: URL) => object = () => ({ results: [] });
   let beforeDispatch: (() => void) | undefined;
   const fetcher = jest.fn(async (url: string, init?: RequestInit): Promise<Response> => {
     if (editing) {
@@ -180,15 +184,18 @@ async function setup(
             { id: 4, name: '技术', permission: 1 },
             { id: 5, name: '反馈', permission: 1, topic_template: '反馈模板' }
           ],
-          groups: []
+          groups: [],
+          can_create_tag: true
         })
       );
     if (url.endsWith('/session/current.json'))
-      return new Response(JSON.stringify({ current_user: { id: 2, trust_level: 2, can_create_tag: true } }));
+      return new Response(
+        JSON.stringify({ current_user: { id: 2, username: id, trust_level: 2, can_create_topic: true } })
+      );
     if (url.includes('/tags/filter/search'))
       return new Response(
         JSON.stringify({
-          results: [],
+          ...tagResult(new URL(url)),
           ...(requiredGroup ? { required_tag_group: { name: '领域', min_count: 2 } } : {})
         })
       );
@@ -268,6 +275,9 @@ async function setup(
     },
     requireGroup: () => {
       requiredGroup = true;
+    },
+    tagResults: (fn: typeof tagResult) => {
+      tagResult = fn;
     },
     expireAtDispatch: () => {
       beforeDispatch = () => {
@@ -495,7 +505,7 @@ async function setupAccountChain(source: TopicCreationSource, failureStatus: num
   jest
     .spyOn(SecureStore, 'getItemAsync')
     .mockImplementation(async (key) => (key.endsWith('-user-agent') ? 'Saved fixture browser UA' : null));
-  const transport = createTopicProofTransport('success');
+  const transport = createTopicProofTransport('success', false, id);
   let writeStatus = failureStatus;
   let writes = 0;
   let probes = 0;
@@ -619,7 +629,7 @@ async function setupAccountChain(source: TopicCreationSource, failureStatus: num
 
 describe('写入账号恢复接线', () => {
   it.each(['nodeseek', 'linuxdo', 'yaohuo'] as const)(
-    'preserves a %s failed draft through expiry, real login host detection and an explicit second submit',
+    'preserves a %s draft through login expiry and respects the original submission receipt',
     async (source) => {
       const test = await setupAccountChain(source, 401, 'expired');
       const originalEpoch = test.chain().runtime.sessionEpochs[source];
@@ -629,9 +639,10 @@ describe('写入账号恢复接线', () => {
       await waitFor(() => expect(test.chain().account.read.accountSessionViewModels[source].isLoggedIn).toBe(false));
       expect(test.chain().runtime.sessionEpochs[source]).toBe(originalEpoch + 1);
       expect((await loadTopicDraft(source, `${source}:${test.id}`))?.body).toContain('需要完整保留');
+      const status = source === 'yaohuo' ? 'unknown' : 'rejected';
       expect(await readTopicSubmissionAttempt(source, `${source}:${test.id}`)).toMatchObject({
-        status: 'rejected',
-        result: { status: 'rejected', message: expect.stringContaining('登录') }
+        status,
+        result: { status, message: expect.stringContaining('登录') }
       });
       expect(test.writes()).toBe(1);
       await act(async () => {
@@ -660,6 +671,21 @@ describe('写入账号恢复接线', () => {
       expect(test.writes()).toBe(1);
       expect(test.chain().controller.draft?.body).toContain('需要完整保留');
       test.succeed();
+      if (source === 'yaohuo') {
+        await act(async () => test.chain().controller.submit());
+        expect(test.writes()).toBe(1);
+        expect(test.chain().controller.attempt?.status).toBe('unknown');
+        const alert = jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => {
+          buttons?.find((button) => button.text === '已核对，未发布')?.onPress?.();
+        });
+        try {
+          await act(async () => test.chain().controller.acknowledgeUnknown());
+          expect(test.chain().controller.attempt).toBeNull();
+          expect(test.writes()).toBe(1);
+        } finally {
+          alert.mockRestore();
+        }
+      }
       await act(async () => {
         await test.chain().controller.submit();
       });
@@ -718,7 +744,7 @@ describe('写入账号恢复接线', () => {
     jest
       .spyOn(SecureStore, 'getItemAsync')
       .mockImplementation(async (key) => (key.endsWith('-user-agent') ? 'Saved fixture browser UA' : null));
-    const transport = createTopicProofTransport('success');
+    const transport = createTopicProofTransport('success', false, id);
     let challengeActive = true;
     let uploadPosts = 0;
     const fetcher: Fetcher = async (input, init) => {
@@ -1011,7 +1037,7 @@ describe('创建主题发布控制器', () => {
         await test.result.current.submit();
       });
       expect(test.posts()).toHaveLength(1);
-      expect(test.result.current.attempt?.status).toBe('rejected');
+      expect(test.result.current.attempt?.status).toBe(source === 'yaohuo' ? 'unknown' : 'rejected');
       expect(test.result.current.error).toContain('登录');
       expect(await loadTopicDraft(source, siteSessionIdentityKey(test.runtime.sessions[source]))).toMatchObject({
         body: '这是长度足够的正文，用来验证发布之前的保存、检查和结果处理。'
@@ -1026,6 +1052,53 @@ describe('创建主题发布控制器', () => {
       await test.unmount();
     }
   );
+  it.each([
+    { html: '<title>访问验证</title>', status: 403, unknown: true },
+    { html: '<title>维护</title>', status: 200, unknown: true },
+    { html: '<div class="tip">妖晶不足</div>', status: 422, unknown: false }
+  ])(
+    'keeps a Yaohuo draft and permits resubmission only after a definite rejection ($html)',
+    async ({ html, status, unknown }) => {
+      const test = await setup('yaohuo');
+      await ready(test);
+      const draft = test.result.current.draft;
+      test.response(async () => new Response(html, { status }));
+      await act(async () => test.result.current.submit());
+      expect(test.posts()).toHaveLength(1);
+      expect(test.result.current.attempt?.status).toBe(unknown ? 'unknown' : 'rejected');
+      expect(test.result.current.draft?.body).toBe(draft?.body);
+      test.response(async () => new Response('<div class="tip">发表成功！<a href="/bbs-123.html">查看帖子</a></div>'));
+      if (!unknown)
+        await act(async () => test.result.current.change((value) => ({ ...value, title: '修改后重新发布' })));
+      await act(async () => test.result.current.submit());
+      expect(test.posts()).toHaveLength(unknown ? 1 : 2);
+      if (!unknown) expect(test.onPosted).toHaveBeenCalledTimes(1);
+      await test.unmount();
+    }
+  );
+
+  it.each([
+    { tag: { id: 12, name: 'Infra', disabled: true }, allowed: false },
+    { tag: { id: 12, name: 'Infra' }, allowed: false },
+    { tag: undefined, allowed: true }
+  ])('rechecks a new tag saved in a draft against the current posting category ($tag)', async ({ tag, allowed }) => {
+    const test = await setup('linuxdo');
+    await ready(test);
+    await act(async () =>
+      test.result.current.change((draft) =>
+        draft.source === 'linuxdo' ? { ...draft, categoryId: '5', tags: [{ name: 'infra' }] } : draft
+      )
+    );
+    test.tagResults((url) => ({
+      results: tag && url.searchParams.get('categoryId') === '5' && url.searchParams.get('q') === 'infra' ? [tag] : []
+    }));
+    test.response(async () => Response.json({ post: { id: 101, topic_id: 123, post_number: 1 } }));
+    await act(async () => test.result.current.submit());
+    expect(test.posts()).toHaveLength(allowed ? 1 : 0);
+    if (allowed) expect(test.onPosted).toHaveBeenCalledTimes(1);
+    else expect(test.result.current.errors.tags).toBeTruthy();
+    await test.unmount();
+  });
   it.each([false, true])(
     'clears corrected editor errors without dropping other field errors (edit=%s)',
     async (editing) => {

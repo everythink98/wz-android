@@ -7,7 +7,8 @@ import type {
   NotificationMessagePage,
   NotificationPage,
   NotificationReplyResult,
-  NotificationUnreadSnapshot
+  NotificationUnreadSnapshot,
+  PrivateTopicTimings
 } from '@/domain/notifications/models';
 import type { ChatDeliveryReader } from '@/domain/notifications/chatDelivery';
 import type { Fetcher } from '@/platform/network/request';
@@ -57,7 +58,8 @@ export interface NotificationAdapter {
   markRead(
     item: ForumNotification,
     detail: NotificationDetail,
-    options: NotificationAdapterAccess
+    options: NotificationAdapterAccess,
+    privateTopicTimings?: PrivateTopicTimings
   ): Promise<NotificationMarkResult>;
   markAllRead?(options: NotificationAdapterAccess): Promise<NotificationMarkResult>;
 }

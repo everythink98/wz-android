@@ -10,13 +10,16 @@ import {
   useDiscoursePolicyState
 } from '@/platform/query/discoursePolicyCache';
 import { resolveLinuxDoUpload as fetchLinuxDoUploadUrl } from '@/sources/linuxdo/uploadUrls';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Alert } from 'react-native';
 import { createStardustPayments } from './stardustPayments';
+import { nodeSeekInteractionCheckKey, nodeSeekInteractionChecks } from './nodeSeekInteractionChecks';
 import {
   queryOptions,
+  skipToken,
   useMutation,
   useMutationState,
+  useQuery,
   useQueryClient,
   type InfiniteData,
   type QueryClient,
@@ -56,14 +59,24 @@ import {
   type ReplyWriteReceipt
 } from '@/sources/replyReceipt';
 import { loadLinuxDoReplyEditSource, runLinuxDoAction } from '@/sources/linuxdo/actionClient';
-import { linuxDoEditedReplyFromAction } from '@/sources/linuxdo/reader';
-import { fetchNodeSeekVoteInfo, isConfirmedNodeSeekAction, runNodeSeekAction } from '@/sources/nodeseek/actionClient';
+import {
+  linuxDoEditedReplyFromAction,
+  readLinuxDoReplyEditTarget,
+  readLinuxDoReplyTarget
+} from '@/sources/linuxdo/reader';
+import {
+  fetchNodeSeekVoteInfo,
+  isConfirmedNodeSeekAction,
+  nodeSeekInteractionReceipt,
+  runNodeSeekAction
+} from '@/sources/nodeseek/actionClient';
 import { runYaohuoAction } from '@/sources/yaohuo/actionClient';
 import {
   applyBookmarkToTopic,
   applyInteractionToReplies,
   applyInteractionToTopic,
   applyNodeSeekCollectionToTopic,
+  nodeSeekInteractionFields,
   applyPollVoteToReplies,
   applyPollVoteToTopic,
   discourseBookmarkIdFromActionResult,
@@ -143,7 +156,8 @@ import {
   forumMutationKeys,
   forumQueryKeys,
   forumReplyWindowKeys,
-  forumWriteReceiptKeys
+  forumWriteReceiptKeys,
+  linuxDoPollCapabilitiesQuery
 } from '@/platform/query/serverState';
 import type { ForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import type { LinuxDoVerificationRequest } from '@/platform/query/readRecovery';
@@ -166,8 +180,7 @@ import {
   topicPollVoteActionKey,
   topicReplyActionKey,
   updateConfirmedReplyCaches,
-  yaohuoFavoriteActionKey,
-  YAOHUO_DEFAULT_CLASS_ID
+  yaohuoFavoriteActionKey
 } from './actionHelpers';
 import { WritableSessionBlockedError, type WritableSessionTicket } from '@/domain/session/writableSessionGate';
 import { readManagedCookieHeader } from '@/platform/network/managedCookies';
@@ -263,6 +276,8 @@ type LinuxDoRequestOptions = {
   dispatchState?: RequestDispatchState;
   replyDelivery?: ReplyDelivery;
   replyChangeTopicId?: string;
+  replyTopic?: Topic;
+  editedReply?: ReplyEditTarget;
 };
 
 function assertReplyChangeReceipt(receipt: ReplyWriteReceipt) {
@@ -523,7 +538,10 @@ type TopicActionsRuntime = {
   notify: (message: string) => void;
   onSessionExpired: (source: SessionSite, requestSessionEpoch: number) => void;
   requestAccountRecheck: RequestAccountRecheck;
-  readGateway: Pick<ReadGateway, 'getReadPlan' | 'getReply' | 'getLinuxDoInteractionConfig' | 'getEmojiUrls'>;
+  readGateway: Pick<
+    ReadGateway,
+    'getReadPlan' | 'getTopic' | 'getReplies' | 'getReply' | 'getLinuxDoInteractionConfig' | 'getEmojiUrls'
+  >;
   replyWindowOwner?: string;
   refreshTopicReplies: (command?: ReplyRefreshCommand, trace?: DiagnosticTrace) => Promise<unknown>;
   refreshWholeTopic: () => Promise<unknown>;
@@ -765,7 +783,7 @@ function useTopicPollActions({
                 () =>
                   buildYaohuoVoteRequest({
                     topicId: actionTopic.id,
-                    classId: actionTopic.categoryId || YAOHUO_DEFAULT_CLASS_ID,
+                    classId: actionTopic.categoryId,
                     voteIds: optionIds
                   }),
                 trace,
@@ -987,7 +1005,21 @@ function useTopicReplyActions({
         if (!isWritableSessionTicketCurrent(ticket)) {
           throw new WritableSessionBlockedError('登录状态已变化，请重试', 'stale');
         }
-        const target = { commentId, floor, topicId: actionTopic.id, ticket: checkedTicket };
+        const privateScope = actionTopic.privateMessageScope;
+        if (
+          privateScope &&
+          (privateScope.identityKey !== ticket.identityKey || privateScope.sessionEpoch !== ticket.sessionEpoch)
+        )
+          throw new WritableSessionBlockedError('私信所属登录会话已变化', 'stale');
+        const target = {
+          commentId,
+          floor,
+          topicId: actionTopic.id,
+          ticket: checkedTicket,
+          ...(actionTopic.source === 'linuxdo'
+            ? { isPrivateMessage: actionTopic.isPrivateMessage === true || Boolean(privateScope) }
+            : {})
+        };
         const currentReplyMatches = (contentMarkdown: string | undefined) =>
           replyEditTargetIsCurrent(
             { ...target, contentMarkdown, cachedReply },
@@ -1252,6 +1284,8 @@ function useTopicReplyActions({
                   {
                     replyDelivery,
                     replyChangeTopicId: actionTopic.id,
+                    replyTopic: actionTopic,
+                    editedReply: editTarget,
                     beforeSend: () => {
                       assertCurrent();
                       if (
@@ -1327,7 +1361,7 @@ function useTopicReplyActions({
                 (cookieHeader) =>
                   buildYaohuoReplyRequest({
                     topicId: actionTopic.id,
-                    classId: actionTopic.categoryId || YAOHUO_DEFAULT_CLASS_ID,
+                    classId: actionTopic.categoryId,
                     content,
                     face,
                     sid: extractYaohuoSid(cookieHeader),
@@ -1355,6 +1389,7 @@ function useTopicReplyActions({
                     assertReplyNotEnded();
                     beforeSend();
                   },
+                  replyTopic: actionTopic,
                   replyDelivery
                 }
               );
@@ -1603,11 +1638,26 @@ function useTopicReplyActions({
     [captureConfirmation, deleteReplyConfirmed, detail, notify]
   );
   useEffect(() => {
-    if (active && detail?.closed && replyComposerIntent.kind !== 'closed' && replyComposerIntent.kind !== 'edit') {
+    if (
+      active &&
+      detail?.closed &&
+      (detail.source !== 'linuxdo' || detail.canCreatePost !== true) &&
+      replyComposerIntent.kind !== 'closed' &&
+      replyComposerIntent.kind !== 'edit'
+    ) {
       detachReplyEdit();
       notify(topicActionDecisionMessage(decisionFor({ action: 'reply' })));
     }
-  }, [active, detail?.closed, decisionFor, detachReplyEdit, notify, replyComposerIntent.kind]);
+  }, [
+    active,
+    detail?.canCreatePost,
+    detail?.closed,
+    detail?.source,
+    decisionFor,
+    detachReplyEdit,
+    notify,
+    replyComposerIntent.kind
+  ]);
   useEffect(() => {
     if (replyComposerIntent.kind !== 'edit') return;
     const target = replyComposerIntent.target;
@@ -1711,6 +1761,87 @@ export function useTopicActionsController({
   const confirmationIdentity = confirmationSession?.canWrite ? siteSessionIdentityKey(confirmationSession) : undefined;
   const confirmationEpoch = confirmationSource ? sessionEpochs[confirmationSource] : undefined;
   const confirmationTopic = active && detail ? topicKey(detail) : undefined;
+  const actionReceiptKey = useMemo(
+    () =>
+      forumQueryKeys.topicActionReads(confirmationSource, {
+        topicKey: confirmationTopic,
+        identityKey: confirmationIdentity,
+        sessionEpoch: confirmationEpoch
+      }),
+    [confirmationSource, confirmationTopic, confirmationIdentity, confirmationEpoch]
+  );
+  const { data: unknownActions } = useQuery<Record<string, true>>({
+    queryKey: actionReceiptKey,
+    queryFn: skipToken,
+    enabled: false,
+    subscribed: active
+  });
+  const pendingNodeSeekChecks = useSyncExternalStore(
+    nodeSeekInteractionChecks.subscribe,
+    nodeSeekInteractionChecks.snapshot
+  );
+  const needsActionCheck = useCallback(
+    (actionKey: string) =>
+      confirmationSource === 'nodeseek'
+        ? Boolean(
+            confirmationIdentity &&
+            pendingNodeSeekChecks.has(nodeSeekInteractionCheckKey(confirmationIdentity, actionKey))
+          )
+        : Boolean(unknownActions?.[actionKey]),
+    [confirmationIdentity, confirmationSource, pendingNodeSeekChecks, unknownActions]
+  );
+  const setUnknownAction = useCallback(
+    (actionKey: string, unknown: boolean) => {
+      queryClient.setQueryData<Record<string, true>>(actionReceiptKey, (previous) => {
+        const next = { ...previous };
+        if (unknown) next[actionKey] = true;
+        else delete next[actionKey];
+        return next;
+      });
+    },
+    [actionReceiptKey, queryClient]
+  );
+  const pollRulesQuery = linuxDoPollCapabilitiesQuery(confirmationIdentity, confirmationEpoch, async ({ signal }) => {
+    const ticket = await ensureWritableSession('linuxdo');
+    const trace = beginDiagnosticTrace('reply', 'load-poll-capabilities', { source: 'linuxdo' });
+    const ownsRoute = captureConfirmation();
+    const assertCurrent = () => {
+      if (
+        ticket.identityKey !== confirmationIdentity ||
+        ticket.sessionEpoch !== confirmationEpoch ||
+        !currentWritableTicket(ticket) ||
+        signal.aborted
+      )
+        throw new RequestCanceledError();
+    };
+    try {
+      assertCurrent();
+      const rules = await fetchLinuxDoPollCapabilities({
+        fetcher: withFetchGuard(withDiagnosticFetcher(trace, authenticatedFetcher), assertCurrent),
+        expectedIdentityKey: ticket.identityKey,
+        userAgent: linuxDoUserAgent(),
+        signal
+      });
+      assertCurrent();
+      finishDiagnosticTrace(trace, 'success', { source: 'linuxdo', itemCount: rules.groups.length });
+      return rules;
+    } catch (error) {
+      reportAccountError(error, ticket, trace, ownsRoute);
+      finishDiagnosticTrace(trace, 'failure', { source: 'linuxdo', reason: normalizeDiagnosticReason(error) });
+      throw error;
+    }
+  });
+  const checkRestrictedVotes =
+    active &&
+    confirmationSource === 'linuxdo' &&
+    Boolean(confirmationIdentity) &&
+    (topicDetail?.polls?.some((poll) => poll.restrictedGroups?.length) ||
+      topicReplies.some((reply) => reply.polls?.some((poll) => poll.restrictedGroups?.length)));
+  const { data: pollRules } = useQuery({
+    ...pollRulesQuery,
+    enabled: Boolean(checkRestrictedVotes),
+    refetchOnMount: true
+  });
   const confirmationOwner = useRef<{ topic: string; ticket: WritableSessionTicket } | null>(null);
   useLayoutEffect(() => {
     if (!confirmationTopic || !confirmationSource || !confirmationIdentity || confirmationEpoch === undefined) return;
@@ -1794,7 +1925,7 @@ export function useTopicActionsController({
       let alreadyComplete = request.alreadyComplete;
       const interactionTarget = request.target || request.reply;
       if (request.action === 'reply' || request.action === 'upload') {
-        objectAllowed ??= Boolean(request.reply?.canEdit) || Boolean(actionTopic);
+        objectAllowed ??= Boolean(request.reply?.canEdit) || canSubmitReplyToTopic(actionTopic);
       } else if (request.action === 'edit') {
         objectAllowed ??=
           request.reply && actionTopic?.source === 'nodeseek'
@@ -1825,7 +1956,10 @@ export function useTopicActionsController({
           !('systemAction' in interactionTarget && interactionTarget.systemAction);
         targetPresent ??= Boolean(interactionTarget.commentId);
       } else if (request.action === 'vote') {
-        objectAllowed ??= !request.poll?.closed;
+        const groups = request.poll?.restrictedGroups;
+        objectAllowed ??=
+          !request.poll?.closed &&
+          (!groups?.length || Boolean(pollRules?.viewerGroups?.some((group) => groups.includes(group))));
         targetPresent ??= Boolean(request.poll);
         alreadyComplete ??= request.poll?.voted === true;
       } else if (request.action === 'manage-poll') {
@@ -1844,7 +1978,7 @@ export function useTopicActionsController({
         topic: actionTopic
       });
     },
-    [nodeSeekUserId, selectedTopic, siteSessionViewModels, topicDetail]
+    [nodeSeekUserId, pollRules, selectedTopic, siteSessionViewModels, topicDetail]
   );
   const mutation = useMutation<MutationCompletion, unknown, MutationVariables>({
     mutationKey,
@@ -1998,20 +2132,27 @@ export function useTopicActionsController({
                     action: actionTopic.source === 'nodeseek' ? 'collection' : 'bookmark'
                   })
               : undefined);
-      return baseDecisionFor({
+      const verify =
+        Boolean(actionKey && needsActionCheck(actionKey)) ||
+        (request.action === 'bookmark' &&
+          actionTopic?.source === 'yaohuo' &&
+          (actionTopic as TopicDetail).bookmarked === undefined);
+      const decision = baseDecisionFor({
         ...request,
+        ...(verify ? { alreadyComplete: false, objectAllowed: true } : {}),
         pending:
           request.pending === true ||
           Boolean(actionKey && pendingVariables.some((variables) => variables?.actionKey === actionKey))
       });
+      return verify && decision.allowed ? { allowed: true, reason: 'verify' } : decision;
     },
-    [baseDecisionFor, pendingVariables, selectedTopic, topicDetail]
+    [baseDecisionFor, needsActionCheck, pendingVariables, selectedTopic, topicDetail]
   );
   const decisionForRef = useCommittedRef(decisionFor);
 
   const assertReplyNotEnded = useCallback(() => {
     const decision = decisionForRef.current({ action: 'reply' });
-    if (decision.reason === 'topic-ended' || decision.reason === 'topic-closed') {
+    if (['topic-ended', 'topic-closed', 'object-forbidden'].includes(decision.reason)) {
       throw new HandledMutationError(topicActionDecisionMessage(decision), 'blocked', 'permission_denied');
     }
   }, [decisionForRef]);
@@ -2022,6 +2163,7 @@ export function useTopicActionsController({
         ? { ...sessionEpochsRef.current, [ticket.source]: ticket.sessionEpoch }
         : sessionEpochsRef.current;
       const detailKey = forumQueryKeys.topic({
+        expectPrivateMessage: selectedTopic?.isPrivateMessage,
         source: actionTopic.source,
         topicId: actionTopic.id,
         readPlanScope: readGateway.getReadPlan(actionTopic.source, 'topic').cacheScope,
@@ -2052,7 +2194,7 @@ export function useTopicActionsController({
           : forumQueryKeys.replies(detailKey, replyOrderRef.current, repliesReadPlanScope)
       };
     },
-    [queryClient, readGateway, replyOrderRef, replyWindowOwner, sessionEpochsRef]
+    [queryClient, readGateway, replyOrderRef, replyWindowOwner, selectedTopic?.isPrivateMessage, sessionEpochsRef]
   );
 
   const applyPollResult = useCallback(
@@ -2359,7 +2501,8 @@ export function useTopicActionsController({
       trace: DiagnosticTrace,
       ticket: WritableSessionTicket,
       replyDelivery?: ReplyDelivery,
-      beforeSend?: () => void
+      beforeSend?: () => void,
+      favoriteDelivery?: ReplyDelivery
     ) => {
       assertWritableTicket(ticket);
       const draftRequest = requestFactory('');
@@ -2385,9 +2528,20 @@ export function useTopicActionsController({
         const result = await runYaohuoAction({
           trace,
           fetcher: (input, init) => {
-            const delivery = init?.method === 'POST' && draftRequest.method === 'POST' ? replyDelivery : undefined;
+            const target = new URL(input);
+            const favoriteCommit =
+              favoriteDelivery &&
+              ((init?.method === 'GET' &&
+                target.pathname.toLowerCase() === '/bbs/share.aspx' &&
+                target.searchParams.get('action') === 'fav') ||
+                (init?.method === 'POST' && target.pathname.toLowerCase() === '/bbs/favlist.aspx'));
+            const delivery = favoriteCommit
+              ? favoriteDelivery
+              : init?.method === 'POST' && draftRequest.method === 'POST'
+                ? replyDelivery
+                : undefined;
             return withRequestBeforeSend(
-              observeReplyDelivery(actionFetcher, delivery, 'POST'),
+              observeReplyDelivery(actionFetcher, delivery, init?.method === 'GET' ? 'GET' : 'POST'),
               assertBeforeSend,
               delivery?.dispatchState
             )(input, init);
@@ -2401,7 +2555,7 @@ export function useTopicActionsController({
         });
         if (result.status === 'unknown') {
           assertWritableTicket(ticket);
-          if (!replyDelivery) notify(result.message);
+          if (!replyDelivery && !favoriteDelivery) notify(result.message);
           throw new HandledMutationError(result.message, 'failure', 'invalid_response');
         }
         markDiagnosticStage(trace, 'transport', { source: 'yaohuo', state: 'confirmed', serverConfirmed: true });
@@ -2412,7 +2566,7 @@ export function useTopicActionsController({
         if (isRawUnauthorized(error)) throw error;
         assertWritableTicket(ticket);
         const message = errorMessage(error);
-        if (!replyDelivery) notify(message);
+        if (!replyDelivery && !favoriteDelivery) notify(message);
         throw new HandledMutationError(
           message,
           'failure',
@@ -2430,20 +2584,41 @@ export function useTopicActionsController({
       action: DiscourseAction,
       trace: DiagnosticTrace,
       ticket: WritableSessionTicket,
-      { beforeSend, dispatchState, replyDelivery, replyChangeTopicId }: LinuxDoRequestOptions = {}
+      {
+        beforeSend,
+        dispatchState,
+        replyDelivery,
+        replyChangeTopicId,
+        replyTopic,
+        editedReply
+      }: LinuxDoRequestOptions = {}
     ) => {
       assertWritableTicket(ticket);
       beforeSend?.();
       try {
         assertWritableTicket(ticket);
+        const assertBeforeSend = () => {
+          assertWritableTicket(ticket);
+          beforeSend?.();
+        };
+        if (replyTopic) {
+          const scope = replyTopic.privateMessageScope;
+          if (scope && (scope.identityKey !== ticket.identityKey || scope.sessionEpoch !== ticket.sessionEpoch))
+            throw new HandledMutationError('私信所属登录会话已变化', 'stale', 'stale');
+          const options = {
+            fetcher: withRequestBeforeSend(authenticatedFetcher, assertBeforeSend),
+            linuxDoAccess: { authenticated: true, identityKey: ticket.identityKey, userAgent: linuxDoUserAgent() },
+            expectPrivateMessage: editedReply?.isPrivateMessage ?? replyTopic.isPrivateMessage
+          };
+          if (editedReply) await readLinuxDoReplyEditTarget(replyTopic.id, editedReply, options);
+          else await readLinuxDoReplyTarget(replyTopic.id, options);
+          assertBeforeSend();
+        }
         const result = await runLinuxDoAction({
           fetcher: (input, init) =>
             withRequestBeforeSend(
               observeReplyDelivery(withDiagnosticFetcher(trace, authenticatedFetcher), replyDelivery),
-              () => {
-                assertWritableTicket(ticket);
-                beforeSend?.();
-              },
+              assertBeforeSend,
               init?.method && init.method !== 'GET' ? (dispatchState ?? replyDelivery?.dispatchState) : undefined
             )(input, init),
           request: buildDiscourseActionRequest(action),
@@ -2507,6 +2682,58 @@ export function useTopicActionsController({
       return () => apply({ ...patch, mode: patch.mode === 'add' ? 'remove' : 'add' });
     },
     [cacheKeys, queryClient]
+  );
+
+  const settleNodeSeekInteraction = useCallback(
+    async ({
+      action,
+      actionKey,
+      request,
+      trace,
+      ticket,
+      verifyOperation,
+      verify
+    }: {
+      action: InteractionType | 'collection';
+      actionKey: string;
+      request: NodeSeekActionRequest;
+      trace: DiagnosticTrace;
+      ticket: WritableSessionTicket;
+      verifyOperation: 'topic' | 'replies';
+      verify: (ticket: WritableSessionTicket) => Promise<ReturnType<typeof nodeSeekInteractionReceipt>>;
+    }) => {
+      const checkKey = nodeSeekInteractionCheckKey(ticket.identityKey, actionKey);
+      if (nodeSeekInteractionChecks.snapshot().has(checkKey)) {
+        const plan = readGateway.getReadPlan('nodeseek', verifyOperation);
+        if (
+          plan.state !== 'ready' ||
+          plan.lane !== 'authenticated' ||
+          plan.cacheScope !== `authenticated:${ticket.sessionEpoch}`
+        )
+          throw new Error('登录状态暂时无法确认，请稍后核对');
+        const confirmed = await verify(ticket);
+        assertWritableTicket(ticket);
+        if (!confirmed) throw new Error('原站仍未返回可核对的状态');
+        nodeSeekInteractionChecks.set(checkKey, false);
+        return { confirmed, checked: true };
+      }
+      const dispatchState: RequestDispatchState = { mayHaveSent: false };
+      try {
+        const data = await runNodeSeekRequest(request, trace, ticket, { dispatchState, notifyFailure: false });
+        const confirmed = nodeSeekInteractionReceipt(data, action);
+        if (!confirmed) throw new Error('NodeSeek 未确认本次操作');
+        return { confirmed, checked: false };
+      } catch (error) {
+        if (replyDeliveryIsUnconfirmed({ dispatchState }, error)) {
+          nodeSeekInteractionChecks.set(checkKey, true);
+          if (isWritableSessionTicketCurrent(ticket)) notify('结果待核对。再次点击此操作可读取原站状态。');
+          throw new HandledMutationError('结果待核对', 'failure', 'unconfirmed');
+        }
+        if (error instanceof HandledMutationError && isWritableSessionTicketCurrent(ticket)) notify(error.message);
+        throw error;
+      }
+    },
+    [assertWritableTicket, isWritableSessionTicketCurrent, notify, readGateway, runNodeSeekRequest]
   );
 
   type PostPatch = DiscourseInteractionPatch | ((post: Reply | TopicDetail) => DiscourseInteractionPatch);
@@ -3062,12 +3289,23 @@ export function useTopicActionsController({
             const file = normalizeReplyImageAsset(picked.assets[0]);
             let imageUrl = '';
             if (isDiscourseSource(actionTopic.source)) {
-              const result = await runLinuxDoRequest({ type: 'upload', file }, trace, ticket, {
-                beforeSend: () => {
-                  if (!editTarget) assertReplyNotEnded();
-                  assertCurrentEditTarget();
+              const result = await runLinuxDoRequest(
+                {
+                  type: 'upload',
+                  file,
+                  privateMessage: editTarget?.isPrivateMessage ?? actionTopic.isPrivateMessage
+                },
+                trace,
+                ticket,
+                {
+                  replyTopic: actionTopic,
+                  ...(editTarget ? { editedReply: editTarget } : {}),
+                  beforeSend: () => {
+                    if (!editTarget) assertReplyNotEnded();
+                    assertCurrentEditTarget();
+                  }
                 }
-              });
+              );
               imageUrl = discourseImageUrlFromUploadResponse(result, LINUXDO_BASE_URL, 'linux.do');
             } else if (isYaohuoActionTopic(actionTopic)) {
               imageUrl = await uploadYaohuoReplyImage({
@@ -3206,31 +3444,74 @@ export function useTopicActionsController({
         finishDiagnosticTrace(trace, 'blocked', { source: actionTopic.source, reason: 'unsupported' });
         return;
       }
-      const fields = { upvote: 'upvoted', like: 'liked', dislike: 'disliked' } as const;
       const actionKey = topicActionStateKey({ topicKey: topicKey(actionTopic), targetId: commentId, action: type });
       const patch = { commentId, type, mode: 'add' as const };
+      const [activeField, countField] = nodeSeekInteractionFields[type];
+      const checking = needsActionCheck(actionKey);
       await executeMutation(actionTopic as TopicDetail, {
         actionKey,
         busy: false,
         decision: {
           action: 'like',
           actionKey,
-          alreadyComplete: target?.[fields[type]] === true,
+          alreadyComplete: !checking && target?.[activeField] === true,
           interaction: type,
-          objectAllowed: target?.canLike !== false,
+          objectAllowed: checking || target?.canLike !== false,
           target: target || undefined,
           targetPresent: Boolean(commentId)
         },
         trace,
-        applyOptimistic: () => updateInteraction(actionTopic as TopicDetail, patch),
+        applyOptimistic: checking
+          ? undefined
+          : () => {
+              updateInteraction(actionTopic as TopicDetail, patch);
+              return () =>
+                updateInteraction(actionTopic as TopicDetail, {
+                  ...patch,
+                  confirmed: { active: target?.[activeField], count: target?.[countField] }
+                });
+            },
 
         task: async (ticket) => {
-          await runNodeSeekRequest(buildNodeSeekInteractionRequest({ type, commentId, active: false }), trace, ticket);
+          const { confirmed, checked } = await settleNodeSeekInteraction({
+            action: type,
+            actionKey,
+            request: buildNodeSeekInteractionRequest({ type, commentId, active: false }),
+            trace,
+            ticket,
+            verifyOperation: commentId === (actionTopic as TopicDetail).commentId ? 'topic' : 'replies',
+            verify: async ({ identityKey, sessionEpoch }) => {
+              const nodeSeekVerification = { identityKey, sessionEpoch, commentId };
+              const fresh =
+                commentId === (actionTopic as TopicDetail).commentId
+                  ? await readGateway.getTopic({ source: 'nodeseek', id: actionTopic.id, nodeSeekVerification })
+                  : (
+                      await readGateway.getReplies({
+                        source: 'nodeseek',
+                        id: actionTopic.id,
+                        nodeSeekVerification,
+                        order: 'oldest',
+                        position: {
+                          kind: 'target',
+                          target: { commentId, floor: target && 'floor' in target ? target.floor : undefined }
+                        }
+                      })
+                    ).items.find((reply) => reply.commentId === commentId);
+              const active = fresh?.commentId === commentId ? fresh[activeField] : undefined;
+              return typeof active === 'boolean' ? { active, count: fresh?.[countField] } : undefined;
+            }
+          });
           return {
             applyResult: () => {
-              void updateInteraction(actionTopic as TopicDetail, patch);
+              void updateInteraction(actionTopic as TopicDetail, { ...patch, confirmed });
             },
-            successMessage: type === 'upvote' ? '点赞已提交' : type === 'like' ? '加鸡腿请求已提交' : '反对已提交'
+            successMessage: checked
+              ? '已核对原站状态'
+              : type === 'upvote'
+                ? '点赞已提交'
+                : type === 'like'
+                  ? '加鸡腿请求已提交'
+                  : '反对已提交'
           };
         }
       });
@@ -3239,10 +3520,12 @@ export function useTopicActionsController({
       executeMutation,
       notify,
       runLinuxDoRequest,
-      runNodeSeekRequest,
+      readGateway,
       selectedTopic,
+      settleNodeSeekInteraction,
       topicDetail,
       topicReplies,
+      needsActionCheck,
       updateInteraction
     ]
   );
@@ -3255,6 +3538,8 @@ export function useTopicActionsController({
       return;
     }
     const actionDetail = actionTopic as TopicDetail;
+    const actionKey = yaohuoFavoriteActionKey(topicKey(actionTopic));
+    const checking = actionDetail.bookmarked === undefined || Boolean(unknownActions?.[actionKey]);
     const bookmarked = Boolean(actionDetail.bookmarked);
     if (bookmarked && !actionDetail.bookmarkId) {
       notify('当前收藏记录不完整，请刷新主题后再试。');
@@ -3262,24 +3547,57 @@ export function useTopicActionsController({
       return;
     }
     await executeMutation(actionDetail, {
-      actionKey: yaohuoFavoriteActionKey(topicKey(actionTopic)),
+      actionKey,
       busy: false,
       decision: { action: 'bookmark', targetPresent: !bookmarked || Boolean(actionDetail.bookmarkId) },
       trace,
-      applyOptimistic: ({ detailKey }) =>
-        toggleBookmarkOptimistically(queryClient, detailKey, bookmarked, actionDetail),
+      applyOptimistic: checking
+        ? undefined
+        : ({ detailKey }) => toggleBookmarkOptimistically(queryClient, detailKey, bookmarked, actionDetail),
       task: async (ticket) => {
+        if (checking) {
+          const current = await readGateway.getTopic({ source: 'yaohuo', id: actionTopic.id, topic: actionTopic });
+          if (
+            current.id !== actionTopic.id ||
+            current.bookmarked === undefined ||
+            (current.bookmarked && current.bookmarkId === undefined)
+          )
+            throw new Error('妖火仍未确认原站收藏状态');
+          return {
+            applyResult: ({ detailKey }) => {
+              setUnknownAction(actionKey, false);
+              updateBookmarkCache(queryClient, detailKey, current.bookmarked === true, current.bookmarkId);
+            },
+            successMessage: '已核对原站收藏状态'
+          };
+        }
+        const categoryId = actionTopic.categoryId;
+        if (!bookmarked && !categoryId) throw new Error('原站未确认妖火主题版块，请刷新后重试');
+        const delivery: ReplyDelivery = { dispatchState: { mayHaveSent: false } };
         const result = await runYaohuoRequest(
           () =>
-            bookmarked
-              ? buildYaohuoDeleteFavoriteRequest({ favoriteId: actionDetail.bookmarkId || 0 })
-              : buildYaohuoFavoriteRequest({
-                  topicId: actionTopic.id,
-                  classId: actionTopic.categoryId || YAOHUO_DEFAULT_CLASS_ID
-                }),
+            bookmarked && actionDetail.bookmarkId
+              ? buildYaohuoDeleteFavoriteRequest({ favoriteId: actionDetail.bookmarkId })
+              : buildYaohuoFavoriteRequest({ topicId: actionTopic.id, classId: categoryId ?? '' }),
           trace,
-          ticket
-        );
+          ticket,
+          undefined,
+          undefined,
+          delivery
+        )
+          .then((receipt) => {
+            if (!bookmarked && !receipt.favoriteId) throw new Error('妖火未确认收藏记录');
+            return receipt;
+          })
+          .catch((error: unknown) => {
+            if (replyDeliveryIsUnconfirmed(delivery, error)) {
+              setUnknownAction(actionKey, true);
+              if (isWritableSessionTicketCurrent(ticket)) notify('收藏结果待核对。再次点击可读取原站状态。');
+              throw new HandledMutationError('收藏结果待核对', 'failure', 'unconfirmed');
+            }
+            if (error instanceof HandledMutationError && isWritableSessionTicketCurrent(ticket)) notify(error.message);
+            throw error;
+          });
         return {
           applyResult: ({ detailKey }) =>
             updateBookmarkCache(queryClient, detailKey, !bookmarked, bookmarked ? undefined : result.favoriteId),
@@ -3287,7 +3605,18 @@ export function useTopicActionsController({
         };
       }
     });
-  }, [executeMutation, notify, queryClient, runYaohuoRequest, selectedTopic, topicDetail]);
+  }, [
+    executeMutation,
+    isWritableSessionTicketCurrent,
+    notify,
+    queryClient,
+    readGateway,
+    runYaohuoRequest,
+    selectedTopic,
+    setUnknownAction,
+    topicDetail,
+    unknownActions
+  ]);
 
   const collectOnNodeSeekSite = useCallback(async () => {
     const actionTopic = currentTopicActionTopic(topicDetail, selectedTopic);
@@ -3298,34 +3627,63 @@ export function useTopicActionsController({
     }
     const actionDetail = actionTopic as TopicDetail;
     const collected = Boolean(actionDetail.collected);
-    const patch = (detailKey: QueryKey, active: boolean) => {
+    const patch = (detailKey: QueryKey, update: Parameters<typeof applyNodeSeekCollectionToTopic>[1]) => {
       queryClient.setQueryData<TopicDetail>(
         detailKey,
-        (current) =>
-          applyNodeSeekCollectionToTopic(current || null, {
-            collected: active
-          }) || current
+        (current) => applyNodeSeekCollectionToTopic(current || null, update) || current
       );
     };
+    const actionKey = topicActionStateKey({
+      topicKey: topicKey(actionTopic),
+      targetId: actionTopic.id,
+      action: 'collection'
+    });
+    const checking = needsActionCheck(actionKey);
     await executeMutation(actionDetail, {
-      actionKey: topicActionStateKey({
-        topicKey: topicKey(actionTopic),
-        targetId: actionTopic.id,
-        action: 'collection'
-      }),
+      actionKey,
       busy: false,
       decision: { action: 'bookmark' },
       trace,
-      applyOptimistic: ({ detailKey }) => {
-        patch(detailKey, !collected);
-        return () => patch(detailKey, collected);
-      },
+      applyOptimistic: checking
+        ? undefined
+        : ({ detailKey }) => {
+            patch(detailKey, { collected: !collected });
+            return () => patch(detailKey, { collected: actionDetail.collected, count: actionDetail.collectionCount });
+          },
       task: async (ticket) => {
-        await runNodeSeekRequest(buildNodeSeekCollectionRequest({ postId: actionTopic.id, collected }), trace, ticket);
-        return { successMessage: collected ? '已取消收藏' : '收藏已提交' };
+        const { confirmed, checked } = await settleNodeSeekInteraction({
+          action: 'collection',
+          actionKey,
+          request: buildNodeSeekCollectionRequest({ postId: actionTopic.id, collected }),
+          trace,
+          ticket,
+          verifyOperation: 'topic',
+          verify: async ({ identityKey, sessionEpoch }) => {
+            const fresh = await readGateway.getTopic({
+              source: 'nodeseek',
+              id: actionTopic.id,
+              nodeSeekVerification: { identityKey, sessionEpoch }
+            });
+            return fresh.id === actionTopic.id && typeof fresh.collected === 'boolean'
+              ? { active: fresh.collected, count: fresh.collectionCount }
+              : undefined;
+          }
+        });
+        return {
+          applyResult: ({ detailKey }) => patch(detailKey, { collected: confirmed.active, count: confirmed.count }),
+          successMessage: checked ? '已核对原站收藏状态' : confirmed.active ? '收藏已提交' : '已取消收藏'
+        };
       }
     });
-  }, [executeMutation, queryClient, runNodeSeekRequest, selectedTopic, topicDetail]);
+  }, [
+    executeMutation,
+    queryClient,
+    readGateway,
+    selectedTopic,
+    settleNodeSeekInteraction,
+    topicDetail,
+    needsActionCheck
+  ]);
 
   const bookmarkOnDiscourseSite = useCallback(async () => {
     const actionTopic = currentTopicActionTopic(topicDetail, selectedTopic);
@@ -3621,10 +3979,7 @@ export function useTopicActionsController({
     () => loadLinuxDoEditorData('load-templates', fetchLinuxDoTemplates, (items) => items.length),
     [loadLinuxDoEditorData]
   );
-  const loadLinuxDoPollCapabilities = useCallback(
-    () => loadLinuxDoEditorData('load-poll-capabilities', fetchLinuxDoPollCapabilities, (value) => value.groups.length),
-    [loadLinuxDoEditorData]
-  );
+  const loadLinuxDoPollCapabilities = () => queryClient.fetchQuery(pollRulesQuery);
 
   const useLinuxDoTemplate = useCallback(
     async (id: string) => {

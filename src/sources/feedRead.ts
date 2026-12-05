@@ -1,8 +1,7 @@
 import { topicKey } from '@/domain/reader/readerData';
 import { getNodeSeekCategories, getNodeSeekFeed } from '@/sources/nodeseek/reader';
-import { yaohuoCategoriesResponse } from '@/sources/yaohuo/feedParser';
 import { getV2exCategories, getV2exFeed } from '@/sources/v2ex/reader';
-import { getYaohuoFeedDirect } from '@/sources/yaohuo/reader';
+import { getYaohuoCategoriesDirect, getYaohuoFeedDirect } from '@/sources/yaohuo/reader';
 import {
   applyFeedTopicUpdate,
   getLinuxDoCategories,
@@ -16,6 +15,7 @@ import { balanceTopicsBySource } from '@/domain/forum/feed';
 import { nextPagePosition, pagePosition, type PagePosition } from '@/domain/forum/pagination';
 import type {
   CategoriesResponse,
+  Category,
   DiscourseFeedFilter,
   FeedResponse,
   FeedSource,
@@ -30,7 +30,10 @@ import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAg
 import { markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
 import { normalizeDiagnosticReason, type DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 import { isRecord, sortTopicsByTime } from '@/domain/forum/html';
-import { mergeSourceDiagnosticSummaries } from '@/platform/diagnostics/sourceDiagnosticSummary';
+import {
+  copySourceDiagnosticSummary,
+  mergeSourceDiagnosticSummaries
+} from '@/platform/diagnostics/sourceDiagnosticSummary';
 import { runForumSourceReadAggregateAttempt, runForumSourceReadAttempt } from './forumSourceReadAttempt';
 import {
   dispatchSourceRead,
@@ -110,6 +113,64 @@ function isCursorTopic(value: unknown, source: Source): value is Topic {
     Boolean(value.url.trim()) &&
     typeof value.createdAt === 'string'
   );
+}
+
+const ORIGINAL_PAGE_CURSOR = 'original-page:';
+
+function deliverOriginalPage(result: FeedResponse, page: number, limit: number, binding: string): FeedResponse {
+  if (result.items.length <= limit) return result;
+  return copySourceDiagnosticSummary(
+    {
+      items: result.items.slice(0, limit),
+      errors: result.errors,
+      hasMore: true,
+      nextPage: page,
+      nextCursor:
+        ORIGINAL_PAGE_CURSOR +
+        JSON.stringify({
+          binding,
+          page,
+          items: result.items.slice(limit),
+          nextPage: result.nextPage,
+          nextCursor: result.nextCursor
+        })
+    },
+    result
+  );
+}
+
+function readOriginalPageRemainder(
+  cursor: string,
+  {
+    source,
+    page,
+    binding
+  }: {
+    source: Source;
+    page: number;
+    binding: string;
+  }
+): FeedResponse | undefined {
+  try {
+    const decoded: unknown = JSON.parse(cursor.slice(ORIGINAL_PAGE_CURSOR.length));
+    if (!isRecord(decoded) || decoded.binding !== binding || decoded.page !== page || !Array.isArray(decoded.items))
+      return;
+    const items = decoded.items.filter((item): item is Topic => isCursorTopic(item, source));
+    if (!items.length || items.length !== decoded.items.length) return;
+    const nextPage =
+      typeof decoded.nextPage === 'number' && Number.isSafeInteger(decoded.nextPage) && decoded.nextPage > page
+        ? decoded.nextPage
+        : null;
+    return {
+      items,
+      errors: {},
+      hasMore: nextPage !== null,
+      nextPage,
+      nextCursor: nextPage !== null && typeof decoded.nextCursor === 'string' ? decoded.nextCursor : null
+    };
+  } catch {
+    return;
+  }
 }
 
 function decodeAllFeedCursor(cursor: string | undefined, sources: readonly Source[], binding: string) {
@@ -201,6 +262,8 @@ function readSourceFeed({
   limit: number;
   cursor?: string;
   category?: string;
+  categories?: readonly Category[];
+  yaohuoScope?: string;
   feedFilter?: SourceFeedFilter;
   fetcher?: Fetcher;
   authenticated?: boolean;
@@ -227,7 +290,18 @@ function readSourceFeed({
   return dispatchSourceRead(source, {
     nodeseek: () => getNodeSeekFeed({ ...options, feedFilter: feedFilter as NodeSeekFeedFilter | undefined }),
     v2ex: () => getV2exFeed({ ...options, feedFilter: feedFilter as V2exFeedFilter | undefined }),
-    yaohuo: () => getYaohuoFeedDirect({ category, page, limit, yaohuoFetcher: fetcher, signal, timeoutMs })
+    yaohuo: () =>
+      getYaohuoFeedDirect({
+        category,
+        categories: options.categories,
+        page,
+        cursor,
+        scope: options.yaohuoScope,
+        limit,
+        yaohuoFetcher: fetcher,
+        signal,
+        timeoutMs
+      })
   });
 }
 
@@ -237,6 +311,7 @@ export async function getFeed({
   limit = source === 'yaohuo' ? 30 : 20,
   cursor,
   category,
+  categories,
   feedFilter,
   fetcher,
   fetcherForSource,
@@ -257,6 +332,7 @@ export async function getFeed({
   limit?: number;
   cursor?: string;
   category?: string;
+  categories?: readonly Category[];
   feedFilter?: SourceFeedFilter;
   fetcher?: Fetcher;
   fetcherForSource?: (source: Source) => Fetcher;
@@ -278,6 +354,8 @@ export async function getFeed({
     limit,
     cursor,
     category,
+    categories,
+    yaohuoScope: aggregateFeedScopes?.yaohuo,
     fetcher,
     nodeSeekUserAgent,
     signal,
@@ -513,7 +591,26 @@ export async function getFeed({
       () => signal?.aborted !== true
     );
   }
-  return readSourceFeed({ ...options, source, mode: 'direct', discourseAuth, feedFilter });
+  const keepsOriginalPage = source === 'nodeseek' || (source === 'v2ex' && !category && feedFilter !== 'latest');
+  const binding = keepsOriginalPage
+    ? aggregateFeedCursorBinding(
+        [source],
+        aggregateFeedScopes,
+        discourseAuth,
+        nodeSeekAuthenticated,
+        category,
+        feedFilter
+      )
+    : '';
+  const hasRemainder = cursor?.startsWith(ORIGINAL_PAGE_CURSOR);
+  if (hasRemainder) {
+    const remainder = keepsOriginalPage && cursor && readOriginalPageRemainder(cursor, { source, page, binding });
+    if (remainder) return deliverOriginalPage(remainder, page, limit, binding);
+    options.page = 1;
+    options.cursor = undefined;
+  }
+  const result = await readSourceFeed({ ...options, source, mode: 'direct', discourseAuth, feedFilter });
+  return keepsOriginalPage ? deliverOriginalPage(result, options.page, limit, binding) : result;
 }
 
 export async function getCategories({
@@ -524,6 +621,7 @@ export async function getCategories({
   nodeSeekAuthenticated,
   nodeSeekUserAgent,
   discourseAuth,
+  yaohuoLocalCategories,
   diagnosticTrace,
   preparation = { deadline: Date.now() + READ_PREPARATION_BUDGET_MS },
   includedSources,
@@ -538,6 +636,7 @@ export async function getCategories({
   nodeSeekAuthenticated?: boolean;
   nodeSeekUserAgent?: string;
   discourseAuth?: LinuxDoReadAuth;
+  yaohuoLocalCategories?: boolean;
   diagnosticTrace?: DiagnosticTrace;
   preparation?: ReadPreparation;
   includedSources?: readonly Source[];
@@ -548,7 +647,6 @@ export async function getCategories({
   const readSourceCategories = (item: Source, sourceFetcher: Fetcher): Promise<CategoriesResponse> => {
     if (signal?.aborted) return Promise.reject(new Error(REQUEST_CANCELED_MESSAGE));
     if (unavailableSources?.includes(item)) return unavailableSourceRead(item);
-    if (item === 'yaohuo') return Promise.resolve(yaohuoCategoriesResponse());
     const userAgent = item === 'nodeseek' ? nodeSeekUserAgent : discourseAuth?.userAgent;
     const prepare =
       (item === 'nodeseek' || item === 'linuxdo') && !userAgent?.trim()
@@ -565,6 +663,7 @@ export async function getCategories({
             nodeSeekAuthenticated,
             nodeSeekUserAgent,
             discourseAuth,
+            yaohuoLocalCategories,
             fetcher: activeFetcher,
             signal: sourceSignal,
             timeoutMs
@@ -619,11 +718,13 @@ export function getSourceCategories({
   nodeSeekAuthenticated,
   nodeSeekUserAgent,
   discourseAuth,
+  yaohuoLocalCategories,
   signal,
   timeoutMs
 }: NonNullable<Parameters<typeof getCategories>[0]> & { source: Source }): Promise<CategoriesResponse> {
   if (signal?.aborted) return Promise.reject(new Error(REQUEST_CANCELED_MESSAGE));
-  if (source === 'yaohuo') return Promise.resolve(yaohuoCategoriesResponse());
+  if (source === 'yaohuo')
+    return getYaohuoCategoriesDirect(fetcher, { signal, timeoutMs, localOnly: yaohuoLocalCategories });
   if (isDiscourseSource(source)) {
     return getLinuxDoCategories({ linuxDoAccess: discourseAuth, fetcher, signal, timeoutMs });
   }

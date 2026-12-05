@@ -24,7 +24,7 @@ export function TopicMenu({
   onRefreshTopic?: () => void;
   onRefreshWholeTopic: () => void;
   onRequestClose: () => void;
-  onShareTopic: () => void;
+  onShareTopic?: () => void;
   refreshing?: boolean;
   runTopicMenuAction: (action: () => void) => void;
   styles: TopicStyles;
@@ -39,7 +39,9 @@ export function TopicMenu({
       visible={visible}
       onRequestClose={onRequestClose}
     >
-      <PopupMenuItem icon={Share2} label="分享" onPress={() => runTopicMenuAction(onShareTopic)} />
+      {onShareTopic ? (
+        <PopupMenuItem icon={Share2} label="分享" onPress={() => runTopicMenuAction(onShareTopic)} />
+      ) : null}
       {onEditTopic ? (
         <PopupMenuItem icon={Pencil} label="编辑帖子" onPress={() => runTopicMenuAction(onEditTopic)} />
       ) : null}

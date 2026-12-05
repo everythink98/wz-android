@@ -214,10 +214,23 @@ describe('Composer editor runtime codec', () => {
   });
 
   it.each(['details', 'poll'] as const)('inserts a source %s block between independent paragraphs', async (kind) => {
-    const { host, toolbarAction } = await mountRuntime({ mode: 'source', markdown: '前后' });
+    const { host, toolbarAction, postMessage, send } = await mountRuntime({ mode: 'source', markdown: '前后' });
     const view = EditorView.findFromDOM(host.querySelector('.cm-editor')!)!;
     await act(async () => view.dispatch({ selection: { anchor: 1 } }));
     await toolbarAction(kind === 'details' ? 'private' : 'poll');
+    if (kind === 'poll') {
+      const request = postMessage.mock.calls
+        .map(([raw]) => JSON.parse(String(raw)))
+        .findLast((event) => event.payload?.action === 'load-linuxdo-poll-capabilities');
+      await send({
+        type: 'COMMAND',
+        payload: {
+          name: 'host-action-result',
+          requestId: request.payload.requestId,
+          result: { groups: [], canUseStaffResults: false, canCreate: true, defaultPublic: false }
+        }
+      });
+    }
     const panel = host.querySelector<HTMLElement>('[role="dialog"]')!;
     const button =
       kind === 'details'
@@ -254,11 +267,15 @@ describe('Composer editor runtime codec', () => {
     await toolbarAction('poll');
     const panel = host.querySelector<HTMLElement>('[aria-label="LinuxDo 投票"]')!;
     await act(async () => panel.querySelector<HTMLButtonElement>('[aria-label="展开高级设置"]')!.click());
-    const checkbox = [...panel.querySelectorAll('label')]
-      .find((label) => label.textContent?.includes('显示投票人'))!
-      .querySelector('input')!;
-    await act(async () => checkbox.click());
-    expect(checkbox.checked).toBe(true);
+    const visibility = [...panel.querySelectorAll('label')]
+      .find((label) => label.textContent?.includes('投票公开性'))!
+      .querySelector('select')!;
+    expect(visibility.value).toBe('');
+    await act(async () => {
+      visibility.value = 'true';
+      visibility.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(visibility.value).toBe('true');
     const request = postMessage.mock.calls
       .map(([raw]) => JSON.parse(String(raw)))
       .findLast((event) => event.payload?.action === 'load-linuxdo-poll-capabilities');
@@ -267,10 +284,10 @@ describe('Composer editor runtime codec', () => {
       payload: {
         name: 'host-action-result',
         requestId: request.payload.requestId,
-        result: { groups: [], canUseStaffResults: false, defaultPublic: false }
+        result: { groups: [], canUseStaffResults: false, canCreate: true, defaultPublic: false }
       }
     });
-    expect(checkbox.checked).toBe(true);
+    expect(visibility.value).toBe('true');
   });
 
   it.each(['source', 'rich'] as const)('keeps a pending poll alone empty in %s status and snapshots', async (mode) => {
@@ -4689,7 +4706,7 @@ describe('Composer editor runtime codec', () => {
           (entry: { type: string; payload?: { action?: string } }) =>
             entry.type === 'REQUEST_HOST_ACTION' && entry.payload?.action === 'load-linuxdo-poll-capabilities'
         )
-    ).toHaveLength(1);
+    ).toHaveLength(2);
   });
 
   it('retries a failed LinuxDo group load through the current host request', async () => {
@@ -4736,6 +4753,46 @@ describe('Composer editor runtime codec', () => {
     expect(option).not.toBeNull();
     await act(async () => option?.click());
     expect(groupTrigger.textContent).toContain('设计团队');
+  });
+
+  it('asks the host for current poll rules when reopening and permits editing an existing poll', async () => {
+    const markdown = '[poll type=regular results=always public=true]\n# Existing\n* Alpha\n* Beta\n[/poll]';
+    const { host, postMessage, send, toolbarAction } = await mountRuntime({ markdown });
+    const groupRequests = () =>
+      postMessage.mock.calls
+        .map(([raw]) => JSON.parse(String(raw)))
+        .filter(
+          (entry) => entry.type === 'REQUEST_HOST_ACTION' && entry.payload?.action === 'load-linuxdo-poll-capabilities'
+        );
+    const answer = async (canCreate: boolean, defaultPublic: boolean) =>
+      send({
+        type: 'COMMAND',
+        payload: {
+          name: 'host-action-result',
+          requestId: groupRequests().at(-1).payload.requestId,
+          result: { groups: [], canUseStaffResults: false, canCreate, defaultPublic }
+        }
+      });
+    await toolbarAction('poll');
+    await answer(true, false);
+    await send({ type: 'SET_MODE', payload: { mode: 'source' } });
+    await send({ type: 'SET_MODE', payload: { mode: 'rich' } });
+    const document = host.querySelector<HTMLElement>('.composer-document') as HTMLElement & { editor: Editor };
+    await act(async () => document.editor.commands.setNodeSelection(0));
+    await toolbarAction('poll');
+    expect(groupRequests()).toHaveLength(2);
+    await answer(false, false);
+    const panel = host.querySelector<HTMLElement>('[role="dialog"][aria-label="LinuxDo 投票"]')!;
+    expect(panel.querySelector<HTMLButtonElement>('.primary')?.disabled).toBe(false);
+    expect(panel.querySelector<HTMLSelectElement>('select')?.value).toBe('true');
+    await act(async () => {
+      panel.querySelector<HTMLButtonElement>('.primary')?.click();
+      await new Promise(requestAnimationFrame);
+    });
+    const blocks = host.querySelectorAll('[data-composer-node="forum-private-block"]');
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0]?.textContent).toContain('Existing');
+    expect(host.querySelector('[role="dialog"][aria-label="LinuxDo 投票"]')).toBeNull();
   });
 
   it('incrementally exposes the complete LinuxDo Emoji directory', async () => {

@@ -1,14 +1,7 @@
 import type { HTMLElement } from 'node-html-parser';
-import type { FeedResponse, SearchResponse, Topic } from '@/domain/forum/models';
+import type { Category, FeedResponse, SearchResponse, Topic } from '@/domain/forum/models';
 import { sortFeedTopicsByTime } from '@/domain/forum/feed';
-import {
-  absoluteUrl,
-  elementText,
-  parseHtml,
-  parsePositiveInteger,
-  textExcerptFromPlainText,
-  toIsoString
-} from '@/domain/forum/html';
+import { absoluteUrl, elementText, parseHtml, textExcerptFromPlainText, toIsoString } from '@/domain/forum/html';
 import { accessRequirementFromPlainText } from '@/domain/forum/accessRequirements';
 import {
   annotateSourceDiagnosticSummary,
@@ -16,13 +9,19 @@ import {
 } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import {
   YAOHUO_BASE_URL as BASE_URL,
-  YAOHUO_CATEGORIES,
   extractYaohuoTopicParts as extractTopicParts,
   extractYaohuoUserIdFromHref as extractUserIdFromHref,
   nextYaohuoPage,
-  yaohuoUserUrl as userUrl
+  yaohuoUserUrl as userUrl,
+  yaohuoBoardFromListLink
 } from './protocol';
-import { categoryNames, currentYaohuoClock, parseYaohuoDate, yaohuoDisplayTimeText } from './normalization';
+import {
+  categoryNames,
+  currentYaohuoClock,
+  parseYaohuoDate,
+  yaohuoCount,
+  yaohuoDisplayTimeText
+} from './normalization';
 import { ensureYaohuoHtmlLoggedIn } from './sessionParser';
 
 function extractClassIdFromRow(element: ReturnType<ReturnType<typeof parseHtml>['querySelectorAll']>[number]) {
@@ -35,7 +34,8 @@ function extractClassIdFromRow(element: ReturnType<ReturnType<typeof parseHtml>[
 function parseListItem(
   element: ReturnType<ReturnType<typeof parseHtml>['querySelectorAll']>[number],
   fallbackClassId?: string,
-  now = currentYaohuoClock()
+  now = currentYaohuoClock(),
+  names: ReadonlyMap<string, string> = categoryNames
 ) {
   const link = element.querySelectorAll('a[href]').find((item) => {
     const href = item.getAttribute('href') || '';
@@ -59,12 +59,12 @@ function parseListItem(
   const title = elementText(titleRoot);
   const resolvedClassId = classId || extractClassIdFromRow(element) || fallbackClassId;
   const accessRequirement = accessRequirementFromPlainText(text.replace(title, ' '));
-  const replyCount = parsePositiveInteger(
+  const replyCount = yaohuoCount(
     elementText(element.querySelector('.post-count a')) ||
       elementText(element.querySelectorAll('a').find((item) => /^\d+$/.test(elementText(item))))
   );
   const countText = elementText(element.querySelector('.post-count')) || text;
-  const viewCount = parsePositiveInteger(
+  const viewCount = yaohuoCount(
     countText.match(/阅\s*(\d+)/)?.[1] || countText.match(/(\d+)\s*阅/)?.[1] || countText.match(/\/\s*阅(\d+)/)?.[1]
   );
   const rightText = element.querySelectorAll('.right').map(elementText).find(Boolean) || '';
@@ -96,13 +96,20 @@ function parseListItem(
     authorId,
     authorUrl: authorId ? userUrl(authorId) : authorHref ? absoluteUrl(authorHref, BASE_URL) : undefined,
     categoryId: resolvedClassId,
-    category: resolvedClassId ? categoryNames.get(resolvedClassId) : undefined,
+    category: resolvedClassId
+      ? names.get(resolvedClassId) ||
+        elementText(
+          element
+            .querySelectorAll('a[href]')
+            .find((anchor) => yaohuoBoardFromListLink(anchor.getAttribute('href') || '') === resolvedClassId)
+        )
+      : undefined,
     url: url || `${BASE_URL}/bbs-${id}.html`,
     createdAt,
     lastReplyAt: createdAt || undefined,
     ...(displayTimeText ? { displayTimeText } : {}),
     replyCount,
-    viewCount: viewCount || undefined,
+    viewCount,
     excerpt: textExcerptFromPlainText(text),
     ...(pinned ? { pinned: true } : {}),
     ...(accessRequirement ? { accessRequirement } : {})
@@ -142,7 +149,6 @@ function parseCompactListItems(root: ReturnType<typeof parseHtml>, fallbackClass
         category: resolvedClassId ? categoryNames.get(resolvedClassId) : undefined,
         url: url || `${BASE_URL}/bbs-${id}.html`,
         createdAt: '',
-        replyCount: 0,
         excerpt: title,
         ...(accessRequirement ? { accessRequirement } : {})
       });
@@ -169,8 +175,16 @@ export function parseYaohuoListDocument(
     classId,
     limit = 30,
     page = 1,
-    preserveOrder = false
-  }: { classId?: string; limit?: number; page?: number; preserveOrder?: boolean; url?: string } = {}
+    preserveOrder = false,
+    categories
+  }: {
+    classId?: string;
+    limit?: number;
+    page?: number;
+    preserveOrder?: boolean;
+    url?: string;
+    categories?: readonly Category[];
+  } = {}
 ): FeedResponse {
   let rows = root.querySelectorAll('.listdata, .post-items > li.post-item');
   if (!rows.length) {
@@ -179,8 +193,10 @@ export function parseYaohuoListDocument(
   const seen = new Set<string>();
   const items: Topic[] = [];
   const now = currentYaohuoClock();
+  const names = new Map(categoryNames);
+  for (const category of categories ?? []) if (category.source === 'yaohuo') names.set(category.id, category.name);
   for (const row of rows) {
-    const item = parseListItem(row, classId, now) as Topic | null;
+    const item = parseListItem(row, classId, now, names) as Topic | null;
     if (item && !seen.has(item.id)) {
       seen.add(item.id);
       items.push(item);
@@ -195,7 +211,7 @@ export function parseYaohuoListDocument(
       if (items.length >= limit) {
         break;
       }
-      const item = parseListItem(parseHtml(chunk), classId, now) as Topic | null;
+      const item = parseListItem(parseHtml(chunk), classId, now, names) as Topic | null;
       if (item && !seen.has(item.id)) {
         seen.add(item.id);
         items.push(item);
@@ -203,9 +219,14 @@ export function parseYaohuoListDocument(
     }
   }
   if (!items.length) {
-    items.push(...parseCompactListItems(root, classId, limit));
+    items.push(
+      ...parseCompactListItems(root, classId, limit).map((item) => ({
+        ...item,
+        category: item.categoryId ? names.get(item.categoryId) : undefined
+      }))
+    );
   }
-  const linkedPage = nextYaohuoPage(root, page, items.length, limit);
+  const linkedPage = nextYaohuoPage(root, page, items.length, 15);
   const nextPage = linkedPage && linkedPage > page ? linkedPage : null;
   const result = {
     items: preserveOrder ? items : sortFeedTopicsByTime(items),
@@ -238,9 +259,25 @@ export function parseYaohuoSearchHtml(
 export function parseYaohuoSearchDocument(
   root: ReturnType<typeof parseHtml>,
   html: string,
-  { classId, limit, page }: { classId?: string; limit?: number; page?: number } = {}
+  {
+    classId,
+    limit,
+    page,
+    categories
+  }: { classId?: string; limit?: number; page?: number; categories?: readonly Category[] } = {}
 ): SearchResponse {
-  const result = parseYaohuoListDocument(root, html, { classId: classId || '0', limit, page, preserveOrder: true });
+  const result = parseYaohuoListDocument(root, html, {
+    classId: classId === '0' ? undefined : classId,
+    limit,
+    page,
+    preserveOrder: true,
+    categories
+  });
+  const empty =
+    Boolean(root.querySelector('.search-page, form[action*="book_list"]')) &&
+    /暂无|没有(?:找到|相关)|无(?:搜索结果|相关结果)/.test(elementText(root));
+  if (!result.items.length && !empty)
+    throw Object.assign(new Error('妖火未返回可识别的搜索结果页'), { reason: 'parse_empty' });
   const response = {
     items: result.items,
     errors: result.errors,
@@ -257,17 +294,7 @@ export function parseYaohuoSearchDocument(
     missingFloorCount: summary?.missingFloorCount || 0,
     hasDegradation: summary?.hasDegradation || false,
     hasRepeatedCursor: summary?.hasRepeatedCursor || false,
-    isExpectedEmpty: (summary?.candidateCount || 0) === 0,
-    isParseEmpty: (summary?.candidateCount || 0) > 0 && summary?.isParseEmpty === true
-  });
-}
-
-export function yaohuoCategoriesResponse() {
-  const result = { items: YAOHUO_CATEGORIES, errors: {} };
-  return annotateSourceDiagnosticSummary(result, {
-    parserVariant: 'static-categories',
-    candidateCount: YAOHUO_CATEGORIES.length,
-    validCount: YAOHUO_CATEGORIES.length,
-    droppedCount: 0
+    isExpectedEmpty: empty,
+    isParseEmpty: false
   });
 }

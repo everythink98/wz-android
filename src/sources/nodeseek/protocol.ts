@@ -59,13 +59,20 @@ export function nodeSeekTopicPagePath(id: string, page: number) {
   return `/post-${encodeURIComponent(id)}-${page}`;
 }
 
+export function nodeSeekPositiveId(value: unknown) {
+  if (typeof value !== 'number' && (typeof value !== 'string' || !/^[1-9]\d*$/.test(value))) return undefined;
+  const number = Number(value);
+  return Number.isSafeInteger(number) && number > 0 ? number : undefined;
+}
+
 function nodeSeekPostLocationFromHref(href: string | undefined) {
   if (!href) {
     return null;
   }
   try {
     const url = new URL(href, NODESEEK_BASE_URL);
-    if (url.protocol !== 'https:' || !isNodeSeekHost(url.hostname)) return null;
+    if (url.protocol !== 'https:' || !isNodeSeekHost(url.hostname) || url.port || url.username || url.password)
+      return null;
     const match = url.pathname.match(/^\/post-(\d+)-(\d+)\/?$/);
     const page = parsePositiveInteger(match?.[2]);
     return match?.[1] && page ? { id: match[1], page } : null;
@@ -92,6 +99,26 @@ export function assertNodeSeekTopicIdentity(document: NodeSeekPageDocument, id: 
     const location = nodeSeekPostLocationFromHref(href);
     if (location && location.id !== id) throw new Error('NodeSeek 主题身份不一致');
   }
+}
+
+export function requireNodeSeekTopicEvidence(
+  document: NodeSeekPageDocument,
+  id: string,
+  page: number,
+  responseUrl: string
+) {
+  const fromTransport = nodeSeekPostLocationFromHref(responseUrl);
+  if (!responseUrl.startsWith('https://') || fromTransport?.id !== id || fromTransport.page !== page)
+    throw new Error('NodeSeek 未返回所请求的主题页');
+  const post = document.embedded?.postData;
+  const embeddedIds = isRecord(post) ? [post.postId, post.id].filter((value) => value !== undefined) : [];
+  const embeddedPages = isRecord(post) ? [post.postPage, post.post_page].filter((value) => value !== undefined) : [];
+  const linkedIds = document.root
+    .querySelectorAll('link[rel="canonical"], .post-title a[href], a.post-title[href]')
+    .map((link) => nodeSeekPostLocationFromHref(link.getAttribute('href'))?.id);
+  const bodyIds = [...embeddedIds.map((value) => String(nodeSeekPositiveId(value) ?? '')), ...linkedIds];
+  if (!bodyIds.length || bodyIds.some((value) => value !== id)) throw new Error('NodeSeek 未确认主题身份');
+  if (embeddedPages.some((value) => nodeSeekPositiveId(value) !== page)) throw new Error('NodeSeek 主题页码不一致');
 }
 
 export function resolvedNodeSeekPostPage(document: NodeSeekPageDocument, id: string, responseUrl?: string) {
@@ -368,18 +395,20 @@ export function throwIfNodeSeekChallenge(
 }
 
 export function parseViewCount(value: unknown) {
-  const match = String(value || '')
+  if (typeof value === 'number') return optionalNonNegativeInteger(value);
+  const match = String(value ?? '')
     .replace(/,/g, '')
-    .match(/(\d+(?:\.\d+)?)\s*(万|千|w|k|m)?/i);
+    .match(/(?:^|[^\d.+-])(\d+(?:\.\d+)?)\s*(万|千|w|k|m)?/i);
   if (!match) {
     return undefined;
   }
   const number = Number(match[1]);
   const suffix = match[2]?.toLowerCase();
+  if (!suffix) return optionalNonNegativeInteger(number);
   const multiplier =
     suffix === '万' || suffix === 'w' ? 10000 : suffix === '千' || suffix === 'k' ? 1000 : suffix === 'm' ? 1000000 : 1;
   const count = Math.round(number * multiplier);
-  return count || undefined;
+  return Number.isSafeInteger(count) && count >= 0 ? count : undefined;
 }
 
 export function optionalInteger(value: unknown) {
@@ -397,11 +426,14 @@ export function optionalInteger(value: unknown) {
 }
 
 export function optionalNonNegativeInteger(value: unknown) {
-  if (typeof value === 'number') {
-    return Number.isFinite(value) && value >= 0 ? Math.trunc(value) : undefined;
-  }
-  const text = typeof value === 'string' ? value.replace(/,/g, '').trim() : '';
-  return /^\d+$/.test(text) ? Number(text) : undefined;
+  const text = typeof value === 'string' ? value.trim() : '';
+  const count =
+    typeof value === 'number'
+      ? value
+      : /^(?:\d+|\d{1,3}(?:,\d{3})+)$/.test(text)
+        ? Number(text.replace(/,/g, ''))
+        : NaN;
+  return Number.isSafeInteger(count) && count >= 0 ? count : undefined;
 }
 
 export function nodeSeekEditableUserRank(value: unknown) {
@@ -476,7 +508,7 @@ export function nodeSeekEmbeddedPostPageCount(raw: Record<string, unknown>) {
   return parsePositiveInteger(raw.postPageCount ?? raw.post_page_count);
 }
 
-export function nodeSeekEmbeddedReplyCount(raw: Record<string, unknown>, fallback = 0) {
+export function nodeSeekEmbeddedReplyCount(raw: Record<string, unknown>) {
   const explicitReplyCount = nodeSeekExplicitReplyCount(raw);
   if (explicitReplyCount !== undefined) {
     return explicitReplyCount;
@@ -485,5 +517,5 @@ export function nodeSeekEmbeddedReplyCount(raw: Record<string, unknown>, fallbac
     nodeSeekReplyCountValue(raw.comments) ??
     nodeSeekReplyCountValue(raw.commentCount) ??
     nodeSeekReplyCountValue(raw.comment_count);
-  return totalComments !== undefined ? Math.max(totalComments - 1, 0) : fallback;
+  return totalComments !== undefined ? Math.max(totalComments - 1, 0) : undefined;
 }

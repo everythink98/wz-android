@@ -35,6 +35,9 @@ export function useForumCatalogRuntime({
         // linux.do needs site metadata to render complete TopicCards. Other remote
         // catalogs can wait for posts; a single-source Feed still requests its own.
         enabled: active && plan.state === 'ready' && (!deferSecondary || source === 'linuxdo' || plan.lane === 'local'),
+        ...(source === 'yaohuo' && plan.state === 'ready' && plan.lane === 'authenticated'
+          ? { refetchOnReconnect: true }
+          : {}),
         queryFn: async ({ signal }: { signal: AbortSignal }) => {
           const trace = beginDiagnosticTrace('feed', 'categories', { source });
           try {

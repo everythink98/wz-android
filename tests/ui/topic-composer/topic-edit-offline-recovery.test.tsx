@@ -29,7 +29,12 @@ import { loadYaohuoTopicEditContext } from '@/sources/yaohuo/topicEditing';
 import { useTopicComposerController } from '@/features/topic-composer/useTopicComposerController';
 import type { TopicComposerRouteRuntimeValue } from '@/features/topic-composer/TopicComposerRouteRuntime';
 import { TopicComposerScreen } from '@/features/topic-composer/TopicComposerScreen';
-import { act, fireEvent, render, waitFor } from '../render';
+import { act, fireEvent, render as renderWithStyle, waitFor } from '../render';
+import { QueryTestWrapper } from '../QueryTestWrapper';
+
+function render(element: Parameters<typeof renderWithStyle>[0]) {
+  return renderWithStyle(element, { wrapper: QueryTestWrapper });
+}
 
 jest.mock('react-native-reanimated', () => ({
   __esModule: true,

@@ -120,15 +120,18 @@ async function runSearchOptions<Item>(
   }
 }
 
-type SearchPageParam = number | { page: number; continuation: LinuxDoSearchContinuation };
+type SearchPageParam = number | { page: number; continuation?: LinuxDoSearchContinuation; cursor?: string };
 
 function searchPageNumber(param: SearchPageParam) {
   return typeof param === 'number' ? param : param.page;
 }
 
 function nextSearchPageParam(group: SearchGroup, previous: SearchPageParam): SearchPageParam | undefined {
+  if (group.timedOut) return previous;
   const page = nextSearchPage(group, searchPageNumber(previous));
-  return page !== undefined && group.continuation ? { page, continuation: group.continuation } : page;
+  return page !== undefined && (group.continuation || group.nextCursor)
+    ? { page, continuation: group.continuation, cursor: group.nextCursor ?? undefined }
+    : page;
 }
 
 function firstSearchPageData(
@@ -170,7 +173,7 @@ class SearchPageError extends Error {
 }
 
 function remoteSearchResult(group: SearchGroup): RemoteSearchSourceResult {
-  return group.error ? { kind: 'failed', group } : { kind: 'success', group };
+  return group.error && !group.timedOut ? { kind: 'failed', group } : { kind: 'success', group };
 }
 
 function searchErrorKind(error?: SourceErrorInfo): SearchGroup['errorKind'] {
@@ -403,7 +406,7 @@ export function useSearchController({
             query,
             source,
             page,
-            ...(typeof param === 'number' ? {} : { continuation: param.continuation }),
+            ...(typeof param === 'number' ? {} : { continuation: param.continuation, cursor: param.cursor }),
             limit: source === 'linuxdo' ? 50 : 30,
             categories,
             sort: source === 'v2ex' ? sort : 'relevance',
@@ -423,18 +426,20 @@ export function useSearchController({
                 retryable: true
               }
             : undefined);
-        const nextPage = sourceError ? undefined : nextSearchPage(data, page);
+        const nextPage = sourceError || data.timedOut ? undefined : nextSearchPage(data, page);
         const group: SearchGroup = {
           source,
           label: sourceLabel(source),
           items: data.items,
           ...(data.noMatches ? { noMatches: true } : {}),
           authNotice: sourceError ? authNoticeForSourceError(sourceError) || undefined : sourceStatusNotice,
-          error: sourceError?.message,
+          error: data.timedOut ? 'SOV2EX 搜索超时，当前结果可能不完整。' : sourceError?.message,
           errorKind: searchErrorKind(sourceError),
           hasMore: nextPage !== undefined,
           nextPage: nextPage ?? null,
-          ...(nextPage !== undefined && data.continuation ? { continuation: data.continuation } : {})
+          ...(nextPage !== undefined && data.continuation ? { continuation: data.continuation } : {}),
+          ...(nextPage !== undefined && data.nextCursor ? { nextCursor: data.nextCursor } : {}),
+          ...(data.timedOut ? { timedOut: true as const, retainedResults: { retryPage: page } } : {})
         };
         const result: RemoteSearchSourceResult =
           sourceError?.kind === 'verification-required' && (source === 'nodeseek' || source === 'linuxdo')
@@ -447,7 +452,7 @@ export function useSearchController({
                 }
               }
             : remoteSearchResult(group);
-        finishDiagnosticTrace(trace, sourceError ? 'failure' : 'success', {
+        finishDiagnosticTrace(trace, data.timedOut ? 'partial' : sourceError ? 'failure' : 'success', {
           source,
           itemCount: data.items.length,
           ...(sourceError ? { reason: normalizeDiagnosticReason(sourceError.message) } : {})
@@ -540,10 +545,13 @@ export function useSearchController({
       param: SearchPageParam,
       signal: AbortSignal,
       sort: SearchSort,
-      filter?: SourceSearchFilter
+      filter?: SourceSearchFilter,
+      retained?: SearchGroup
     ) => {
       const result = await runRemoteSearchSource(plan, query, param, signal, sort, filter);
       if (result.kind !== 'success') throw new SearchPageError(param, result);
+      if (retained?.timedOut)
+        return { ...result, group: { ...result.group, items: mergeTopics(retained.items, result.group.items) } };
       return result;
     },
     [runRemoteSearchSource]
@@ -631,7 +639,8 @@ export function useSearchController({
           1,
           signal,
           aggregateSorts[index],
-          DEFAULT_SEARCH_FILTERS[source]
+          DEFAULT_SEARCH_FILTERS[source],
+          queryClient.getQueryData<RemoteSearchSourceResult>(aggregateKeys[index])?.group
         )
     })),
     // Keep in-flight previews warm when opening one source. Only publish them to the overview.
@@ -645,7 +654,15 @@ export function useSearchController({
       if (index < 0 || aggregateExternalSearchUrls[index]) return;
       const preview = aggregateQueries[index];
       const pageKey = aggregatePageKeys[index];
-      if (!preview?.data || preview.data.kind !== 'success' || preview.error || preview.isFetching || !pageKey) return;
+      if (
+        !preview?.data ||
+        preview.data.kind !== 'success' ||
+        preview.data.group.timedOut ||
+        preview.error ||
+        preview.isFetching ||
+        !pageKey
+      )
+        return;
       const targetKey = forumQueryKeys.search({
         source,
         lane: 'pages',
@@ -688,8 +705,19 @@ export function useSearchController({
       !singleExternalSearchUrl
     ),
     initialPageParam: 1,
-    queryFn: ({ pageParam, signal }) =>
-      readSearchPage(singleSearchPlan, submittedSearch?.query || '', pageParam, signal, submittedSort, submittedFilter),
+    queryFn: ({ pageParam, signal }) => {
+      const cached = queryClient.getQueryData<InfiniteData<RemoteSearchSourceResult, SearchPageParam>>(singleSearchKey);
+      const index = cached?.pageParams.findLastIndex((param) => hashKey([param]) === hashKey([pageParam])) ?? -1;
+      return readSearchPage(
+        singleSearchPlan,
+        submittedSearch?.query || '',
+        pageParam,
+        signal,
+        submittedSort,
+        submittedFilter,
+        cached?.pages[index]?.group
+      );
+    },
     getNextPageParam: (lastPage, _pages, lastPageParam) => {
       const group = lastPage.group;
       return nextSearchPageParam(group, lastPageParam);
@@ -933,6 +961,58 @@ export function useSearchController({
     [baseSearchGroups, linuxDoAiQuery.data?.items, linuxDoAiState.enabled]
   );
 
+  const loadMoreSearchSource = useCallback(
+    async (source: Source, page: number, explicitRetry = false): Promise<LinuxDoReadResumeOutcome> => {
+      if (
+        !searchReadIsCurrent() ||
+        !enabledSearchSourcesRef.current.includes(source) ||
+        submittedSearch?.source === 'all' ||
+        source !== submittedSource
+      ) {
+        return 'stale';
+      }
+      const current =
+        queryClient.getQueryState<InfiniteData<RemoteSearchSourceResult, SearchPageParam>>(singleSearchKey);
+      if (!current || current.fetchStatus !== 'idle') return 'stale';
+      const last = current.data?.pages.at(-1);
+      const group = last?.group ?? null;
+      const retryPage =
+        current.status === 'error' &&
+        current.fetchMeta?.fetchMore?.direction === 'forward' &&
+        current.error instanceof SearchPageError
+          ? current.error.page
+          : (group?.retainedResults?.retryPage ?? group?.nextPage);
+      if (retryPage !== page) return 'stale';
+      if (explicitRetry && source === 'yaohuo' && current.status === 'error') {
+        searchRecovery.newIntent();
+        yaohuoLoginHandledRef.current = false;
+      }
+      const result = await singleSearchQuery.fetchNextPage({ cancelRefetch: false });
+      if (!searchReadIsCurrent()) return 'stale';
+      if (!result.isError && group?.timedOut) {
+        queryClient.setQueryData<InfiniteData<RemoteSearchSourceResult, SearchPageParam>>(singleSearchKey, (data) => {
+          if (!data || data.pageParams.length < 2) return data;
+          const last = data.pageParams.length - 1;
+          if (hashKey([data.pageParams[last - 1]]) !== hashKey([data.pageParams[last]])) return data;
+          return {
+            pages: data.pages.filter((_, index) => index !== last - 1),
+            pageParams: data.pageParams.filter((_, index) => index !== last - 1)
+          };
+        });
+      }
+      return result.isError ? 'failed' : 'completed';
+    },
+    [
+      queryClient,
+      searchReadIsCurrent,
+      searchRecovery,
+      singleSearchKey,
+      singleSearchQuery.fetchNextPage,
+      submittedSearch?.source,
+      submittedSource
+    ]
+  );
+
   const retrySearchSource = useCallback(
     (source: Source) => {
       if (!searchReadIsCurrent() || !enabledSearchSourcesRef.current.includes(source)) return;
@@ -954,7 +1034,10 @@ export function useSearchController({
         return;
       }
       if (source !== submittedSource) return;
-      if (singleSearchQuery.isFetchNextPageError) {
+      const timedOutPage = singleSearchQuery.data?.pages.at(-1)?.group.retainedResults?.retryPage;
+      if (timedOutPage) {
+        void loadMoreSearchSource(source, timedOutPage, true);
+      } else if (singleSearchQuery.isFetchNextPageError) {
         void singleSearchQuery.fetchNextPage({ cancelRefetch: false });
       } else {
         void refreshSearchFirstPage();
@@ -963,56 +1046,17 @@ export function useSearchController({
     [
       aggregateQueries,
       aggregateSources,
+      loadMoreSearchSource,
       reconcileIdentityStatus,
       readGateway,
       searchReadIsCurrent,
       singleSearchQuery.fetchNextPage,
+      singleSearchQuery.data,
       singleSearchQuery.isFetchNextPageError,
       refreshSearchFirstPage,
       submittedSearch?.source,
       submittedSource,
       searchRecovery
-    ]
-  );
-
-  const loadMoreSearchSource = useCallback(
-    async (source: Source, page: number, explicitRetry = false): Promise<LinuxDoReadResumeOutcome> => {
-      if (
-        !searchReadIsCurrent() ||
-        !enabledSearchSourcesRef.current.includes(source) ||
-        submittedSearch?.source === 'all' ||
-        source !== submittedSource
-      ) {
-        return 'stale';
-      }
-      const current =
-        queryClient.getQueryState<InfiniteData<RemoteSearchSourceResult, SearchPageParam>>(singleSearchKey);
-      if (!current || current.fetchStatus !== 'idle') return 'stale';
-      const last = current.data?.pages.at(-1);
-      const group = last?.group ?? null;
-      const retryPage =
-        current.status === 'error' &&
-        current.fetchMeta?.fetchMore?.direction === 'forward' &&
-        current.error instanceof SearchPageError
-          ? current.error.page
-          : group?.nextPage;
-      if (retryPage !== page) return 'stale';
-      if (explicitRetry && source === 'yaohuo' && current.status === 'error') {
-        searchRecovery.newIntent();
-        yaohuoLoginHandledRef.current = false;
-      }
-      const result = await singleSearchQuery.fetchNextPage({ cancelRefetch: false });
-      if (!searchReadIsCurrent()) return 'stale';
-      return result.isError ? 'failed' : 'completed';
-    },
-    [
-      queryClient,
-      searchReadIsCurrent,
-      searchRecovery,
-      singleSearchKey,
-      singleSearchQuery.fetchNextPage,
-      submittedSearch?.source,
-      submittedSource
     ]
   );
 

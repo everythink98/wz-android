@@ -6,7 +6,6 @@ import {
   createEmptyReaderData,
   MAX_DELETED_RECORDS,
   MAX_HISTORY_RECORDS,
-  hasKnownReaderTopicTitle,
   hasMissingStoredTopicTitle,
   hasPrivateFollowedTopics,
   privateReaderTopicKeys,
@@ -569,7 +568,7 @@ export class ReaderTransaction {
       if (command.enabled) {
         if (!existing) {
           if (command.type === 'favorite') {
-            const history = hasKnownReaderTopicTitle(command.topic) ? null : await this.row('history', key);
+            const history = await this.row('history', key);
             const previous: TopicRecord | undefined = history ? JSON.parse(history.value) : undefined;
             const topic = topicSummaryForStorage(command.topic, previous?.topic);
             await this.put(kind, key, { topic, savedAt: command.at }, existing);

@@ -828,6 +828,8 @@ describe('source gateway read contract', () => {
         linuxDoAccess: {
           authenticated: true,
           categoryCacheScope: 'authenticated:0',
+          identityKey: 'linuxdo:authenticated',
+          sessionEpoch: 0,
           userAgent: 'LinuxDo UA',
           onAccountFailure: expect.any(Function)
         },
@@ -1670,6 +1672,8 @@ describe('source gateway read contract', () => {
         discourseAuth: {
           authenticated: true,
           categoryCacheScope: 'authenticated:0',
+          identityKey: 'linuxdo:authenticated',
+          sessionEpoch: 0,
           userAgent: 'linux.do UA',
           onAccountFailure: expect.any(Function)
         }

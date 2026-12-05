@@ -170,6 +170,7 @@ export function userFromTopic(topic: Topic | TopicDetail): UserReference | null 
   if (topic.source === 'linuxdo') {
     return discourseUserReference(topic.source, topic.authorId, topic.authorUrl, topic.author, topic.authorAvatar);
   }
+  if (topic.source === 'yaohuo' && !/^[1-9]\d*$/.test(topic.authorId || '')) return null;
   const nodeSeekId = topic.source === 'nodeseek' ? nodeSeekAuthorId(topic.authorId, topic.authorUrl) : '';
   const username = topic.author?.trim() || undefined;
   const id = nodeSeekId || (topic.source === 'nodeseek' ? '' : topic.authorId || username);
@@ -199,6 +200,7 @@ export function userFromReply(reply: Reply, source?: Source): UserReference | nu
   if (source === 'linuxdo') {
     return discourseUserReference(source, reply.authorId, reply.authorUrl, reply.author, reply.authorAvatar);
   }
+  if (source === 'yaohuo' && !/^[1-9]\d*$/.test(reply.authorId || '')) return null;
   const nodeSeekId = source === 'nodeseek' ? nodeSeekAuthorId(reply.authorId, reply.authorUrl) : '';
   const username = reply.author?.trim() || undefined;
   const id = nodeSeekId || (source === 'nodeseek' ? '' : reply.authorId || username);

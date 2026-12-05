@@ -18,6 +18,7 @@ import type { Topic } from '@/domain/forum/models';
 import { QueryClient } from '@tanstack/react-query';
 import { createDiscourseReadingRuntime } from '@/platform/query/discourseReadingRuntime';
 import { createLinuxDoWebViewFallbackFetcher } from '@/sources/linuxdo/browserFallback';
+import { createNodeSeekWebViewFallbackFetcher } from '@/sources/nodeseek/browserFallback';
 import { browserFetchIntentFromInit } from '@/platform/network/browserFetchIntent';
 import { prepareRequestToSend, RequestCanceledError, withAbortableTimeout } from '@/platform/network/request';
 import type { Fetcher } from '@/platform/network/request';
@@ -26,6 +27,144 @@ import { getDefaultAndroidWebViewUserAgent } from '@/platform/android/androidWeb
 import { recoverReadNetworkRuntime } from '@/platform/network/networkProxy';
 
 afterEach(() => setDiagnosticWriter(null));
+
+it.each([
+  { name: 'anonymous page', user: null, actual: '/post-42-1', postId: 42, accepted: false },
+  { name: 'different member', user: 8, actual: '/post-42-1', postId: 42, accepted: false },
+  { name: 'unidentified topic', user: 7, actual: '/setting', postId: undefined, accepted: false },
+  {
+    name: 'conflicting canonical',
+    user: 7,
+    actual: '/post-42-1',
+    postId: 42,
+    canonical: '/post-43-1',
+    accepted: false
+  },
+  { name: 'same member and topic', user: 7, actual: '/post-42-1', postId: 42, accepted: true },
+  { name: 'member known only on the home page', user: undefined, actual: '/post-42-1', postId: 42, accepted: false },
+  { name: 'missing response address', user: 7, actual: undefined, postId: 42, accepted: false },
+  { name: 'topic known only from the address', user: 7, actual: '/post-42-1', postId: undefined, accepted: false },
+  { name: 'conflicting embedded IDs', user: 7, actual: '/post-42-1', postId: 42, alternateId: 43, accepted: false },
+  { name: 'unexpected response page', user: 7, actual: '/post-42-2', postId: 42, accepted: false },
+  { name: 'invalid collection state', user: 7, actual: '/post-42-1', postId: 42, state: 2, accepted: false }
+])(
+  'uses the site response when checking a NodeSeek collection ($name)',
+  async ({ user, actual, postId, accepted, canonical, alternateId, state }) => {
+    function pageResponse(input: string) {
+      const account = new URL(input).pathname === '/';
+      const member = account ? 7 : user;
+      const data = {
+        ...(member === undefined
+          ? {}
+          : { user: member === null ? null : { member_id: member, member_name: 'Reader' } }),
+        ...(account
+          ? {}
+          : {
+              postData: {
+                postId,
+                id: alternateId,
+                title: 'Topic',
+                collected: state ?? false,
+                collectionCount: 0,
+                comments: [{ commentId: 101, markdown: 'Opening' }]
+              }
+            })
+      };
+      const response = new Response(
+        `${!account && canonical ? `<link rel="canonical" href="${canonical}">` : ''}<script>${Buffer.from(JSON.stringify(data)).toString('base64')}</script>`,
+        { headers: { 'content-type': 'text/html' } }
+      );
+      Object.defineProperty(response, 'url', {
+        value: account ? input : actual ? `https://www.nodeseek.com${actual}` : ''
+      });
+      return response;
+    }
+    const fetcher = createNodeSeekWebViewFallbackFetcher({
+      defaultFetcher: async (input) => pageResponse(input),
+      webViewFetcher: async (input) => pageResponse(input)
+    });
+    const gateway = createReadGateway({
+      fetcher,
+      anonymousFetcher: fetcher,
+      getEnabledSources: () => ['nodeseek'],
+      linuxDoUserAgent: () => 'saved',
+      nodeSeekUserAgent: () => 'saved',
+      readSessionRuntimeSnapshot: (source) => ({
+        source,
+        authenticated: true,
+        authSurfaceOpen: false,
+        identityTrust: 'confirmed',
+        sessionEpoch: 0,
+        sourceEnabled: true,
+        identityKey: 'nodeseek:7'
+      })
+    });
+    if (!canonical) expect(await gateway.getTopic({ source: 'nodeseek', id: '42' })).toMatchObject({ title: 'Topic' });
+    const verification = gateway.getTopic({
+      source: 'nodeseek',
+      id: '42',
+      nodeSeekVerification: { identityKey: 'nodeseek:7', sessionEpoch: 0 }
+    });
+    if (accepted) await expect(verification).resolves.toMatchObject({ collected: false, collectionCount: 0 });
+    else await expect(verification).rejects.toThrow();
+  }
+);
+
+it.each([
+  { name: 'exact off-first-page reply', userId: 7, ids: [115], verified: true },
+  { name: 'response for another member', userId: 8, ids: [115], verified: false },
+  { name: 'another reply at the same floor', userId: 7, ids: [120], verified: false },
+  { name: 'duplicate comment identity', userId: 7, ids: [115, 115], verified: false }
+])('uses the authenticated NodeSeek reply page for the current comment ($name)', async ({ userId, ids, verified }) => {
+  const fetcher = vi.fn<Fetcher>(async (input) => {
+    const page = new URL(input).pathname.endsWith('-2') ? 2 : 1;
+    const data = {
+      user: { member_id: userId, member_name: 'Fixture' },
+      postData: {
+        postId: 42,
+        postPage: page,
+        postPageCount: 2,
+        title: 'Topic',
+        comments:
+          page === 2
+            ? ids.map((commentId) => ({ commentId, floorIndex: 15, upvoted: true, upvoteCount: 0, markdown: 'Reply' }))
+            : [{ commentId: 101, markdown: 'Opening' }]
+      }
+    };
+    const response = new Response(`<script>${Buffer.from(JSON.stringify(data)).toString('base64')}</script>`);
+    Object.defineProperty(response, 'url', { value: input });
+    return response;
+  });
+  const gateway = createReadGateway({
+    fetcher,
+    anonymousFetcher: fetcher,
+    getEnabledSources: () => ['nodeseek'],
+    nodeSeekUserAgent: () => 'saved',
+    readSessionRuntimeSnapshot: (source) => ({
+      source,
+      authenticated: true,
+      authSurfaceOpen: false,
+      identityTrust: 'confirmed',
+      sessionEpoch: 2,
+      sourceEnabled: true,
+      identityKey: 'nodeseek:7'
+    })
+  });
+  const read = (sessionEpoch: number) =>
+    gateway.getReplies({
+      source: 'nodeseek',
+      id: '42',
+      order: 'oldest',
+      position: { kind: 'target', target: { commentId: 115, floor: 15 } },
+      nodeSeekVerification: { identityKey: 'nodeseek:7', sessionEpoch, commentId: 115 }
+    });
+  await expect(read(1)).rejects.toThrow();
+  expect(fetcher).not.toHaveBeenCalled();
+  if (verified)
+    await expect(read(2)).resolves.toMatchObject({ items: [{ commentId: 115, upvoted: true, upvoteCount: 0 }] });
+  else await expect(read(2)).rejects.toThrow();
+  expect(fetcher.mock.calls[0]?.[0]).toBe('https://www.nodeseek.com/post-42-2');
+});
 
 describe('bounded source preparation', () => {
   it.each(['abort', 'source-disabled', 'identity-changed'] as const)(
@@ -93,6 +232,32 @@ describe('bounded source preparation', () => {
     identityTrust: 'confirmed' as const,
     sessionEpoch: 0,
     sourceEnabled: true
+  });
+
+  it('uses the authenticated Yaohuo browse catalog for filters and feed cards', async () => {
+    const managedFetcher = vi.fn<Fetcher>(
+      async (url) =>
+        new Response(
+          new URL(url).pathname === '/bbs/'
+            ? '<a href="/bbs/book_list.aspx?classid=299">当期版块名</a>'
+            : '<div class="listdata"><a href="/bbs-123.html?classid=299">主题</a> /作者/阅0</div>'
+        )
+    );
+    const gateway = createReadGateway({
+      fetcher: managedFetcher,
+      anonymousFetcher: vi.fn<Fetcher>(),
+      nodeSeekUserAgent: () => 'fixture',
+      readSessionRuntimeSnapshot: (source) => ({
+        ...anonymousSession(source),
+        authenticated: true,
+        identityKey: `${source}:7`
+      })
+    });
+    const { items: categories } = await gateway.getCategories({ source: 'yaohuo' });
+    expect(categories).toEqual([{ source: 'yaohuo', id: '299', name: '当期版块名' }]);
+    const feed = await gateway.getFeed({ source: 'yaohuo', category: '299', categories });
+    expect(feed.items[0]).toMatchObject({ categoryId: '299', category: '当期版块名' });
+    expect(managedFetcher.mock.calls.map(([url]) => new URL(url).pathname)).toEqual(['/bbs/', '/bbs/book_list.aspx']);
   });
 
   it('automatically reads fresh posts after slow network preparation without consuming the source budget', async () => {
@@ -566,7 +731,7 @@ describe('source gateway reads', () => {
         : Response.json(
             url.endsWith('/site.json')
               ? { categories: [{ id: 4, name: '技术', permission: 1 }] }
-              : { current_user: { id: 1, trust_level: 2 } }
+              : { current_user: { id: 1, username: 'alice', trust_level: 2 } }
           )
     );
     const preload = JSON.stringify({ siteSettings: JSON.stringify({ authorized_extensions: 'png|pdf' }) });
@@ -584,7 +749,7 @@ describe('source gateway reads', () => {
         source,
         authenticated,
         authSurfaceOpen: false,
-        identityKey: 'alice',
+        identityKey: 'linuxdo:alice',
         identityTrust: authenticated ? 'confirmed' : 'none',
         sessionEpoch: 1,
         sourceEnabled: true

@@ -275,7 +275,9 @@ jest.mock('@/features/notifications/MessageReplyComposerSheet', () => {
             Text,
             {
               accessibilityLabel: '测试加载投票能力',
-              onPress: onLoadLinuxDoPollCapabilities ? () => void onLoadLinuxDoPollCapabilities() : undefined
+              onPress: onLoadLinuxDoPollCapabilities
+                ? () => void onLoadLinuxDoPollCapabilities().catch(() => undefined)
+                : undefined
             },
             '加载投票能力'
           ),
@@ -1434,8 +1436,10 @@ describe('notification routes', () => {
           ? new Response('<title>Just a moment...</title>', { status: 403, headers: { 'content-type': 'text/html' } })
           : response.promise
       );
+      let sessionEpoch = 0;
       const gateway = createNotificationGateway({
         readAccess: () => ({ identityKey: 'linuxdo:7', userId: '7', fetcher }),
+        requestSessionEpoch: () => sessionEpoch,
         privateAccessAllowed: () => true,
         sourceAllowed: () => true
       });
@@ -1503,6 +1507,7 @@ describe('notification routes', () => {
         });
         await waitFor(() => expect(view.getByText('验证后正文')).toBeTruthy());
         const completedReads = fetcher.mock.calls.length;
+        if (change === 'epoch') sessionEpoch++;
         runtime =
           change === 'identity'
             ? { ...runtime, identityKeys: { linuxdo: 'linuxdo:8' } }
@@ -1705,6 +1710,7 @@ describe('notification routes', () => {
           title: '长私信',
           slug: 'private-topic',
           archetype: 'private_message',
+          details: { can_create_post: true },
           posts_count: size,
           created_at: '2026-10-01T00:00:00Z',
           post_stream: { stream: posts.map((post) => post.id), posts: posts.slice(0, 20) }
@@ -10117,12 +10123,62 @@ describe('notification routes', () => {
       expect.stringContaining('Cloudflare'),
       expect.objectContaining({ kind: 'website', isCurrent: expect.any(Function) })
     );
-    expect(fetcher.mock.calls.map(([url]) => String(url))).toEqual(['https://linux.do/session/csrf']);
+    expect(fetcher.mock.calls.map(([url]) => String(url))).toEqual(['https://linux.do/t/9.json']);
     expect(view.getByLabelText('私信回复内容').props.value).toBe('保留这段草稿');
     const request = openAccountSurface.mock.calls[0][2];
     if (!request || !('kind' in request) || request.kind !== 'website') throw new Error('Missing website request');
     await act(async () => navigation.navigate('Other'));
     expect(request.isCurrent()).toBe(false);
+  });
+
+  it('keeps the private draft and offers a separate opening when the reply preflight finds a public topic', async () => {
+    appQueryClient.clear();
+    const item: ForumNotification = {
+      ...notification,
+      source: 'linuxdo',
+      id: 'private-topic:9',
+      unread: false,
+      kind: 'private-message',
+      target: { type: 'private-conversation', conversationId: '9' }
+    };
+    let archetype = 'private_message';
+    const fetcher = jest.fn<Fetcher>(async (url) => {
+      expect(new URL(url).pathname).toBe('/t/9.json');
+      return Response.json({
+        id: 9,
+        archetype,
+        title: '会话',
+        slug: 'private-thread',
+        created_at: '2026-10-01T00:00:00Z',
+        details: { can_create_post: true },
+        posts_count: 1,
+        post_stream: { stream: [101], posts: [{ id: 101, post_number: 1, username: 'bob', cooked: '<p>收到</p>' }] }
+      });
+    });
+    const gateway = createNotificationGateway({
+      sourceAllowed: () => true,
+      privateAccessAllowed: () => true,
+      readAccess: () => ({ identityKey: 'linuxdo:7', userId: '7', fetcher })
+    });
+    const runtime = {
+      ...routeRuntime(gateway),
+      activeSources: ['linuxdo'] as const,
+      identityKeys: { linuxdo: 'linuxdo:7' },
+      identitySignature: 'linuxdo:7'
+    } as NotificationRouteRuntimeValue;
+    const view = await render(
+      linuxDoDetailTree(runtime, item, createNavigationContainerRef<FocusTestStackParamList>()),
+      {
+        wrapper: QueryTestWrapper
+      }
+    );
+    await fireEvent.press(await view.findByLabelText('回复私信'));
+    await fireEvent.changeText(view.getByLabelText('私信回复内容'), '保留这条私信草稿');
+    archetype = 'regular';
+    await fireEvent.press(view.getByLabelText('测试发送私信'));
+    await waitFor(() => expect(view.getByText('查看公开主题')).toBeTruthy());
+    expect(view.getByLabelText('私信回复内容').props.value).toBe('保留这条私信草稿');
+    expect(fetcher.mock.calls.every(([, init]) => !init?.method || init.method === 'GET')).toBe(true);
   });
 
   it.each(['keep', 'cancel', 'epoch', 'new-owner'] as const)(
@@ -10903,6 +10959,8 @@ describe('notification routes', () => {
     const fetcher: Fetcher = async (url, init) => {
       const request = prepareRequestToSend(init);
       if (url === 'https://linux.do/session/csrf') return new Response('{"csrf":"fixture"}');
+      if (url === 'https://linux.do/t/9.json')
+        return Response.json({ id: 9, archetype: 'private_message', details: { can_create_post: true } });
       expect(url).toBe('https://linux.do/posts.json');
       expect(request?.method).toBe('POST');
       posts++;

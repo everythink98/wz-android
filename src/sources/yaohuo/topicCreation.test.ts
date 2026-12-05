@@ -155,6 +155,8 @@ describe('Yaohuo topic creation', () => {
 
   it.each([
     ['<a href="/bbs-12.html">其他帖子</a>', 'unknown'],
+    ['<title>访问验证</title><input name="captcha">', 'unknown'],
+    ['<p>身份失效了，请重新登录网站</p>', 'unknown'],
     ['<div class="tip">妖晶不足</div>', 'rejected'],
     ['<div class="tip">发表成功，但发生错误，等待审核</div>', 'rejected'],
     ['<div class="tip">发表成功，等待审核</div>', 'enqueued']
@@ -165,21 +167,24 @@ describe('Yaohuo topic creation', () => {
     expect(await createYaohuoTopic({ input: input(), fetcher, userAgent: 'test' })).toHaveProperty('status', status);
   });
 
-  it.each([408, 409])('keeps HTTP %s unknown unless a posting tip explicitly rejects publication', async (status) => {
-    for (const [html, expected] of [
-      ['Request timed out', 'unknown'],
-      ['<div class="tip">妖晶不足</div>', 'rejected']
-    ] as const) {
-      const fetcher = vi.fn(async (_url: string, init?: RequestInit) =>
-        init?.method === 'GET' ? new Response(form('normal')) : new Response(html, { status })
-      );
-      expect(await createYaohuoTopic({ input: input(), fetcher, userAgent: 'test' })).toHaveProperty(
-        'status',
-        expected
-      );
-      expect(fetcher).toHaveBeenCalledTimes(2);
+  it.each([400, 401, 403, 408, 409, 422, 500])(
+    'keeps HTTP %s unknown unless a posting tip explicitly rejects publication',
+    async (status) => {
+      for (const [html, expected] of [
+        ['Request timed out', 'unknown'],
+        ['<div class="tip">妖晶不足</div>', 'rejected']
+      ] as const) {
+        const fetcher = vi.fn(async (_url: string, init?: RequestInit) =>
+          init?.method === 'GET' ? new Response(form('normal')) : new Response(html, { status })
+        );
+        expect(await createYaohuoTopic({ input: input(), fetcher, userAgent: 'test' })).toHaveProperty(
+          'status',
+          expected
+        );
+        expect(fetcher).toHaveBeenCalledTimes(2);
+      }
     }
-  });
+  );
 
   it('does not send if the fresh form changes origin or category', async () => {
     for (const html of [
@@ -190,5 +195,13 @@ describe('Yaohuo topic creation', () => {
       await expect(createYaohuoTopic({ input: input(), fetcher, userAgent: 'test' })).rejects.toThrow('匹配');
       expect(fetcher).toHaveBeenCalledTimes(1);
     }
+  });
+
+  it('stops before dispatch when the form read requires verification', async () => {
+    const fetcher = vi.fn(async () => new Response('<title>访问验证</title>'));
+    await expect(createYaohuoTopic({ input: input(), fetcher, userAgent: 'test' })).rejects.toMatchObject({
+      loginRequired: true
+    });
+    expect(fetcher).toHaveBeenCalledTimes(1);
   });
 });

@@ -46,28 +46,19 @@ function parseV2exMemberTopics(root: ReturnType<typeof parseHtml>, username: str
     })) as Topic[];
 }
 
-const V2EX_TIMEZONE_OFFSET_MS = 8 * 60 * 60 * 1000;
-
-function v2exMemberActivityDate(text: string, referenceTimeMs = Date.now()) {
-  const match = text.match(/(\d{1,2})\s*月\s*(\d{1,2})\s*日/);
-  if (!match || !Number.isFinite(referenceTimeMs)) {
+function v2exMemberActivityDate(value: string | undefined) {
+  const full = value?.match(/\b(\d{4})\s*[年/-]\s*(\d{1,2})\s*[月/-]\s*(\d{1,2})(?:\s*日|\b)(.*)$/);
+  if (!full) return '';
+  const [, year, month, day, tail] = full;
+  const calendar = new Date(Date.UTC(Number(year), Number(month) - 1, Number(day)));
+  if (
+    calendar.getUTCFullYear() !== Number(year) ||
+    calendar.getUTCMonth() + 1 !== Number(month) ||
+    calendar.getUTCDate() !== Number(day)
+  )
     return '';
-  }
-  const siteToday = new Date(referenceTimeMs + V2EX_TIMEZONE_OFFSET_MS);
-  const year = siteToday.getUTCFullYear();
-  const siteMonth = siteToday.getUTCMonth() + 1;
-  const siteDay = siteToday.getUTCDate();
-  const month = Number(match[1]);
-  const day = Number(match[2]);
-  if (month < 1 || month > 12 || day < 1 || day > 31) {
-    return '';
-  }
-  const futureDay = month > siteMonth || (month === siteMonth && day > siteDay);
-  const resolvedYear = futureDay ? year - 1 : year;
-  const date = new Date(Date.UTC(resolvedYear, month - 1, day));
-  return date.getUTCFullYear() === resolvedYear && date.getUTCMonth() === month - 1 && date.getUTCDate() === day
-    ? date.toISOString()
-    : '';
+  const date = `${year}-${month.padStart(2, '0')}-${day.padStart(2, '0')}`;
+  return toIsoString(`${date}${tail || ' 00:00:00'}`, '+08:00');
 }
 
 function v2exMemberActivityDisplayTime(text: string) {
@@ -118,7 +109,6 @@ function parseV2exMemberReplies(
   avatar: string | undefined,
   page: number
 ) {
-  const referenceTimeMs = Date.now();
   const occurrences = new Map<string, number>();
   const rows = root.querySelectorAll('.dock_area');
   const items = rows
@@ -139,7 +129,10 @@ function parseV2exMemberReplies(
         .filter(Boolean);
       const category = elementText(categoryLink) || (parts.length >= 2 ? parts[parts.length - 2] : undefined);
       const displayTimeText = v2exMemberActivityDisplayTime(text);
-      const createdAt = v2exMemberActivityDate(displayTimeText, referenceTimeMs);
+      const dateElement = element.querySelector('time[datetime], .ago[title]');
+      const createdAt =
+        v2exMemberActivityDate(dateElement?.getAttribute('datetime') || dateElement?.getAttribute('title')) ||
+        v2exMemberActivityDate(displayTimeText);
       const topicUrl = safeTopicUrl(topicId, href.split('#')[0]);
       const sibling = element.nextElementSibling;
       const content = sibling?.matches('.reply_content')
@@ -148,18 +141,26 @@ function parseV2exMemberReplies(
           ? sibling.querySelector('.reply_content')
           : null;
       const contentHtml = content?.innerHTML.trim() || '';
-      // Member activity exposes a topic-count anchor, not a reply ID. Preserve every origin row.
+      const url = safeTopicUrl(topicId, href);
+      const location = new URL(url);
+      const anchor = location.pathname === `/t/${topicId}` ? location.hash.match(/^#r_([1-9]\d*)$/)?.[1] : undefined;
+      const stableId = [
+        anchor,
+        element.getAttribute('data-reply-id'),
+        content?.getAttribute('data-reply-id'),
+        content?.getAttribute('id')?.match(/^r_(\d+)$/)?.[1]
+      ].find((value) => value && /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value)));
       const identity = JSON.stringify([topicId, page, createdAt, v2exActivityContentFingerprint(contentHtml)]);
       const occurrence = occurrences.get(identity) || 0;
-      occurrences.set(identity, occurrence + 1);
+      if (!stableId) occurrences.set(identity, occurrence + 1);
       const excerpt = textExcerpt(contentHtml);
       return {
         source: 'v2ex' as const,
-        id: `${identity}:${occurrence}`,
+        id: stableId ? `${topicId}:reply:${stableId}` : `${identity}:${occurrence}`,
         topicId,
         topicTitle,
         topicUrl,
-        url: safeTopicUrl(topicId, href),
+        url,
         author: username,
         authorId: username,
         authorUrl: memberUrl(username),

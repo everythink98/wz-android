@@ -482,7 +482,7 @@ describe('Android feature helpers', () => {
 
     expect(
       groupLibraryRecordsByTime(records, new Date('2026-05-23T12:00:00.000Z')).map((section) => section.label)
-    ).toEqual(['今天', '本周', '更早']);
+    ).toEqual(['今天', '近 7 天', '更早']);
   });
 
   it('builds library category filters only from the selected source', () => {

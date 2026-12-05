@@ -12,6 +12,7 @@ import {
   YAOHUO_BASE_URL,
   isYaohuoUserReplyListUrl,
   isYaohuoUserTopicListUrl,
+  queryValue,
   requireYaohuoRequestUrl,
   yaohuoUserActivityPage,
   yaohuoUserProfileActivityUrl,
@@ -49,6 +50,9 @@ function profileUrl(id: string) {
 
 export async function getYaohuoUserDetails(id: string, username: string | undefined, options: UserReadOptions) {
   const page = await readHtml(profileUrl(id), options);
+  const profileLocation = new URL(page.url);
+  if (profileLocation.pathname.toLowerCase() !== '/bbs/userinfo.aspx' || queryValue(profileLocation, 'touserid') !== id)
+    throw new Error('妖火资料页与请求的用户不匹配');
   const parsed = parseYaohuoUserProfileDocument(page.root, { id, username });
   const { topics, ...details } = parsed;
   const topicsUrl = yaohuoUserProfileActivityUrl(page.root, id, 'topics', page.url);

@@ -72,10 +72,14 @@ describe('notification gateway', () => {
     unread: false,
     target: { type: 'private-conversation', conversationId: '201' }
   };
+  function privateReplyTopic(id: number) {
+    return { id, archetype: 'private_message', details: { can_create_post: true } };
+  }
   function historyMetadata() {
     return {
       id: 201,
       title: 'PRIVATE_TITLE',
+      archetype: 'private_message',
       posts_count: 4,
       created_at: '2026-10-01T00:00:00Z',
       post_stream: { stream: [1, 2, 3, 4], posts: [] }
@@ -245,10 +249,11 @@ describe('notification gateway', () => {
     const dispatchState = { mayHaveSent: false };
     let stopBeforeDispatch = true;
     const writes = vi.fn();
-    const fetcher: Fetcher = async (_url, init) => {
+    const fetcher: Fetcher = async (url, init) => {
       if (init?.method !== 'POST') {
         prepareRequestToSend(init);
         expect(dispatchState.mayHaveSent).toBe(false);
+        if (url.endsWith('/t/9.json')) return Response.json(privateReplyTopic(9));
         return source === 'yaohuo'
           ? new Response(
               '<form action="/bbs/messagelist_add.aspx" method="post">' +
@@ -329,6 +334,7 @@ describe('notification gateway', () => {
       );
       const fetcher: Fetcher = async (url, init) => {
         if (!init?.method || init.method === 'GET') {
+          if (url.endsWith('/t/9.json')) return Response.json(privateReplyTopic(9));
           return source === 'yaohuo'
             ? new Response(
                 '<form action="/bbs/messagelist_add.aspx" method="post">' +
@@ -368,6 +374,7 @@ describe('notification gateway', () => {
         if (operation === 'upload')
           return gateway.uploadReplyImage(source, {
             expectedIdentityKey: identityKey,
+            privateConversationId: '9',
             file: { uri: 'file:///image.png', name: 'image.png', mimeType: 'image/png' },
             nodeImageApiKey: 'fixture'
           });
@@ -629,6 +636,7 @@ describe('notification gateway', () => {
       (gateway) =>
         gateway.uploadReplyImage('linuxdo', {
           expectedIdentityKey: 'linuxdo:7',
+          privateConversationId: '201',
           file: { uri: 'file:///image.png', name: 'image.png', mimeType: 'image/png' }
         }),
       (gateway) => gateway.resolveLinuxDoUpload('upload://image.png', 'linuxdo:7'),
@@ -1259,6 +1267,7 @@ describe('notification gateway', () => {
     let current = true;
     const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
       prepareRequestToSend(init);
+      if (url.endsWith('/t/201.json')) return Response.json(privateReplyTopic(201));
       current = false;
       return Response.json(url.endsWith('/session/csrf') ? { csrf: 'test' } : { short_url: '/uploads/test.png' });
     });
@@ -1268,6 +1277,7 @@ describe('notification gateway', () => {
     await expect(
       gateway.uploadReplyImage('linuxdo', {
         expectedIdentityKey: 'linuxdo:7',
+        privateConversationId: '201',
         file: { uri: 'file:///sample.png', name: 'sample.png', mimeType: 'image/png' },
         beforeSend: () => {
           if (!current) throw new Error('route lost');
@@ -1317,6 +1327,7 @@ describe('notification gateway', () => {
 
     const discourseFetcher = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
+      if (url.endsWith('/t/201.json')) return Response.json(privateReplyTopic(201));
       return url.endsWith('/session/csrf')
         ? new Response(JSON.stringify({ csrf: 'csrf-token' }), { status: 200 })
         : new Response(JSON.stringify({ short_url: '/uploads/linux.png' }), { status: 200 });
@@ -1332,10 +1343,12 @@ describe('notification gateway', () => {
     await expect(
       discourseGateway.uploadReplyImage('linuxdo', {
         expectedIdentityKey: 'linuxdo:user',
+        privateConversationId: '201',
         file
       })
     ).resolves.toEqual({ markup: '![PRIVATE_IMAGE_NAME.png](https://linux.do/uploads/linux.png)' });
     expect(discourseFetcher.mock.calls.map(([url]) => String(url))).toEqual([
+      'https://linux.do/t/201.json',
       'https://linux.do/session/csrf',
       'https://linux.do/uploads.json'
     ]);

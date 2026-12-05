@@ -1048,6 +1048,7 @@ export function NotificationDetailScreen({
   markMessage,
   markBusy = false,
   onRetryMark,
+  onPrivateVisiblePosts,
   nodeSeekMemberId,
   replyBusy = false,
   replyCloseRequestRef,
@@ -1069,6 +1070,7 @@ export function NotificationDetailScreen({
   policyStatus,
   routeActive = true,
   topicReplyAction = false,
+  openTopicLabel,
   onOpenExternalUrl,
   onOpenTopic,
   onOpenActor,
@@ -1099,6 +1101,7 @@ export function NotificationDetailScreen({
   markMessage?: string;
   markBusy?: boolean;
   onRetryMark?: () => void;
+  onPrivateVisiblePosts?: (floors: readonly number[]) => void;
   nodeSeekMemberId?: string;
   replyBusy?: boolean;
   replyCloseRequestRef?: Ref<ComposerCloseRequest>;
@@ -1125,6 +1128,7 @@ export function NotificationDetailScreen({
   policyStatus?: string;
   routeActive?: boolean;
   topicReplyAction?: boolean;
+  openTopicLabel?: string;
   onOpenExternalUrl: (url: string) => void;
   onOpenTopic: (topic?: Topic, location?: TopicLocationTarget) => void;
   onOpenActor?: (user: UserReference) => void;
@@ -1196,6 +1200,30 @@ export function NotificationDetailScreen({
     setShowLatestMessage(false);
   }, [conversationAutoScroll, conversationIdentity]);
   const messages = detail?.messages;
+  const messageLayouts = useRef(new Map<string, { y: number; height: number }>());
+  const messageViewport = useRef({ y: 0, height: 0 });
+  const measurePrivateViewport = useLatestCallback(() => {
+    const { y, height } = messageViewport.current;
+    if (!onPrivateVisiblePosts || !height) return;
+    onPrivateVisiblePosts(
+      (messages ?? []).flatMap((message) => {
+        const layout = messageLayouts.current.get(message.id);
+        if (!layout || !message.postNumber || layout.height <= 0) return [];
+        const visible = Math.min(y + height, layout.y + layout.height) - Math.max(y, layout.y);
+        return visible >= Math.min(height, layout.height) / 2 ? [message.postNumber] : [];
+      })
+    );
+  });
+  const observePrivateViewport = Boolean(onPrivateVisiblePosts && routeActive && !replyVisible && !imagePreview);
+  useEffect(() => {
+    if (!observePrivateViewport) return;
+    measurePrivateViewport();
+    const timer = setInterval(measurePrivateViewport, 250);
+    return () => {
+      clearInterval(timer);
+      onPrivateVisiblePosts?.([]);
+    };
+  }, [measurePrivateViewport, observePrivateViewport, onPrivateVisiblePosts]);
   const messageSource = detail?.notification.source;
   const systemTimeline = Boolean(
     messages && detail?.notification.kind === 'system' && detail.notification.target.type !== 'chat-channel'
@@ -1236,10 +1264,13 @@ export function NotificationDetailScreen({
           key={message.id}
           testID={`notification-message-${message.id}`}
           onLayout={
-            message.id === messageAnchorId && messageAnchorScope
+            onPrivateVisiblePosts || (message.id === messageAnchorId && messageAnchorScope)
               ? ({ nativeEvent: { layout } }) => {
-                  messageAnchorLayout.current = { scope: messageAnchorScope, y: layout.y };
-                  requestAnimationFrame(positionMessageAnchor);
+                  if (onPrivateVisiblePosts) messageLayouts.current.set(message.id, layout);
+                  if (message.id === messageAnchorId && messageAnchorScope) {
+                    messageAnchorLayout.current = { scope: messageAnchorScope, y: layout.y };
+                    requestAnimationFrame(positionMessageAnchor);
+                  }
                 }
               : undefined
           }
@@ -1294,6 +1325,7 @@ export function NotificationDetailScreen({
     messageSource,
     onOpenExternalUrl,
     onOpenTopic,
+    onPrivateVisiblePosts,
     openImagePreview,
     positionMessageAnchor,
     styles,
@@ -1352,7 +1384,7 @@ export function NotificationDetailScreen({
           text={error || '请稍后重试。'}
           action={
             canOpenTopic
-              ? { label: replyToTopic ? '前往主题回复' : '查看完整主题', run: () => onOpenTopic() }
+              ? { label: openTopicLabel ?? (replyToTopic ? '前往主题回复' : '查看完整主题'), run: () => onOpenTopic() }
               : canRetry
                 ? { label: retryLabel, run: onRetry }
                 : undefined
@@ -1394,6 +1426,13 @@ export function NotificationDetailScreen({
           contentContainerStyle={conversation ? styles.conversationContent : styles.detailContent}
           keyboardShouldPersistTaps="handled"
           maintainVisibleContentPosition={conversation ? { minIndexForVisible: 2 } : undefined}
+          onLayout={
+            onPrivateVisiblePosts
+              ? ({ nativeEvent }) => {
+                  messageViewport.current.height = nativeEvent.layout.height;
+                }
+              : undefined
+          }
           onContentSizeChange={() => {
             if (!automaticScrollAllowedRef.current || !conversationAutoScroll.contentChanged(conversationKey)) return;
             if (messageAnchorScope && handledMessageAnchor.current !== messageAnchorScope) {
@@ -1413,6 +1452,13 @@ export function NotificationDetailScreen({
           }}
           scrollEventThrottle={32}
           onScroll={({ nativeEvent }) => {
+            if (onPrivateVisiblePosts) {
+              messageViewport.current = {
+                y: nativeEvent.contentOffset.y,
+                height: nativeEvent.layoutMeasurement.height
+              };
+              if (observePrivateViewport) measurePrivateViewport();
+            }
             if (!conversation || !conversationAutoScroll.observesViewport()) return;
             const distance =
               nativeEvent.contentSize.height - nativeEvent.layoutMeasurement.height - nativeEvent.contentOffset.y;

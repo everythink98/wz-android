@@ -2,7 +2,7 @@ import { useMemo } from 'react';
 import { FlatList, ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import { Chip, List, Searchbar } from 'react-native-paper';
 import { CheckCircle2, CheckSquare2, Circle, Plus, Search, Square, X } from 'lucide-react-native';
-import type { TopicDraft, TopicTag } from '@/domain/forum/topicComposer';
+import { sameTopicTag, type TopicDraft, type TopicTag } from '@/domain/forum/topicComposer';
 import { AppButton } from '@/ui/controls/ButtonControls';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import {
@@ -116,13 +116,17 @@ export function TopicSelectionPanel({
   const tags = draft?.source === 'linuxdo' ? draft.tags : [];
   const maxTags = context?.source === 'linuxdo' ? context.maxTags : 0;
   const categories = context?.categories || [];
-  const term = query.trim().toLocaleLowerCase();
+  const input = query.trim();
+  const term = input.toLowerCase();
   const changeTag = (tag: TopicTag) =>
     onChangeDraft((value) => {
-      if (value.source !== 'linuxdo' || c.busy) return value;
-      const selected = value.tags.some((item) => item.name === tag.name);
+      if (value.source !== 'linuxdo' || c.busy || value.categoryId !== draft?.categoryId) return value;
+      const selected = value.tags.some((item) => sameTopicTag(item, tag));
       if (!selected && value.tags.length >= maxTags) return value;
-      return { ...value, tags: selected ? value.tags.filter((item) => item.name !== tag.name) : [...value.tags, tag] };
+      return {
+        ...value,
+        tags: selected ? value.tags.filter((item) => !sameTopicTag(item, tag)) : [...value.tags, tag]
+      };
     });
   const canCreate =
     tagRulesCurrent &&
@@ -131,9 +135,10 @@ export function TopicSelectionPanel({
     tagResult &&
     !tagResult.forbidden &&
     !tagResult.forbiddenMessage &&
-    query.trim() &&
+    input &&
+    input.length <= (context.maxTagLength ?? 20) &&
     tags.length < maxTags &&
-    ![...tags, ...tagResult.tags].some((tag) => tag.name === query.trim());
+    ![...tags, ...tagResult.tags].some((tag) => sameTopicTag(tag, { name: input }));
   const loading = mode === 'tags' && tagSearch.loading;
   const requiredGroupHint =
     tagRulesCurrent && tagResult?.requiredGroup
@@ -286,12 +291,14 @@ export function TopicSelectionPanel({
               ) : undefined
             }
             renderItem={({ item }) => {
-              const selected = tags.some((tag) => tag.name === item.name);
-              const disabled = c.busy || (!selected && tags.length >= maxTags);
+              const selected = tags.some((tag) => sameTopicTag(tag, item));
+              const disabled = c.busy || (!selected && (item.disabled === true || tags.length >= maxTags));
               const Icon = selected ? CheckSquare2 : Square;
               return (
                 <List.Item
                   title={item.name}
+                  description={item.disabledReason}
+                  descriptionStyle={styles.muted}
                   titleStyle={[styles.text, selected && styles.selectedText, disabled && styles.disabledText]}
                   titleNumberOfLines={2}
                   accessibilityRole="checkbox"
@@ -305,7 +312,9 @@ export function TopicSelectionPanel({
                       <Icon size={22} color={selected ? theme.primary : theme.muted} />
                     </View>
                   )}
-                  onPress={() => changeTag(item)}
+                  onPress={() => {
+                    if (!disabled) changeTag({ id: item.id, name: item.name });
+                  }}
                 />
               );
             }}

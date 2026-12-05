@@ -66,7 +66,7 @@ export function topicListReadingFloor(item: TopicListItem, acceptedFloor?: numbe
   )
     return acceptedFloor;
   if (item.type === 'reply' || item.type === 'replyContent' || item.type === 'replyQuoteContent') {
-    if (item.reply.hidden || item.reply.systemAction) return;
+    if (item.reply.hidden || item.reply.systemAction || item.reply.postType === 4) return;
     return item.reply.floor;
   }
 }

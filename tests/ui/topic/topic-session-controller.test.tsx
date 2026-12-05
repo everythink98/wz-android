@@ -227,6 +227,36 @@ describe('topic route sessions', () => {
     await hook.unmount();
   });
 
+  it('returns a private-topic draft to its original account after session verification', async () => {
+    const topic: Topic = {
+      ...firstTopic,
+      source: 'linuxdo',
+      isPrivateMessage: true,
+      privateMessageScope: { identityKey: 'linuxdo:alice', sessionEpoch: 7 }
+    };
+    const original = JSON.stringify(['alice', 7]);
+    const hook = await renderNativeHook(
+      ({ accountScope, ownerEpoch }: { accountScope: string; ownerEpoch: number }) =>
+        useTopicSessionController({
+          accountScope,
+          notify: jest.fn(),
+          topic: { ...topic, privateMessageScope: { identityKey: 'linuxdo:alice', sessionEpoch: ownerEpoch } }
+        }),
+      { initialProps: { accountScope: original, ownerEpoch: 7 } }
+    );
+    const oldEditor = hook.result.current.commands.composer;
+    await act(async () => {
+      oldEditor.toggle(true);
+      oldEditor.changeContent('private draft');
+    });
+    await hook.rerender({ accountScope: JSON.stringify(['bob', 8]), ownerEpoch: 7 });
+    expect(hook.result.current.state.replyContent).toBe('');
+    expect(hook.result.current.state.replyComposerIntent.kind).toBe('closed');
+    await act(async () => oldEditor.changeContent('late update'));
+    await hook.rerender({ accountScope: JSON.stringify(['alice', 9]), ownerEpoch: 9 });
+    expect(hook.result.current.state.replyContent).toBe('private draft');
+  });
+
   it('keeps draft revision checks and uses the latest notification callback', async () => {
     const notify = jest.fn<(message: string) => void>();
     const nextNotify = jest.fn<(message: string) => void>();
@@ -1413,6 +1443,7 @@ describe('topic query controller', () => {
       expect(getTopicReading).not.toHaveBeenCalled();
       expect(commit).not.toHaveBeenCalled();
       await act(async () => hook.unmount());
+      if (!known) getTopic.mockResolvedValueOnce({ ...firstDetail, ...privateTopic, replies: [], replyCount: 199 });
       const cached = await renderTopicController({
         topic: privateTopic,
         getSessionEpochs,

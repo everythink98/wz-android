@@ -76,7 +76,14 @@ import {
 } from '@/platform/diagnostics/diagnosticPolicy';
 import { copySourceDiagnosticSummary, sourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import { runForumSourceReadAttempt, withForumSourceReadEligibility } from './forumSourceReadAttempt';
-import type { FeedResponse, FeedSource, Source, SourceErrors, DiscourseTopicReading } from '@/domain/forum/models';
+import type {
+  FeedResponse,
+  FeedSource,
+  Source,
+  SourceErrors,
+  DiscourseTopicReading,
+  Topic
+} from '@/domain/forum/models';
 import {
   prepareRepliesContent,
   prepareReplyContent,
@@ -131,9 +138,7 @@ export async function getTopic(options: GetTopicOptions, trace?: DiagnosticTrace
   return result;
 }
 
-type GetRepliesOptions = Parameters<typeof getForumReplies>[0] & {
-  isPrivateMessage?: boolean;
-};
+type GetRepliesOptions = Parameters<typeof getForumReplies>[0];
 
 export async function getReplies(
   options: GetRepliesOptions,
@@ -186,6 +191,8 @@ type ManagedReadKeys =
   | 'fetcherForSource'
   | 'nodeSeekAuthenticated'
   | 'nodeSeekUserAgent'
+  | 'nodeSeekVerifiedTarget'
+  | 'yaohuoLocalCategories'
   | 'includedSources'
   | 'aggregateFeedScopes'
   | 'preparation'
@@ -194,8 +201,12 @@ type ManagedReadKeys =
 type ManagedGetCategoriesOptions = Omit<GetCategoriesOptions, ManagedReadKeys>;
 type ManagedGetFeedOptions = Omit<GetFeedOptions, ManagedReadKeys>;
 type ManagedSearchTopicsOptions = Omit<SearchTopicsOptions, ManagedReadKeys>;
-type ManagedGetTopicOptions = Omit<GetTopicOptions, ManagedReadKeys>;
-type ManagedGetRepliesOptions = Omit<GetRepliesOptions, ManagedReadKeys>;
+type NodeSeekVerification = { identityKey: string; sessionEpoch: number; commentId?: number };
+type ManagedGetTopicOptions = Omit<GetTopicOptions, ManagedReadKeys> & { nodeSeekVerification?: NodeSeekVerification };
+type ManagedGetRepliesOptions = Omit<GetRepliesOptions, ManagedReadKeys> & {
+  privateMessageScope?: Topic['privateMessageScope'];
+  nodeSeekVerification?: NodeSeekVerification;
+};
 type ManagedGetReplyOptions = Omit<GetReplyOptions, ManagedReadKeys>;
 type ManagedUserDetailsOptions = Omit<Parameters<typeof getForumUserDetails>[0], ManagedReadKeys>;
 type ManagedUserActivityOptions = Omit<Parameters<typeof getForumUserTopics>[0], ManagedReadKeys>;
@@ -386,6 +397,20 @@ function blockedReadError(source: Source, plan: Extract<ForumReadPlan, { state: 
 }
 
 export function createReadGateway<Dependencies extends ReadGatewayDependencies>(dependencies: Dependencies) {
+  function nodeSeekVerifiedTarget(source: Source, expected?: NodeSeekVerification) {
+    if (!expected) return undefined;
+    const session = dependencies.readSessionRuntimeSnapshot('nodeseek');
+    if (
+      source !== 'nodeseek' ||
+      !session.authenticated ||
+      session.identityTrust !== 'confirmed' ||
+      session.identityKey !== expected.identityKey ||
+      session.sessionEpoch !== expected.sessionEpoch ||
+      !/^nodeseek:[1-9]\d*$/.test(expected.identityKey)
+    )
+      throw new RequestCanceledError();
+    return { userId: expected.identityKey.slice('nodeseek:'.length), commentId: expected.commentId };
+  }
   const currentEnabledSources = () => normalizeEnabledSources(dependencies.getEnabledSources?.());
   const getReadPlan = (source: Source, operation: ForumReadOperation) =>
     resolveForumReadPlan(
@@ -407,6 +432,7 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
         levelOwnership?: { expectedUsername: string; isCurrent: () => boolean };
         nodeSeekAuthenticated?: boolean;
         nodeSeekUserAgent?: string;
+        yaohuoLocalCategories?: boolean;
         preparation?: ReadPreparation;
         signal?: AbortSignal;
         trace: DiagnosticTrace;
@@ -549,14 +575,10 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
           ? {
               authenticated: linuxDoAuthenticated,
               categoryCacheScope: linuxDoPlan.cacheScope,
+              identityKey: linuxDoAuthenticated ? linuxDoSession?.identityKey : undefined,
+              sessionEpoch: linuxDoSession?.sessionEpoch,
               ...(readOperation === 'feed'
                 ? {
-                    ...(linuxDoAuthenticated && linuxDoSession?.identityKey
-                      ? { identityKey: linuxDoSession.identityKey }
-                      : {}),
-                    ...(linuxDoSession?.sessionEpoch !== undefined
-                      ? { sessionEpoch: linuxDoSession.sessionEpoch }
-                      : {}),
                     ...(linuxDoAuthenticated
                       ? {
                           readingScope: `${linuxDoPlan.cacheScope}:${linuxDoSession?.identityKey ?? ''}:${dependencies.reading?.scope() ?? ''}`
@@ -570,7 +592,7 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
           : undefined;
       const unavailableSources = source === 'all' ? unavailablePlanSources : [];
       const aggregateFeedScopes =
-        source === 'all' && readOperation === 'feed'
+        readOperation === 'feed' || readOperation === 'search'
           ? Object.fromEntries(
               planSources.map((planSource) => {
                 const session = isSessionSource(planSource) ? sessionSnapshots.get(planSource) : undefined;
@@ -699,6 +721,9 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
               : {}),
             nodeSeekAuthenticated,
             nodeSeekUserAgent: nodeSeekPlan?.state === 'ready' ? dependencies.nodeSeekUserAgent() : undefined,
+            ...(readOperation === 'categories' && yaohuoPlan?.state === 'ready' && yaohuoPlan.lane === 'local'
+              ? { yaohuoLocalCategories: true }
+              : {}),
             trace,
             signal: activeSignal,
             ...(preparation ? { preparation } : {}),
@@ -1307,7 +1332,8 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
         (credentials) =>
           searchForumTopics({
             ...options,
-            ...credentials
+            ...credentials,
+            yaohuoScope: credentials.aggregateFeedScopes?.yaohuo
           }),
         context,
         options.signal
@@ -1375,6 +1401,7 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
           loadLinuxDoTopicCreationContext({
             fetcher,
             userAgent: discourseAuth?.userAgent || '',
+            expectedIdentityKey: discourseAuth?.identityKey,
             signal: options.signal
           }),
         context,
@@ -1439,14 +1466,25 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
         options.source,
         'getTopic',
         'topic',
-        ({ trace, ...credentials }) =>
-          getTopic(
+        async ({ trace, ...credentials }) => {
+          const privateScope = options.topic?.privateMessageScope;
+          if (
+            privateScope &&
+            (credentials.discourseAuth?.identityKey !== privateScope.identityKey ||
+              credentials.discourseAuth.sessionEpoch !== privateScope.sessionEpoch)
+          )
+            throw new Error('私信所属登录会话已变化，请从消息列表重新打开');
+          const result = await getTopic(
             {
               ...options,
-              ...credentials
+              ...credentials,
+              nodeSeekVerifiedTarget: nodeSeekVerifiedTarget(options.source, options.nodeSeekVerification)
             },
             trace
-          ),
+          );
+          nodeSeekVerifiedTarget(options.source, options.nodeSeekVerification);
+          return result;
+        },
         context,
         options.signal
       );
@@ -1457,13 +1495,22 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
         'getReplies',
         'replies',
         async ({ trace, ...credentials }) => {
+          const expected = options.privateMessageScope;
+          if (
+            expected &&
+            (credentials.discourseAuth?.identityKey !== expected.identityKey ||
+              credentials.discourseAuth.sessionEpoch !== expected.sessionEpoch)
+          )
+            throw new Error('私信所属登录会话已变化，请从消息列表重新打开');
           const result = await getReplies(
             {
               ...options,
-              ...credentials
+              ...credentials,
+              nodeSeekVerifiedTarget: nodeSeekVerifiedTarget(options.source, options.nodeSeekVerification)
             },
             trace
           );
+          nodeSeekVerifiedTarget(options.source, options.nodeSeekVerification);
           if (options.isPrivateMessage || result.isPrivateMessage)
             return copySourceDiagnosticSummary({ ...result, isPrivateMessage: true, reading: undefined }, result);
           return options.source === 'linuxdo'
@@ -1476,7 +1523,9 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
                     readPostNumbers: [
                       ...new Set([
                         ...(result.reading?.readPostNumbers || []),
-                        ...result.items.flatMap((reply) => (reply.serverRead && reply.floor ? [reply.floor] : []))
+                        ...result.items.flatMap((reply) =>
+                          reply.postType !== 4 && reply.serverRead && reply.floor ? [reply.floor] : []
+                        )
                       ])
                     ]
                   }

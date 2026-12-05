@@ -2,7 +2,7 @@
   "expo": {
     "name": "阅坛 Android",
     "slug": "wz-android",
-    "version": "1.3.170",
+    "version": "1.3.171",
     "icon": "./assets/icon.png",
     "orientation": "portrait",
     "platforms": ["android"],
@@ -12,7 +12,7 @@
     },
     "android": {
       "package": "com.wz.reader",
-      "versionCode": 174,
+      "versionCode": 175,
       "softwareKeyboardLayoutMode": "resize",
       "blockedPermissions": ["android.permission.SYSTEM_ALERT_WINDOW"],
       "adaptiveIcon": {

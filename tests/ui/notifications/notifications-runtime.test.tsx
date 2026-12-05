@@ -3507,7 +3507,7 @@ describe('notification runtime', () => {
       'nodeseek',
       {
         title: 'NodeSeek',
-        body: 'Alice 回复了你的主题',
+        body: 'Alice 发表了回复',
         data: { source: 'nodeseek' }
       },
       'wz-message-nodeseek-nodeseek%3A42',
@@ -3810,7 +3810,7 @@ describe('notification runtime', () => {
         expect(state.sources[source].unreadCount).toBe(1);
         expect(presentSourceNotification).toHaveBeenCalledWith(
           source,
-          expect.objectContaining({ body: `${source}-replacement回复了你的主题` }),
+          expect.objectContaining({ body: `${source}-replacement发表了回复` }),
           state.sources[source].notificationIdentifier,
           expect.any(Function)
         );
@@ -3993,7 +3993,7 @@ describe('notification runtime', () => {
         'nodeseek',
         {
           title: 'NodeSeek',
-          body: 'Alice 回复了你的主题',
+          body: 'Alice 发表了回复',
           data: { source: 'nodeseek' }
         },
         'wz-message-nodeseek-nodeseek%3A42',

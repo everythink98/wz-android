@@ -109,6 +109,7 @@ export function createTopicEntryPrefetch(queryClient: QueryClient) {
       const topicReadPlan = readGateway.getReadPlan(topic.source, 'topic');
       if (topicReadPlan.state === 'blocked') return;
       const queryKey = forumQueryKeys.topic({
+        expectPrivateMessage: topic.isPrivateMessage,
         source: topic.source,
         topicId: topic.id,
         scope: sessionEpochs,

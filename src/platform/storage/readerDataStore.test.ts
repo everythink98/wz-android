@@ -322,7 +322,7 @@ describe('reader data storage authority', () => {
     await store.importReaderDataBackup(backup);
     expect(await store.readHistoryReplyBaseline(topicKey(topic))).toEqual({ replyCount: 2, replyWatermark: 7 });
     await store.commitReaderCommand({ type: 'visit', topic: { ...topic, replyCount: undefined }, at });
-    expect(await store.readHistoryReplyBaseline(topicKey(topic))).toEqual({});
+    expect(await store.readHistoryReplyBaseline(topicKey(topic))).toEqual({ replyCount: 2, replyWatermark: 7 });
   });
 
   it.each(['rejected', 'timed-out'])(
@@ -693,6 +693,68 @@ describe('reader data storage authority', () => {
     await store.commitReaderCommand({ type: 'topic-summary', topic: { ...known, id: '2', title: 'Loaded' } });
     const updated: ReaderData = JSON.parse(await store.exportReaderDataBackup());
     expect(updated.history['linuxdo:2']).toMatchObject({ topic: { title: 'Loaded' }, visitCount: 2, savedAt: later });
+  });
+
+  it('uses known history fields when favoriting a titled sparse topic', async () => {
+    const store = await reopen();
+    const known = {
+      ...topic,
+      replyCount: 0,
+      viewCount: 12,
+      lastReplyAt: '2026-05-20T00:00:00.000Z',
+      accessRequirement: { type: 'login' as const, label: '登录可见' }
+    };
+    await store.commitReaderCommand({ type: 'visit', topic: known, at });
+    const sparse = { ...topic, title: 'Updated title', createdAt: '', replyCount: undefined, viewCount: 0 };
+    await store.commitReaderCommand({ type: 'favorite', topic: sparse, enabled: true, at });
+    const backup: ReaderData = JSON.parse(await (await reopen()).exportReaderDataBackup());
+    expect(backup.favorites[topicKey(topic)].topic).toMatchObject({
+      title: 'Updated title',
+      createdAt: known.createdAt,
+      lastReplyAt: known.lastReplyAt,
+      replyCount: 0,
+      viewCount: 0,
+      accessRequirement: known.accessRequirement
+    });
+  });
+
+  it.each([false, true])('merges a sparse backup over SQLite history (recovery=%s)', async (recovery) => {
+    const store = await reopen();
+    const known = { ...topic, accessRequirement: { type: 'login' as const, label: '登录可见' }, replyCount: 7 };
+    await store.commitReaderCommand({ type: 'visit', topic: known, at });
+    await store.commitReaderCommand({ type: 'visit', topic: known, at });
+    const explicitZero = { ...known, id: '98' };
+    const removed = { ...known, id: '99' };
+    await store.commitReaderCommand({ type: 'favorite', topic: removed, enabled: true, at });
+    const later = '2026-12-01T00:00:00.000Z';
+    await store.commitReaderCommand({ type: 'favorite', topic: removed, enabled: false, at: later });
+    const incoming = createEmptyReaderData();
+    incoming.history[topicKey(topic)] = {
+      topic: { ...topic, title: 'Restored title', createdAt: '', replyCount: 0 },
+      savedAt: later
+    };
+    incoming.history[topicKey(explicitZero)] = { topic: explicitZero, savedAt: later, visitCount: 0 };
+    incoming.favorites[topicKey(removed)] = { topic: removed, savedAt: at };
+    incoming.history['linuxdo:100'] = {
+      topic: { ...topic, source: 'linuxdo', id: '100', isPrivateMessage: true },
+      savedAt: later
+    };
+    await (await reopen()).importReaderDataBackup(JSON.stringify(incoming), recovery);
+    const backup: ReaderData = JSON.parse(await (await reopen()).exportReaderDataBackup());
+    expect(backup.history[topicKey(topic)]).toMatchObject({
+      savedAt: later,
+      visitCount: 2,
+      topic: {
+        title: 'Restored title',
+        replyCount: 0,
+        createdAt: known.createdAt,
+        accessRequirement: known.accessRequirement
+      }
+    });
+    expect(backup.history[topicKey(explicitZero)].visitCount).toBe(0);
+    expect(backup.history['linuxdo:100']).toBeUndefined();
+    expect(backup.favorites[topicKey(removed)]).toBeUndefined();
+    expect(backup.deletedRecords.favorites[topicKey(removed)]).toBe(later);
   });
 
   it.each([
@@ -1739,7 +1801,7 @@ describe('reader data storage authority', () => {
       url: 'https://www.nodeseek.com/space/1'
     };
     const commands: { command: ReaderCommand; reads: number }[] = [
-      { command: { type: 'favorite', topic, enabled: true, at }, reads: 2 },
+      { command: { type: 'favorite', topic, enabled: true, at }, reads: 3 },
       { command: { type: 'follow', user, enabled: true, at }, reads: 2 },
       { command: { type: 'visit', topic, at }, reads: 3 },
       { command: { type: 'topic-summary', topic: { ...topic, replyCount: 10 } }, reads: 2 },
@@ -1747,7 +1809,7 @@ describe('reader data storage authority', () => {
       { command: { type: 'follow', user, enabled: false, at }, reads: 2 },
       { command: { type: 'favorite', topic, enabled: false, at }, reads: 1 },
       { command: { type: 'follow', user, enabled: false, at }, reads: 1 },
-      { command: { type: 'favorite', topic, enabled: true, at }, reads: 2 },
+      { command: { type: 'favorite', topic, enabled: true, at }, reads: 3 },
       { command: { type: 'follow', user, enabled: true, at }, reads: 2 },
       { command: { type: 'visit', topic, at }, reads: 3 }
     ];

@@ -21,7 +21,7 @@ it('selects a positive board for the current topic even after a global navigatio
       .categoryId
   ).toBe('213');
   expect(parseYaohuoTopicHtml(global + article, { id: '12' }).categoryId).toBeUndefined();
-  const board = '<a href="/bbs/book_list.aspx?classid=293">当前版块</a>';
+  const board = '<div class="post-navigation"><a href="/bbs/book_list.aspx?classid=293">当前版块</a></div>';
   expect(parseYaohuoTopicHtml(global + article + board, { id: '12' }).categoryId).toBe('293');
   expect(
     parseYaohuoTopicHtml(board + '<a href="/bbs/book_view.aspx?id=12&amp;classid=213">主题</a>', { id: '12' })
@@ -30,7 +30,7 @@ it('selects a positive board for the current topic even after a global navigatio
 });
 
 function parseUserProfile(html: string, options: Parameters<typeof parseYaohuoUserProfileDocument>[1]) {
-  return parseYaohuoUserProfileDocument(parseHtml(html), options);
+  return parseYaohuoUserProfileDocument(parseHtml(`<div class="uinfo-topics">${html}</div>`), options);
 }
 
 function parseUserReplies(html: string, options: Parameters<typeof parseYaohuoUserRepliesDocument>[1]) {
@@ -115,7 +115,7 @@ describe('yaohuo reply parsing', () => {
     );
     expect(list.items[0].excerpt).toContain('&#32; <x>');
     const replies = parseUserReplies(
-      '<div class="listdata"><a href="/bbs-1.html">查看</a><span>' + literal + '</span></div>',
+      '<div class="listdata">1 <a href="/bbs-1.html">查看</a><span>' + literal + '</span></div>',
       { id: '1' }
     );
     expect(replies[0].excerpt).toBe('&#32; <x>');

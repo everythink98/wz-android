@@ -2,9 +2,18 @@ import { normalizeYaohuoReplyDeletePath, type YaohuoActionRequest } from './acti
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
 import { fetchWithTimeout, type Fetcher } from '@/platform/network/request';
 import { elementText, parseHtml, textContentFromHtml } from '@/domain/forum/html';
-import { parseYaohuoFavoriteRecordId } from './topicParser';
+import { parseYaohuoFavoriteRecordId, parseYaohuoTopicHtml } from './topicParser';
 import { yaohuoLoginRequirementReason } from './sessionParser';
-import { YAOHUO_BASE_URL, YAOHUO_BBS_REFERER, YAOHUO_LOGIN_URL } from './protocol';
+import {
+  YAOHUO_BASE_URL,
+  YAOHUO_BBS_REFERER,
+  YAOHUO_LOGIN_URL,
+  extractYaohuoTopicParts,
+  matchesYaohuoParameter,
+  requireYaohuoRequestUrl,
+  yaohuoReceiptTip,
+  yaohuoReplyForm
+} from './protocol';
 import { markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
 import type { DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 
@@ -52,7 +61,7 @@ function yaohuoLoginRequiredError(reason: 'expired' | 'verification' = 'expired'
   Object.assign(error, {
     source: 'yaohuo',
     loginRequired: true,
-    serverRejected: true,
+    serverRejected: reason === 'expired',
     reason,
     loginUrl: YAOHUO_LOGIN_URL
   });
@@ -60,8 +69,13 @@ function yaohuoLoginRequiredError(reason: 'expired' | 'verification' = 'expired'
 }
 
 function actionMessage(html: string, action?: 'reply' | 'delete' | 'vote'): YaohuoActionResult {
-  const tip = parseHtml(html).querySelector('.tip');
-  const text = tip ? elementText(tip) : textContentFromHtml(html);
+  const root = parseHtml(html);
+  const tip = yaohuoReceiptTip(root);
+  const text = tip
+    ? elementText(tip)
+    : root.querySelector('.bbscontent, .recontent, .post-content, .list-reply, blockquote, form, nav, a[href]')
+      ? ''
+      : textContentFromHtml(html);
   if (!text || (!tip && text.length > 80)) {
     return { status: 'unknown', message: YAOHUO_ACTION_UNKNOWN_MESSAGE };
   }
@@ -91,8 +105,8 @@ function messageReplyResult(html: string, ajax: boolean): YaohuoActionResult {
     if (rejection) throw Object.assign(new Error(rejection), { serverRejected: true });
   }
   const root = parseHtml(html);
-  const tip = root.querySelector('.tip');
-  const message = elementText(tip) || textContentFromHtml(html);
+  const tip = yaohuoReceiptTip(root);
+  const message = elementText(tip);
   assertYaohuoActionSuccess(message, Boolean(tip));
   return message === '发送信息成功！'
     ? { status: 'confirmed', message }
@@ -171,10 +185,13 @@ function favoriteDeleteMessage(text: string) {
   if (!result || typeof result !== 'object' || !('success' in result))
     throw new Error('取消收藏结果无法确认，请刷新原帖核对');
   if (result.success !== true) {
-    throw new Error(
-      'message' in result && typeof result.message === 'string' && result.message.trim()
-        ? result.message.trim()
-        : '取消收藏失败'
+    throw Object.assign(
+      new Error(
+        'message' in result && typeof result.message === 'string' && result.message.trim()
+          ? result.message.trim()
+          : '取消收藏失败'
+      ),
+      { serverRejected: result.success === false }
     );
   }
   return '已取消收藏';
@@ -249,36 +266,86 @@ export async function runYaohuoAction({
   const isVote = request.method === 'POST' && YAOHUO_VOTE_PATH_PATTERN.test(requestUrl.pathname);
   const isReplyDelete = request.method === 'GET' && YAOHUO_REPLY_DELETE_PATH_PATTERN.test(requestUrl.pathname);
   const directDeleteCommit = isReplyDelete && requestUrl.searchParams.get('action')?.toLowerCase() === 'godel';
+  const isFavorite = isFavoriteEntryRequest(request);
   if (isReplyDelete) request = { ...request, path: normalizeYaohuoReplyDeletePath(request.path) };
   if (isReply) {
     const body = new URLSearchParams(request.body);
     const topicId = body.get('id') || '';
     if (!/^[1-9]\d*$/.test(topicId)) throw new Error('帖子 id 不正确');
-    const formPath = `/bbs-${topicId}.html`;
-    const formUrl = `${YAOHUO_BASE_URL}${formPath}`;
-    const formResponse = await fetchYaohuoActionHtml({
-      request: { path: formPath, method: 'GET', headers: { 'cache-control': 'no-cache' } },
-      path: formPath,
-      fetcher,
-      signal,
-      timeoutMs
-    });
-    const form = parseHtml(formResponse.html)
-      .querySelectorAll('form[action]')
-      .find((candidate) => {
-        try {
-          const url = new URL(candidate.getAttribute('action') || '', formUrl);
-          return (
-            url.origin === YAOHUO_BASE_URL &&
-            YAOHUO_REPLY_PATH_PATTERN.test(url.pathname) &&
-            candidate.querySelector('input[name="id"]')?.getAttribute('value') === topicId
-          );
-        } catch {
-          return false;
-        }
+    const topicPath = `/bbs-${topicId}.html`;
+    const topicUrl = `${YAOHUO_BASE_URL}${topicPath}`;
+    const readForm = (formPath: string) =>
+      fetchYaohuoActionHtml({
+        request: { path: formPath, method: 'GET', headers: { 'cache-control': 'no-cache' } },
+        path: formPath,
+        fetcher,
+        signal,
+        timeoutMs
       });
-    const token = form?.querySelector('input[name="__CSRFToken"]')?.getAttribute('value')?.trim();
-    const isSameOrigin = !formResponse.responseUrl || new URL(formResponse.responseUrl).origin === YAOHUO_BASE_URL;
+    const topic = await readForm(topicPath);
+    const isSameOrigin = !topic.responseUrl || new URL(topic.responseUrl).origin === YAOHUO_BASE_URL;
+    if (topic.responseUrl && extractYaohuoTopicParts(topic.responseUrl).id !== topicId)
+      throw new Error('妖火主题身份不一致');
+    const root = parseHtml(topic.html);
+    const quick = yaohuoReplyForm(root, topicId, topic.responseUrl || topicUrl);
+    const floor = body.get('reply');
+    const authorId = body.get('touserid');
+    const expectedBoard = body.get('classid');
+    let form = quick;
+    let referer = topicUrl;
+    const classId = quick?.fields.get('classid');
+    if (expectedBoard && classId && expectedBoard !== classId) throw new Error('妖火主题版块已变化，请刷新后重试');
+    if (floor || authorId) {
+      if (!isSameOrigin || !classId || !floor || !authorId) throw new Error('无法确认妖火定向回复目标');
+      const pagePath = `/bbs/book_re.aspx?${new URLSearchParams({ id: topicId, classid: classId, tofloor: floor })}`;
+      const page = await readForm(pagePath);
+      const pageUrl = requireYaohuoRequestUrl(page.responseUrl || pagePath);
+      const pageLocation = new URL(pageUrl);
+      if (
+        !YAOHUO_REPLY_PATH_PATTERN.test(pageLocation.pathname) ||
+        !matchesYaohuoParameter(pageLocation.searchParams, 'id', topicId) ||
+        !matchesYaohuoParameter(pageLocation.searchParams, 'classid', classId, true) ||
+        !matchesYaohuoParameter(pageLocation.searchParams, 'tofloor', floor, true)
+      )
+        throw new Error('妖火定向回复楼层页面不一致');
+      const links = parseHtml(page.html)
+        .querySelectorAll('a.replyicon[href]')
+        .flatMap((link) => {
+          if (link.closest('.retext, .post-content, blockquote')) return [];
+          try {
+            const url = new URL(requireYaohuoRequestUrl(link.getAttribute('href') || '', pageUrl));
+            if (
+              !YAOHUO_REPLY_PATH_PATTERN.test(url.pathname) ||
+              !matchesYaohuoParameter(url.searchParams, 'id', topicId) ||
+              !matchesYaohuoParameter(url.searchParams, 'classid', classId, true) ||
+              !matchesYaohuoParameter(url.searchParams, 'reply', floor) ||
+              !matchesYaohuoParameter(url.searchParams, 'touserid', authorId) ||
+              (url.searchParams.get('action') && url.searchParams.get('action')?.toLowerCase() !== 'go')
+            )
+              return [];
+            url.searchParams.delete('sid');
+            return [`${url.pathname}${url.search}`];
+          } catch {
+            return [];
+          }
+        });
+      const paths = [...new Set(links)];
+      if (paths.length !== 1) throw new Error('无法确认妖火定向回复楼层或用户');
+      const directed = await readForm(paths[0]!);
+      referer = requireYaohuoRequestUrl(directed.responseUrl || paths[0]!);
+      const formLocation = new URL(referer);
+      if (
+        !YAOHUO_REPLY_PATH_PATTERN.test(formLocation.pathname) ||
+        !matchesYaohuoParameter(formLocation.searchParams, 'id', topicId, true) ||
+        !matchesYaohuoParameter(formLocation.searchParams, 'classid', classId, true) ||
+        !matchesYaohuoParameter(formLocation.searchParams, 'reply', floor, true) ||
+        !matchesYaohuoParameter(formLocation.searchParams, 'touserid', authorId, true)
+      )
+        throw new Error('妖火定向回复表单的目标已变化');
+      form = yaohuoReplyForm(parseHtml(directed.html), topicId, referer, { floor, authorId });
+      if (form?.fields.get('classid') !== classId) throw new Error('妖火定向回复表单的版块已变化');
+    }
+    const token = form?.fields.get('__CSRFToken')?.trim();
     if (trace)
       markDiagnosticStage(trace, 'credential', {
         source: 'yaohuo',
@@ -286,11 +353,19 @@ export async function runYaohuoAction({
         hasCsrfToken: Boolean(token),
         isSameOrigin
       });
-    if (!token || !isSameOrigin) {
+    if (!form || !token || !isSameOrigin) {
       throw new Error('无法读取妖火回复验证信息，请刷新后重试');
     }
-    body.set('__CSRFToken', token);
-    request = { ...request, body: body.toString(), headers: { ...request.headers, referer: formUrl } };
+    const fields = form.fields;
+    for (const [key, value] of body) {
+      if (!fields.has(key) || ['content', 'face', 'sid', 'g'].includes(key)) fields.set(key, value);
+    }
+    request = {
+      ...request,
+      path: `${form.action.pathname}${form.action.search}`,
+      body: fields.toString(),
+      headers: { ...request.headers, referer }
+    };
   } else if (isVote) {
     const body = new URLSearchParams(request.body);
     const topicId = body.get('id') || '';
@@ -311,6 +386,7 @@ export async function runYaohuoAction({
       throw new Error('无法读取妖火投票验证信息，请刷新后重试');
     const contexts = root
       .querySelectorAll('.vote-container')
+      .filter((container) => !container.closest('.bbscontent, .recontent, .list-reply, .line1, .line2, blockquote'))
       .map((container) => {
         try {
           const url = new URL(container.getAttribute('data-vote-url') || '', formUrl);
@@ -344,7 +420,8 @@ export async function runYaohuoAction({
                 button.hasAttribute('disabled') ||
                 button.getAttribute('data-id') !== topicId ||
                 button.getAttribute('data-siteid') !== body.get('siteid') ||
-                Boolean(fields.classid && fields.classid !== body.get('classid')) ||
+                !/^[1-9]\d*$/.test(fields.classid) ||
+                Boolean(body.get('classid') && fields.classid !== body.get('classid')) ||
                 Object.entries(fields).some(([name, value]) => (button.getAttribute(`data-${name}`) || '') !== value)
             )
           )
@@ -372,6 +449,23 @@ export async function runYaohuoAction({
       body: body.toString(),
       headers: { ...request.headers, referer: formUrl }
     };
+  } else if (isFavorite) {
+    const id = requestUrl.searchParams.get('id') || '';
+    const classId = requestUrl.searchParams.get('classid');
+    if (!/^[1-9]\d*$/.test(id) || !classId) throw new Error('原站未确认妖火收藏目标');
+    const path = `/bbs-${id}.html`;
+    const topic = await fetchYaohuoActionHtml({
+      request: { path, method: 'GET', headers: { 'cache-control': 'no-store' } },
+      path,
+      fetcher,
+      signal,
+      timeoutMs,
+      cache: 'no-store'
+    });
+    const url = topic.responseUrl || `${YAOHUO_BASE_URL}${path}`;
+    if (extractYaohuoTopicParts(url).id !== id || parseYaohuoTopicHtml(topic.html, { id, url }).categoryId !== classId)
+      throw new Error('原站未确认妖火收藏目标或版块，请刷新主题后重试');
+    request = { ...request, headers: { ...request.headers, referer: url } };
   } else if (isFavoriteDeleteRequest(request)) {
     const tokenPath = '/bbs/favlist.aspx?action=csrftoken&siteid=1000';
     const tokenResponse = await fetchYaohuoActionHtml({
@@ -425,21 +519,37 @@ export async function runYaohuoAction({
         timeoutMs
       }));
     } else {
-      const tip = parseHtml(html).querySelector('.tip');
+      const tip = yaohuoReceiptTip(parseHtml(html));
       if (tip) assertYaohuoActionSuccess(elementText(tip), true);
       return { status: 'unknown', message: YAOHUO_ACTION_UNKNOWN_MESSAGE };
     }
   }
 
   if (isFavoriteDeleteRequest(request)) {
+    if (responseUrl && !isFavoriteSuccessUrl(responseUrl))
+      return { status: 'unknown', message: YAOHUO_ACTION_UNKNOWN_MESSAGE };
     return { status: 'confirmed', message: favoriteDeleteMessage(html) };
   }
 
   if (request.method === 'POST' && YAOHUO_MESSAGE_REPLY_PATH_PATTERN.test(requestUrl.pathname)) {
+    if (responseUrl) {
+      const resultUrl = new URL(responseUrl);
+      if (resultUrl.origin !== YAOHUO_BASE_URL || !YAOHUO_MESSAGE_REPLY_PATH_PATTERN.test(resultUrl.pathname))
+        return { status: 'unknown', message: YAOHUO_ACTION_UNKNOWN_MESSAGE };
+    }
     return messageReplyResult(html, new URLSearchParams(request.body).get('ajax') === '1');
   }
 
-  if (isFavoriteEntryRequest(request)) {
+  if (isFavorite) {
+    if (responseUrl && !isFavoriteSuccessUrl(responseUrl)) {
+      const resultUrl = new URL(responseUrl);
+      if (
+        resultUrl.origin !== YAOHUO_BASE_URL ||
+        !YAOHUO_FAVORITE_ENTRY_PATH_PATTERN.test(resultUrl.pathname) ||
+        (resultUrl.searchParams.has('id') && resultUrl.searchParams.get('id') !== requestUrl.searchParams.get('id'))
+      )
+        return { status: 'unknown', message: YAOHUO_ACTION_UNKNOWN_MESSAGE };
+    }
     actionMessage(html);
     if (isFavoriteSuccessUrl(responseUrl)) {
       const topicId = new URL(request.path, YAOHUO_BASE_URL).searchParams.get('id') || '';
@@ -451,5 +561,13 @@ export async function runYaohuoAction({
     return { status: 'unknown', message: YAOHUO_ACTION_UNKNOWN_MESSAGE };
   }
 
+  if (responseUrl) {
+    const resultUrl = new URL(responseUrl);
+    if (resultUrl.origin !== YAOHUO_BASE_URL || resultUrl.pathname.toLowerCase() !== requestUrl.pathname.toLowerCase())
+      return { status: 'unknown', message: YAOHUO_ACTION_UNKNOWN_MESSAGE };
+    const id = new URLSearchParams(request.body).get('id') ?? requestUrl.searchParams.get('id');
+    if (resultUrl.searchParams.has('id') && resultUrl.searchParams.get('id') !== id)
+      return { status: 'unknown', message: YAOHUO_ACTION_UNKNOWN_MESSAGE };
+  }
   return actionMessage(html, isReply ? 'reply' : isReplyDelete ? 'delete' : isVote ? 'vote' : undefined);
 }

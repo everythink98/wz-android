@@ -478,7 +478,7 @@ describe('source user read', () => {
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
 
-  it('dates December activity in the previous year when reading in January', async () => {
+  it('keeps yearless December activity as display text in January', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
       vi.setSystemTime(new Date('2026-01-03T12:00:00Z'));
@@ -490,13 +490,13 @@ describe('source user read', () => {
             '<div class="dock_area">12 月 28 日回复了 alice 创建的主题 › <a href="/t/123#reply5">主题</a></div><div class="reply_content">回复</div>'
           )
       });
-      expect(result.replies?.[0]?.createdAt).toBe('2025-12-28T00:00:00.000Z');
+      expect(result.replies?.[0]?.createdAt).toBeUndefined();
     } finally {
       vi.useRealTimers();
     }
   });
 
-  it('resolves V2EX reply dates in UTC+8 identically across Shanghai, UTC, and Los Angeles device timezones', async () => {
+  it('keeps yearless V2EX activity stable across device timezones', async () => {
     const profile: UserDetails = {
       source: 'v2ex',
       id: 'alice',
@@ -533,13 +533,13 @@ describe('source user read', () => {
         ).toEqual([
           {
             topicId: '201',
-            createdAt: '2026-01-01T00:00:00.000Z',
+            createdAt: undefined,
             displayTimeText: '1 月 1 日',
             excerpt: '新年第一条'
           },
           {
             topicId: '200',
-            createdAt: '2025-12-31T00:00:00.000Z',
+            createdAt: undefined,
             displayTimeText: '12 月 31 日',
             excerpt: '去年最后一条'
           }
@@ -555,7 +555,7 @@ describe('source user read', () => {
     }
   });
 
-  it('handles UTC+8 month-end, leap day, and invalid dates while preserving reply order and unique identifiers', async () => {
+  it('keeps yearless activity dates unknown at month-end and during leap years', async () => {
     const profile: UserDetails = {
       source: 'v2ex',
       id: 'alice',
@@ -581,9 +581,9 @@ describe('source user read', () => {
           )
       });
       expect(monthEnd.replies?.map((reply) => [reply.topicId, reply.createdAt])).toEqual([
-        ['301', '2026-06-01T00:00:00.000Z'],
-        ['302', '2026-05-31T00:00:00.000Z'],
-        ['303', '2025-06-02T00:00:00.000Z']
+        ['301', undefined],
+        ['302', undefined],
+        ['303', undefined]
       ]);
 
       // Leap day on 2024-02-29 00:30 UTC+8 (still 2024-02-28 in Los Angeles).
@@ -594,8 +594,8 @@ describe('source user read', () => {
         fetcher: async () => new Response(row('2 月 29 日', 401, '闰日') + row('3 月 1 日', 402, '去年三月'))
       });
       expect(onLeapDay.replies?.map((reply) => [reply.topicId, reply.createdAt])).toEqual([
-        ['401', '2024-02-29T00:00:00.000Z'],
-        ['402', '2023-03-01T00:00:00.000Z']
+        ['401', undefined],
+        ['402', undefined]
       ]);
 
       // Reading in Jan 2025 sees previous leap year's Feb 29.
@@ -605,7 +605,7 @@ describe('source user read', () => {
         profile,
         fetcher: async () => new Response(row('2 月 29 日', 403, '去年闰日'))
       });
-      expect(previousLeapDay.replies?.[0]?.createdAt).toBe('2024-02-29T00:00:00.000Z');
+      expect(previousLeapDay.replies?.[0]?.createdAt).toBeUndefined();
 
       // Non-leap year past Feb 28 rejects Feb 29 along with impossible calendar dates while keeping order & IDs.
       vi.setSystemTime(new Date('2025-03-01T00:00:00Z'));
@@ -634,7 +634,7 @@ describe('source user read', () => {
     }
   });
 
-  it('uses one shared reference timestamp across an entire V2EX reply page', async () => {
+  it('keeps different same-content activity rows stable without reading the device clock', async () => {
     const profile: UserDetails = {
       source: 'v2ex',
       id: 'alice',
@@ -671,8 +671,8 @@ describe('source user read', () => {
       });
       const replies = result.replies || [];
       expect(replies).toHaveLength(2);
-      expect(replies[0]?.createdAt).toBe('2025-01-01T00:00:00.000Z');
-      expect(replies[1]?.createdAt).toBe('2025-01-01T00:00:00.000Z');
+      expect(replies[0]?.createdAt).toBeUndefined();
+      expect(replies[1]?.createdAt).toBeUndefined();
       expect(replies[0]?.id.endsWith(':0')).toBe(true);
       expect(replies[1]?.id.endsWith(':1')).toBe(true);
       expect(replies[0]?.id.slice(0, -2)).toBe(replies[1]?.id.slice(0, -2));
@@ -681,6 +681,29 @@ describe('source user read', () => {
       if (previousTz === undefined) delete process.env.TZ;
       else process.env.TZ = previousTz;
     }
+  });
+
+  it('preserves same-text V2EX replies across pages and deduplicates a repeated reply with an original anchor', async () => {
+    const profile: UserDetails = { source: 'v2ex', id: 'neo', username: 'neo', url: 'https://www.v2ex.com/member/neo' };
+    const row = (date: string, anchor: string) =>
+      `<div class="dock_area">${date}回复了 bob 创建的主题 › <a href="/t/601${anchor}">主题</a></div><div class="reply_content">相同内容</div>`;
+    const pageOne =
+      row('2026 年 12 月 5 日', '#reply10') +
+      row('2 天前', '#r_701') +
+      '<div class="ps_container"><a href="?p=2">2</a></div>';
+    const pageTwo = row('2026 年 12 月 4 日', '#reply10') + row('2 天前', '?p=2#r_701') + row('2 天前', '#r_702');
+    const fetcher = async (url: string) => new Response(new URL(url).searchParams.has('p') ? pageTwo : pageOne);
+    const read = (cursor?: string) => getUserReplies({ source: 'v2ex', profile, cursor, fetcher });
+    const first = await read();
+    const second = await read(first.nextRepliesCursor ?? undefined);
+    const firstIds = first.replies?.map((reply) => reply.id) ?? [];
+    const secondIds = second.replies?.map((reply) => reply.id) ?? [];
+    expect(first.nextRepliesCursor).toBe('2');
+    expect(firstIds[0]).not.toBe(secondIds[0]);
+    expect(firstIds[1]).toBe('601:reply:701');
+    expect(secondIds.slice(1)).toEqual(['601:reply:701', '601:reply:702']);
+    expect(new Set([...firstIds, ...secondIds]).size).toBe(4);
+    expect((await read()).replies?.map((reply) => reply.id)).toEqual(firstIds);
   });
 
   it('does not turn an authored V2EX reply link into a member activity cursor', async () => {
@@ -857,7 +880,7 @@ describe('source user read', () => {
           );
         }
         return new Response(
-          '<div class="content">昵称:火友<br/>1万妖晶2级等级7年注册时长<br/>发帖:3<br/>回帖:9 <a href="/bbs/book_re_my.aspx?action=class&siteid=1000&classid=0&touserid=7">回复(9)</a></div><div class="listdata"><a href="/bbs-66.html?classid=177">妖火主题</a>/火友/阅1/2026-05-20 10:30</div>'
+          '<div class="content">昵称:火友<br/>1万妖晶2级等级7年注册时长<br/>发帖:3<br/>回帖:9 <a href="/bbs/book_re_my.aspx?action=class&siteid=1000&classid=0&touserid=7">回复(9)</a></div><div class="uinfo-topics"><div class="listdata"><a href="/bbs-66.html?classid=177">妖火主题</a>/火友/阅1/2026-05-20 10:30</div></div>'
         );
       }
       throw new Error(`unexpected ${input}`);
@@ -898,7 +921,7 @@ describe('source user read', () => {
       categoryId: 'daily',
       category: '日常',
       url: 'https://www.nodeseek.com/post-101-1',
-      replyCount: 0,
+      replyCount: undefined,
       excerpt: 'NodeSeek topic excerpt'
     });
     expect(linuxdo.topics[0]).toMatchObject({
@@ -937,9 +960,9 @@ describe('source user read', () => {
       category: '妖火茶馆',
       url: 'https://www.yaohuo.me/bbs-66.html?classid=177',
       createdAt: '2026-05-20T02:30:00.000Z',
-      displayTimeText: '2026-05-20 10:30',
-      replyCount: 0
+      displayTimeText: '2026-05-20 10:30'
     });
+    expect(yaohuo.topics[0].replyCount).toBeUndefined();
     expect(nodeseek.replies?.[0]).toMatchObject({
       source: 'nodeseek',
       id: '101:2:NodeSeek reply',
@@ -981,9 +1004,9 @@ describe('source user read', () => {
       authorId: 'neo',
       authorUrl: 'https://www.v2ex.com/member/neo',
       category: '分享创造',
-      createdAt: '2026-05-20T00:00:00.000Z',
       displayTimeText: '5 月 20 日'
     });
+    expect(v2ex.replies?.[0]?.createdAt).toBeUndefined();
     expect(v2ex.replies?.[0].floor).toBeUndefined();
     expect(yaohuo.replies?.[0]).toMatchObject({
       source: 'yaohuo',
@@ -1250,7 +1273,7 @@ describe('source user read', () => {
       if (input.includes('yaohuo.me')) {
         return new Response(`
           <div class="content">昵称:火友<br/>发帖:3<br/>回帖:9</div>
-          <div class="listdata"><a href="/bbs-66.html?classid=177">妖火主题</a>/火友/阅1/2026-05-20 10:00</div>
+          <div class="uinfo-topics"><div class="listdata"><a href="/bbs-66.html?classid=177">妖火主题</a>/火友/阅1/2026-05-20 10:00</div></div>
         `);
       }
       throw new Error(`unexpected ${input}`);
@@ -1263,9 +1286,9 @@ describe('source user read', () => {
 
     expect(nodeseek.topics[0]).toMatchObject({
       id: '101',
-      createdAt: '2026-05-22T16:06:25.000Z',
-      lastReplyAt: '2026-05-22T16:06:25.000Z'
+      createdAt: '2026-05-22T16:06:25.000Z'
     });
+    expect(nodeseek.topics[0].lastReplyAt).toBeUndefined();
     expect(nodeseek.topics).toHaveLength(1);
     expect(linuxdo.topics[0]).toMatchObject({
       id: '42',
@@ -1279,9 +1302,9 @@ describe('source user read', () => {
     });
     expect(yaohuo.topics[0]).toMatchObject({
       id: '66',
-      createdAt: '2026-05-20T02:00:00.000Z',
-      lastReplyAt: '2026-05-20T02:00:00.000Z'
+      createdAt: '2026-05-20T02:00:00.000Z'
     });
+    expect(yaohuo.topics[0].lastReplyAt).toBeUndefined();
     expect(fetcher.mock.calls.map((call) => call[0]).join('\n')).toContain('https://www.v2ex.com/member/neo/topics');
     expect(fetcher.mock.calls.map((call) => call[0]).join('\n')).toContain(
       'nodeseek.com/api/content/list-discussions?uid=48872&page=1'
@@ -1714,8 +1737,8 @@ describe('source user read', () => {
       if (input.includes('yaohuo.me')) {
         return new Response(`
           <div class="content">昵称:火友<br/>发帖:3<br/>回帖:9</div>
-          <div class="listdata"><a href="/bbs-66.html?classid=177">妖火 older</a>/火友/阅1/2026-05-20 10:00</div>
-          <div class="listdata"><a href="/bbs-67.html?classid=177">妖火 newer</a>/火友/阅1/2026-05-22 10:00</div>
+          <div class="uinfo-topics"><div class="listdata"><a href="/bbs-66.html?classid=177">妖火 older</a>/火友/阅1/2026-05-20 10:00</div>
+          <div class="listdata"><a href="/bbs-67.html?classid=177">妖火 newer</a>/火友/阅1/2026-05-22 10:00</div></div>
         `);
       }
       throw new Error(`unexpected ${input}`);
@@ -1755,7 +1778,7 @@ describe('source user read', () => {
       id: '101'
     });
     expect(nodeseek.topics[0].createdAt).toBe('');
-    expect(nodeseek.topics[0].lastReplyAt).toBe('');
+    expect(nodeseek.topics[0].lastReplyAt).toBeUndefined();
     expect(calls).not.toContain('nodeseek.com/post-101-1');
     expect(calls).not.toContain('list-comments');
     expect(fetcher.mock.calls.every(([, init]) => new Headers(init?.headers).get('x-dynamic-sign') === null)).toBe(
@@ -1828,9 +1851,9 @@ describe('source user read', () => {
 
     expect(nodeseek.topics[0]).toMatchObject({
       id: '101',
-      createdAt: '2026-05-22T16:06:25.000Z',
-      lastReplyAt: '2026-05-22T16:06:25.000Z'
+      createdAt: '2026-05-22T16:06:25.000Z'
     });
+    expect(nodeseek.topics[0].lastReplyAt).toBeUndefined();
     expect(calls).not.toContain('nodeseek.com/post-101-1');
     expect(calls).not.toContain('list-comments');
   });
@@ -1857,7 +1880,7 @@ describe('source user read', () => {
     const nodeseek = await readProfileTopics({ source: 'nodeseek', id: '48872', username: '我是ikun', fetcher });
 
     expect(nodeseek.topics.map((topic) => topic.id)).toEqual(['101', '102']);
-    expect(nodeseek.topics.every((topic) => topic.createdAt === '' && topic.lastReplyAt === '')).toBe(true);
+    expect(nodeseek.topics.every((topic) => topic.createdAt === '' && topic.lastReplyAt === undefined)).toBe(true);
   });
 
   it('sorts timed NodeSeek user profile posts while preserving untimed post order', async () => {

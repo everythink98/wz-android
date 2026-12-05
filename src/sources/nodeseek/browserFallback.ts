@@ -240,13 +240,13 @@ export function createNodeSeekWebViewFallbackFetcher({
       throw error;
     }
     if (!isIdempotentRead) return response;
+    const useBrowser = (reason: DiagnosticReason, directStatus: number) =>
+      fetchNodeSeekThroughWebView(webViewFetcher, url, init, reason, directStatus);
     const canContainChallengePage = canContainCloudflareChallengePage(response.headers);
     const text = canContainChallengePage ? await response.clone().text() : '';
     const document = canContainChallengePage ? parseNodeSeekPageDocument(text, response) : undefined;
     if (isNodeSeekChallengeResponse(response, text, url, document)) {
-      return allowWebViewFallback(url)
-        ? fetchNodeSeekThroughWebView(webViewFetcher, url, init, 'verification_required', response.status)
-        : response;
+      return allowWebViewFallback(url) ? useBrowser('verification_required', response.status) : response;
     }
     if (
       accountProbe &&
@@ -257,7 +257,7 @@ export function createNodeSeekWebViewFallbackFetcher({
         : hasNodeSeekAccountEvidence(document, response.url || url)) &&
       allowWebViewFallback(url)
     ) {
-      return fetchNodeSeekThroughWebView(webViewFetcher, url, init, 'invalid_response', response.status);
+      return useBrowser('invalid_response', response.status);
     }
     if (response.ok) {
       registerForumReadResponseEvidence(init, response, {

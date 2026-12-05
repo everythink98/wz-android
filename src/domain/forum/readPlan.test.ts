@@ -96,6 +96,17 @@ describe('forum read plans', () => {
       transport: 'none',
       cacheScope: 'local'
     });
+    expect(
+      resolveForumReadPlan(
+        'yaohuo',
+        'categories',
+        true,
+        session('yaohuo', {
+          authenticated: true,
+          identityTrust: 'confirmed'
+        })
+      )
+    ).toMatchObject({ state: 'ready', lane: 'authenticated', transport: 'managed-session' });
     expect(resolveForumReadPlan('yaohuo', 'feed', true, session('yaohuo'))).toEqual({
       source: 'yaohuo',
       operation: 'feed',

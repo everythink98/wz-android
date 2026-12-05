@@ -15,6 +15,7 @@ type TopicActionDecisionReason =
   | 'topic-closed'
   | 'missing-target'
   | 'already-complete'
+  | 'verify'
   | 'pending';
 
 export type TopicActionDecision = {
@@ -59,6 +60,8 @@ export function topicActionDecisionMessage(decision: TopicActionDecision) {
       return '当前操作已经完成';
     case 'pending':
       return '操作正在提交，请勿重复操作';
+    case 'verify':
+      return '结果待核对';
     case 'allowed':
       return '';
   }
@@ -90,12 +93,15 @@ export function decideTopicAction({
   if (isTopicAccessNotice(topic)) return { allowed: false, reason: 'object-forbidden' };
   if (
     topic.closed &&
+    (topic.source !== 'linuxdo' || topic.canCreatePost !== true) &&
     (action === 'reply' || (action === 'upload' && !(topic.source === 'linuxdo' && reply?.canEdit === true)))
   ) {
     return { allowed: false, reason: topic.source === 'yaohuo' ? 'topic-ended' : 'topic-closed' };
   }
   if (account?.identityTrust === 'unknown') return { allowed: false, reason: 'identity-unavailable' };
   if (!account?.canWrite) return { allowed: false, reason: 'login-required' };
+  if (topic.source === 'linuxdo' && action === 'reply' && topic.canCreatePost !== true)
+    return { allowed: false, reason: 'object-forbidden' };
   if (!objectAllowed) return { allowed: false, reason: 'object-forbidden' };
   if (!targetPresent) return { allowed: false, reason: 'missing-target' };
   if (pending) return { allowed: false, reason: 'pending' };

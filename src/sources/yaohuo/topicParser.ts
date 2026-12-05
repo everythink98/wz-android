@@ -25,11 +25,13 @@ import {
   extractYaohuoUserIdFromHref as extractUserIdFromHref,
   nextYaohuoPage,
   yaohuoBoardFromListLink,
+  yaohuoReplyForm,
   yaohuoUserUrl as userUrl
 } from './protocol';
 import { normalizeYaohuoReplyDeletePath } from './actionRequest';
 import {
   categoryNames,
+  yaohuoCount,
   parseYaohuoDate,
   topicTitle,
   yaohuoAuthorLevelLabel,
@@ -567,18 +569,29 @@ function yaohuoTopicAccessRequirementFromContent(html: string) {
 
 export function parseYaohuoFavoriteRecordId(html: string, topicId: string | number) {
   const expectedTopicId = String(topicId).trim();
-  if (!/^\d+$/.test(expectedTopicId)) {
-    return undefined;
-  }
-  const row = parseHtml(html)
+  if (!/^[1-9]\d*$/.test(expectedTopicId) || !yaohuoCount(expectedTopicId)) return undefined;
+  const rows = parseHtml(html)
     .querySelectorAll('.modern-list-item')
-    .find((item) => {
-      const topicLink = item
-        .querySelectorAll('a[href]')
-        .find((link) => extractTopicParts(link.getAttribute('href')).id === expectedTopicId);
-      return Boolean(topicLink);
-    });
-  return parsePositiveInteger(row?.querySelector('[data-fav-id]')?.getAttribute('data-fav-id')) || undefined;
+    .filter((item) => !item.closest('.bbscontent, .recontent, blockquote'))
+    .map((item) => ({
+      topics: new Set(
+        item
+          .querySelectorAll('a[href]')
+          .map((link) => extractTopicParts(link.getAttribute('href')).id)
+          .filter(Boolean)
+      ),
+      records: item.querySelectorAll('[data-fav-id]').map((control) => yaohuoCount(control.getAttribute('data-fav-id')))
+    }));
+  const matches = rows.filter((row) => row.topics.has(expectedTopicId));
+  const match = matches[0];
+  const record = match?.records[0];
+  return matches.length === 1 &&
+    match?.topics.size === 1 &&
+    match.records.length === 1 &&
+    record &&
+    !rows.some((row) => row !== match && row.records.includes(record))
+    ? record
+    : undefined;
 }
 
 function yaohuoContentScopes(root: HTMLElement) {
@@ -620,18 +633,22 @@ export function parseYaohuoTopicHtml(html: string, { id, url }: { id: string; ur
         .filter((node) => !(node instanceof HTMLElement) || node.matches('span, br, b, strong, time, a, font'))
         .map((node) => forumNodeText(node))
         .join(' ');
-  let classId = extractTopicParts(url).classId;
+  const formClassId = yaohuoReplyForm(root, id, url || BASE_URL)?.fields.get('classid');
+  let classId = formClassId || extractTopicParts(url).classId;
   if (!parsePositiveInteger(classId)) classId = undefined;
+  let navigationClassId;
   for (const link of root.querySelectorAll('a[href*="classid="]')) {
     if (contentScopes.get(link)?.navigation) continue;
     const href = link.getAttribute('href') || '';
     const parts = extractTopicParts(href);
-    if (parts.id === id && parsePositiveInteger(parts.classId)) {
+    if (!formClassId && parts.id === id && parsePositiveInteger(parts.classId)) {
       classId = parts.classId;
       break;
     }
-    if (!classId) classId = yaohuoBoardFromListLink(href, url);
+    if (!navigationClassId && link.closest('.Postinfo, .subtitle, .post-navigation'))
+      navigationClassId = yaohuoBoardFromListLink(href, url);
   }
+  classId ||= navigationClassId;
   const author =
     elementText(root.querySelector('div.subtitle a[href*="userinfo"], div.subtitle a[href*="touserid"]')) ||
     elementText(root.querySelector('div.subtitle a'));
@@ -721,7 +738,7 @@ export function parseYaohuoTopicHtml(html: string, { id, url }: { id: string; ur
       ),
     replyCount: emptyReplies ? 0 : latestReplyFloor || (replyCountMatch ? Number(replyCountMatch[1]) : undefined),
     ...(emptyReplies || latestReplyFloor > 0 ? { replyWatermark: emptyReplies ? 0 : latestReplyFloor } : {}),
-    viewCount: parsePositiveInteger(contentText.match(/\(阅\s*(\d+)\)/)?.[1]) || undefined,
+    viewCount: yaohuoCount(contentText.match(/\(阅\s*(\d+)\)/)?.[1]),
     excerpt: textExcerpt(contentHtml),
     contentHtml: preparedContent.contentHtml,
     preparedContent,
@@ -853,15 +870,24 @@ function yaohuoReplyTargetFloor(row: HTMLElement, url?: string) {
 
 export function parseYaohuoRepliesDocument(
   root: ReturnType<typeof parseHtml>,
-  { page = 1, limit = 30, url }: { page?: number; limit?: number; url?: string } = {}
+  {
+    page = 1,
+    limit = 30,
+    url,
+    acceptsNextPage
+  }: {
+    page?: number;
+    limit?: number;
+    url?: string;
+    acceptsNextPage?: (href: string) => boolean;
+  } = {}
 ): RepliesResponse & { confirmedFloors: number[] } {
   const rows = root
     .querySelectorAll('div.list-reply, div.line1, div.line2, .recontent > .forum-container > div.forum-post')
     .filter((row) => !row.closest('.retext, .post-content, blockquote'));
-  const floorOffset = Math.max(0, page - 1) * limit;
   let missingFloorCount = 0;
   const confirmedFloors: number[] = [];
-  const parsedRows = rows.map((row, index) => {
+  const parsedRows = rows.map((row) => {
     const rawHtml = row.innerHTML;
     const text = elementText(row);
     const firstNode = row.childNodes.find((node) => forumNodeText(node).trim());
@@ -876,13 +902,8 @@ export function parseYaohuoRepliesDocument(
       header?.querySelector('.user-nick a[href*="userinfo"]') ||
       row.querySelector('.renick a[href*="userinfo"]') ||
       row.children.filter((link) => link.matches('a[href*="userinfo"]')).at(-1);
-    const actionLink = row
-      .querySelectorAll('a[href*="book_re.aspx"][href*="reply="], a[href*="book_re.aspx"][href*="touserid="]')
-      .find((link) => !link.closest('.retext, .post-content, blockquote'));
     const author = elementText(authorLink) || elementText(row.querySelector('.renick'));
-    const authorId =
-      extractUserIdFromHref(authorLink?.getAttribute('href')) ||
-      extractUserIdFromHref(actionLink?.getAttribute('href'));
+    const authorId = extractUserIdFromHref(authorLink?.getAttribute('href'));
     const timeElement =
       header?.querySelector('.post-date') ??
       row.querySelectorAll('.retime').find((node) => !node.closest('.retext, .post-content, blockquote'));
@@ -900,7 +921,6 @@ export function parseYaohuoRepliesDocument(
     } else {
       missingFloorCount += 1;
     }
-    const floor = explicitFloor || floorOffset + index + 1;
     const preparedContent = prepareSanitizedForumContent(contentOnly, {
       baseUrl: url || `${BASE_URL}/bbs/book_re.aspx`,
       role: 'reply',
@@ -915,36 +935,45 @@ export function parseYaohuoRepliesDocument(
         contentHtml: preparedContent.contentHtml,
         preparedContent,
         createdAt,
-        floor,
+        floor: explicitFloor || undefined,
         ...(deletePath ? { canDelete: true, deletePath } : {})
       },
       targetFloor: yaohuoReplyTargetFloor(row, url)
     };
   });
   const repliesByFloor = new Map(parsedRows.map(({ reply }) => [reply.floor, reply]));
-  const items = parsedRows
-    .map(({ reply, targetFloor }) => {
-      if (!targetFloor) return reply;
-      const target = repliesByFloor.get(targetFloor);
-      return {
-        ...reply,
-        replyTarget: {
-          floor: targetFloor,
-          ...(target?.author
-            ? {
-                author: {
-                  name: target.author,
-                  ...(target.authorId ? { id: target.authorId } : {}),
-                  ...(target.authorUrl ? { url: target.authorUrl } : {})
-                }
+  const normalized = parsedRows.map(({ reply, targetFloor }) => {
+    if (!targetFloor) return reply;
+    const target = repliesByFloor.get(targetFloor);
+    return {
+      ...reply,
+      replyTarget: {
+        floor: targetFloor,
+        ...(target?.author
+          ? {
+              author: {
+                name: target.author,
+                ...(target.authorId ? { id: target.authorId } : {}),
+                ...(target.authorUrl ? { url: target.authorUrl } : {})
               }
-            : {})
-        }
-      };
-    })
-    .sort((left, right) => (left.floor ?? Number.MAX_SAFE_INTEGER) - (right.floor ?? Number.MAX_SAFE_INTEGER))
+            }
+          : {})
+      }
+    };
+  });
+  const ordered = normalized
+    .filter((reply) => reply.floor !== undefined)
+    .sort((left, right) => (left.floor ?? 0) - (right.floor ?? 0));
+  const items = normalized
+    .map((reply) => (reply.floor === undefined ? reply : (ordered.shift() ?? reply)))
     .slice(0, limit);
-  const linkedPage = nextYaohuoPage(root, page, items.length, limit);
+  const linkedPage = nextYaohuoPage(
+    root,
+    page,
+    normalized.length,
+    21,
+    (href) => (!acceptsNextPage || acceptsNextPage(href)) && Number(href.match(/[?&]page=(\d+)/i)?.[1]) >= page
+  );
   const nextPage = linkedPage && linkedPage > page ? linkedPage : null;
   const result = {
     items,

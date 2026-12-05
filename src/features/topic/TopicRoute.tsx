@@ -103,7 +103,31 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
           runtime.account.sessionViewModels[topic.source].currentUser?.id,
           runtime.account.sessionEpochs[topic.source]
         ]);
-  const topicSession = useTopicSessionController({ notify: runtime.notify, topic, accountScope });
+  const privateOwner = topic.privateMessageScope;
+  const canReadPrivateTopic =
+    !privateOwner ||
+    (topic.source === 'linuxdo' &&
+      runtime.account.sessionViewModels.linuxdo.identityTrust === 'confirmed' &&
+      privateOwner.identityKey === `linuxdo:${runtime.account.sessionViewModels.linuxdo.currentUser?.id}`);
+  const displayedTopic = canReadPrivateTopic
+    ? privateOwner && privateOwner.sessionEpoch !== runtime.account.sessionEpochs.linuxdo
+      ? { ...topic, privateMessageScope: { ...privateOwner, sessionEpoch: runtime.account.sessionEpochs.linuxdo } }
+      : topic
+    : {
+        source: topic.source,
+        id: topic.id,
+        url: topic.url,
+        title: '私信会话',
+        author: '',
+        createdAt: '',
+        isPrivateMessage: true,
+        privateMessageScope: privateOwner
+      };
+  const topicSession = useTopicSessionController({
+    notify: runtime.notify,
+    topic: displayedTopic,
+    accountScope: canReadPrivateTopic ? accountScope : ''
+  });
   const {
     state: { replyComposerIntent, replyEditRecovery, selectedTopic },
     commands: { composer: topicComposer, view: topicView }
@@ -263,7 +287,9 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
     webViewBlockMessage: runtime.networkProxyWebViewBlockMessage
   });
   const [displayedPreview, setDisplayedPreview] = useState<ImagePreviewItem | null>(null);
-  const shareScope = focused ? JSON.stringify([topic.source, topic.id, readScope, mediaSessionIdentity]) : null;
+  const canShareTopic = !topic.isPrivateMessage && !currentDetail?.isPrivateMessage && currentDetail?.postType !== 4;
+  const shareScope =
+    focused && canShareTopic ? JSON.stringify([topic.source, topic.id, readScope, mediaSessionIdentity]) : null;
   const [shareSelection, setShareSelection] = useState<TopicShareState | null>(null);
   const imageShareDetail = readableDetail?.contentHtml.trim() ? readableDetail : null;
   const canShareImage = Boolean(imageShareDetail);
@@ -437,7 +463,7 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
                   openUser: stableOpenUser,
                   refreshReplies: stableRefreshReplies,
                   refreshTopic: stableRefreshWholeTopic,
-                  share: openTopicShare,
+                  share: canShareTopic ? openTopicShare : undefined,
                   toggleFavorite: canFavoriteLocally ? toggleTopicFavorite : undefined,
                   verifyLinuxDo,
                   verifyNodeSeek

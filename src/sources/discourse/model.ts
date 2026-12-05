@@ -216,6 +216,7 @@ type DiscoursePostFields = Pick<Reply, 'author' | 'authorId' | 'createdAt' | 'co
       | 'hidden'
       | 'folded'
       | 'systemAction'
+      | 'postType'
       | 'actionCode'
       | 'reactionSummary'
       | 'currentUserReaction'
@@ -363,10 +364,18 @@ function discoursePoll(
   const participantCount = nonNegativeNumber(poll.voters);
   const min = positiveNumber(poll.min);
   const max = positiveNumber(poll.max);
+  const restrictedGroups =
+    typeof poll.groups === 'string'
+      ? poll.groups
+          .split(',')
+          .map((group) => group.trim().toLowerCase())
+          .filter(Boolean)
+      : [];
   return {
     id: String(poll.id || name || '').trim() || undefined,
     name: name || undefined,
     postId,
+    ...(restrictedGroups.length ? { restrictedGroups } : {}),
     ...((includeType && type) || readonly ? { type } : {}),
     title: textContentFromHtml(String(poll.title || '')).trim() || undefined,
     multiple: type === 'multiple',
@@ -467,7 +476,7 @@ export function discoursePostFields(
         }
       : undefined;
   const postType = Number(raw.post_type);
-  const isSystemAction = Number.isFinite(postType) && postType !== 1;
+  const isSystemAction = postType === 2 || postType === 3;
   const reactions = reactionSummary(raw.reactions);
   const currentUserReaction =
     isRecord(raw.current_user_reaction) && typeof raw.current_user_reaction.id === 'string'
@@ -497,6 +506,7 @@ export function discoursePostFields(
     ...(raw.hidden === true ? { hidden: true } : {}),
     ...(raw.post_folding_status ? { folded: true } : {}),
     ...(isSystemAction ? { systemAction: true } : {}),
+    ...(postType === 1 || postType === 2 || postType === 3 || postType === 4 ? { postType } : {}),
     ...(actionCode ? { actionCode } : {}),
     ...(reactions ? { reactionSummary: reactions } : {}),
     ...('current_user_reaction' in raw ? { currentUserReaction } : {})

@@ -6,7 +6,6 @@ import {
   forumNodeText,
   isRecord,
   parseHtml,
-  parsePositiveInteger,
   textExcerptFromPlainText,
   toIsoString
 } from '@/domain/forum/html';
@@ -20,6 +19,7 @@ import {
   nodeSeekCreatedAt,
   nodeSeekEmbeddedReplyCount,
   nodeSeekSpaceUrl,
+  optionalNonNegativeInteger,
   parseViewCount,
   safeNodeSeekTopicUrl
 } from './protocol';
@@ -27,7 +27,7 @@ import {
 const BASE_URL = NODESEEK_BASE_URL;
 
 function integerFromElement(element: ReturnType<ReturnType<typeof parseHtml>['querySelector']>) {
-  return parsePositiveInteger(elementText(element) || element?.getAttribute('title'));
+  return optionalNonNegativeInteger(elementText(element) || element?.getAttribute('title'));
 }
 
 function isInsideFooter(node: ReturnType<ReturnType<typeof parseHtml>['querySelector']>) {
@@ -51,7 +51,9 @@ function normalizeTopic(raw: Record<string, unknown>): Topic | null {
   const category = isRecord(raw.category) ? raw.category : isRecord(raw.node) ? raw.node : {};
   const authorId = String(op.userId || op.user_id || op.id || raw.authorId || raw.author_id || '').trim();
   const createdAt = nodeSeekCreatedAt(raw);
-  const lastReplyAt = toIsoString(raw.updatedDate || raw.lastReplyAt) || createdAt || undefined;
+  const replyCount = nodeSeekEmbeddedReplyCount(raw);
+  const updatedAt = toIsoString(raw.lastReplyAt ?? raw.updatedDate);
+  const lastReplyAt = replyCount !== 0 && updatedAt !== createdAt ? updatedAt || undefined : undefined;
   const categoryId = typeof category.key === 'string' ? category.key : undefined;
   const categoryName =
     typeof category.name === 'string'
@@ -73,8 +75,8 @@ function normalizeTopic(raw: Record<string, unknown>): Topic | null {
     url: safeNodeSeekTopicUrl(id, raw.titleLink || raw.url),
     createdAt,
     lastReplyAt,
-    replyCount: nodeSeekEmbeddedReplyCount(raw),
-    viewCount: parseViewCount(raw.views || raw.viewCount),
+    replyCount,
+    viewCount: parseViewCount(raw.views ?? raw.viewCount),
     excerpt: textExcerptFromPlainText(raw.content || raw.markdown || ''),
     ...(raw.pined === true || raw.pinned === true ? { pinned: true } : {}),
     ...(accessRequirement ? { accessRequirement } : {})
@@ -129,9 +131,12 @@ export function parseHtmlTopics(document: NodeSeekPageDocument) {
     const categoryName = elementText(categoryLink) || undefined;
     const lastReplyTime = row.querySelector('.info-last-comment-time time');
     const visibleTime = elementText(lastReplyTime);
+    const replyCount = integerFromElement(row.querySelector('.info-comments-count'));
     const lastReplyAt =
-      toIsoString(lastReplyTime?.getAttribute('datetime') || lastReplyTime?.getAttribute('title')) ||
-      (/^\d{4}[-/]/.test(visibleTime) ? toIsoString(visibleTime) : '');
+      replyCount === 0
+        ? ''
+        : toIsoString(lastReplyTime?.getAttribute('datetime') || lastReplyTime?.getAttribute('title')) ||
+          (/^\d{4}[-/]/.test(visibleTime) ? toIsoString(visibleTime) : '');
     const accessRequirement = nodeSeekAccessRequirementFromListRow(row, title);
     const pinned = row.querySelector('.post-title span[title="置顶"] svg.pined');
     renderedItems.push({
@@ -145,10 +150,10 @@ export function parseHtmlTopics(document: NodeSeekPageDocument) {
       categoryId,
       category: categoryName,
       url: nodeSeekSearchTopicUrl(id, href),
-      createdAt: lastReplyAt,
+      createdAt: '',
       lastReplyAt: lastReplyAt || undefined,
       displayTimeText: lastReplyAt ? undefined : visibleTime || undefined,
-      replyCount: integerFromElement(row.querySelector('.info-comments-count')),
+      replyCount,
       viewCount: parseViewCount(
         elementText(row.querySelector('.info-views')) || row.querySelector('.info-views')?.getAttribute('title')
       ),
@@ -182,7 +187,7 @@ export function parseHtmlTopics(document: NodeSeekPageDocument) {
       author: '',
       url: nodeSeekSearchTopicUrl(id, href),
       createdAt: '',
-      replyCount: parsePositiveInteger(text.match(/回复\s*(\d+)/)?.[1]),
+      replyCount: optionalNonNegativeInteger(text.replace(title, ' ').match(/(?:^|\s)回复\s*(\d+)(?=\s|$)/)?.[1]),
       excerpt: textExcerptFromPlainText(text),
       ...(accessRequirement ? { accessRequirement } : {})
     });

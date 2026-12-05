@@ -35,6 +35,7 @@ import { notificationAdapters } from './notificationAdapters';
 import type { NormalizedReplyImageAsset } from './imageUpload';
 import { replyImageMarkupForSource } from './imageUpload';
 import { uploadNodeSeekReplyImage } from '@/sources/nodeimage/upload';
+import { readLinuxDoReplyTarget } from '@/sources/linuxdo/reader';
 import { buildDiscourseActionRequest, discourseImageUrlFromUploadResponse } from '@/sources/discourse/actionRequest';
 import { runLinuxDoAction } from '@/sources/linuxdo/actionClient';
 import { LINUXDO_BASE_URL } from '@/sources/linuxdo/protocol';
@@ -389,12 +390,13 @@ export function createNotificationGateway({
       expectedIdentityKey: string,
       signal?: AbortSignal,
       parentTrace?: DiagnosticTrace,
-      nodeSeekScan?: NodeSeekNotificationSearchIncomplete
+      nodeSeekScan?: NodeSeekNotificationSearchIncomplete,
+      expectedSessionEpoch?: number
     ): Promise<NotificationDetail> {
       return runWithAccess(
         item.source,
         'notification-detail',
-        { signal, expectedIdentityKey },
+        { signal, expectedIdentityKey, expectedSessionEpoch },
         (access, adapter) => adapter.loadDetail(item, nodeSeekScan ? { ...access, nodeSeekScan } : access),
         (detail) => ({
           hasContent: Boolean(detail.contentHtml || detail.contentText || detail.messages?.length),
@@ -410,12 +412,13 @@ export function createNotificationGateway({
       item: ForumNotification,
       cursor: string,
       expectedIdentityKey: string,
-      signal?: AbortSignal
+      signal?: AbortSignal,
+      expectedSessionEpoch?: number
     ): Promise<NotificationMessagePage> {
       return runWithAccess(
         item.source,
         'notification-history',
-        { signal, expectedIdentityKey },
+        { signal, expectedIdentityKey, expectedSessionEpoch },
         async (access, adapter) => {
           const load = adapter.loadEarlierMessages;
           if (!load) throw new Error('该来源暂不支持会话历史分页');
@@ -480,13 +483,15 @@ export function createNotificationGateway({
       item: ForumNotification,
       detail: NotificationDetail,
       expectedIdentityKey: string,
-      signal?: AbortSignal
+      signal?: AbortSignal,
+      privateTopicTimings?: Parameters<NotificationAdapter['markRead']>[3],
+      expectedSessionEpoch?: number
     ) {
       return runWithAccess(
         item.source,
         'notification-mark-read',
-        { signal, expectedIdentityKey },
-        (access, adapter) => adapter.markRead(item, detail, access),
+        { signal, expectedIdentityKey, expectedSessionEpoch },
+        (access, adapter) => adapter.markRead(item, detail, access, privateTopicTimings),
         (result) => ({ isConfirmed: result.confirmed })
       );
     },
@@ -496,12 +501,13 @@ export function createNotificationGateway({
       content: string,
       expectedIdentityKey: string,
       signal?: AbortSignal,
-      dispatchState?: RequestDispatchState
+      dispatchState?: RequestDispatchState,
+      expectedSessionEpoch?: number
     ) {
       return runWithAccess(
         item.source,
         'notification-reply',
-        { signal, expectedIdentityKey },
+        { signal, expectedIdentityKey, expectedSessionEpoch },
         async (access, adapter) => {
           if (!content.trim()) throw new Error('请输入回复内容');
           assertNotAborted(signal);
@@ -523,6 +529,8 @@ export function createNotificationGateway({
         file: NormalizedReplyImageAsset;
         nodeImageApiKey?: string;
         beforeSend?: () => void;
+        privateConversationId?: string;
+        expectedSessionEpoch?: number;
         signal?: AbortSignal;
       }
     ) {
@@ -540,7 +548,15 @@ export function createNotificationGateway({
             timeoutMs: access.timeoutMs
           });
         } else {
-          const request = buildDiscourseActionRequest({ type: 'upload', file: options.file });
+          if (!options.privateConversationId) throw new Error('无法确认私信上传目标');
+          await readLinuxDoReplyTarget(options.privateConversationId, {
+            fetcher,
+            signal: options.signal,
+            timeoutMs: access.timeoutMs,
+            linuxDoAccess: { authenticated: true, identityKey: access.identityKey, userAgent: access.userAgent },
+            expectPrivateMessage: true
+          });
+          const request = buildDiscourseActionRequest({ type: 'upload', file: options.file, privateMessage: true });
           const data = await runLinuxDoAction({
             fetcher,
             request,
@@ -570,6 +586,7 @@ export function createNotificationGateway({
         fetchLinuxDoPollCapabilities({
           fetcher: access.fetcher,
           signal,
+          expectedIdentityKey,
           userAgent: access.userAgent || ''
         })
       );

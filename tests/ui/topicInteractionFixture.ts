@@ -31,7 +31,7 @@ export function inactivePostInteractionActions() {
 
 export function testPostInteractionReads(): Pick<
   ReadGateway,
-  'getLinuxDoInteractionConfig' | 'getEmojiUrls' | 'getReply'
+  'getLinuxDoInteractionConfig' | 'getEmojiUrls' | 'getReply' | 'getTopic' | 'getReplies'
 > {
   return {
     getLinuxDoInteractionConfig: async () => testLinuxDoInteractionConfig,
@@ -42,6 +42,12 @@ export function testPostInteractionReads(): Pick<
     }),
     getReply: async () => {
       throw new Error('Unexpected interaction reconciliation');
+    },
+    getTopic: async () => {
+      throw new Error('Unexpected topic reconciliation');
+    },
+    getReplies: async () => {
+      throw new Error('Unexpected replies reconciliation');
     }
   };
 }

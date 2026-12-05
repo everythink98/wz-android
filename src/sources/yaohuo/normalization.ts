@@ -3,6 +3,13 @@ import { YAOHUO_CATEGORIES } from './protocol';
 
 export const categoryNames = new Map(YAOHUO_CATEGORIES.map((category) => [category.id, category.name]));
 
+export function yaohuoCount(value: string | undefined): number | undefined {
+  const text = value?.trim() || '';
+  if (!/^\d+$/.test(text)) return;
+  const count = Number(text);
+  return Number.isSafeInteger(count) ? count : undefined;
+}
+
 const BEIJING_OFFSET_MS = 8 * 3600 * 1000;
 
 type YaohuoClock = { year: number; month: number; day: number; nowMs: number };

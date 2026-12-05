@@ -65,6 +65,7 @@ export type DiscourseAction =
   | {
       type: 'upload';
       file: NormalizedReplyImageAsset;
+      privateMessage?: boolean;
     };
 
 export function discourseActionResponseMessage(data: Record<string, unknown>, fallback: string) {
@@ -125,6 +126,7 @@ export function buildDiscourseActionRequest(action: DiscourseAction): DiscourseA
     body.append('type', 'composer');
     body.append('synchronous', 'true');
     appendFileToFormData(body, 'file', action.file);
+    if (action.privateMessage) body.append('for_private_message', 'true');
     return {
       path: '/uploads.json',
       method: 'POST',

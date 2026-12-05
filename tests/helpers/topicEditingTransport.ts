@@ -113,7 +113,9 @@ export function createTopicEditTransport(source: TopicCreationSource, userId = '
             ]
           });
         if (url.pathname === '/session/current.json')
-          return jsonResponse({ current_user: { id: userId, trust_level: 2 } });
+          return jsonResponse({
+            current_user: { id: userId, username: String(userId), trust_level: 2, can_create_topic: true }
+          });
         if (url.pathname === '/session/csrf') return jsonResponse({ csrf: 'fixture-csrf' });
         if (url.pathname === '/tags/filter/search') return jsonResponse({ results: state.tags });
         if (url.pathname === '/latest')

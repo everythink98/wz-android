@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
-import { act, renderHook, waitFor } from '@testing-library/react-native';
+import { act, renderHook as renderNativeHook, waitFor } from '@testing-library/react-native';
 import { Alert, AppState } from 'react-native';
 import { Buffer } from 'node:buffer';
 import type { DatabaseSync } from 'node:sqlite';
@@ -21,6 +21,10 @@ import type { TopicComposerRouteRuntimeValue } from '@/features/topic-composer/T
 import type { ComposerSnapshot } from '@/domain/forum/structuredComposer';
 import type { StructuredReplyComposerHandle } from '@/ui/composer/StructuredReplyComposer';
 import { createTopicProofTransport } from '../../helpers/topicCreationTransport';
+import { QueryTestWrapper } from '../QueryTestWrapper';
+
+const renderHook: typeof renderNativeHook = (callback, options) =>
+  renderNativeHook(callback, { ...options, wrapper: QueryTestWrapper });
 
 let mockDatabase: DatabaseSync | undefined;
 let mockDiskFailure = false;

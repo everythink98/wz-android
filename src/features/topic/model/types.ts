@@ -20,6 +20,7 @@ export interface ReplyEditTarget {
   contentMarkdown: string;
   topicId: string;
   ticket: WritableSessionTicket;
+  isPrivateMessage?: boolean;
   cachedReply?: ReplyEditSnapshot;
 }
 

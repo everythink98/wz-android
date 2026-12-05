@@ -11,7 +11,14 @@ type InteractionPatch = {
   type: InteractionType;
   mode: InteractionMode;
   reactionId?: string;
+  confirmed?: { active: boolean | undefined; count: number | undefined };
 };
+
+export const nodeSeekInteractionFields = {
+  upvote: ['upvoted', 'upvoteCount'],
+  like: ['liked', 'likeCount'],
+  dislike: ['disliked', 'dislikeCount']
+} as const;
 
 export function topicActionStateKey({
   topicKey,
@@ -54,12 +61,10 @@ function applyInteractionFields<T extends TopicDetail | Reply>(item: T, patch: I
   if (item.commentId !== patch.commentId) {
     return item;
   }
-  const fieldMap = {
-    upvote: ['upvoted', 'upvoteCount'],
-    like: ['liked', 'likeCount'],
-    dislike: ['disliked', 'dislikeCount']
-  } as const;
-  const [activeField, countField] = fieldMap[patch.type];
+  const [activeField, countField] = nodeSeekInteractionFields[patch.type];
+  if (patch.confirmed) {
+    return { ...item, [activeField]: patch.confirmed.active, [countField]: patch.confirmed.count };
+  }
   const active = Boolean(item[activeField]);
   const nextActive = patch.mode === 'add';
   const delta = nextActive === active ? 0 : nextActive ? 1 : -1;
@@ -101,7 +106,7 @@ export function applyBookmarkToTopic<T extends TopicDetail | null>(
 
 export function applyNodeSeekCollectionToTopic<T extends TopicDetail | null>(
   topic: T,
-  patch: { collected: boolean }
+  patch: { collected: boolean | undefined; count?: number }
 ): T {
   if (!topic) {
     return topic;
@@ -111,7 +116,7 @@ export function applyNodeSeekCollectionToTopic<T extends TopicDetail | null>(
   return {
     ...topic,
     collected: patch.collected,
-    collectionCount: nextCount(topic.collectionCount, delta)
+    collectionCount: 'count' in patch ? patch.count : nextCount(topic.collectionCount, delta)
   } as T;
 }
 

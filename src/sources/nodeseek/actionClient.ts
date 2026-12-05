@@ -24,6 +24,17 @@ export function isConfirmedNodeSeekAction(data: unknown): data is Record<string,
   return isRecord(data) && data.success === true;
 }
 
+export function nodeSeekInteractionReceipt(data: unknown, action: 'upvote' | 'like' | 'dislike' | 'collection') {
+  if (!isConfirmedNodeSeekAction(data)) return;
+  const collection = action === 'collection';
+  if (collection && data.message !== 'added' && data.message !== 'removed') return;
+  const value = collection ? data.postCollectionCount : data.current;
+  return {
+    active: !collection || data.message === 'added',
+    count: typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined
+  };
+}
+
 export function unconfirmedNodeSeekVerification(error: unknown) {
   if (isRecord(error) && error.reason === 'cloudflare' && error.serverRejected === false) {
     return { status: 'unknown' as const, message: '请到 NodeSeek 原站完成验证并核对本次提交结果，勿重复提交' };
@@ -166,9 +177,8 @@ export async function runNodeSeekAction({
       payload?.success === false ||
       (typeof payload?.error === 'string' && Boolean(payload.error.trim())) ||
       (Array.isArray(payload?.errors) && payload.errors.some((error) => typeof error === 'string' && error.trim()));
-    const confirmedRejection = requiresBusinessEvidence
-      ? explicitlyRejected
-      : isDefinitiveHttpRejection(response.status);
+    const confirmedRejection =
+      explicitlyRejected || (!requiresBusinessEvidence && isDefinitiveHttpRejection(response.status));
     throw nodeSeekActionError(data, response.status, request.fallbackErrorMessage, confirmedRejection);
   }
   if (!parsedJson) {

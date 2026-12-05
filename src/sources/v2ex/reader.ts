@@ -160,7 +160,7 @@ function normalizeApiTopic(raw: unknown): Topic | null {
     url: safeTopicUrl(id, raw.url),
     createdAt,
     lastReplyAt,
-    replyCount: Number(raw.replies || 0),
+    replyCount: v2exStructuredCount(raw.replies),
     excerpt:
       typeof raw.content === 'string' && raw.content.trim()
         ? textExcerptFromPlainText(raw.content)
@@ -565,11 +565,11 @@ function credibleV2exReplyCount(count: number | undefined, replies: readonly Rep
     : undefined;
 }
 
-function isCompleteV2exReplyCollection(replies: Reply[], candidateCount: number, totalCount: number) {
+function isCompleteV2exReplyCollection(replies: Reply[], candidateCount: number, totalCount: number | undefined) {
   return (
     candidateCount === replies.length &&
     replies.length === totalCount &&
-    replies.every((reply, index) => reply.floor === index + 1)
+    replies.every((reply) => Boolean(reply.commentId))
   );
 }
 
@@ -600,7 +600,7 @@ function v2exReplyPageIsComplete(
     countAgrees &&
     detail.replyNodeCount === replies.length &&
     (replies.length === 0
-      ? (detail.replyCount ?? knownReplyCount) === 0
+      ? detail.replyCount === 0
       : typeof expectedLastFloor === 'number' &&
         replies.length === expectedLastFloor - expectedFirstFloor + 1 &&
         replies.every((reply, index) => reply.floor === expectedFirstFloor + index))
@@ -660,24 +660,23 @@ function v2exHtmlWindowStart(options: { page: number; limit: number; category?: 
   return Math.min(options.limit, HTML_LIST_PAGE_SIZE) + (options.page - 2) * options.limit;
 }
 
-function parseV2exAllTabPage(html: string, limit: number) {
+function parseV2exTabPage(html: string) {
   const root = parseHtml(html);
-  const items = root
-    .querySelectorAll('.cell.item')
-    .map((element) => normalizeHtmlTopic(element))
-    .filter(Boolean) as Topic[];
-  const hasRecentLink = root.querySelectorAll('a[href]').some((link) => {
-    try {
-      return new URL(link.getAttribute('href') || '', BASE_URL).pathname === '/recent';
-    } catch {
-      return false;
-    }
+  const main = root.querySelector('#Main');
+  const list = main?.querySelectorAll('.box').find((box) => box.querySelector('.cell.item'));
+  const rows = (list ?? main ?? root).querySelectorAll('.cell.item');
+  const items = mergeTopics(
+    [],
+    rows.flatMap((row) => {
+      const topic = normalizeHtmlTopic(row);
+      return topic ? [topic] : [];
+    })
+  );
+  const hasRecentLink = (main ?? root).querySelectorAll('a[href]').some((link) => {
+    const href = link.getAttribute('href') || '';
+    return /^(?:https:\/\/www\.v2ex\.com)?\/recent(?:[?#]|$)/.test(href);
   });
-  return {
-    items: items.slice(0, limit),
-    hasMore: items.length > limit || hasRecentLink,
-    nextPage: items.length > limit || hasRecentLink ? 2 : null
-  };
+  return { items, candidateCount: rows.length, hasRecentLink };
 }
 
 function parseV2exListPage(html: string, page: number, path: string, fallbackCategory?: string) {
@@ -883,8 +882,7 @@ export async function getV2exFeed(
   const continuation = decodeV2exFeedCursor(options.cursor);
   if (!options.category && feedFilter === 'hot') {
     const html = await fetchText(`${BASE_URL}/?tab=hot`, options);
-    const items = parseV2exAllTabPage(html, limit).items;
-    const candidateCount = (html.match(/class=["'][^"']*\bitem\b/gi) || []).length;
+    const { items, candidateCount } = parseV2exTabPage(html);
     return annotateSourceDiagnosticSummary(
       { items, errors: {}, hasMore: false, nextPage: null },
       {
@@ -932,13 +930,15 @@ export async function getV2exFeed(
   }
   if (!options.category && page === 1) {
     const html = await fetchText(`${BASE_URL}/?tab=all`, options);
-    const result = parseV2exAllTabPage(html, limit);
+    const { items, candidateCount, hasRecentLink } = parseV2exTabPage(html);
+    const hasMore = items.length > 0 && (hasRecentLink || items.length > limit);
     const response = {
-      ...result,
-      nextCursor: result.hasMore ? encodeV2exFeedCursor(continuation.seenIds, result.items, { page: 1 }) : null,
+      items,
+      hasMore,
+      nextPage: hasMore ? 2 : null,
+      nextCursor: hasMore ? encodeV2exFeedCursor(continuation.seenIds, items, { page: 1 }) : null,
       errors: {}
     };
-    const candidateCount = (html.match(/class=["'][^"']*\bitem\b/gi) || []).length;
     return annotateSourceDiagnosticSummary(response, {
       parserVariant: 'html-all-feed',
       candidateCount,
@@ -1039,7 +1039,7 @@ function v2exApiContentHtml(raw: Record<string, unknown>) {
   return typeof raw.content === 'string' ? escapeHtmlText(raw.content).replace(/\r\n?|\n/g, '<br>') : '';
 }
 
-function normalizeReply(raw: unknown, index: number, topicId: string): Reply | null {
+function normalizeReply(raw: unknown, topicId: string): Reply | null {
   if (!isRecord(raw)) {
     return null;
   }
@@ -1068,7 +1068,6 @@ function normalizeReply(raw: unknown, index: number, topicId: string): Reply | n
     contentHtml,
     preparedContent,
     createdAt: toIsoString(raw.created),
-    floor: index + 1,
     ...(commentId ? { commentId } : {}),
     ...(authorLevelLabel ? { authorLevelLabel } : {}),
     ...(replyTarget ? { replyTarget } : {})
@@ -1079,10 +1078,8 @@ function mergeV2exReplyMeta(replies: Reply[], detail: V2exHtmlDetail | null) {
   if (!detail) {
     return replies;
   }
-  return replies.map((reply, index) => {
-    const meta =
-      (reply.commentId ? detail.repliesByCommentId.get(reply.commentId) : undefined) ||
-      detail.repliesByFloor.get(reply.floor || index + 1);
+  return replies.map((reply) => {
+    const meta = reply.commentId ? detail.repliesByCommentId.get(reply.commentId) : undefined;
     if (!meta) {
       return reply;
     }
@@ -1259,7 +1256,7 @@ export async function getV2exReplies(
     const detail = read.detail;
     const known = new Set([1, ...detail.linkedPages]);
     read =
-      firstReplies.length > 0 || firstReplyCount === 0
+      firstReplies.length > 0 || (!detail.replyCountConflict && detail.replyCount === 0)
         ? position.kind === 'target'
           ? {
               kind: 'target-scan',
@@ -1327,20 +1324,29 @@ export async function getV2exReplies(
   );
   const topic = normalizeApiTopic(Array.isArray(topicData) ? topicData[0] : null);
   if (!topic) throw new Error('V2EX 主题不存在');
-  const replyData = await fetchJson<unknown[]>(
+  const replyData = await fetchJson<unknown>(
     `${BASE_URL}/api/replies/show.json?topic_id=${encodeURIComponent(id)}&page=1`,
     options
   );
-  const apiRows = Array.isArray(replyData) ? replyData : [];
+  if (!Array.isArray(replyData)) throw new Error(V2EX_REPLY_COLLECTION_ERROR);
+  const apiRows: unknown[] = replyData;
   const apiReplies = uniqueV2exReplies(
-    mergeV2exReplyMeta(apiRows.map((raw, index) => normalizeReply(raw, index, id)).filter(Boolean) as Reply[], detail),
+    mergeV2exReplyMeta(
+      apiRows.flatMap((raw) => {
+        const reply = normalizeReply(raw, id);
+        return reply ? [reply] : [];
+      }),
+      detail
+    ),
     target
   );
   const combinedReplies = uniqueV2exReplies([...apiReplies, ...firstReplies], target).sort(
     (left, right) => (left.floor ?? Number.MAX_SAFE_INTEGER) - (right.floor ?? Number.MAX_SAFE_INTEGER)
   );
-  const replyCount = topic.replyCount || 0;
+  const replyCount = topic.replyCount;
+  const laterPage = detail?.linkedPages.find((page) => page > 1) ?? null;
   const complete =
+    laterPage === null &&
     combinedReplies.length === apiReplies.length &&
     isCompleteV2exReplyCollection(apiReplies, apiRows.length, replyCount);
   if (!complete && combinedReplies.length === 0) throw new Error(V2EX_REPLY_COLLECTION_ERROR);
@@ -1355,11 +1361,13 @@ export async function getV2exReplies(
       currentOffset: 0,
       previousPage: null,
       previousOffset: null,
-      hasMore: false,
-      nextPage: null,
+      hasMore: laterPage !== null,
+      nextPage: laterPage,
       nextOffset: null,
       totalCount: credibleV2exReplyCount(replyCount, combinedReplies),
-      ...(complete ? { replyWatermark: replyCount } : {})
+      ...(complete && (replyCount === 0 || combinedReplies.some((reply) => reply.floor === replyCount))
+        ? { replyWatermark: replyCount }
+        : {})
     },
     {
       parserVariant: complete ? 'api-topic-fallback' : 'api-topic-partial',

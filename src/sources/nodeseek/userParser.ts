@@ -318,10 +318,9 @@ export function parseNodeSeekUserTopics(
       authorUrl: nodeSeekSpaceUrl(requestedId),
       url: safeNodeSeekTopicUrl(topicId, `/post-${topicId}-1`),
       createdAt,
-      lastReplyAt: createdAt,
       ...(categoryId ? { categoryId } : {}),
       ...(category ? { category } : {}),
-      replyCount: parsePositiveInteger(discussion.comments || discussion.commentCount || discussion.nComment),
+      replyCount: optionalNonNegativeInteger(discussion.comments ?? discussion.commentCount ?? discussion.nComment),
       viewCount: parseViewCount(discussion.views || discussion.viewCount),
       ...(excerpt ? { excerpt } : {}),
       ...(accessRequirement ? { accessRequirement } : {})

@@ -145,7 +145,7 @@ describe('Android reader data helpers', () => {
     }
   );
 
-  it('still rejects corrupt publication dates and missing operation times', () => {
+  it('retains valid summaries around bad publication dates during backup sanitization', () => {
     const savedAt = '2026-09-20T00:00:00.000Z';
     for (const patch of [
       { createdAt: undefined },
@@ -159,7 +159,7 @@ describe('Android reader data helpers', () => {
         favorites: { [topicKey(topic)]: { topic: { ...topic, ...patch }, savedAt } }
       };
       expect(() => validateStoredReaderData(data)).toThrow('主题记录');
-      expect(sanitizeReaderData(data).favorites).toEqual({});
+      expect(sanitizeReaderData(data).favorites[topicKey(topic)]?.topic).toMatchObject({ id: topic.id });
     }
     const item = { ...topic, createdAt: '', lastReplyAt: '' };
     for (const invalid of [
@@ -779,7 +779,7 @@ describe('Android reader data helpers', () => {
     expect(clean?.topic.authorAvatar).toBeUndefined();
     expect(clean?.topic.authorLevelLabel).toBeUndefined();
     expect(clean?.topic.category).toBeUndefined();
-    expect(clean?.topic.replyCount).toBe(0);
+    expect(clean?.topic.replyCount).toBeUndefined();
     expect(clean?.topic.viewCount).toBeUndefined();
     expect(clean?.topic.excerpt).toBeUndefined();
     expect(clean?.visitCount).toBeUndefined();

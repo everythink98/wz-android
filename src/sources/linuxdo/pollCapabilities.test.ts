@@ -45,7 +45,7 @@ describe('LinuxDo poll capabilities', () => {
     expect(normalize(2, missing)).not.toHaveProperty('minTrust');
     expect(normalize(2, missing).canCreate).not.toBe(true);
     expect(normalize(missing, 0).canCreate).not.toBe(true);
-    expect(normalize(0, 0).canCreate).toBe(true);
+    expect(normalize(0, 0).canCreate).toBeUndefined();
   });
   it.each([
     { trust_level: 0, can_create_poll: true },
@@ -93,8 +93,28 @@ describe('LinuxDo poll capabilities', () => {
       canUseStaffResults: false
     });
     expect(fetcher.mock.calls.map(([url]) => url).sort()).toEqual([
+      'https://linux.do/latest',
       'https://linux.do/session/current.json',
       'https://linux.do/site.json'
     ]);
+  });
+
+  it.each([
+    { current: { groups: [{ id: 12, name: 'Fixture_Group' }] }, expected: ['fixture_group'] },
+    { current: { groups: [] }, expected: [] },
+    { current: { visible_groups: [{ name: 'fixture_group' }] }, expected: undefined },
+    { current: { groups: [{ id: 12 }] }, expected: undefined }
+  ])('reads member groups from the original current_user response ($current)', async ({ current, expected }) => {
+    const fetcher = vi.fn(async (url: string) => {
+      if (url.endsWith('/session/current.json'))
+        return jsonResponse({ current_user: { username: 'fixture', ...current } });
+      return jsonResponse({ groups: [{ id: 11, name: 'site-directory-only' }] });
+    });
+    const rules = await fetchLinuxDoPollCapabilities({
+      fetcher,
+      userAgent: 'ua',
+      expectedIdentityKey: 'linuxdo:fixture'
+    });
+    expect(rules.viewerGroups).toEqual(expected);
   });
 });

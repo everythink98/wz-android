@@ -5,6 +5,7 @@ import {
   getNodeSeekUserDetails,
   getNodeSeekUserTopics,
   getNodeSeekUserReplies,
+  type NodeSeekOptions,
   type NodeSeekTopicReplyPage
 } from '@/sources/nodeseek/reader';
 import { getYaohuoUserDetails, getYaohuoUserTopics, getYaohuoUserReplies } from '@/sources/yaohuo/user';
@@ -44,6 +45,7 @@ export function getTopic({
   discourseAuth,
   diagnosticTrace,
   deferNodeSeekReplyPolls,
+  nodeSeekVerifiedTarget,
   trackVisit,
   signal,
   timeoutMs
@@ -57,6 +59,7 @@ export function getTopic({
   discourseAuth?: LinuxDoReadAuth;
   diagnosticTrace?: DiagnosticTrace;
   deferNodeSeekReplyPolls?: boolean;
+  nodeSeekVerifiedTarget?: NodeSeekOptions['verification'];
   trackVisit?: boolean;
   signal?: AbortSignal;
   timeoutMs?: number;
@@ -69,15 +72,21 @@ export function getTopic({
   if (isDiscourseSource(source)) {
     return getLinuxDoTopic(id, {
       linuxDoAccess: discourseAuth,
-      trackVisit,
-      trackView: trackVisit,
+      expectPrivateMessage: topic?.isPrivateMessage === true,
+      trackVisit: trackVisit && topic?.isPrivateMessage !== true,
+      trackView: trackVisit && topic?.isPrivateMessage !== true,
       fetcher,
       signal,
       timeoutMs
     });
   }
   return dispatchSourceRead<TopicDetail>(source, {
-    nodeseek: () => getNodeSeekTopic(id, { ...options, deferReplyPolls: deferNodeSeekReplyPolls }, diagnosticTrace),
+    nodeseek: () =>
+      getNodeSeekTopic(
+        id,
+        { ...options, deferReplyPolls: deferNodeSeekReplyPolls, verification: nodeSeekVerifiedTarget },
+        diagnosticTrace
+      ),
     v2ex: () => getV2exTopic(id, options)
   });
 }
@@ -93,8 +102,10 @@ export function getReplies({
   nodeSeekAuthenticated,
   nodeSeekUserAgent,
   discourseAuth,
+  isPrivateMessage,
   fillPages,
   nodeSeekTopicPage,
+  nodeSeekVerifiedTarget,
   replyCount,
   signal,
   timeoutMs
@@ -109,8 +120,10 @@ export function getReplies({
   nodeSeekAuthenticated?: boolean;
   nodeSeekUserAgent?: string;
   discourseAuth?: LinuxDoReadAuth;
+  isPrivateMessage?: boolean;
   fillPages?: boolean;
   nodeSeekTopicPage?: NodeSeekTopicReplyPage;
+  nodeSeekVerifiedTarget?: NodeSeekOptions['verification'];
   replyCount?: number;
   signal?: AbortSignal;
   timeoutMs?: number;
@@ -130,6 +143,7 @@ export function getReplies({
   if (isDiscourseSource(source)) {
     return getLinuxDoReplies(id, {
       linuxDoAccess: discourseAuth,
+      expectPrivateMessage: isPrivateMessage,
       fetcher,
       limit,
       order,
@@ -139,7 +153,8 @@ export function getReplies({
     });
   }
   return dispatchSourceRead<RepliesResponse>(source, {
-    nodeseek: () => getNodeSeekReplies(id, { ...options, topicPage: nodeSeekTopicPage }),
+    nodeseek: () =>
+      getNodeSeekReplies(id, { ...options, topicPage: nodeSeekTopicPage, verification: nodeSeekVerifiedTarget }),
     v2ex: () => getV2exReplies(id, options),
     yaohuo: () =>
       getYaohuoRepliesDirect({

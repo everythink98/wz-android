@@ -1,3 +1,4 @@
+import { mergeTopics } from '@/domain/forum/feed';
 import {
   withBrowserFetchIntent,
   withDefaultBrowserFetchIntent,
@@ -36,10 +37,14 @@ import {
   nextNodeSeekListPage,
   nextNodeSeekPostPage,
   nodeSeekEmbeddedPostPageCount,
+  nodeSeekEmbeddedUserId,
+  nodeSeekPositiveId,
   nodeSeekTopicPagePath,
   nodeSeekTopicUrl,
   optionalInteger,
+  optionalNonNegativeInteger,
   parseNodeSeekPageDocument,
+  requireNodeSeekTopicEvidence,
   resolvedNodeSeekPostPage,
   withNodeSeekReplyPagination,
   type NodeSeekPageDocument
@@ -102,6 +107,7 @@ export interface NodeSeekOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
   browserFetchIntent?: BrowserFetchIntent;
+  verification?: { userId: string; commentId?: number };
 }
 
 async function readNodeSeekPollsFromVoteLinks(
@@ -284,14 +290,12 @@ function extractNodeSeekJsonText(text: string) {
 export async function getNodeSeekFeed(
   options: NodeSeekOptions & {
     page?: number;
-    limit?: number;
     category?: string;
     feedFilter?: NodeSeekFeedFilter;
   } = {}
 ): Promise<FeedResponse> {
   const requestOptions = withDefaultBrowserFetchIntent(options, 'feed', 'foreground');
   const page = options.page || 1;
-  const limit = options.limit || 30;
   const feedFilter = options.category ? 'postTime' : options.feedFilter || 'postTime';
   const {
     pageDocument,
@@ -301,7 +305,22 @@ export async function getNodeSeekFeed(
   const document = pageDocument ?? parseNodeSeekPageDocument(html);
   const embedded = document.embedded;
   const renderedItems = parseHtmlTopics(document);
-  const items = renderedItems.length ? renderedItems : embedded ? embeddedTopics(embedded) : [];
+  const upstreamItems = embedded ? embeddedTopics(embedded) : [];
+  const metadataById = new Map(upstreamItems.map((item) => [item.id, item]));
+  const items = renderedItems.length
+    ? renderedItems.map((item) => {
+        const upstream = metadataById.get(item.id);
+        const replyCount = item.replyCount ?? upstream?.replyCount;
+        return upstream
+          ? {
+              ...item,
+              createdAt: item.createdAt || upstream.createdAt,
+              replyCount,
+              lastReplyAt: replyCount === 0 ? undefined : (item.lastReplyAt ?? upstream.lastReplyAt)
+            }
+          : item;
+      })
+    : upstreamItems;
   const filtered = options.category
     ? items.filter(
         (item) => !item.categoryId || item.categoryId === options.category || item.category === options.category
@@ -310,7 +329,7 @@ export async function getNodeSeekFeed(
   const nextPage = nextNodeSeekListPage(document, page);
   const hasMore = Boolean(nextPage);
   const result = {
-    items: filtered.slice(0, limit),
+    items: mergeTopics([], filtered),
     errors: {},
     hasMore,
     nextPage: nextPage || null
@@ -375,11 +394,29 @@ async function fetchTopicHtml(id: string, page: number, options: NodeSeekOptions
   const result = await fetchNodeSeekTextResult(
     nodeSeekTopicPagePath(id, page),
     withDefaultBrowserFetchIntent(options, 'topic', 'foreground'),
-    {},
+    options.verification ? { 'Cache-Control': 'no-cache, no-store' } : {},
     trace
   );
   const pageDocument = result.pageDocument || parseNodeSeekPageDocument(result.text);
-  assertNodeSeekTopicIdentity(pageDocument, id, result.responseUrl);
+  if (options.verification) {
+    const { userId } = options.verification;
+    requireNodeSeekTopicEvidence(pageDocument, id, page, result.responseUrl);
+    const account = pageDocument.embedded?.user;
+    const embeddedId = isRecord(account) ? nodeSeekEmbeddedUserId(account) : undefined;
+    const header = pageDocument.root.querySelector('#nsk-header, body > header, body > nav');
+    const headerId = header ? parseNodeSeekCurrentUserRoot(header)?.id : undefined;
+    if (
+      !options.authenticated ||
+      !result.response.ok ||
+      (embeddedId !== userId && headerId !== userId) ||
+      (account !== undefined && embeddedId !== userId) ||
+      (headerId && headerId !== userId) ||
+      isNodeSeekLoggedOutRoot(pageDocument.root, result.responseUrl)
+    )
+      throw new Error('NodeSeek 未确认此页面属于当前账号');
+  } else {
+    assertNodeSeekTopicIdentity(pageDocument, id, result.responseUrl);
+  }
   return { ...result, pageDocument };
 }
 
@@ -441,12 +478,51 @@ export async function getNodeSeekTopic(
   const postData = embedded && isRecord(embedded.postData) ? embedded.postData : null;
   const rendered = parseRenderedNodeSeekTopicHtml(pageDocument, id, options.replyLimit || 30);
   const embeddedTopic = postData
-    ? normalizePostData(postData, id, nodeSeekTopicUrl(id), options.replyLimit || 30, rendered ?? undefined)
+    ? normalizePostData(
+        postData,
+        id,
+        nodeSeekTopicUrl(id),
+        options.replyLimit || 30,
+        rendered ?? undefined,
+        Boolean(nextNodeSeekPostPage(pageDocument, id))
+      )
     : undefined;
-  const topic = rendered ? mergeRenderedNodeSeekTopic(rendered, embeddedTopic) : embeddedTopic;
+  let topic = rendered ? mergeRenderedNodeSeekTopic(rendered, embeddedTopic) : embeddedTopic;
   if (!topic) {
     rejectForumReadResponse(response);
     throw new Error('NodeSeek 主题解析失败');
+  }
+  const verifiedCommentId = options.verification?.commentId;
+  if (options.verification && verifiedCommentId === undefined) {
+    if (typeof postData?.collected !== 'boolean') throw new Error('NodeSeek 未返回原站收藏状态');
+    topic = {
+      ...topic,
+      collected: postData.collected,
+      collectionCount: optionalNonNegativeInteger(postData.collectionCount)
+    };
+  }
+  if (verifiedCommentId !== undefined) {
+    const bodyId = embeddedTopic?.commentId;
+    const renderedId = rendered?.commentId;
+    if (
+      (bodyId && bodyId !== verifiedCommentId) ||
+      (renderedId && renderedId !== verifiedCommentId) ||
+      (bodyId !== verifiedCommentId && renderedId !== verifiedCommentId)
+    )
+      throw new Error('NodeSeek 未确认原主题主楼');
+    const verified =
+      renderedId === verifiedCommentId && rendered
+        ? mergeRenderedNodeSeekTopic(rendered, bodyId === verifiedCommentId ? embeddedTopic : undefined)
+        : embeddedTopic!;
+    topic = {
+      ...topic,
+      upvoted: verified.upvoted,
+      liked: verified.liked,
+      disliked: verified.disliked,
+      upvoteCount: verified.upvoteCount,
+      likeCount: verified.likeCount,
+      dislikeCount: verified.dislikeCount
+    };
   }
   const pollOwners = await readNodeSeekPollsForOwners(
     [topic, ...topic.replies],
@@ -900,11 +976,22 @@ async function getNodeSeekRepliesChronological(
           floorOffset: page <= 1 ? 0 : floorOffset
         })
       : [];
-    const source = embeddedReplies.length
-      ? renderedSource.map((reply) =>
-          mergeRenderedNodeSeekReply(reply, matchingEmbeddedNodeSeekReply(reply, embeddedReplies))
-        )
-      : renderedSource;
+    const verifiedCommentId = options.verification?.commentId;
+    const rawMatches =
+      verifiedCommentId === undefined ? [] : embeddedReplies.filter((reply) => reply.commentId === verifiedCommentId);
+    const renderedMatches =
+      verifiedCommentId === undefined ? [] : renderedSource.filter((reply) => reply.commentId === verifiedCommentId);
+    if (rawMatches.length > 1 || renderedMatches.length > 1) throw new Error('NodeSeek 返回了多条同 ID 的回复');
+    const source =
+      verifiedCommentId !== undefined
+        ? renderedMatches[0]
+          ? [mergeRenderedNodeSeekReply(renderedMatches[0], rawMatches[0])]
+          : rawMatches
+        : embeddedReplies.length
+          ? renderedSource.map((reply) =>
+              mergeRenderedNodeSeekReply(reply, matchingEmbeddedNodeSeekReply(reply, embeddedReplies))
+            )
+          : renderedSource;
     const orderedSource = options.orderedWindow
       ? projectNodeSeekOrderedPageItems(source, page, explicitFloors)
       : source;
@@ -939,6 +1026,13 @@ async function getNodeSeekRepliesChronological(
     throw new Error('NodeSeek 主题解析失败');
   }
   const comments = arrayField(postData.comments);
+  if (
+    options.verification?.commentId !== undefined &&
+    comments.filter(
+      (comment) => isRecord(comment) && nodeSeekPositiveId(comment.commentId) === options.verification?.commentId
+    ).length > 1
+  )
+    throw new Error('NodeSeek 返回了多条同 ID 的回复');
   if (page <= 1) {
     const explicitFloors = comments
       .slice(1)

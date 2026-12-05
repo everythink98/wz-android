@@ -9,8 +9,6 @@ import type { ReplyPage, ReplyPageParam } from '../model/replyPagination';
 
 type TopicActionTopic = Topic | TopicDetail;
 
-export const YAOHUO_DEFAULT_CLASS_ID = '177';
-
 export function currentTopicActionTopic(topicDetail: TopicDetail | null, selectedTopic: Topic | null) {
   return topicDetail || selectedTopic;
 }
@@ -26,7 +24,11 @@ export function isYaohuoActionTopic(topic: TopicActionTopic | null): topic is To
 }
 
 export function canSubmitReplyToTopic(topic: TopicActionTopic | null): topic is TopicActionTopic {
-  return Boolean(topic && sourceSupportsTopicAction(topic.source, 'reply'));
+  return Boolean(
+    topic &&
+    sourceSupportsTopicAction(topic.source, 'reply') &&
+    (topic.source !== 'linuxdo' || topic.canCreatePost === true)
+  );
 }
 
 export function canVotePollOnTopic(topic: TopicActionTopic | null): topic is TopicActionTopic {

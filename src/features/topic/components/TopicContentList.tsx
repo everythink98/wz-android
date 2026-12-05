@@ -489,12 +489,14 @@ function TopicListItemFrame({
 function YaohuoFavoriteButton({
   actionBusy,
   bookmarked,
+  verify,
   onPress,
   styles,
   theme
 }: {
   actionBusy: boolean;
   bookmarked?: boolean;
+  verify?: boolean;
   onPress: () => void;
   styles: TopicStyles;
   theme: ReaderTheme;
@@ -504,13 +506,15 @@ function YaohuoFavoriteButton({
     <DetailActionButton
       active={bookmarked === true}
       tone={stateKnown ? 'favorite' : 'primary'}
-      accessibilityLabel={stateKnown ? (bookmarked ? '取消收藏' : '收藏') : '收藏状态未加载'}
+      accessibilityLabel={
+        verify ? '核对妖火收藏状态' : stateKnown ? (bookmarked ? '取消收藏' : '收藏') : '收藏状态未加载'
+      }
       icon={Bookmark}
       activeIcon={BookmarkCheck}
-      label={stateKnown ? '收藏' : '状态未知'}
+      label={verify ? '收藏待核对' : stateKnown ? '收藏' : '状态未知'}
       styles={styles}
       theme={theme}
-      disabled={actionBusy || !stateKnown}
+      disabled={actionBusy || (!stateKnown && !verify)}
       onPress={onPress}
     />
   );
@@ -1978,10 +1982,12 @@ export const TopicContentList = memo(function TopicContentList({
                     <DetailActionButton
                       active={Boolean(topic?.upvoted)}
                       tone="success"
-                      accessibilityLabel={topic?.upvoted ? '已点赞' : '点赞'}
+                      accessibilityLabel={
+                        upvoteDecision.reason === 'verify' ? '核对点赞状态' : topic?.upvoted ? '已点赞' : '点赞'
+                      }
                       count={topic?.upvoteCount}
                       icon={ThumbsUp}
-                      label="赞"
+                      label={upvoteDecision.reason === 'verify' ? '赞待核对' : '赞'}
                       pending={upvoteDecision.reason === 'pending'}
                       styles={styles}
                       theme={theme}
@@ -1991,11 +1997,13 @@ export const TopicContentList = memo(function TopicContentList({
                     <DetailActionButton
                       active={Boolean(topic?.liked)}
                       tone="warning"
-                      accessibilityLabel={topic?.liked ? '已加鸡腿' : '加鸡腿'}
+                      accessibilityLabel={
+                        likeDecision.reason === 'verify' ? '核对鸡腿状态' : topic?.liked ? '已加鸡腿' : '加鸡腿'
+                      }
                       count={topic?.likeCount}
                       icon={Ham}
                       iconSize={20}
-                      label="鸡腿"
+                      label={likeDecision.reason === 'verify' ? '鸡腿待核对' : '鸡腿'}
                       pending={likeDecision.reason === 'pending'}
                       styles={styles}
                       theme={theme}
@@ -2005,10 +2013,12 @@ export const TopicContentList = memo(function TopicContentList({
                     <DetailActionButton
                       active={Boolean(topic?.disliked)}
                       tone="danger"
-                      accessibilityLabel={topic?.disliked ? '已反对' : '反对'}
+                      accessibilityLabel={
+                        dislikeDecision.reason === 'verify' ? '核对反对状态' : topic?.disliked ? '已反对' : '反对'
+                      }
                       count={topic?.dislikeCount}
                       icon={ThumbsDown}
-                      label="反对"
+                      label={dislikeDecision.reason === 'verify' ? '反对待核对' : '反对'}
                       pending={dislikeDecision.reason === 'pending'}
                       styles={styles}
                       theme={theme}
@@ -2018,11 +2028,13 @@ export const TopicContentList = memo(function TopicContentList({
                     <DetailActionButton
                       active={Boolean(topic?.collected)}
                       tone="favorite"
-                      accessibilityLabel={topic?.collected ? '取消收藏' : '收藏'}
+                      accessibilityLabel={
+                        bookmarkDecision.reason === 'verify' ? '核对收藏状态' : topic?.collected ? '取消收藏' : '收藏'
+                      }
                       count={topic?.collectionCount}
                       icon={Bookmark}
                       activeIcon={BookmarkCheck}
-                      label="收藏"
+                      label={bookmarkDecision.reason === 'verify' ? '收藏待核对' : '收藏'}
                       pending={bookmarkDecision.reason === 'pending'}
                       styles={styles}
                       theme={theme}
@@ -2047,8 +2059,9 @@ export const TopicContentList = memo(function TopicContentList({
                 {canWriteYaohuo ? (
                   <View style={styles.topicPrimaryActions}>
                     <YaohuoFavoriteButton
-                      actionBusy={actionBusy}
+                      actionBusy={actionBusy || bookmarkDecision.reason === 'pending'}
                       bookmarked={yaohuoBookmarked ?? topic?.bookmarked}
+                      verify={bookmarkDecision.reason === 'verify'}
                       onPress={onYaohuoFavorite}
                       styles={styles}
                       theme={theme}
@@ -2168,10 +2181,14 @@ export const TopicContentList = memo(function TopicContentList({
                     ) : null}
                   </View>
                   <Text style={styles.meta}>
-                    {formatDateTime(item.createdAt)}
-                    {typeof item.replyCount === 'number' ? ` · ${item.replyCount} 回复` : ''}
-                    {item.viewCount ? ` · ${item.viewCount} 浏览` : ''}
-                    {titleOnlyV2ex && topic.upvoteCount ? ` · ${topic.upvoteCount} UP 票` : ''}
+                    {[
+                      item.createdAt && formatDateTime(item.createdAt),
+                      typeof item.replyCount === 'number' && `${item.replyCount} 回复`,
+                      typeof item.viewCount === 'number' && `${item.viewCount} 浏览`,
+                      titleOnlyV2ex && topic.upvoteCount && `${topic.upvoteCount} UP 票`
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
                   </Text>
                 </View>
               </Pressable>
@@ -2268,6 +2285,7 @@ export const TopicContentList = memo(function TopicContentList({
                     </Text>
                     <Text style={[styles.replyMeta, styles.quoteMeta]} numberOfLines={1}>
                       引用 #{reference.postNumber}
+                      {quotedPost?.postType === 4 ? ' · 工作人员私语' : ''}
                     </Text>
                   </Pressable>
                 </>

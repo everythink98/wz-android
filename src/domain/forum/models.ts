@@ -83,6 +83,7 @@ export interface Topic {
   siteExtension?: SiteExtension;
   reading?: DiscourseTopicReading;
   isPrivateMessage?: boolean;
+  privateMessageScope?: { identityKey: string; sessionEpoch: number };
 }
 
 export interface DiscourseTopicReading {
@@ -184,6 +185,7 @@ export type ReplyWindowPosition =
   | { kind: 'target'; target: ReplyLocationTarget };
 
 export interface Reply {
+  postType?: 1 | 2 | 3 | 4;
   policy?: DiscoursePostPolicy;
   author: string;
   authorId?: string;
@@ -281,6 +283,7 @@ export interface TopicPollOption {
 }
 
 export interface TopicPoll {
+  restrictedGroups?: string[];
   id?: string;
   ownerId?: string;
   name?: string;
@@ -299,6 +302,7 @@ export interface TopicPoll {
 }
 
 export interface TopicDetail extends Topic {
+  postType?: Reply['postType'];
   policy?: DiscoursePostPolicy;
   canEdit?: boolean;
   contentHtml: string;
@@ -424,5 +428,7 @@ export interface SearchResponse {
   noMatches?: true;
   hasMore?: boolean;
   nextPage?: number | null;
+  nextCursor?: string | null;
+  timedOut?: true;
   continuation?: LinuxDoSearchContinuation;
 }

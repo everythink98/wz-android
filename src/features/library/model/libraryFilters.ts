@@ -74,7 +74,7 @@ export function groupLibraryRecordsByTime(records: TopicRecord[], now = new Date
   const weekTime = weekStart.getTime();
   const groups: LibrarySection[] = [
     { label: '今天', records: [] },
-    { label: '本周', records: [] },
+    { label: '近 7 天', records: [] },
     { label: '更早', records: [] }
   ];
   for (const record of records) {

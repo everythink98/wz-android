@@ -81,10 +81,6 @@ const publicOperations: Record<Source, ReadonlySet<ForumReadOperation>> = {
   yaohuo: new Set()
 };
 
-const localOperations: Partial<Record<Source, ReadonlySet<ForumReadOperation>>> = {
-  yaohuo: new Set(['categories'])
-};
-
 export function forumReadOperationIsPublic(source: Source, operation: ForumReadOperation) {
   return publicOperations[source].has(operation);
 }
@@ -120,9 +116,6 @@ function readDecision(
 ): ReadDecision {
   if (!enabled || session?.sourceEnabled === false) return blocked('source-disabled');
   if (session && session.source !== source) return blocked('capability-unavailable');
-  if (localOperations[source]?.has(operation)) {
-    return { state: 'ready', lane: 'local', transport: 'none', cacheScope: 'local' };
-  }
   if (!isSessionSource(source)) {
     return publicOperations[source].has(operation)
       ? {
@@ -133,9 +126,8 @@ function readDecision(
         }
       : blocked('capability-unavailable');
   }
-  if (!session) return blocked('identity-pending');
-  const handoffBlocksRead = session.authSurfaceOpen && !session.foregroundReadDuringHandoff;
-  if (session.authenticated && session.identityTrust === 'confirmed' && !handoffBlocksRead) {
+  const handoffBlocksRead = session?.authSurfaceOpen && !session.foregroundReadDuringHandoff;
+  if (session?.authenticated && session.identityTrust === 'confirmed' && !handoffBlocksRead) {
     return {
       state: 'ready',
       lane: 'authenticated',
@@ -143,6 +135,10 @@ function readDecision(
       cacheScope: `authenticated:${session.sessionEpoch}`
     };
   }
+  if (source === 'yaohuo' && operation === 'categories') {
+    return { state: 'ready', lane: 'local', transport: 'none', cacheScope: 'local' };
+  }
+  if (!session) return blocked('identity-pending');
   if (publicOperations[source].has(operation)) {
     return {
       state: 'ready',

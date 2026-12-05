@@ -170,7 +170,7 @@ describe('Android local sources', () => {
     expect(feed.items[0]).toMatchObject({ source: 'nodeseek', id: '101', categoryId: 'tech' });
     expect(categories.items).toEqual([{ source: 'nodeseek', id: 'tech', name: '技术' }]);
     expect(topic.contentHtml).toContain('<strong>内容</strong>');
-    expect(topic.lastReplyAt).toBe('2026-05-20T00:01:00.000Z');
+    expect(topic.lastReplyAt).toBeUndefined();
     expect(replies.items[0]).toMatchObject({ author: 'bob', floor: 1 });
     expect(search.items[0].id).toBe('101');
     expect(fetcher.mock.calls.map((call) => call[0]).join('\n')).not.toMatch(/\/api\/|10\.0\.2\.2|127\.0\.0\.1:3000/);
@@ -384,7 +384,7 @@ describe('Android local sources', () => {
     ]);
   });
 
-  it('does not infer a NodeSeek next page when the list exactly reaches the limit', async () => {
+  it('delivers the rest of the NodeSeek origin page without requesting it again', async () => {
     const exactPagePayload = Buffer.from(
       JSON.stringify({
         rotateTopics: [
@@ -407,11 +407,21 @@ describe('Android local sources', () => {
     ).toString('base64');
     const fetcher = vi.fn(async () => html(`<script>${exactPagePayload}</script>`));
 
-    const feed = await getFeed({ source: 'nodeseek', limit: 2, fetcher });
+    const feed = await getFeed({ source: 'nodeseek', limit: 1, fetcher });
+    expect(feed.items.map(({ id }) => id)).toEqual(['201']);
+    expect(feed.hasMore).toBe(true);
+    const tail = await getFeed({
+      source: 'nodeseek',
+      limit: 1,
+      fetcher,
+      page: feed.nextPage ?? undefined,
+      cursor: feed.nextCursor ?? undefined
+    });
 
-    expect(feed.items).toHaveLength(2);
-    expect(feed.hasMore).toBe(false);
-    expect(feed.nextPage).toBeNull();
+    expect(tail.items.map(({ id }) => id)).toEqual(['200']);
+    expect(tail.hasMore).toBe(false);
+    expect(tail.nextPage).toBeNull();
+    expect(fetcher).toHaveBeenCalledTimes(1);
   });
 
   it('shows NodeSeek embedded list comments as replies excluding the original post', async () => {
@@ -3533,6 +3543,27 @@ describe('Android local sources', () => {
 
     expect(topic.createdAt).toBe('2026-05-20T00:00:00.000Z');
     expect(topic.lastReplyAt).toBe('2026-05-20T01:00:00.000Z');
+  });
+
+  it('does not project a first-page reply as latest when a site pager shows more pages', async () => {
+    const embedded = Buffer.from(
+      JSON.stringify({
+        postData: {
+          postId: 101,
+          title: 'Multi-page topic',
+          postPageCount: 1,
+          comments: [
+            { commentId: 201, createdDate: '2026-05-20T00:00:00Z', markdown: 'Opening' },
+            { commentId: 202, createdDate: '2026-05-20T01:00:00Z', floorIndex: 1, markdown: 'First page only' }
+          ]
+        }
+      })
+    ).toString('base64');
+    const fetcher = vi.fn(async () => html(`<script>${embedded}</script><a rel="next" href="/post-101-2">下一页</a>`));
+    const topic = await getTopic({ source: 'nodeseek', id: '101', fetcher });
+    expect(topic.replyNextPage).toBe(2);
+    expect(topic.replies[0]?.createdAt).toBe('2026-05-20T01:00:00.000Z');
+    expect(topic.lastReplyAt).toBeUndefined();
   });
 
   it('searches NodeSeek through its site search instead of filtering the latest Android feed', async () => {

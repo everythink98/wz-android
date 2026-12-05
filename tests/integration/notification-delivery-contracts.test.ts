@@ -908,7 +908,7 @@ it.each([undefined, 2, 3] as const)(
     };
 
     expect(await runChatDelivery(fetcher)).toMatchObject({ delivered: 1, failedSources: 0 });
-    expect(native.present.mock.calls[0]).toContain('站内消息回复了你的主题');
+    expect(native.present.mock.calls[0]).toContain('站内消息发表了回复');
     expect(await readChatLedger()).toMatchObject({
       chat: { version: 4, window: { kind: 'complete' } },
       deliveredIds: expect.arrayContaining(['550', 'chat-message:39'])

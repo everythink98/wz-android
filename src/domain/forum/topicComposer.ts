@@ -6,6 +6,13 @@ import { MAX_COMPOSER_MARKDOWN_LENGTH, validatePendingNodeSeekPoll } from './str
 export type TopicCreationSource = 'nodeseek' | 'linuxdo' | 'yaohuo';
 export type YaohuoTopicKind = 'normal' | 'gift' | 'poll' | 'files' | 'resources';
 export type TopicTag = { id?: number; name: string };
+
+export function sameTopicTag(left: TopicTag, right: TopicTag) {
+  return (
+    (left.id !== undefined && left.id === right.id) ||
+    left.name.trim().toLowerCase() === right.name.trim().toLowerCase()
+  );
+}
 export type TopicDraftAttachment = {
   id: string;
   uri: string;
@@ -72,6 +79,7 @@ export type TopicCreationContext = TopicCreationContextBase &
     | {
         source: 'linuxdo';
         maxTags: number;
+        canCreateTopic?: boolean;
         maxTagLength?: number;
         canCreateTag: boolean;
         postVotingEnabled: boolean;
@@ -84,7 +92,7 @@ export type TopicCreationContext = TopicCreationContextBase &
     | { source: 'yaohuo'; kinds: YaohuoTopicKind[]; allowedFileExtensions: string[] }
   );
 export type TopicTagSearchResult = {
-  tags: TopicTag[];
+  tags: (TopicTag & { disabled?: boolean; disabledReason?: string })[];
   requiredGroup?: { name: string; minCount: number };
   forbidden?: string;
   forbiddenMessage?: string;
@@ -250,7 +258,7 @@ export function validateTopicDraft(
     if (names.length > context.maxTags) errors.tags = `最多选择 ${context.maxTags} 个标签`;
     if (
       names.some((name) => !name || name.length > (context.maxTagLength ?? 20)) ||
-      new Set(names).size !== names.length
+      new Set(names.map((name) => name.toLowerCase())).size !== names.length
     )
       errors.tags = '标签不能为空、重复或超出长度限制';
     if (
@@ -264,6 +272,7 @@ export function validateTopicDraft(
       if (count < group.minCount) errors.tags = `请从${group.name || '要求的标签组'}选择至少 ${group.minCount} 个标签`;
     }
     if (!draft.edit) {
+      if (context.canCreateTopic === false) errors.categoryId = '当前账号不能创建主题';
       if (draft.postVoting && !context.postVotingEnabled) errors.categoryId = '当前站点未开放帖子投票话题';
       if (category?.onlyPostVoting && !draft.postVoting) errors.categoryId = '此版块只允许帖子投票话题';
     }

@@ -502,7 +502,10 @@ function ReplyItemPart({
     reply.isOp || (source === 'v2ex' && topicAuthor && reply.author && reply.author === topicAuthor)
   );
   const nodeSeekReplyReactionStats = source === 'nodeseek' ? nodeSeekReactionStats(reply) : [];
-  const canReply = decisionFor({ action: 'reply' }).allowed;
+  const canReply =
+    reply.postType !== 4 &&
+    decisionFor({ action: 'reply', reply }).allowed &&
+    (source !== 'yaohuo' || Boolean(reply.floor && reply.authorId));
   const canEdit = decisionFor({ action: 'edit', reply }).allowed;
   const canDelete = decisionFor({ action: 'delete', reply }).allowed;
   const interactionDecision = (interaction: InteractionType) =>
@@ -623,6 +626,11 @@ function ReplyItemPart({
                   ) : null}
                   {reply.wiki ? (
                     <Text style={[styles.replyContextBadge, topicStatusBadgeColorStyle('info', theme)]}>Wiki</Text>
+                  ) : null}
+                  {reply.postType === 4 ? (
+                    <Text style={[styles.replyContextBadge, topicStatusBadgeColorStyle('warning', theme)]}>
+                      工作人员私语
+                    </Text>
                   ) : null}
                   {reply.hidden ? (
                     <Text style={[styles.replyContextBadge, topicStatusBadgeColorStyle('danger', theme)]}>已隐藏</Text>
@@ -747,7 +755,10 @@ function ReplyItemPart({
                                 : sameTopic && onLocateReply({ floor: reference.postNumber })
                             }
                           >
-                            <Text style={[styles.replyMeta, styles.quoteMeta]}>引用 #{reference.postNumber}</Text>
+                            <Text style={[styles.replyMeta, styles.quoteMeta]}>
+                              引用 #{reference.postNumber}
+                              {quotedReply?.postType === 4 ? ' · 工作人员私语' : ''}
+                            </Text>
                           </Pressable>
                         </View>
                       </View>
@@ -910,10 +921,12 @@ function ReplyItemPart({
                       compact
                       active={Boolean(reply.upvoted)}
                       tone="success"
-                      accessibilityLabel={reply.upvoted ? '已点赞' : '点赞'}
+                      accessibilityLabel={
+                        upvoteDecision.reason === 'verify' ? '核对点赞状态' : reply.upvoted ? '已点赞' : '点赞'
+                      }
                       count={reply.upvoteCount}
                       icon={ThumbsUp}
-                      label="赞"
+                      label={upvoteDecision.reason === 'verify' ? '赞待核对' : '赞'}
                       pending={upvoteDecision.reason === 'pending'}
                       styles={styles}
                       theme={theme}
@@ -929,10 +942,12 @@ function ReplyItemPart({
                       compact
                       active={Boolean(reply.liked)}
                       tone="warning"
-                      accessibilityLabel={reply.liked ? '已加鸡腿' : '加鸡腿'}
+                      accessibilityLabel={
+                        likeDecision.reason === 'verify' ? '核对鸡腿状态' : reply.liked ? '已加鸡腿' : '加鸡腿'
+                      }
                       count={reply.likeCount}
                       icon={Drumstick}
-                      label="鸡腿"
+                      label={likeDecision.reason === 'verify' ? '鸡腿待核对' : '鸡腿'}
                       pending={likeDecision.reason === 'pending'}
                       styles={styles}
                       theme={theme}
@@ -948,10 +963,12 @@ function ReplyItemPart({
                       compact
                       active={Boolean(reply.disliked)}
                       tone="danger"
-                      accessibilityLabel={reply.disliked ? '已反对' : '反对'}
+                      accessibilityLabel={
+                        dislikeDecision.reason === 'verify' ? '核对反对状态' : reply.disliked ? '已反对' : '反对'
+                      }
                       count={reply.dislikeCount}
                       icon={ThumbsDown}
-                      label="反对"
+                      label={dislikeDecision.reason === 'verify' ? '反对待核对' : '反对'}
                       pending={dislikeDecision.reason === 'pending'}
                       styles={styles}
                       theme={theme}

@@ -57,7 +57,8 @@ import {
   fetchLinuxDoJson,
   fetchLinuxDoJsonWithMeta,
   getLinuxDoConversationPage,
-  getLinuxDoReply
+  getLinuxDoReply,
+  readLinuxDoReplyTarget
 } from '@/sources/linuxdo/reader';
 import { LINUXDO_BASE_URL } from '@/sources/linuxdo/protocol';
 import { runLinuxDoAction } from '@/sources/linuxdo/actionClient';
@@ -231,7 +232,13 @@ function parseNotification(value: unknown, ownUsername?: string): ForumNotificat
     (chatChannelId && text(data, 'chat_channel_title')) ||
     text(data, 'message', 'badge_name') ||
     '站内消息';
-  const preview = textContentFromHtml(text(data, 'excerpt', 'post_excerpt', 'description'));
+  const previewText = textContentFromHtml(text(data, 'excerpt', 'post_excerpt', 'description'));
+  const preview =
+    !isChatNotification && Number(value.post_type ?? data.post_type) === 4
+      ? previewText
+        ? `工作人员私语 · ${previewText}`
+        : '工作人员私语'
+      : previewText;
   const avatarTemplate = text(value, 'acting_user_avatar_template') || text(data, 'avatar_template');
   const kind = notificationKind(value.notification_type);
   const topicUrl = topicId ? baseUrl + discourseTopicPath(topicId, slug, postNumber) : '';
@@ -568,7 +575,7 @@ const readOptions = (options: NotificationAdapterAccess) => ({
   fetcher: options.fetcher,
   signal: options.signal,
   timeoutMs: options.timeoutMs,
-  linuxDoAccess: { authenticated: true, userAgent: options.userAgent }
+  linuxDoAccess: { authenticated: true, userAgent: options.userAgent, identityKey: options.identityKey }
 });
 
 function conversationBody(reply: Reply) {
@@ -599,6 +606,7 @@ function conversationMessages(
   return {
     messages: page.items.map((reply) => ({
       id: String(reply.commentId),
+      postNumber: reply.floor,
       author: reply.author,
       ...((reply.systemAction || reply.actionCode) && !hasRenderableHtmlContent(reply.contentHtml)
         ? {
@@ -609,7 +617,9 @@ function conversationMessages(
                   ? '重新打开了会话'
                   : '更新了会话'
           }
-        : { contentHtml: conversationBody(reply) }),
+        : {
+            contentHtml: (reply.postType === 4 ? '<p><strong>工作人员私语</strong></p>' : '') + conversationBody(reply)
+          }),
       createdAt: reply.createdAt || null,
       mine: Boolean(username && reply.authorId?.toLowerCase() === username)
     })),
@@ -1166,17 +1176,18 @@ export const linuxDoNotificationAdapter = {
       };
     }
     if (item.target.type === 'private-conversation') {
-      const page = await getLinuxDoConversationPage(item.target.conversationId, {
-        ...readOptions(options),
-        trackVisit: true
-      });
+      const page = await getLinuxDoConversationPage(item.target.conversationId, readOptions(options));
       const history = conversationMessages(page, options.username);
       return {
         notification: withoutOwnConversationActor(item, options.username),
         title: page.topic.title,
         messages: history.messages,
         messageHistory: { olderCursor: history.olderCursor },
-        reply: { format: 'markdown' },
+        privateLastReadPostNumber: page.lastReadPostNumber,
+        reply: {
+          format: 'markdown',
+          ...(page.topic.canCreatePost === true ? {} : { disabledReason: '原站未确认当前账号可回复此私信。' })
+        },
         topic: page.topic
       };
     }
@@ -1201,6 +1212,7 @@ export const linuxDoNotificationAdapter = {
     }
     let contentHtml: string;
     let policy: DiscoursePostPolicy | undefined;
+    let whisper: boolean;
     let author = item.actor.name;
     let createdAt = item.createdAt || '';
     if (item.target.postId) {
@@ -1215,12 +1227,14 @@ export const linuxDoNotificationAdapter = {
       const cooked = text(data, 'cooked');
       if (!cooked) throw new Error('站内消息对应的帖子内容未找到');
       contentHtml = sanitizeLinuxDoContentHtml(cooked, undefined);
+      whisper = Number(data.post_type) === 4;
       policy = discoursePostPolicy(data);
       author = discourseDisplayName(data) || text(data, 'username') || author;
       createdAt = toIsoString(text(data, 'created_at')) || createdAt;
     } else if (item.target.postNumber) {
       const reply = await getLinuxDoReply(item.target.topicId, item.target.postNumber, readOptions(options));
       contentHtml = reply.contentHtml;
+      whisper = reply.postType === 4;
       policy = reply.policy;
       author = reply.author || author;
       createdAt = reply.createdAt || createdAt;
@@ -1230,7 +1244,7 @@ export const linuxDoNotificationAdapter = {
     return {
       notification: item,
       title: item.title,
-      contentHtml,
+      contentHtml: (whisper ? '<p><strong>工作人员私语</strong></p>' : '') + contentHtml,
       ...(policy ? { policy } : {}),
       topic: {
         source: 'linuxdo',
@@ -1301,11 +1315,13 @@ export const linuxDoNotificationAdapter = {
     if (item.target.type !== 'private-conversation' || !/^\d+$/.test(item.target.conversationId)) {
       throw new Error('私信会话标识不正确');
     }
+    if (!content.trim()) throw new Error('请输入回复内容');
     const request = buildDiscourseActionRequest({
       type: 'reply',
       topicId: item.target.conversationId,
       content
     });
+    await readLinuxDoReplyTarget(item.target.conversationId, { ...readOptions(options), expectPrivateMessage: true });
     const result = await runLinuxDoAction({
       request,
       fetcher: options.fetcher,
@@ -1323,7 +1339,8 @@ export const linuxDoNotificationAdapter = {
   async markRead(
     item: ForumNotification,
     detail: NotificationDetail,
-    options: NotificationAdapterAccess
+    options: NotificationAdapterAccess,
+    privateTopicTimings?: Parameters<NotificationAdapter['markRead']>[3]
   ): Promise<NotificationMarkResult> {
     if (item.target.type === 'chat-thread') return { confirmed: false };
     if (item.remoteReadId) return runMarkRead(item.remoteReadId, options);
@@ -1331,8 +1348,55 @@ export const linuxDoNotificationAdapter = {
       const latest = detail.messages?.at(-1);
       return latest ? runMarkRead(latest.id, options, item.target.channelId) : { confirmed: false };
     }
-    if (item.target.type === 'private-conversation' && item.id === `private-topic:${item.target.conversationId}`)
-      return { confirmed: true };
+    if (item.target.type === 'private-conversation' && item.id === `private-topic:${item.target.conversationId}`) {
+      const id = item.target.conversationId;
+      const entries = Object.entries(privateTopicTimings?.timings ?? {});
+      const topicTime = privateTopicTimings?.topicTime;
+      if (
+        detail.topic?.id !== id ||
+        detail.topic.isPrivateMessage !== true ||
+        typeof topicTime !== 'number' ||
+        !Number.isSafeInteger(topicTime) ||
+        topicTime <= 0 ||
+        !entries.length ||
+        entries.some(
+          ([floor, time]) => !positiveInteger(floor) || !Number.isSafeInteger(time) || time <= 0 || time > topicTime
+        )
+      )
+        return { confirmed: false, message: '需要先阅读可见的私信楼层' };
+      const readTarget = () =>
+        readLinuxDoReplyTarget(id, { ...readOptions(options), expectPrivateMessage: true }, false);
+      const observedFloor = Math.max(...entries.map(([floor]) => Number(floor)));
+      let reading = await readTarget();
+      if ((positiveInteger(reading.last_read_post_number) ?? 0) < observedFloor) {
+        const body = new URLSearchParams({ topic_id: id, topic_time: String(topicTime) });
+        for (const [floor, milliseconds] of entries) body.set(`timings[${floor}]`, String(milliseconds));
+        await runLinuxDoAction({
+          request: {
+            path: '/topics/timings',
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/x-www-form-urlencoded',
+              'X-SILENCE-LOGGER': 'true',
+              'Discourse-Background': 'true'
+            },
+            body: body.toString()
+          },
+          fetcher: options.fetcher,
+          signal: options.signal,
+          timeoutMs: options.timeoutMs,
+          userAgent: options.userAgent
+        });
+        reading = await readTarget();
+      }
+      const lastRead = positiveInteger(reading.last_read_post_number) ?? 0;
+      return {
+        confirmed: lastRead >= observedFloor,
+        remainingUnread:
+          (positiveInteger(reading.highest_post_number) ?? 0) > lastRead ||
+          (positiveInteger(reading.unread_posts) ?? 0) > 0
+      };
+    }
     return runMarkRead(item.id, options);
   },
 

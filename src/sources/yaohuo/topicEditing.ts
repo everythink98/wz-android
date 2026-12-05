@@ -10,7 +10,7 @@ import {
 import { fetchWithTimeout, withRequestBeforeSend, type Fetcher } from '@/platform/network/request';
 import { withBrowserFetchIntent } from '@/platform/network/browserFetchIntent';
 import { YAOHUO_ACTION_HEADERS } from './actionClient';
-import { requireYaohuoRequestUrl, extractYaohuoUserIdFromHref } from './protocol';
+import { requireYaohuoRequestUrl, extractYaohuoUserIdFromHref, yaohuoReceiptTip } from './protocol';
 import { yaohuoLoginRequirementReason } from './sessionParser';
 
 type Options = { fetcher: Fetcher; userAgent: string; signal?: AbortSignal };
@@ -161,8 +161,10 @@ export async function editYaohuoTopic(options: Options & { draft: TopicDraft }):
   const onTargetPage = receiptUrl.pathname.toLowerCase() === `/bbs-${target.topicId}.html`;
   if (!onEditPage && !onTargetPage) return unknown;
   const root = parseHtml(html);
-  const tip = root.querySelectorAll('.tip').find((node) => !node.closest('.bbscontent, .recontent, blockquote'));
-  const message = elementText(tip) || textContentFromHtml(html);
+  const tip = yaohuoReceiptTip(root);
+  const message =
+    elementText(tip) ||
+    (onEditPage && !root.querySelector('form, a[href], nav, blockquote, article') ? textContentFromHtml(html) : '');
   if (
     tip &&
     message.length <= 200 &&
@@ -171,6 +173,7 @@ export async function editYaohuoTopic(options: Options & { draft: TopicDraft }):
     return { status: 'rejected', message };
   if (
     response.ok &&
+    onEditPage &&
     /^(?:修改|编辑)(?:帖子|主题)?成功[！!。\s]*(?:跳转中[.。…]*\s*)?(?:返回|查看帖子|查看主题)?$/.test(message)
   )
     return { status: 'saved', message: '修改已保存' };

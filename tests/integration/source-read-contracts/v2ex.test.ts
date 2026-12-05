@@ -213,7 +213,8 @@ describe('Android local sources', () => {
     expect(first.items[0]).toMatchObject({ id: '121', categoryId: 'create' });
     expect(second.items[0]).toMatchObject({ id: '122', author: 'bob' });
     expect(topic.contentHtml).toContain('detail');
-    expect(replies.items[0]).toMatchObject({ author: 'bob', floor: 1 });
+    expect(replies.items[0]).toMatchObject({ author: 'bob' });
+    expect(replies.items[0]?.floor).toBeUndefined();
     expect(search.items[0]).toMatchObject({ id: '121', title: 'V2EX search' });
     expect(fetcher.mock.calls.map((call) => call[0]).join('\n')).not.toMatch(
       /\/api\/feed|http:\/\/10\.0\.2\.2|http:\/\/127\.0\.0\.1:3000/
@@ -325,6 +326,7 @@ describe('Android local sources', () => {
             </span>
             <td width="70" align="right"><a href="/t/822#reply8" class="count_livid">8</a></td>
           </div>
+          <div class="cell item"><a class="topic-link" href="/t/821">Tail</a></div>
           <a href="/recent">更多新主题</a>
         `)
       ],
@@ -344,8 +346,62 @@ describe('Android local sources', () => {
       title: 'V2EX hot topic',
       replyCount: 8
     });
-    expect(feed.hasMore).toBe(false);
-    expect(feed.nextPage).toBeNull();
+    expect(feed.hasMore).toBe(true);
+    const tail = await getFeed({
+      source: 'v2ex',
+      feedFilter: 'hot',
+      limit: 1,
+      fetcher,
+      page: feed.nextPage ?? undefined,
+      cursor: feed.nextCursor ?? undefined
+    });
+    expect(tail.items.map(({ id }) => id)).toEqual(['821']);
+    expect(tail.hasMore).toBe(false);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it('delivers the complete V2EX all tab in order before reading and deduplicating /recent', async () => {
+    const ids = Array.from({ length: 31 }, (_, index) => String(900 - index));
+    const rows = (ids: string[]) =>
+      ids.map((id) => `<div class="cell item"><a class="topic-link" href="/t/${id}">主题 ${id}</a></div>`).join('');
+    const fetcher = routeFetcher([
+      [
+        { exact: 'https://www.v2ex.com/?tab=all' },
+        html(`<div id="Main"><div class="box">${rows(ids)}<a href="/recent">更多新主题</a></div></div>`)
+      ],
+      [{ exact: 'https://www.v2ex.com/recent?p=1' }, html(rows(['900', '870', '869']))],
+      [
+        /.*/,
+        (url) => {
+          throw new Error(`unexpected ${url}`);
+        }
+      ]
+    ]);
+    const first = await getFeed({ source: 'v2ex', feedFilter: 'all', limit: 30, fetcher });
+    const tail = await getFeed({
+      source: 'v2ex',
+      feedFilter: 'all',
+      limit: 30,
+      fetcher,
+      page: first.nextPage ?? undefined,
+      cursor: first.nextCursor ?? undefined
+    });
+    expect([...first.items, ...tail.items].map(({ id }) => id)).toEqual(ids);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    const recent = await getFeed({
+      source: 'v2ex',
+      feedFilter: 'all',
+      limit: 30,
+      fetcher,
+      page: tail.nextPage ?? undefined,
+      cursor: tail.nextCursor ?? undefined
+    });
+    expect(recent.items.map(({ id }) => id)).toEqual(['869']);
+    expect(recent.hasMore).toBe(false);
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
+      'https://www.v2ex.com/?tab=all',
+      'https://www.v2ex.com/recent?p=1'
+    ]);
   });
 
   it('ignores malformed V2EX node links without dropping the topic', async () => {
@@ -1522,8 +1578,8 @@ describe('Android local sources', () => {
 
     expect(replies.totalCount).toBe(2);
     expect(replies.items.map(({ author, commentId, floor }) => ({ author, commentId, floor }))).toEqual([
-      { author: 'alice', commentId: 7201, floor: 1 },
-      { author: 'bob', commentId: 7202, floor: 2 }
+      { author: 'alice', commentId: 7201, floor: undefined },
+      { author: 'bob', commentId: 7202, floor: undefined }
     ]);
     expect(sourceDiagnosticSummary(replies)).toMatchObject({
       parserVariant: 'api-topic-fallback',
@@ -1718,9 +1774,42 @@ describe('Android local sources', () => {
       position: { kind: 'start' },
       fetcher
     });
-    expect(replies.items.map(({ floor }) => floor)).toEqual([1, 2]);
+    expect(replies.items.map(({ floor }) => floor)).toEqual([undefined, undefined]);
     expect(replies).toMatchObject({ completeness: 'partial', totalCount: 3 });
   });
+
+  it.each([
+    { count: undefined, replies: { error: 'unavailable' }, empty: false },
+    { count: 0, replies: { error: 'unavailable' }, empty: false },
+    { count: 0, replies: [], empty: true }
+  ])(
+    'requires an actual reply array to confirm an empty V2EX topic ($count, empty=$empty)',
+    async ({ count, replies, empty }) => {
+      const fetcher = routeFetcher([
+        ['/api/topics/show.json', jsonResponse([{ id: 824, title: 'V2EX fixture', replies: count }])],
+        [
+          { exact: 'https://www.v2ex.com/t/824' },
+          () => {
+            throw new Error('origin HTML unavailable');
+          }
+        ],
+        ['/api/replies/show.json', jsonResponse(replies)]
+      ]);
+      const topic = await getTopic({ source: 'v2ex', id: '824', fetcher });
+      expect(topic).toMatchObject({ replyCompleteness: 'partial' });
+      expect(topic.replyWatermark).toBeUndefined();
+      if (count === undefined) expect(topic.replyCount).toBeUndefined();
+      const result = getReplies({ source: 'v2ex', id: '824', order: 'oldest', position: { kind: 'start' }, fetcher });
+      if (empty)
+        await expect(result).resolves.toMatchObject({
+          items: [],
+          completeness: 'complete',
+          totalCount: 0,
+          replyWatermark: 0
+        });
+      else await expect(result).rejects.toThrow();
+    }
+  );
 
   it('drops an empty API record without declaring the remaining row complete', async () => {
     const fetcher = routeFetcher([
@@ -1758,7 +1847,7 @@ describe('Android local sources', () => {
     });
 
     expect(replies.items.map(({ commentId, floor }) => ({ commentId, floor }))).toEqual([
-      { commentId: 7901, floor: 1 }
+      { commentId: 7901, floor: undefined }
     ]);
     expect(replies).toMatchObject({ completeness: 'partial', totalCount: 2 });
   });
@@ -1804,10 +1893,10 @@ describe('Android local sources', () => {
     });
 
     expect(replies.items.map(({ commentId, floor }) => ({ commentId, floor }))).toEqual([
-      { commentId: 7961, floor: 1 },
-      { commentId: 7962, floor: 2 },
-      { commentId: 7963, floor: 3 },
-      { commentId: 7964, floor: 4 }
+      { commentId: 7961, floor: undefined },
+      { commentId: 7962, floor: undefined },
+      { commentId: 7963, floor: undefined },
+      { commentId: 7964, floor: undefined }
     ]);
     expect(replies).toMatchObject({ completeness: 'complete', totalCount: 4 });
   });
@@ -1972,6 +2061,31 @@ describe('Android local sources', () => {
     const search = await searchTopics({ source: 'v2ex', query: 'gpt', fetcher });
 
     expect(search.items[0]).toMatchObject({ source: 'v2ex', id: '934576', title: 'GPT search result' });
+  });
+
+  it('passes empty and partial SOV2EX timeouts through and applies exclusions to the body excerpt', async () => {
+    const search = (hits: unknown[]) =>
+      searchTopics({
+        source: 'v2ex',
+        query: '主题 -排除词',
+        fetcher: async () => jsonResponse({ total: 2, hits, timed_out: true })
+      });
+    const result = await search([
+      {
+        _source: { id: 1, title: '主题一', content: '后备正文' },
+        highlight: { title: ['主题一'], content: ['<em>排除词</em>'] }
+      },
+      {
+        _source: { id: 2, title: '主题二', created: '2026-05-20T00:00:00Z', replies: 0 },
+        highlight: { title: ['主题二'], 'reply_list.content': ['来自<em>回复的摘要</em>'] }
+      }
+    ]);
+    expect(result.items).toMatchObject([
+      { id: '2', excerpt: '来自回复的摘要', replyCount: 0, createdAt: '2026-05-20T00:00:00.000Z' }
+    ]);
+    expect(result.items[0]?.lastReplyAt).toBeUndefined();
+    expect(result.timedOut).toBe(true);
+    await expect(search([])).resolves.toMatchObject({ items: [], timedOut: true });
   });
 
   it.each([

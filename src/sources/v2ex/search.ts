@@ -52,16 +52,33 @@ function highlightText(highlight: unknown) {
   if (!isRecord(highlight)) {
     return '';
   }
-  for (const key of ['title', 'content', 'reply_list.content', 'postscript_list.content']) {
+  for (const key of ['content', 'reply_list.content', 'postscript_list.content']) {
     const value = highlight[key];
-    if (Array.isArray(value) && value.length) {
-      return value.join(' ');
+    if (Array.isArray(value)) {
+      const fragments = value.filter((item): item is string => typeof item === 'string' && Boolean(item.trim()));
+      if (fragments.length) return fragments.join(' ');
     }
     if (typeof value === 'string' && value.trim()) {
       return value;
     }
   }
   return '';
+}
+
+function publicationTime(value: unknown) {
+  if (typeof value === 'number') return Number.isSafeInteger(value) && value > 0 ? toIsoString(value) : '';
+  if (typeof value !== 'string') return '';
+  const date = value.match(/^(\d{4})-(\d{2})-(\d{2})T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?$/);
+  if (!date) return '';
+  const [, year, month, day] = date;
+  const calendar = new Date(Date.UTC(Number(year), Number(month) - 1, Number(day)));
+  if (
+    calendar.getUTCFullYear() !== Number(year) ||
+    calendar.getUTCMonth() + 1 !== Number(month) ||
+    calendar.getUTCDate() !== Number(day)
+  )
+    return '';
+  return toIsoString(/\.\d+$/.test(value) ? `${value}Z` : value);
 }
 
 export async function searchV2ex(
@@ -109,7 +126,7 @@ export async function searchV2ex(
       if (!id) {
         return null;
       }
-      const createdAt = toIsoString(source.created);
+      const createdAt = publicationTime(source.created);
       const accessRequirement = accessRequirementFromObject(source);
       const highlighted = highlightText(isRecord(hit) ? hit.highlight : undefined);
       return {
@@ -120,8 +137,10 @@ export async function searchV2ex(
         category: typeof source.node === 'string' && !/^\d+$/.test(source.node) ? source.node : undefined,
         url: `${BASE_URL}/t/${id}`,
         createdAt,
-        lastReplyAt: createdAt || undefined,
-        replyCount: Number(source.replies || 0),
+        replyCount:
+          typeof source.replies === 'number' && Number.isSafeInteger(source.replies) && source.replies >= 0
+            ? source.replies
+            : undefined,
         excerpt: highlighted
           ? textExcerptFromPlainText(highlighted.replace(/<\/?em>/gi, ''))
           : textExcerptFromPlainText(source.content || ''),
@@ -130,6 +149,7 @@ export async function searchV2ex(
     })
     .filter(Boolean) as Topic[];
   const total = sov2exTotal(data);
+  const timedOut = isRecord(data) && (data.timed_out === true || (isRecord(data.data) && data.data.timed_out === true));
   const hasMore =
     hits.length > 0 &&
     from + hits.length < SOV2EX_MAX_PAGING_DEPTH &&
@@ -137,6 +157,7 @@ export async function searchV2ex(
   const result = {
     items,
     errors: {},
+    ...(timedOut ? { timedOut: true as const } : {}),
     hasMore,
     nextPage: hasMore ? page + 1 : null
   };
@@ -145,7 +166,8 @@ export async function searchV2ex(
     candidateCount: hits.length,
     validCount: items.length,
     droppedCount: Math.max(0, hits.length - items.length),
-    isExpectedEmpty: hits.length === 0,
+    isExpectedEmpty: hits.length === 0 && !timedOut,
+    hasDegradation: timedOut,
     hasRepeatedCursor: result.nextPage === page
   });
 }

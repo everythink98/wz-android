@@ -3,6 +3,7 @@ type LinuxDoPollResults = 'always' | 'on_vote' | 'on_close' | 'staff_only';
 type LinuxDoPollGroup = { id: number; name: string; displayName: string };
 export type LinuxDoPollCapabilities = {
   groups: LinuxDoPollGroup[];
+  viewerGroups?: string[];
   canUseStaffResults: boolean;
   maxOptions?: number;
   minTrust?: number;

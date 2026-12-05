@@ -37,16 +37,18 @@ export function parseYaohuoUserProfileDocument(
   const levelLabel = yaohuoProfileLevelLabel(visibleText);
   const stats = profileStats(root, visibleText);
   const seen = new Set<string>();
-  const rows = [...root.querySelectorAll('.listdata, div.line1, div.line2'), ...root.querySelectorAll('a[href]')];
+  const rows = root.querySelectorAll(
+    '.uinfo-topics a[href], .uinfo-posts a[href], [data-activity="topics"] a[href], .user-topic-list a[href]'
+  );
   const topics = rows.flatMap((row) => {
-    const link = row.rawTagName === 'a' ? row : row.querySelector('a[href]');
+    const link = row;
     const title = elementText(link);
     const { id: topicId, classId, url: topicUrl } = extractTopicParts(link?.getAttribute('href'));
     if (!topicId || !title || seen.has(topicId)) {
       return [];
     }
     seen.add(topicId);
-    const text = elementText(row).replace(title, ' ');
+    const text = elementText(link.closest('.listdata, .line1, .line2, li, .post-item') || link).replace(title, ' ');
     const timeText = yaohuoDisplayTimeText(text);
     const createdAt = parseYaohuoDate(timeText || text);
     return [
@@ -61,9 +63,7 @@ export function parseYaohuoUserProfileDocument(
         category: classId ? categoryNames.get(classId) : undefined,
         url: topicUrl || `${BASE_URL}/bbs-${topicId}.html`,
         createdAt,
-        lastReplyAt: createdAt || undefined,
         ...(timeText ? { displayTimeText: timeText } : {}),
-        replyCount: 0,
         ...(levelLabel ? { authorLevelLabel: levelLabel } : {})
       }
     ];
@@ -105,8 +105,12 @@ export function parseYaohuoUserRepliesDocument(
     `^(?:${escapedAuthor}|${escapedId})(?=\\s|\\(|#|$)\\s*(?:\\(${escapedId}\\)\\s*)?`,
     'i'
   );
-  const replyRows = root.querySelectorAll('div.listdata, div.line1, div.line2');
-  const rows = replyRows.length ? replyRows : root.querySelectorAll('div');
+  const legacyRows = root.querySelectorAll('div.listdata, div.line1, div.line2');
+  const rows = (legacyRows.length ? legacyRows : root.querySelectorAll('div')).filter(
+    (row) =>
+      !row.closest('.recommend, .recommended, .related-topics, .bbscontent, blockquote') &&
+      (legacyRows.length || row.children.some((child) => child.matches('a[href]')))
+  );
   let candidateCount = 0;
   const replies = rows
     .map((row, index) => {
@@ -127,6 +131,7 @@ export function parseYaohuoUserRepliesDocument(
       const topicTitle = !linkText || linkText === '查看' ? '查看原帖' : linkText;
       const bodyWithPrefix = dateText ? text.slice(0, -dateText.length) : text;
       const authorMatch = bodyWithPrefix.match(authorPrefix);
+      if (!authorMatch) return null;
       const body = bodyWithPrefix.slice(authorMatch?.[0].length ?? 0);
       const floorMatch = authorMatch ? body.match(/^#\s*(\d+)\s*/) : null;
       const floorNumber = Number(floorMatch?.[1]);
@@ -135,8 +140,8 @@ export function parseYaohuoUserRepliesDocument(
       const excerpt = textExcerptFromPlainText(contentText);
       const replyIdentity = floor
         ? `${topicId}:${floor}`
-        : contentText || createdAt
-          ? [topicId, '', createdAt || '', contentText].join(':')
+        : contentText
+          ? [topicId, contentText].join(':')
           : `${topicId}:row:${index}`;
       if (seen.has(replyIdentity)) {
         return null;

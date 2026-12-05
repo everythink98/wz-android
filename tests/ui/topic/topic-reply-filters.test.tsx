@@ -2014,7 +2014,7 @@ describe('Topic reply filters', () => {
             canUseLinuxDoActions
             canUseNodeSeekActions
             selectedTopic={opening}
-            topicDetail={{ ...opening, closed }}
+            topicDetail={{ ...opening, closed, canCreatePost: !closed }}
             topicReplies={sourceReplies}
           />
         );
@@ -6260,7 +6260,12 @@ describe('Topic reply filters', () => {
 
   it('opens the floor picker above its left footer and sends typed floors to the in-page locator', async () => {
     jest.mocked(nativeHostMocks.view.measureInWindow).mockImplementation((callback) => callback(16, 650, 112, 56));
-    const writableTopic: TopicDetail = { ...topic, source: 'linuxdo', url: 'https://linux.do/t/1' };
+    const writableTopic: TopicDetail = {
+      ...topic,
+      source: 'linuxdo',
+      url: 'https://linux.do/t/1',
+      canCreatePost: true
+    };
     const onLocateReply = jest.fn(async (_target: ReplyLocationTarget) => 'completed');
     const view = await render(
       <TopicFilterHarness
@@ -6330,6 +6335,7 @@ describe('Topic reply filters', () => {
       ...topic,
       source: 'linuxdo',
       url: 'https://linux.do/t/1',
+      canCreatePost: true,
       replyWatermark: 120
     };
     const onLocateReply = jest.fn(async (_target: ReplyLocationTarget) => 'completed');
@@ -6498,7 +6504,12 @@ describe('Topic reply filters', () => {
   });
 
   it('hides the topic reply action while reading down and reveals it on a deliberate upward scroll', async () => {
-    const writableTopic: TopicDetail = { ...topic, source: 'linuxdo', url: 'https://linux.do/t/1' };
+    const writableTopic: TopicDetail = {
+      ...topic,
+      source: 'linuxdo',
+      url: 'https://linux.do/t/1',
+      canCreatePost: true
+    };
     const screen = (item = writableTopic) => (
       <TopicFilterHarness canUseLinuxDoActions selectedTopic={item} topicDetail={item} />
     );
@@ -6545,7 +6556,12 @@ describe('Topic reply filters', () => {
   });
 
   it('reserves room for the floating reply action and keeps the reading layout and draft during composition', async () => {
-    const writableTopic: TopicDetail = { ...topic, source: 'linuxdo', url: 'https://linux.do/t/1' };
+    const writableTopic: TopicDetail = {
+      ...topic,
+      source: 'linuxdo',
+      url: 'https://linux.do/t/1',
+      canCreatePost: true
+    };
     const hook = await renderHook(() => useTopicSessionController({ notify: jest.fn(), topic: writableTopic }));
     const screen = (appActive = true) => (
       <TopicFilterHarness

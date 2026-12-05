@@ -1,4 +1,5 @@
-import { hashKey, QueryClient, type InfiniteData, type QueryKey } from '@tanstack/react-query';
+import { hashKey, queryOptions, QueryClient, type InfiniteData, type QueryKey } from '@tanstack/react-query';
+import type { LinuxDoPollCapabilities } from '@/domain/forum/linuxDoPoll';
 import type { SourceSearchFilter } from '@/domain/forum/searchFilters';
 import { isSessionSource, type DiscourseSource, type NotificationSource } from '@/domain/forum/sourceCatalog';
 import type { FeedSource, ReplyOrder, Source } from '@/domain/forum/models';
@@ -38,6 +39,18 @@ const accountDataPrefix = (source: AccountDataSource, kind: AccountDataKind) =>
   ['forum', source, 'account-data', kind] as const;
 const levelProfilePrefix = (source: Source) => ['forum', source, 'level'] as const;
 
+export function linuxDoPollCapabilitiesQuery(
+  identityKey: string | undefined,
+  sessionEpoch: number | undefined,
+  queryFn: (context: { signal: AbortSignal }) => Promise<LinuxDoPollCapabilities>
+) {
+  return queryOptions({
+    queryKey: forumQueryKeys.linuxDoPollCapabilities(identityKey, sessionEpoch),
+    staleTime: 5 * 60_000,
+    queryFn
+  });
+}
+
 // Pending writes must survive the cleanup of site read caches.
 const writeReceiptRootKey = ['forum-write-receipts'] as const;
 const writeReceiptSourceKey = (source: Source) => [...writeReceiptRootKey, source] as const;
@@ -58,6 +71,12 @@ export const forumWriteReceiptKeys = {
 
 export const forumQueryKeys = {
   all: ['forum'] as const,
+  topicActionReads: (
+    source?: AccountDataSource,
+    scope?: { identityKey?: string; sessionEpoch?: number; topicKey?: string }
+  ) => ['forum', source, 'topic-action-reads', scope] as const,
+  linuxDoPollCapabilities: (identityKey: string | undefined, sessionEpoch: number | undefined) =>
+    ['forum', 'linuxdo', 'poll-capabilities', { identityKey, sessionEpoch }] as const,
   source: (source: FeedSource) => ['forum', source] as const,
   v2exNodeDirectory: ['forum', 'v2ex', 'node-directory'] as const,
   searchAuthorLabels: (sessionEpoch: number, readPlanScope: string) =>
@@ -205,11 +224,13 @@ export const forumQueryKeys = {
       { ...(readPlanScope ? { readPlanScope } : {}), sessionEpoch: scope.linuxdo, query }
     ] as const,
   topic: ({
+    expectPrivateMessage,
     readPlanScope,
     scope,
     source,
     topicId
   }: {
+    expectPrivateMessage?: boolean;
     readPlanScope?: string;
     scope: ForumSessionEpochs;
     source: Source;
@@ -220,6 +241,7 @@ export const forumQueryKeys = {
       source,
       'topic',
       {
+        ...(expectPrivateMessage ? { expectPrivateMessage } : {}),
         ...(readPlanScope ? { readPlanScope } : {}),
         sessionEpoch: sessionEpochKey(source, scope),
         topicId

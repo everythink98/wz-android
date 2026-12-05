@@ -643,11 +643,12 @@ describe('Android local sources', () => {
           }
         ],
         post_stream: {
-          stream: [2001, 2002],
+          stream: [2001, 2002, 2003, 2004],
           posts: [
             {
               id: 2001,
               post_number: 1,
+              post_type: 1,
               username: 'alice',
               cooked: '<p>body</p>',
               created_at: '2026-06-04T00:00:00.000Z',
@@ -672,7 +673,9 @@ describe('Android local sources', () => {
               post_folding_status: { status: 'folded' },
               reactions: [{ id: 'distorted_face', count: 3 }],
               boosts: [{ id: 9 }, { id: 10 }]
-            }
+            },
+            { id: 2003, post_number: 3, post_type: 3, username: 'bob', cooked: '<p>system event</p>' },
+            { id: 2004, post_number: 4, post_type: 4, username: 'bob', cooked: '<p>staff note</p>', can_edit: true }
           ]
         }
       })
@@ -681,6 +684,7 @@ describe('Android local sources', () => {
     const topic = await getTopic({ source: 'linuxdo', id: '407', fetcher });
 
     expect(topic).toMatchObject({
+      postType: 1,
       tags: ['人工智能'],
       closed: true,
       pinned: true,
@@ -703,6 +707,9 @@ describe('Android local sources', () => {
       reactionSummary: [{ id: 'distorted_face', count: 3 }],
       siteExtension: { boostCount: 2, needsApproval: true }
     });
+    expect(topic.replies[1]).toMatchObject({ postType: 3, systemAction: true });
+    expect(topic.replies[2]).toMatchObject({ postType: 4, contentHtml: '<p>staff note</p>', canEdit: true });
+    expect(topic.replies[2]?.systemAction).toBeUndefined();
   });
 
   it('uses linux.do boost_count when the boosts array is empty', async () => {

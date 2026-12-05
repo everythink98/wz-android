@@ -621,6 +621,7 @@ describe('feed read', () => {
         `<div class="listdata"><a href="/bbs-${index + 1}.html">test ${index}${index === 0 ? ' excluded' : ''}</a>/alice/阅1/05-20 10:00</div>`
     ).join('');
     const fetcher = vi.fn(async (input: string) => {
+      if (input.endsWith('/bbs/')) return new Response('<a href="/bbs/book_list.aspx?classid=299">拼团互助</a>');
       if (input.includes('book_list.aspx')) return new Response(list);
       if (input.includes('favlist.aspx')) return new Response('');
       if (input.includes('book_re.aspx'))
@@ -632,8 +633,8 @@ describe('feed read', () => {
       throw new Error(`unexpected ${input}`);
     });
     const categories = await getCategories({ source: 'yaohuo', fetcher });
-    expect(categories.items[0]).toMatchObject({ source: 'yaohuo' });
-    expect(fetcher).not.toHaveBeenCalled();
+    expect(categories.items[0]).toMatchObject({ source: 'yaohuo', id: '299', name: '拼团互助' });
+    expect(fetcher).toHaveBeenCalledTimes(1);
     expect(() => getTopic({ source: 'yaohuo', id: '1', fetcher })).toThrow('妖火详情需要主题上下文');
     const feed = await getFeed({ source: 'yaohuo', fetcher });
     expect(feed.items).toHaveLength(30);
@@ -643,7 +644,7 @@ describe('feed read', () => {
       filter: { source: 'yaohuo', category: '177' },
       fetcher
     });
-    expect(new URL(fetcher.mock.calls[1][0]).searchParams.get('key')).toBe('test');
+    expect(new URL(fetcher.mock.calls[2][0]).searchParams.get('key')).toBe('test');
     expect(search.items.map((item) => item.title)).toEqual(Array.from({ length: 29 }, (_, i) => `test ${i + 1}`));
     expect(search.items[0]).toMatchObject({ categoryId: '177' });
     await expect(getTopic({ source: 'yaohuo', id: '1', topic: feed.items[0], fetcher })).resolves.toMatchObject({

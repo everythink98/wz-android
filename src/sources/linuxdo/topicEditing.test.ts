@@ -82,6 +82,7 @@ describe('linux.do own opening edits', () => {
     const transport = createTopicEditTransport('linuxdo');
     const fetcher: typeof transport.fetcher = async (url, init) => {
       const response = await transport.fetcher(url, init);
+      if (url.endsWith('/session/current.json')) return Response.json({ current_user: { username: 'Author' } });
       return url.endsWith('/posts/789.json')
         ? Response.json({ ...(await response.json()), user_id: 42, username: 'Author' })
         : response;

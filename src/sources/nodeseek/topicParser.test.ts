@@ -108,6 +108,28 @@ describe('rendered nested reply rows', () => {
     });
   });
 
+  it.each([
+    { replies: 0, pages: 1, explicit: undefined, expected: undefined },
+    { replies: 0, pages: 1, explicit: '2025-02-01T00:00:00Z', expected: undefined },
+    { replies: 1, pages: 1, explicit: undefined, expected: '2025-02-02T00:00:00.000Z' },
+    { replies: 1, pages: 3, explicit: undefined, expected: undefined },
+    { replies: 1, pages: 3, explicit: '2025-02-05T00:00:00Z', expected: '2025-02-05T00:00:00.000Z' }
+  ])(
+    'uses only confirmed latest activity for $replies replies in $pages pages (explicit $explicit)',
+    ({ replies, pages, explicit, expected }) => {
+      const opening = { commentId: 1, createdDate: '2025-02-01T00:00:00Z' };
+      const raw = {
+        title: 'Activity fixture',
+        ...(replies === 0 ? { replyCount: 0 } : {}),
+        postPageCount: pages,
+        updatedDate: explicit,
+        comments: replies ? [opening, { commentId: 2, createdDate: '2025-02-02T00:00:00Z' }] : [opening]
+      };
+      const detail = normalizePostData(raw, '12', 'https://www.nodeseek.com/post-12-1');
+      expect(detail.lastReplyAt).toBe(expected);
+    }
+  );
+
   it('derives every overlapping reply row with bounded DOM work and keeps the local reply cursor', () => {
     const depth = 512;
     const html =

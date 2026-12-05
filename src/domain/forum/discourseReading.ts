@@ -19,7 +19,11 @@ export function discourseReadingFromJson(raw: unknown): DiscourseTopicReading | 
       : {}),
     ...(nonNegativeInteger(raw.unread_posts) ? { unreadPosts: raw.unread_posts } : {}),
     readPostNumbers: posts.flatMap((post) =>
-      isRecord(post) && post.read === true && nonNegativeInteger(post.post_number) && post.post_number > 0
+      isRecord(post) &&
+      post.read === true &&
+      post.post_type !== 4 &&
+      nonNegativeInteger(post.post_number) &&
+      post.post_number > 0
         ? [post.post_number]
         : []
     )
@@ -59,6 +63,7 @@ export function findReadingResumeReply(replies: readonly Reply[], floor: number)
         reply.floor! > 1 &&
         !reply.hidden &&
         !reply.systemAction &&
+        reply.postType !== 4 &&
         !reply.replyLocationConflict
     )
     .sort((a, b) => a.floor! - b.floor!);

@@ -121,9 +121,16 @@ export function parseYaohuoCurrentUserHtml(html: string, url?: string): UserIden
   const root = parseHtml(html);
   const accountContainers = root.querySelectorAll('div.top2').filter(hasYaohuoSelfAccountNavigation);
   for (const contextNode of accountContainers) {
-    const link = contextNode
-      .querySelectorAll('a[href*="userinfo"], a[href*="touserid"]')
-      .find((candidate) => Boolean(extractUserIdFromHref(candidate.getAttribute('href'))));
+    const profiles = contextNode.querySelectorAll('a[href]').filter((candidate) => {
+      const href = candidate.getAttribute('href') || '';
+      return (
+        Boolean(extractUserIdFromHref(href)) && new URL(href, BASE_URL).pathname.toLowerCase() === '/bbs/userinfo.aspx'
+      );
+    });
+    const ownLinks = profiles.filter((candidate) => /^(空间|我的空间)$/.test(elementText(candidate)));
+    const candidates = ownLinks.length ? ownLinks : profiles;
+    const ids = new Set(candidates.map((candidate) => extractUserIdFromHref(candidate.getAttribute('href'))));
+    const link = ids.size === 1 ? candidates[0] : undefined;
     const id = extractUserIdFromHref(link?.getAttribute('href'));
     const linkUsername = safeYaohuoCurrentUserName(link ? elementText(link) : '');
     const username = linkUsername || id;

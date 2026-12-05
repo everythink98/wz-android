@@ -222,12 +222,9 @@ function usernameFromCurrentUser(data: unknown) {
     return null;
   }
   const sessionUser: Record<string, unknown> = { ...user, ...currentUser, username };
-  const sessionTrustLevel = Math.max(
-    trustLevelFromRecord(data) ?? -1,
-    trustLevelFromRecord(user) ?? -1,
-    trustLevelFromRecord(currentUser) ?? -1
-  );
-  if (sessionTrustLevel >= 0) {
+  const sessionTrustLevel =
+    trustLevelFromRecord(currentUser) ?? trustLevelFromRecord(user) ?? trustLevelFromRecord(data);
+  if (sessionTrustLevel !== null) {
     sessionUser.trust_level = sessionTrustLevel;
   }
   return {
@@ -247,14 +244,13 @@ async function fetchCurrentUser(options: LinuxDoRequestOptions) {
 
 function mergeCurrentUser(summary: LinuxDoSummaryInput, currentUser: LinuxDoCurrentUser) {
   const summaryUser = isRecord(summary.user) ? summary.user : {};
-  const summaryTrustLevel = Math.max(trustLevelFromRecord(summary) ?? -1, trustLevelFromRecord(summaryUser) ?? -1);
-  const sessionTrustLevel = trustLevelFromRecord(currentUser.user) ?? -1;
+  const sessionTrustLevel = trustLevelFromRecord(currentUser.user);
   const mergedUser: Record<string, unknown> = {
     ...currentUser.user,
     ...summaryUser,
     username: summary.username || summaryUser.username || currentUser.username
   };
-  if (sessionTrustLevel > summaryTrustLevel) {
+  if (sessionTrustLevel !== null) {
     mergedUser.trust_level = sessionTrustLevel;
   }
   return {
@@ -408,7 +404,7 @@ export async function getLinuxDoLevelProfile({
   });
   acceptForumReadResponse(summaryRead.response);
   if (currentUser) acceptForumReadResponse(currentUser.response);
-  if (profile.currentLevel === 2 || profile.currentLevel === 3) {
+  if (profile.levelConfirmed && (profile.currentLevel === 2 || profile.currentLevel === 3)) {
     if (!username) {
       return withoutConnectProgress(profile, '无法核对当前论坛账号，请重试等级。');
     }

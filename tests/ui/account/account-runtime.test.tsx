@@ -5675,7 +5675,9 @@ it.each([
             '<div class="top2"><a href="/myfile.aspx">我的地盘</a><a href="/bbs/userinfo.aspx?touserid=7">alice</a><a href="/bbs/book_list_search.aspx">帖子</a><a href="/bbs/messagelist.aspx">信箱</a></div>'
           );
         if (path === '/bbs/favlist.aspx')
-          return restored ? new Response('<div class="listdata"></div>') : new Response('expired', { status: 401 });
+          return restored
+            ? new Response('<title>收藏夹</title><div class="empty-state">暂无收藏</div>')
+            : new Response('expired', { status: 401 });
         if (path === '/bbs-123.html')
           return new Response(
             '<div class="content">[标题] Readable topic (阅1) [时间] 2026-05-20 10:00</div><div class="subtitle"><a href="/userinfo.aspx">alice</a></div><div class="bbscontent"><!--listS--><p>opening</p><!--listE--></div>更多回帖(0)<a href="/bbs/book_list.aspx?classid=177">妖火茶馆</a>'

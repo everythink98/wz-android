@@ -133,6 +133,7 @@ describe('linux.do topic creation', () => {
         JSON.stringify(
           url.endsWith('/site.json')
             ? {
+                can_create_tag: true,
                 categories: [
                   { id: 4, name: '技术', permission: 1, topic_template: '模板', minimum_required_tags: 1 },
                   { id: 49, name: '公告', permission: null }
@@ -142,7 +143,7 @@ describe('linux.do topic creation', () => {
                   { id: 2, name: 'trust_level_1' }
                 ]
               }
-            : { current_user: { id: 1, trust_level: 2, can_create_tag: false } }
+            : { current_user: { id: 1, trust_level: 2, can_create_topic: true, can_create_poll: true } }
         )
       );
     });
@@ -152,7 +153,8 @@ describe('linux.do topic creation', () => {
       bodyMin: 30,
       maxImageBytes: 1024 * 1024,
       maxAttachmentBytes: 2048 * 1024,
-      canCreateTag: false,
+      canCreateTag: true,
+      canCreateTopic: true,
       postVotingEnabled: true,
       categories: [
         { id: '4', template: '模板', canCreate: true },
@@ -162,14 +164,14 @@ describe('linux.do topic creation', () => {
     });
   });
 
-  it('uses selected tag IDs and returns unmet group metadata without offering disabled tags', async () => {
+  it('uses selected tag IDs and retains the disabled label as evidence against creation', async () => {
     const fetcher = vi.fn(
       async (_url: string, _init?: RequestInit) =>
         new Response(
           JSON.stringify({
             results: [
               { id: 10, name: '允许' },
-              { id: 11, name: '不可选', disabled: true }
+              { id: 11, name: '不可选', disabled: true, title: '此版块不可用' }
             ],
             required_tag_group: { name: '领域', min_count: 2 }
           })
@@ -182,7 +184,13 @@ describe('linux.do topic creation', () => {
       fetcher,
       userAgent: 'test'
     });
-    expect(result).toEqual({ tags: [{ id: 10, name: '允许' }], requiredGroup: { name: '领域', minCount: 2 } });
+    expect(result).toEqual({
+      tags: [
+        { id: 10, name: '允许' },
+        { id: 11, name: '不可选', disabled: true, disabledReason: '此版块不可用' }
+      ],
+      requiredGroup: { name: '领域', minCount: 2 }
+    });
     const url = new URL(fetcher.mock.calls[0]![0]);
     expect(url.searchParams.getAll('selected_tag_ids[]')).toEqual(['3']);
     expect(url.searchParams.has('selected_tags[]')).toBe(false);

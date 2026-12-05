@@ -526,6 +526,80 @@ export interface LinuxDoOptions {
   timeoutMs?: number;
   trackVisit?: boolean;
   trackView?: boolean;
+  expectPrivateMessage?: boolean;
+}
+
+function assertPrivateTopic(data: Record<string, unknown>, id: string, options: LinuxDoOptions) {
+  if (options.linuxDoAccess?.authenticated !== true || String(data.id) !== id)
+    throw new Error('无法确认私信会话身份，请刷新后重试');
+  if (data.archetype === 'regular')
+    throw Object.assign(new Error('该私信已转为公开主题，草稿会保留。'), {
+      reason: 'private-topic-now-public',
+      topicId: id
+    });
+  if (data.archetype !== 'private_message') throw new Error('原站未确认此主题仍为私信，请刷新后重试');
+}
+
+function linuxDoReplyPermission(data: Record<string, unknown>, options: LinuxDoOptions) {
+  if (options.linuxDoAccess?.authenticated !== true || !isRecord(data.details)) return undefined;
+  return data.details.can_create_post === true;
+}
+
+async function readLinuxDoActionTopic(id: string, options: LinuxDoOptions, floor?: number) {
+  if (!/^[1-9]\d*$/.test(id) || options.linuxDoAccess?.authenticated !== true)
+    throw new Error('无法确认 linux.do 主题目标');
+  const data = await fetchLinuxDoJson<Record<string, unknown>>(
+    `/t/${id}${floor === undefined ? '' : `/${floor}`}.json`,
+    undefined,
+    withDefaultBrowserFetchIntent(options, 'topic', 'foreground'),
+    { requireObject: true }
+  );
+  if (String(data.id) !== id) throw new Error('linux.do 返回了其他主题');
+  if (options.expectPrivateMessage) assertPrivateTopic(data, id, options);
+  else if (data.archetype !== 'regular') throw new Error('原站未确认此主题为公开主题，请刷新后重试');
+  return data;
+}
+
+export async function readLinuxDoReplyTarget(id: string, options: LinuxDoOptions, requirePermission = true) {
+  const data = await readLinuxDoActionTopic(id, options);
+  const permission = linuxDoReplyPermission(data, options);
+  if (requirePermission && permission !== true)
+    throw new Error(permission === false ? '当前账号没有此主题的回复权限' : '原站尚未确认此主题的回复权限');
+  return data;
+}
+
+export async function readLinuxDoReplyEditTarget(
+  id: string,
+  { commentId, floor }: { commentId: number; floor?: number },
+  options: LinuxDoOptions
+) {
+  if (
+    !Number.isSafeInteger(commentId) ||
+    commentId <= 0 ||
+    (floor !== undefined && (!Number.isSafeInteger(floor) || floor <= 1))
+  )
+    throw new Error('无法确认 linux.do 编辑目标');
+  const readOptions = withDefaultBrowserFetchIntent(options, 'topic', 'foreground');
+  const data = await readLinuxDoActionTopic(id, readOptions, floor);
+  const posts =
+    floor === undefined
+      ? await fetchPosts(id, [commentId], readOptions)
+      : isRecord(data.post_stream) && Array.isArray(data.post_stream.posts)
+        ? data.post_stream.posts
+        : [];
+  const matches = posts.filter((post): post is Record<string, unknown> => isRecord(post) && post.id === commentId);
+  const post = matches[0];
+  if (
+    matches.length !== 1 ||
+    !post ||
+    (post.topic_id !== undefined && String(post.topic_id) !== id) ||
+    typeof post.post_number !== 'number' ||
+    !Number.isSafeInteger(post.post_number) ||
+    post.post_number <= 1 ||
+    (floor !== undefined && post.post_number !== floor) ||
+    post.can_edit !== true
+  )
+    throw new Error('原站未确认回复身份或编辑权限，草稿会保留。');
 }
 
 export function categoryMapFromData(data: unknown) {
@@ -662,7 +736,7 @@ export function linuxDoLevelLabel(raw?: Record<string, unknown>) {
   const value = raw?.trust_level ?? raw?.trustLevel;
   const level =
     typeof value === 'number' ? value : typeof value === 'string' && value.trim() !== '' ? Number(value) : NaN;
-  return Number.isInteger(level) && level >= 0 ? `Lv${level}` : undefined;
+  return Number.isInteger(level) && level >= 0 && level <= 4 ? `Lv${level}` : undefined;
 }
 
 export function normalizeTopic(
@@ -1756,6 +1830,7 @@ async function topicData(id: string, options: LinuxDoOptions, targetFloor?: numb
     options
   );
   assertDiscourseTopicIdentity(data, id);
+  if (options.expectPrivateMessage) assertPrivateTopic(data, id, options);
   return data;
 }
 
@@ -1840,6 +1915,16 @@ export async function getLinuxDoTopic(
     }).preparedContent;
   const result = {
     ...topic,
+    ...(topic.isPrivateMessage && options.linuxDoAccess?.identityKey && options.linuxDoAccess.sessionEpoch !== undefined
+      ? {
+          privateMessageScope: {
+            identityKey: options.linuxDoAccess.identityKey,
+            sessionEpoch: options.linuxDoAccess.sessionEpoch
+          }
+        }
+      : {}),
+    canCreatePost: linuxDoReplyPermission(data, options),
+    postType: firstPostFields.postType,
     policy: discoursePostPolicy(firstPost),
     accessRequirement: undefined,
     mediaReferrer: { documentUrl: topic.url },
@@ -1898,13 +1983,13 @@ async function fetchPosts(id: string, postIds: unknown[], options: LinuxDoOption
 export async function getLinuxDoConversationPage(
   id: string,
   options: LinuxDoOptions & { beforePostId?: string } = {}
-): Promise<{ topic: Topic; items: Reply[]; olderCursor: string | null }> {
+): Promise<{ topic: Topic; items: Reply[]; olderCursor: string | null; lastReadPostNumber?: number }> {
   const beforePostId = options.beforePostId;
   if (beforePostId !== undefined && (!/^[1-9]\d*$/.test(beforePostId) || !Number.isSafeInteger(Number(beforePostId)))) {
     throw new Error('私信历史游标不正确');
   }
   options = withDefaultBrowserFetchIntent(options, 'topic', 'foreground');
-  const data = await topicData(id, options);
+  const data = await topicData(id, { ...options, expectPrivateMessage: true, trackVisit: false, trackView: false });
   const rawStream = topicStreamState(data).stream;
   const stream = rawStream.map(String);
   if (
@@ -1951,7 +2036,16 @@ export async function getLinuxDoConversationPage(
   });
   const topic = normalizeTopic(data, categoryMapFromData(data));
   if (!topic) throw new Error('私信会话信息不完整');
-  return { topic: { ...topic, isPrivateMessage: true }, items, olderCursor: start > 0 ? stream[start]! : null };
+  const lastReadPostNumber =
+    data.last_read_post_number === 0 || data.last_read_post_number === null
+      ? 0
+      : parsePositiveInteger(data.last_read_post_number);
+  return {
+    topic: { ...topic, canCreatePost: linuxDoReplyPermission(data, options) },
+    items,
+    olderCursor: start > 0 ? stream[start]! : null,
+    lastReadPostNumber
+  };
 }
 
 export async function getLinuxDoReplies(

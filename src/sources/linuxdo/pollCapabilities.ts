@@ -1,5 +1,12 @@
 import type { LinuxDoPollCapabilities } from '@/domain/forum/linuxDoPoll';
-import type { Fetcher } from '@/platform/network/request';
+import { isRecord } from '@/domain/forum/html';
+import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
+import { withBrowserFetchIntent } from '@/platform/network/browserFetchIntent';
+import { fetchWithTimeout, type Fetcher } from '@/platform/network/request';
+import { isCloudflareChallengeResponse, LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
+import { acceptForumReadResponse, collectForumReadResponses } from '@/sources/forumSourceReadAttempt';
+import { linuxDoPreloadedData, parseLinuxDoRecord } from './preloadedData';
+import { LINUXDO_BASE_URL, linuxDoRequestError } from './protocol';
 import { runLinuxDoAction } from './actionClient';
 
 function trustLevel(value: unknown) {
@@ -35,37 +42,99 @@ export function normalizeLinuxDoPollCapabilities(siteValue: unknown, sessionValu
   const maximum = Number(settings.poll_maximum_options);
   const minimumTrust = trustLevel(settings.poll_minimum_trust_level_to_create);
   const currentTrust = trustLevel(currentUser.trust_level);
+  const membership = Array.isArray(currentUser.groups) ? currentUser.groups : undefined;
+  const viewerGroups = membership?.every(
+    (group) => isRecord(group) && typeof group.name === 'string' && group.name.trim()
+  )
+    ? [...new Set(membership.map((group) => String(group.name).trim().toLowerCase()))]
+    : undefined;
   return {
     groups,
+    ...(viewerGroups ? { viewerGroups } : {}),
     canUseStaffResults: staff,
     ...(Number.isSafeInteger(maximum) && maximum > 0 ? { maxOptions: maximum } : {}),
     ...(typeof settings.poll_default_public === 'boolean' ? { defaultPublic: settings.poll_default_public } : {}),
     ...(minimumTrust !== undefined ? { minTrust: minimumTrust } : {}),
     ...(typeof currentUser.can_create_poll === 'boolean'
       ? { canCreate: settings.poll_enabled !== false && currentUser.can_create_poll }
-      : typeof settings.poll_enabled === 'boolean'
-        ? {
-            canCreate:
-              settings.poll_enabled &&
-              (staff || (minimumTrust !== undefined && currentTrust !== undefined && currentTrust >= minimumTrust))
-          }
+      : settings.poll_enabled === false ||
+          (minimumTrust !== undefined && currentTrust !== undefined && currentTrust < minimumTrust)
+        ? { canCreate: false }
         : {})
   };
 }
 
-export async function fetchLinuxDoPollCapabilities({
-  fetcher,
-  signal,
-  userAgent
-}: {
-  fetcher: Fetcher;
-  signal?: AbortSignal;
-  userAgent: string;
-}) {
-  const [site, session] = await Promise.all(
-    ['/site.json', '/session/current.json'].map((path) =>
-      runLinuxDoAction({ fetcher, signal, userAgent, request: { path, method: 'GET', headers: {} } })
+type LinuxDoRuleOptions = { fetcher: Fetcher; signal?: AbortSignal; userAgent: string; expectedIdentityKey?: string };
+
+export async function loadLinuxDoComposerRules(
+  { fetcher, signal, userAgent, expectedIdentityKey }: LinuxDoRuleOptions,
+  requireSettings: boolean
+) {
+  const required = collectForumReadResponses(fetcher);
+  const browserFetchIntent = { owner: 'topic', priority: 'foreground' } as const;
+  const settingsResponse = async () => {
+    const response = await fetchWithTimeout(
+      `${LINUXDO_BASE_URL}/latest`,
+      withBrowserFetchIntent(
+        { headers: { Accept: 'text/html', 'User-Agent': await resolveWebViewUserAgent(userAgent, signal) } },
+        browserFetchIntent
+      ),
+      { fetcher, signal }
+    );
+    const html = await response.text();
+    const preload = linuxDoPreloadedData(html);
+    const settings = parseLinuxDoRecord(preload.siteSettings ?? preload.site_settings);
+    if (
+      isCloudflareChallengeResponse(response) ||
+      (!Object.keys(settings).length &&
+        isCloudflareChallengeResponse({
+          status: response.status,
+          headers: response.headers,
+          bodyText: html
+        }))
     )
-  );
-  return normalizeLinuxDoPollCapabilities(site, session);
+      throw new LinuxDoCloudflareError(response);
+    if (!response.ok) throw linuxDoRequestError(`linux.do 发帖规则读取失败：HTTP ${response.status}`, response.status);
+    if (Object.keys(settings).length) acceptForumReadResponse(response);
+    return settings;
+  };
+  const [siteValue, sessionValue, bootSettings] = await Promise.all([
+    ...(['/site.json', '/session/current.json'] as const).map((path) =>
+      runLinuxDoAction({
+        fetcher: required.fetcher,
+        signal,
+        userAgent,
+        browserFetchIntent,
+        request: { path, method: 'GET', headers: {} }
+      })
+    ),
+    settingsResponse().catch((error) => {
+      if (requireSettings || signal?.aborted) throw error;
+      return {};
+    })
+  ]);
+  const site = parseLinuxDoRecord(siteValue);
+  const session = parseLinuxDoRecord(sessionValue);
+  const username = parseLinuxDoRecord(session.current_user).username;
+  if (
+    expectedIdentityKey &&
+    (typeof username !== 'string' || `linuxdo:${username}`.toLowerCase() !== expectedIdentityKey.toLowerCase())
+  )
+    throw Object.assign(new Error('原站返回的 linux.do 登录身份已变化'), {
+      source: 'linuxdo',
+      reason: 'account-recheck-required',
+      loginRequired: true
+    });
+  const settings = { ...parseLinuxDoRecord(site.site_settings), ...parseLinuxDoRecord(bootSettings) };
+  required.accept();
+  return {
+    site,
+    session,
+    settings,
+    pollCapabilities: normalizeLinuxDoPollCapabilities({ ...site, site_settings: settings }, session)
+  };
+}
+
+export async function fetchLinuxDoPollCapabilities(options: LinuxDoRuleOptions) {
+  return (await loadLinuxDoComposerRules(options, false)).pollCapabilities;
 }

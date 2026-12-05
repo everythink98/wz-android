@@ -25,7 +25,10 @@ import {
   arrayField,
   nodeSeekCreatedAt,
   nodeSeekExplicitReplyCount,
+  nodeSeekEmbeddedPostPageCount,
+  lastNodeSeekPostPage,
   nodeSeekEmbeddedUserId,
+  nodeSeekPositiveId,
   nodeSeekRoleLabel,
   nodeSeekSpaceUrl,
   nodeSeekTopicUrl,
@@ -789,7 +792,7 @@ export function normalizeReplies(
       const contentMarkdown = nodeSeekEditableMarkdown(rawMarkdown, comment.content);
       const floorIndex = optionalInteger(comment.floorIndex ?? comment.floor);
       const floor = floorIndex ?? floorOffset + start + index + 1;
-      const commentId = optionalInteger(comment.commentId);
+      const commentId = nodeSeekPositiveId(comment.commentId);
       const onSameFloor = overridesByFloor.get(floor);
       const contentOverride =
         (commentId ? overridesByCommentId.get(commentId) : undefined) ||
@@ -838,7 +841,8 @@ export function normalizePostData(
   id: string,
   url: string,
   replyLimit = 30,
-  rendered?: TopicDetail
+  rendered?: TopicDetail,
+  hasLaterPage = false
 ): TopicDetail {
   const comments = arrayField(data.comments);
   const first = isRecord(comments[0]) ? comments[0] : {};
@@ -867,12 +871,19 @@ export function normalizePostData(
   const replyCount = nodeSeekExplicitReplyCount(data);
   const hasLocalRemainder = allReplies.length > replyLimit;
   const createdAt = nodeSeekCreatedAt(first) || nodeSeekCreatedAt(data);
-  const lastComment = comments.at(-1);
+  const lastComment = comments.length > 1 ? comments.at(-1) : undefined;
+  const pageCount = nodeSeekEmbeddedPostPageCount(data);
+  const updatedAt = toIsoString(data.lastReplyAt ?? data.updatedDate);
+  const completePage =
+    !hasLaterPage &&
+    (pageCount === 1 || pageCount === undefined) &&
+    (replyCount === undefined ? pageCount === 1 : replyCount === comments.length - 1);
   const lastReplyAt =
-    (isRecord(lastComment) && nodeSeekCreatedAt(lastComment)) ||
-    toIsoString(data.updatedDate) ||
-    createdAt ||
-    undefined;
+    replyCount === 0
+      ? undefined
+      : (updatedAt !== createdAt && updatedAt) ||
+        (completePage && isRecord(lastComment) && nodeSeekCreatedAt(lastComment)) ||
+        undefined;
   const accessRequirement = accessRequirementFromObject(data);
   const authorId = nodeSeekEmbeddedUserId(op) || nodeSeekEmbeddedUserId(poster);
   const authorUrl =
@@ -902,7 +913,7 @@ export function normalizePostData(
           : textExcerptFromPlainText(first.content)
         : textExcerptFromPlainText(first.markdown || '')),
     contentHtml: rendered?.contentHtml || nodeSeekContentCandidateHtml(first.content, first.markdown),
-    commentId: optionalInteger(first.commentId),
+    commentId: nodeSeekPositiveId(first.commentId),
     canEdit: poster.isMe === true,
     upvoteCount: optionalInteger(first.upvoteCount),
     likeCount: optionalInteger(first.likeCount),
@@ -1002,7 +1013,7 @@ export function mergeRenderedNodeSeekTopic(rendered: TopicDetail, embedded?: Top
     author: rendered.author || embedded.author,
     contentHtml: rendered.contentHtml || embedded.contentHtml,
     createdAt: rendered.createdAt || embedded.createdAt,
-    lastReplyAt: rendered.lastReplyAt || embedded.lastReplyAt,
+    lastReplyAt: embedded.replyCount === 0 ? undefined : embedded.lastReplyAt || rendered.lastReplyAt,
     commentId: rendered.commentId ?? embedded.commentId,
     canEdit: embedded.canEdit ?? rendered.canEdit,
     upvoteCount: rendered.upvoteCount ?? embedded.upvoteCount,
@@ -1031,13 +1042,12 @@ function renderedNodeSeekTime(element: ReturnType<ReturnType<typeof parseHtml>['
 }
 
 function renderedNodeSeekCommentId(element: ReturnType<ReturnType<typeof parseHtml>['querySelectorAll']>[number]) {
-  const dataCommentId = parsePositiveInteger(element.getAttribute('data-comment-id'));
+  const dataCommentId = nodeSeekPositiveId(element.getAttribute('data-comment-id'));
   if (dataCommentId) {
     return dataCommentId;
   }
   const source = `${element.getAttribute('id') || ''}`;
-  const match = source.match(/comment[-_]?(\d+)/i);
-  return match ? Number(match[1]) : undefined;
+  return nodeSeekPositiveId(source.match(/^comment[-_]?(\d+)$/i)?.[1]);
 }
 
 type NodeSeekElementIndex = ReturnType<typeof nodeSeekElementIndex>;
@@ -1271,7 +1281,7 @@ export function parseRenderedNodeSeekTopicHtml(
   if (html.includes('terminal-container') && isRecord(postData)) {
     for (const comment of arrayField(postData.comments)) {
       if (!isRecord(comment)) continue;
-      const commentId = optionalInteger(comment.commentId);
+      const commentId = nodeSeekPositiveId(comment.commentId);
       const floor = optionalInteger(comment.floorIndex ?? comment.floor);
       if (commentId !== undefined) {
         markdownByCommentId.set(commentId, markdownByCommentId.has(commentId) ? undefined : comment.markdown);
@@ -1437,7 +1447,15 @@ export function parseRenderedNodeSeekTopicHtml(
     };
   });
   const replies = allReplies.slice(0, replyLimit);
-  const lastReplyAt = allReplies.at(-1)?.createdAt || createdAt || undefined;
+  const finalPage = Math.max(
+    lastNodeSeekPostPage(document, id, page),
+    isRecord(postData) ? (nodeSeekEmbeddedPostPageCount(postData) ?? page) : page
+  );
+  const declaredCount = isRecord(postData) ? nodeSeekExplicitReplyCount(postData) : undefined;
+  const lastReplyAt =
+    finalPage === page && (page > 1 || declaredCount === undefined || declaredCount === allReplies.length)
+      ? allReplies.at(-1)?.createdAt || undefined
+      : undefined;
   const authorHref = renderedNodeSeekFirst(authorContainer, 'a[href*="/space/"]', elements)?.getAttribute('href') || '';
   const authorId = authorHref.match(/\/space\/(\d+)/)?.[1];
   const authorLevelLabel = renderedNodeSeekRoleLabel(authorContainer, elements);

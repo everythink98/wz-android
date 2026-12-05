@@ -26,11 +26,13 @@ export const YAOHUO_BBS_REFERER = `${YAOHUO_BASE_URL}/bbs/`;
 export const YAOHUO_CATEGORIES: Category[] = [
   { source: 'yaohuo', id: '177', name: '妖火茶馆' },
   { source: 'yaohuo', id: '213', name: '悬赏问答' },
-  { source: 'yaohuo', id: '201', name: '资源分享' },
+  { source: 'yaohuo', id: '201', name: '资源共享' },
   { source: 'yaohuo', id: '197', name: '综合技术' },
-  { source: 'yaohuo', id: '204', name: '有奖活动' },
-  { source: 'yaohuo', id: '203', name: '免流分享' },
-  { source: 'yaohuo', id: '240', name: '贴图晒照' },
+  { source: 'yaohuo', id: '204', name: '活动线报' },
+  { source: 'yaohuo', id: '203', name: '免流讨论' },
+  { source: 'yaohuo', id: '240', name: '贴图视频' },
+  { source: 'yaohuo', id: '299', name: '拼团互助' },
+  { source: 'yaohuo', id: '221', name: '站内活动' },
   { source: 'yaohuo', id: '198', name: '投诉建议' },
   { source: 'yaohuo', id: '199', name: '站务处理' },
   { source: 'yaohuo', id: '288', name: '网站公告' }
@@ -49,7 +51,13 @@ function normalizeYaohuoUrl(url: URL) {
 export function isYaohuoRequestUrl(url: string, baseUrl = YAOHUO_BASE_URL) {
   try {
     const parsed = new URL(url, baseUrl);
-    return parsed.protocol === 'https:' && !parsed.username && !parsed.password && isYaohuoHost(parsed.hostname);
+    return (
+      parsed.protocol === 'https:' &&
+      !parsed.port &&
+      !parsed.username &&
+      !parsed.password &&
+      isYaohuoHost(parsed.hostname)
+    );
   } catch {
     return false;
   }
@@ -98,36 +106,53 @@ export function yaohuoBoardFromListLink(href: string, baseUrl = YAOHUO_BASE_URL)
 }
 
 export function extractYaohuoUserIdFromHref(href?: string) {
-  return (
-    String(href || '').match(/[?&]touserid=(\d+)/i)?.[1] ||
-    String(href || '').match(/[?&]userid=(\d+)/i)?.[1] ||
-    String(href || '').match(/userinfo(?:\.aspx)?\/?(\d+)/i)?.[1]
+  if (!href || !isYaohuoRequestUrl(href)) return;
+  const url = new URL(href.replace(/&amp;/gi, '&'), YAOHUO_BASE_URL);
+  const profile = url.pathname.match(/^\/(?:bbs\/)?userinfo(?:\.aspx)?(?:\/([1-9]\d*))?\/?$/i);
+  if (!profile) return;
+  const ids = new Set(
+    [...url.searchParams].flatMap(([key, value]) => (/^(?:touserid|userid)$/i.test(key) ? [value] : []))
   );
+  if (profile[1]) ids.add(profile[1]);
+  const id = ids.size === 1 ? [...ids][0] : undefined;
+  return id && /^[1-9]\d*$/.test(id) ? id : undefined;
 }
 
-function nextYaohuoPageHref(root: ReturnType<typeof parseHtml>, acceptsHref: (href: string) => boolean = () => true) {
-  return (
-    root
-      .querySelectorAll('a[href]')
-      .filter(
-        (link) =>
-          /^(下一页|下页)$/.test(elementText(link)) &&
-          !link.closest('.bbscontent, .retext, .listdata, .content, blockquote')
-      )
-      .map((link) => link.getAttribute('href') || '')
-      .find((href) => /[?&]page=\d+/i.test(href) && acceptsHref(href)) || ''
-  );
+export function nextYaohuoPageHref(
+  root: ReturnType<typeof parseHtml>,
+  acceptsHref: (href: string) => boolean = () => true
+) {
+  return yaohuoNextPageLinks(root).find((href) => /[?&]page=\d+/i.test(href) && acceptsHref(href)) || '';
 }
 
-export function nextYaohuoPage(root: ReturnType<typeof parseHtml>, page: number, itemCount: number, limit: number) {
+export function yaohuoNextPageLinks(root: ReturnType<typeof parseHtml>) {
+  return root
+    .querySelectorAll('a, button, [role="link"], [role="button"]')
+    .filter(
+      (link) =>
+        (link.getAttribute('rel') === 'next' || /^(下一页|下页)$/.test(elementText(link))) &&
+        !link.hasAttribute('disabled') &&
+        link.getAttribute('aria-disabled') !== 'true' &&
+        !link.closest('.bbscontent, .retext, .listdata, .post-content, .list-reply, blockquote')
+    )
+    .map((link) => link.getAttribute('href') || '');
+}
+
+export function nextYaohuoPage(
+  root: ReturnType<typeof parseHtml>,
+  page: number,
+  itemCount: number,
+  limit: number,
+  acceptsHref?: (href: string) => boolean
+) {
   if (!itemCount) {
     return null;
   }
-  const next = nextYaohuoPageHref(root).match(/[?&]page=(\d+)/i)?.[1];
+  const next = nextYaohuoPageHref(root, acceptsHref).match(/[?&]page=(\d+)/i)?.[1];
   if (next && Number(next) > 0) {
     return Number(next);
   }
-  return yaohuoNextPageFromTotal(root, page, limit);
+  return !acceptsHref || !nextYaohuoPageHref(root) ? yaohuoNextPageFromTotal(root, page, limit) : null;
 }
 
 function yaohuoNextPageFromTotal(root: ReturnType<typeof parseHtml>, page: number, limit: number) {
@@ -137,13 +162,73 @@ function yaohuoNextPageFromTotal(root: ReturnType<typeof parseHtml>, page: numbe
   return total && total > page * limit ? page + 1 : null;
 }
 
-function queryValue(url: URL, name: string) {
+export function queryValue(url: URL, name: string) {
   for (const [key, value] of url.searchParams.entries()) {
     if (key.toLowerCase() === name.toLowerCase()) {
       return value;
     }
   }
   return '';
+}
+
+export function matchesYaohuoParameter(params: URLSearchParams, name: string, value: string, optional = false) {
+  const values = [...params].filter(([key]) => key.toLowerCase() === name).map(([, actual]) => actual);
+  return (optional && values.length === 0) || (values.length === 1 && values[0] === value);
+}
+
+export function yaohuoReplyForm(
+  root: ReturnType<typeof parseHtml>,
+  topicId: string,
+  baseUrl: string,
+  target?: {
+    floor: string;
+    authorId: string;
+  }
+) {
+  const forms = root.querySelectorAll('form[action]').flatMap((form) => {
+    if (form.closest('.bbscontent, .recontent, blockquote') || form.getAttribute('method')?.toLowerCase() !== 'post')
+      return [];
+    try {
+      const action = new URL(requireYaohuoRequestUrl(form.getAttribute('action') || '', baseUrl));
+      const fields = new URLSearchParams();
+      for (const input of form.querySelectorAll('input[type="hidden"][name]')) {
+        const name = input.getAttribute('name');
+        if (name && !input.hasAttribute('disabled')) fields.append(name, input.getAttribute('value') || '');
+      }
+      if (
+        action.pathname.toLowerCase() !== '/bbs/book_re.aspx' ||
+        !matchesYaohuoParameter(fields, 'id', topicId) ||
+        !matchesYaohuoParameter(action.searchParams, 'id', topicId, true) ||
+        !/^[1-9]\d*$/.test(fields.get('classid') || '') ||
+        !matchesYaohuoParameter(fields, 'classid', fields.get('classid')!) ||
+        !matchesYaohuoParameter(action.searchParams, 'classid', fields.get('classid')!, true) ||
+        !form.querySelector('textarea[name="content"]') ||
+        (target
+          ? !matchesYaohuoParameter(fields, 'reply', target.floor) ||
+            !matchesYaohuoParameter(fields, 'touserid', target.authorId) ||
+            !matchesYaohuoParameter(action.searchParams, 'reply', target.floor, true) ||
+            !matchesYaohuoParameter(action.searchParams, 'touserid', target.authorId, true)
+          : Boolean(fields.get('reply') && fields.get('reply') !== '0') ||
+            Boolean(fields.get('touserid') && fields.get('touserid') !== '0'))
+      )
+        return [];
+      return [{ action, fields }];
+    } catch {
+      return [];
+    }
+  });
+  return forms.length === 1 ? forms[0] : undefined;
+}
+
+export function yaohuoReceiptTip(root: ReturnType<typeof parseHtml>) {
+  return root
+    .querySelectorAll('.tip')
+    .find(
+      (tip) =>
+        !tip.closest(
+          '.bbscontent, .recontent, .post-content, .list-reply, .listdata, .modern-list-item, blockquote, article, .quote'
+        )
+    );
 }
 
 export function isYaohuoUserTopicListUrl(url: URL, userId: string) {

@@ -72,7 +72,7 @@ import { isDefinitiveHttpRejection, RequestCanceledError } from '@/platform/netw
 import { beginDiagnosticTrace, finishDiagnosticTrace, markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
 import { normalizeDiagnosticReason, type DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 import { openHttpUrl } from '@/ui/navigation/openHttpUrl';
-import { forumQueryKeys } from '@/platform/query/serverState';
+import { forumQueryKeys, linuxDoPollCapabilitiesQuery } from '@/platform/query/serverState';
 import {
   captureDiscoursePolicyRead,
   readDiscoursePolicyWriteBlock,
@@ -1500,6 +1500,13 @@ function EnabledNotificationDetailRoute({
   const canMarkRead = item.target.type !== 'chat-thread';
   const identityKey = route.params.identityKey;
   const currentIdentityKey = runtime.identityKeys[item.source];
+  const replySessionEpoch = runtime.sessionEpochs[item.source];
+  const linuxDoPrivateTopic = item.source === 'linuxdo' && item.target.type === 'private-conversation';
+  const privateTopicReceipt =
+    linuxDoPrivateTopic &&
+    !item.remoteReadId &&
+    item.target.type === 'private-conversation' &&
+    item.id === `private-topic:${item.target.conversationId}`;
   const canAccessSource = currentIdentityKey === identityKey && runtime.activeSources.includes(item.source);
   const accessError =
     currentIdentityKey && currentIdentityKey !== identityKey
@@ -1516,7 +1523,6 @@ function EnabledNotificationDetailRoute({
   const composerControllersRef = useRef(new Set<AbortController>());
   const routeFocused = useIsFocused();
   const appFocused = useSyncExternalStore(focusManager.subscribe, () => focusManager.isFocused());
-  const replySessionEpoch = runtime.sessionEpochs[item.source];
   const nodeSeekConversation = item.source === 'nodeseek' && item.target.type === 'private-conversation';
   const [markMessage, setMarkMessage] = useState('');
 
@@ -1653,11 +1659,13 @@ function EnabledNotificationDetailRoute({
     const topicId = item.target.type === 'topic' || item.target.type === 'topic-post' ? item.target.topicId : undefined;
     const observe =
       policyAccount && topicId ? captureDiscoursePolicyRead(queryClient, policyAccount, topicId, true) : undefined;
-    const detail = await (search
-      ? runtime.gateway.loadDetail(item, identityKey, signal, detailReadTraceRef.current, search)
-      : detailReadTraceRef.current
-        ? runtime.gateway.loadDetail(item, identityKey, signal, detailReadTraceRef.current)
-        : runtime.gateway.loadDetail(item, identityKey, signal));
+    const detail = await (linuxDoPrivateTopic
+      ? runtime.gateway.loadDetail(item, identityKey, signal, detailReadTraceRef.current, undefined, replySessionEpoch)
+      : search
+        ? runtime.gateway.loadDetail(item, identityKey, signal, detailReadTraceRef.current, search)
+        : detailReadTraceRef.current
+          ? runtime.gateway.loadDetail(item, identityKey, signal, detailReadTraceRef.current)
+          : runtime.gateway.loadDetail(item, identityKey, signal));
     return !signal.aborted && observe ? observe(detail) : detail;
   };
   const detailRead = {
@@ -1917,7 +1925,13 @@ function EnabledNotificationDetailRoute({
       try {
         const notification = item.source === 'yaohuo' ? (detailQuery.data?.notification ?? item) : item;
         if (direction === 'earlier') {
-          const page = await gateway.loadEarlierMessages(notification, request.cursor, identityKey, controller.signal);
+          const page = await gateway.loadEarlierMessages(
+            notification,
+            request.cursor,
+            identityKey,
+            controller.signal,
+            ...((linuxDoPrivateTopic ? [history.sessionEpoch] : []) as [number?])
+          );
           if (!historyRequestCurrent(controller, history.sessionEpoch)) return;
           historyFlow.receivedEarlier(controller, page);
         } else {
@@ -2102,7 +2116,7 @@ function EnabledNotificationDetailRoute({
     cancelReply();
     composerControllersRef.current.forEach((controller) => controller.abort());
     composerControllersRef.current.clear();
-    if (currentIdentityKey !== identityKey) {
+    if (currentIdentityKey !== identityKey && !linuxDoPrivateTopic) {
       forgetUncertainReplies();
       setReplyContent('');
       setReplyPendingNodeSeekPolls([]);
@@ -2110,7 +2124,7 @@ function EnabledNotificationDetailRoute({
     setReplyError('');
     setReplyStatus('');
     setOpenReplyFormat(null);
-  }, [cancelReply, canAccessSource, currentIdentityKey, identityKey, forgetUncertainReplies]);
+  }, [cancelReply, canAccessSource, currentIdentityKey, identityKey, forgetUncertainReplies, linuxDoPrivateTopic]);
   useEffect(() => {
     readReceipt.beginVisit();
     publishMark();
@@ -2125,7 +2139,7 @@ function EnabledNotificationDetailRoute({
       unsubscribe();
       cancelMark();
     };
-  }, [canAccessSource, publishMark, readReceipt, routeFocused]);
+  }, [appFocused, canAccessSource, publishMark, readReceipt, replySessionEpoch, routeFocused]);
   const markRead = useLatestCallback(async (refreshDetail: boolean) => {
     if (
       !canMarkRead ||
@@ -2136,6 +2150,13 @@ function EnabledNotificationDetailRoute({
       (!nodeSeekConversation && (!item.unread || readReceipt.phase === 'confirmed'))
     )
       return;
+    const privateTimings = privateTopicReceipt
+      ? readReceipt.privateTopicTimings(detailQuery.data?.privateLastReadPostNumber)
+      : undefined;
+    if (privateTopicReceipt && !privateTimings) {
+      if (refreshDetail) setMarkMessage('请先阅读需要标记的私信');
+      return;
+    }
     const attempt = readReceipt.begin();
     if (!attempt) return;
     const controller = attempt.controller;
@@ -2161,13 +2182,16 @@ function EnabledNotificationDetailRoute({
         item,
         nodeSeekConversation ? { ...detail, unreadMessageIds } : detail,
         identityKey,
-        controller.signal
+        controller.signal,
+        privateTimings,
+        ...((privateTopicReceipt ? [replySessionEpoch] : []) as [number?])
       );
       if (current()) {
         const remainingUnread = readReceipt.completed(
           attempt,
           result.confirmed,
-          nodeSeekConversation ? detail.unreadMessageIds : undefined
+          nodeSeekConversation ? detail.unreadMessageIds : undefined,
+          result.remainingUnread
         );
         publishMark();
         setMarkMessage(
@@ -2197,8 +2221,20 @@ function EnabledNotificationDetailRoute({
       }
     }
   });
+  const observePrivatePosts = useLatestCallback((floors: readonly number[]) => {
+    if (!canAccessSource || !routeFocused || !focusManager.isFocused()) return;
+    readReceipt.observePrivatePosts(floors, performance.now());
+    if (
+      detailQuery.data &&
+      !detailQuery.isError &&
+      !readReceipt.attemptedThisVisit &&
+      readReceipt.privateTopicTimings(detailQuery.data.privateLastReadPostNumber)
+    )
+      void markRead(false);
+  });
   useEffect(() => {
     if (
+      !privateTopicReceipt &&
       routeFocused &&
       canAccessSource &&
       canMarkRead &&
@@ -2223,12 +2259,25 @@ function EnabledNotificationDetailRoute({
     markPhase,
     markRead,
     nodeSeekConversation,
+    privateTopicReceipt,
     routeFocused,
     readReceipt
   ]);
   const fallbackTopic =
     item.target.type === 'topic' || item.target.type === 'topic-post' ? parseForumTopicLink(item.target.url) : null;
-  const targetTopic = detailQuery.data?.topic || (fallbackTopic ? { ...fallbackTopic, title: item.title } : null);
+  const detailTopic = !detailQuery.isError && detailQuery.data?.topic;
+  const convertedTopic =
+    canAccessSource &&
+    item.source === 'linuxdo' &&
+    item.target.type === 'private-conversation' &&
+    detailQuery.error &&
+    'reason' in detailQuery.error &&
+    detailQuery.error.reason === 'private-topic-now-public' &&
+    'topicId' in detailQuery.error &&
+    detailQuery.error.topicId === item.target.conversationId
+      ? parseForumTopicLink(`https://linux.do/t/${item.target.conversationId}`)
+      : null;
+  const targetTopic = detailTopic || convertedTopic || (fallbackTopic ? { ...fallbackTopic, title: item.title } : null);
   const targetCommentId = item.target.type === 'topic-post' ? Number(item.target.postId) : 0;
   const location =
     item.target.type === 'topic-post' &&
@@ -2264,8 +2313,15 @@ function EnabledNotificationDetailRoute({
     [gateway, identityKey, runComposerRequest]
   );
   const loadLinuxDoPollCapabilities = useCallback(
-    () => runComposerRequest((signal) => gateway.loadLinuxDoPollCapabilities(identityKey, signal)),
-    [gateway, identityKey, runComposerRequest]
+    () =>
+      runComposerRequest((signal) =>
+        queryClient.fetchQuery(
+          linuxDoPollCapabilitiesQuery(identityKey, replySessionEpoch, () =>
+            gateway.loadLinuxDoPollCapabilities(identityKey, signal)
+          )
+        )
+      ),
+    [gateway, identityKey, queryClient, replySessionEpoch, runComposerRequest]
   );
   const loadLinuxDoTemplates = useCallback(
     () => runComposerRequest((signal) => gateway.loadLinuxDoTemplates(identityKey, signal)),
@@ -2395,7 +2451,14 @@ function EnabledNotificationDetailRoute({
         setReplyError('');
         setReplyStatus('');
         return gateway
-          .replyToConversation(item, submittedContent, identityKey, controller.signal, dispatchState)
+          .replyToConversation(
+            item,
+            submittedContent,
+            identityKey,
+            controller.signal,
+            dispatchState,
+            ...((linuxDoPrivateTopic ? [replySessionEpoch] : []) as [number?])
+          )
           .then(async (result) => {
             if (!ownsReply(controller)) return;
             if (!result.confirmed) {
@@ -2435,6 +2498,8 @@ function EnabledNotificationDetailRoute({
           })
           .catch((error) => {
             if (!ownsReply(controller)) return;
+            if (linuxDoPrivateTopic && isRecord(error) && error.reason === 'private-topic-now-public')
+              void detailQuery.refetch();
             const rejected =
               isRecord(error) &&
               (error.serverRejected === true ||
@@ -2496,6 +2561,7 @@ function EnabledNotificationDetailRoute({
       gateway,
       identityKey,
       item,
+      linuxDoPrivateTopic,
       queryClient,
       refreshSnapshots,
       replyContent,
@@ -2576,6 +2642,9 @@ function EnabledNotificationDetailRoute({
           const file = normalizeReplyImageAsset(picked.assets[0]);
           const result = await gateway.uploadReplyImage(item.source, {
             expectedIdentityKey: identityKey,
+            ...(item.source === 'linuxdo' && item.target.type === 'private-conversation'
+              ? { privateConversationId: item.target.conversationId, expectedSessionEpoch: ticket.sessionEpoch }
+              : {}),
             file,
             nodeImageApiKey,
             beforeSend: assertCurrent,
@@ -2588,6 +2657,8 @@ function EnabledNotificationDetailRoute({
       );
     } catch (error) {
       if (controller.signal.aborted || (error instanceof Error && error.name === 'AbortError')) return undefined;
+      if (linuxDoPrivateTopic && isRecord(error) && error.reason === 'private-topic-now-public')
+        void detailQuery.refetch();
       showDetailVerification(error);
       setReplyError(
         isNodeImageApiKeyExpiredError(error)
@@ -2602,10 +2673,12 @@ function EnabledNotificationDetailRoute({
     }
   }, [
     canAccessSource,
-    detailQuery.data?.reply,
+    detailQuery,
     gateway,
     identityKey,
     item.source,
+    item.target,
+    linuxDoPrivateTopic,
     runtime.composer,
     hasReplyOperation,
     beginReplyUpload,
@@ -2621,16 +2694,23 @@ function EnabledNotificationDetailRoute({
     const topic = linkedTopic || targetTopic;
     if (topic)
       dispatchTopicRoute(() =>
-        navigation.navigate('Topic', { topic, location: linkedTopic ? linkedLocation : location })
+        navigation.navigate('Topic', {
+          topic:
+            !linkedTopic && topic.source === 'linuxdo' && topic.isPrivateMessage
+              ? { ...topic, privateMessageScope: { identityKey, sessionEpoch: replySessionEpoch } }
+              : topic,
+          location: linkedTopic ? linkedLocation : location
+        })
       );
   });
   const screen = (
     <NotificationDetailScreen
       canOpenTopic={Boolean(targetTopic)}
+      openTopicLabel={convertedTopic ? '查看公开主题' : undefined}
       canRetry={canAccessSource || needsLogin}
       retryLabel={needsLogin ? '去登录' : pendingReplySearch ? '继续查找' : notificationErrorAction(detailReadError)}
       contentWidth={runtime.contentWidth}
-      detail={canAccessSource ? displayDetail : undefined}
+      detail={canAccessSource && !convertedTopic ? displayDetail : undefined}
       error={canAccessSource ? (detailQuery.error ? errorMessage(detailQuery.error) : undefined) : accessError}
       loading={canAccessSource && detailQuery.isPending}
       markMessage={markMessage}
@@ -2641,6 +2721,9 @@ function EnabledNotificationDetailRoute({
               void markRead(true);
             }
           : undefined
+      }
+      onPrivateVisiblePosts={
+        privateTopicReceipt && appFocused && !detailQuery.isError ? observePrivatePosts : undefined
       }
       nodeSeekMemberId={
         item.source === 'nodeseek' && runtime.sessions.nodeseek.currentUser?.id

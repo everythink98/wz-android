@@ -259,6 +259,7 @@ export function useTopicController({
   const topicQueryKey = useMemo(
     () =>
       forumQueryKeys.topic({
+        expectPrivateMessage: selectedTopic.isPrivateMessage,
         source: selectedSource,
         topicId: selectedTopicId,
         readPlanScope: topicReadPlan.cacheScope,
@@ -269,6 +270,7 @@ export function useTopicController({
       sessionEpochs.nodeseek,
       sessionEpochs.yaohuo,
       selectedSource,
+      selectedTopic.isPrivateMessage,
       selectedTopicId,
       topicReadPlan.cacheScope
     ]
@@ -587,6 +589,7 @@ export function useTopicController({
           id: detail.id,
           categoryId: detail.categoryId,
           ...(detail.isPrivateMessage ? { isPrivateMessage: true } : {}),
+          ...(detail.privateMessageScope ? { privateMessageScope: detail.privateMessageScope } : {}),
           order,
           position,
           ...(nodeSeekTopicPage ? { nodeSeekTopicPage } : {}),

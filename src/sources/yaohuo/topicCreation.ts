@@ -12,7 +12,7 @@ import { fetchWithTimeout, type Fetcher } from '@/platform/network/request';
 import { withBrowserFetchIntent } from '@/platform/network/browserFetchIntent';
 import { appendFileToFormData } from '@/sources/imageUpload';
 import { YAOHUO_ACTION_HEADERS } from './actionClient';
-import { YAOHUO_BASE_URL, requireYaohuoRequestUrl } from './protocol';
+import { YAOHUO_BASE_URL, matchesYaohuoParameter, requireYaohuoRequestUrl, yaohuoReceiptTip } from './protocol';
 import { yaohuoLoginRequirementReason } from './sessionParser';
 
 type Options = { fetcher: Fetcher; userAgent: string; signal?: AbortSignal };
@@ -119,29 +119,31 @@ export async function loadYaohuoTopicCreationContext(options: Options): Promise<
   };
 }
 
-function postingResult(html: string, response: Response, input: CreateTopicInput): CreateTopicResult {
+function postingResult(html: string, response: Response, input: CreateTopicInput, action: string): CreateTopicResult {
   if (yaohuoLoginRequirementReason(html, response.url))
-    return { status: 'rejected', message: '妖火要求重新登录或完成访问验证' };
+    return { status: 'unknown', message: '妖火返回登录或访问验证页，发布结果待核对。请到原站核对后再操作。' };
   const root = parseHtml(html);
-  const tip = root.querySelector('.tip');
+  const receipt = new URL(response.url || action);
+  const target = new URL(action);
+  if (
+    receipt.origin !== target.origin ||
+    receipt.pathname.toLowerCase() !== target.pathname.toLowerCase() ||
+    !matchesYaohuoParameter(receipt.searchParams, 'classid', input.draft.categoryId, true)
+  )
+    return { status: 'unknown', message: UNKNOWN };
+  const tip = yaohuoReceiptTip(root);
   const fullText = textContentFromHtml(html);
-  const message = tip ? elementText(tip) : fullText.length <= 120 ? fullText : '';
+  const plainReceipt = !root.querySelector(
+    'a[href], nav, form, article, blockquote, .bbscontent, .recontent, .listdata'
+  );
+  const message = tip ? elementText(tip) : plainReceipt && fullText.length <= 120 ? fullText : '';
   const explicitlyRejected = Boolean(
     message &&
     message.length <= 200 &&
     /失败|权限不足|请勿重复|重复提交|错误|禁止|无权|不允许|不能为空|不足|最少|最多/.test(message)
   );
-  if (!response.ok)
-    return {
-      status:
-        response.status >= 400 &&
-        response.status < 500 &&
-        (![408, 409].includes(response.status) || (tip && explicitlyRejected))
-          ? 'rejected'
-          : 'unknown',
-      message: message && message.length <= 200 ? message : `妖火返回 HTTP ${response.status}，请到原站核对发布结果`
-    };
-  if (explicitlyRejected) return { status: 'rejected', message };
+  if (explicitlyRejected && (response.ok || tip)) return { status: 'rejected', message };
+  if (!response.ok) return { status: 'unknown', message: `妖火返回 HTTP ${response.status}，请到原站核对发布结果` };
   if (message && /^(?:发表|发帖|发布)(?:新帖|帖子|主题)?成功[！!。\s]*(?:.*等待审核.*|.*待审核.*)$/.test(message))
     return { status: 'enqueued', message };
   if (
@@ -287,5 +289,5 @@ export async function createYaohuoTopic({
       return { status: 'unknown', message: UNKNOWN };
     }
   }
-  return postingResult(html, response, input);
+  return postingResult(html, response, input, action);
 }

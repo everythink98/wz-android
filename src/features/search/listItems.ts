@@ -18,6 +18,8 @@ export type SearchGroup = {
   settled?: boolean;
   hasMore?: boolean;
   nextPage?: number | null;
+  nextCursor?: string | null;
+  timedOut?: true;
   continuation?: LinuxDoSearchContinuation;
 };
 
@@ -158,7 +160,7 @@ export function buildSearchListItems({
       if (mode === 'source') items.push({ type: 'groupLoading', group });
       continue;
     }
-    if (!hasTopics) {
+    if (!hasTopics && !group.error) {
       items.push({ type: 'groupEmpty', group });
     }
     if (group.error) {

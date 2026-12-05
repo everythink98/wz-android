@@ -1,6 +1,7 @@
 import { afterEach } from '@jest/globals';
 import { act, renderHook as renderNativeHook, waitFor } from '@testing-library/react-native';
 import { useLayoutEffect, useMemo, useState } from 'react';
+import { onlineManager } from '@tanstack/react-query';
 import { useFeedController } from '@/features/feed/useFeedController';
 import { useForumCatalogRuntime } from '@/app/useForumCatalogRuntime';
 import { createEmptyReaderData, topicKey } from '@/domain/reader/readerData';
@@ -583,17 +584,89 @@ describe('Feed controller sessions', () => {
         } as unknown as ReadGateway
       })
     );
-    await waitFor(() => expect(getCategories).toHaveBeenCalledTimes(2));
-    expect(getCategories.mock.calls.map(([request]) => request.source).sort()).toEqual(['linuxdo', 'yaohuo']);
+    await waitFor(() => expect(getCategories).toHaveBeenCalledTimes(1));
+    expect(getCategories.mock.calls.map(([request]) => request.source)).toEqual(['linuxdo']);
     await act(async () => hook.result.current.changeFeedSource('v2ex'));
     await waitFor(() => expect(hook.result.current.categories).toEqual([category]));
-    expect(getCategories).toHaveBeenCalledTimes(3);
+    expect(getCategories).toHaveBeenCalledTimes(2);
     deferSecondaryCatalogs = false;
     await act(async () => hook.rerender({}));
     await waitFor(() => expect(getCategories).toHaveBeenCalledTimes(4));
     expect(getCategories.mock.calls.filter(([request]) => request.source === 'v2ex')).toHaveLength(1);
     expect(hook.result.current.categories).toEqual([category]);
   });
+
+  it.each(['refresh', 'reconnect'] as const)(
+    'recovers the Yaohuo browse catalog and card labels after %s',
+    async (trigger) => {
+      const previousOnline = onlineManager.isOnline();
+      let catalogReads = 0;
+      let recovered = false;
+      const fetcher = jest.fn(async (url: string) => {
+        if (new URL(url).pathname === '/bbs/') {
+          catalogReads++;
+          return recovered
+            ? new Response(
+                '<a href="/bbs/book_list.aspx?classid=177">最新茶馆</a><a href="/bbs/book_list.aspx?classid=666">新分区</a>'
+              )
+            : new Response('Unavailable', { status: 503 });
+        }
+        return new Response(
+          '<div class="listdata"><a href="/bbs-2.html?classid=177">Fixture topic</a>/读者/阅1/2026-05-20 10:00</div>'
+        );
+      });
+      const readerData = readerDataWithEnabledSources(['yaohuo']);
+      const gateway = createReadGateway({
+        fetcher,
+        anonymousFetcher: fetcher,
+        getEnabledSources: () => ['yaohuo'],
+        nodeSeekUserAgent: () => 'test',
+        readSessionRuntimeSnapshot: (source) => ({
+          source,
+          sourceEnabled: true,
+          authenticated: true,
+          authSurfaceOpen: false,
+          identityKey: `${source}:test`,
+          identityTrust: 'confirmed',
+          sessionEpoch: 0
+        })
+      });
+      const hook = await renderHook(() =>
+        useFeedRuntime({
+          active: true,
+          readerData,
+          readerDataLoaded: true,
+          linuxDoVerificationActive: false,
+          notify: jest.fn(),
+          showLinuxDoVerification: jest.fn(),
+          showNodeSeekVerification: jest.fn(),
+          showYaohuoLogin: jest.fn(),
+          readGateway: gateway
+        })
+      );
+      try {
+        await act(async () => hook.result.current.changeFeedSource('yaohuo'));
+        await waitFor(() => expect(catalogReads).toBeGreaterThan(0));
+        await waitFor(() => expect(hook.result.current.shownFeedItems).toMatchObject([{ category: '妖火茶馆' }]));
+        const initialCatalogReads = catalogReads;
+        recovered = true;
+        if (trigger === 'refresh') await act(async () => hook.result.current.refreshFeed());
+        else
+          await act(async () => {
+            onlineManager.setOnline(false);
+            onlineManager.setOnline(true);
+          });
+        await waitFor(() =>
+          expect(hook.result.current.feedCategories).toContainEqual({ id: '666', source: 'yaohuo', name: '新分区' })
+        );
+        expect(hook.result.current.shownFeedItems).toMatchObject([{ id: '2', category: '最新茶馆' }]);
+        expect(catalogReads).toBe(initialCatalogReads + 1);
+      } finally {
+        onlineManager.setOnline(previousOnline);
+        await hook.unmount();
+      }
+    }
+  );
 
   it('finishes readable aggregate pages and restores a blocked source only after its real session changes', async () => {
     const enabledSources: Source[] = ['linuxdo', 'yaohuo'];

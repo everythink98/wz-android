@@ -27,6 +27,7 @@ export interface DiscourseLevelProfile {
   username: string;
   displayName?: string;
   currentLevel: number;
+  levelConfirmed?: boolean;
   targetLevel: number | null;
   source: 'summary' | 'connect';
   estimate: boolean;
@@ -76,10 +77,10 @@ export function trustLevelFromRecord(value: Record<string, unknown>) {
     return null;
   }
   const level = Number(raw);
-  if (!Number.isFinite(level) || level < 0) {
+  if (!Number.isSafeInteger(level) || level < 0 || level > 4) {
     return null;
   }
-  return Math.floor(level);
+  return level;
 }
 
 function displayNumber(value: number, unit?: DiscourseLevelRequirement['unit']) {
@@ -126,15 +127,13 @@ function levelRequirementsMet(summary: DiscourseSummaryInput, level: number) {
 function levelValue(summary: DiscourseSummaryInput, user: Record<string, unknown>) {
   const summaryLevel = trustLevelFromRecord(summary);
   const userLevel = trustLevelFromRecord(user);
-  const explicitLevel = Math.max(summaryLevel ?? -1, userLevel ?? -1);
-  if (explicitLevel >= 0) {
-    return explicitLevel;
-  }
+  const explicitLevel = userLevel ?? summaryLevel;
+  if (explicitLevel !== null) return { currentLevel: explicitLevel, levelConfirmed: true };
   let level = 0;
   while (level < 2 && levelRequirementsMet(summary, level)) {
     level += 1;
   }
-  return level;
+  return { currentLevel: level, levelConfirmed: false };
 }
 
 function noteForLevel(level: number) {
@@ -152,8 +151,10 @@ function noteForLevel(level: number) {
 
 export function formatDiscourseLevelHeading({
   currentLevel,
-  targetLevel
-}: Pick<DiscourseLevelProfile, 'currentLevel' | 'targetLevel'>) {
+  targetLevel,
+  levelConfirmed
+}: Pick<DiscourseLevelProfile, 'currentLevel' | 'targetLevel' | 'levelConfirmed'>) {
+  if (levelConfirmed === false) return `等级待确认 · 参考 LV ${currentLevel}`;
   const level = `LV ${currentLevel}`;
   if (currentLevel === 3) return `${level} · 保持 3 级`;
   if (currentLevel >= 4) return `${level} · 人工授予`;
@@ -163,7 +164,7 @@ export function formatDiscourseLevelHeading({
 export function buildDiscourseLevelProfileFromSummary(summaryInput: DiscourseSummaryInput): DiscourseLevelProfile {
   const user = isRecord(summaryInput.user) ? summaryInput.user : {};
   const username = String(summaryInput.username || user.username || '').trim();
-  const currentLevel = levelValue(summaryInput, user);
+  const { currentLevel, levelConfirmed } = levelValue(summaryInput, user);
   const requirements = (LEVEL_REQUIREMENTS[currentLevel] || []).map((config) => {
     const current = discourseAccountCount(summaryInput[config.key]);
     const met = current !== undefined && current >= config.required;
@@ -185,10 +186,11 @@ export function buildDiscourseLevelProfileFromSummary(summaryInput: DiscourseSum
     username: username || 'unknown',
     displayName: typeof user.name === 'string' ? user.name : undefined,
     currentLevel,
+    levelConfirmed,
     targetLevel: currentLevel < 3 ? currentLevel + 1 : null,
     source: 'summary',
-    estimate: requirements.length > 0,
-    note: noteForLevel(currentLevel),
+    estimate: !levelConfirmed || requirements.length > 0,
+    note: levelConfirmed ? noteForLevel(currentLevel) : '参考等级根据可读的活动统计估算，当前原站等级待确认。',
     requirements,
     activity: activityFromSummary(summaryInput),
     achievedCount,

@@ -2280,6 +2280,7 @@ export function ComposerEditorRuntime() {
     emptyLinuxDoPoll
   );
   const [linuxPollAdvanced, setLinuxPollAdvanced] = useState(false);
+  const [editingLinuxPoll, setEditingLinuxPoll] = useState(false);
   const [pollCapabilities] = useState(createEditorPollCapabilities);
   const [pollCapabilitiesSnapshot, setPollCapabilitiesSnapshot] = useState(pollCapabilities.snapshot);
   const {
@@ -3432,7 +3433,7 @@ export function ComposerEditorRuntime() {
   };
 
   const loadLinuxDoPollCapabilities = () => {
-    if (pollCapabilities.value || pollCapabilities.pending) return;
+    if (pollCapabilities.pending) return;
     const request = requestHostAction(runtimeDocument.config, 'load-linuxdo-poll-capabilities');
     pollCapabilities.begin(request);
     publishPollCapabilities();
@@ -3457,6 +3458,7 @@ export function ComposerEditorRuntime() {
   const openLinuxPoll = () => {
     const selected = modeRef.current === 'rich' ? currentAtom(editor, 'forumPrivateBlock') : null;
     const parsed = selected?.attrs.kind === 'linuxdo-poll' ? parseLinuxDoPoll(String(selected.attrs.raw || '')) : null;
+    setEditingLinuxPoll(Boolean(parsed));
     setLinuxPoll(parsed || { ...emptyLinuxDoPoll(), publicPoll: undefined });
     setLinuxPollAdvanced(
       Boolean(
@@ -3476,9 +3478,15 @@ export function ComposerEditorRuntime() {
 
   const saveLinuxPoll = () => {
     try {
+      const publicPoll = linuxPoll.publicPoll ?? linuxPollCapabilities?.defaultPublic;
+      if (publicPoll === undefined) throw new Error('请选择投票结果是否显示投票人');
+      if (!editingLinuxPoll && linuxPollCapabilities?.canCreate !== true)
+        throw new Error('原站尚未确认可创建投票，请重试加载投票配置');
       const raw = serializeLinuxDoPoll(
-        { ...linuxPoll, publicPoll: linuxPoll.publicPoll ?? linuxPollCapabilities?.defaultPublic ?? false },
-        linuxPollCapabilities
+        { ...linuxPoll, publicPoll },
+        linuxPollCapabilities && editingLinuxPoll
+          ? { ...linuxPollCapabilities, canCreate: undefined }
+          : linuxPollCapabilities
       );
       if (modeRef.current === 'source') insertSourceBlock(raw);
       else if (editor) insertBlockContent(editor, 'forumPrivateBlock', { kind: 'linuxdo-poll', raw });
@@ -4005,10 +4013,10 @@ export function ComposerEditorRuntime() {
             <EditorButton
               className="primary"
               type="button"
-              disabled={linuxPollCapabilities?.canCreate === false}
+              disabled={!editingLinuxPoll && linuxPollCapabilities?.canCreate === false}
               onClick={saveLinuxPoll}
             >
-              插入投票
+              {editingLinuxPoll ? '保存投票' : '插入投票'}
             </EditorButton>
           }
           title="LinuxDo 投票"
@@ -4199,13 +4207,20 @@ export function ComposerEditorRuntime() {
                   </EditorDropdown>
                 </div>
               ) : null}
-              <label className="tiptap-field check">
-                <input
-                  type="checkbox"
-                  checked={linuxPoll.publicPoll ?? linuxPollCapabilities?.defaultPublic ?? false}
-                  onChange={(event) => setLinuxPoll((value) => ({ ...value, publicPoll: event.target.checked }))}
-                />
-                显示投票人
+              <label className="tiptap-field">
+                投票公开性
+                <select
+                  value={String(linuxPoll.publicPoll ?? linuxPollCapabilities?.defaultPublic ?? '')}
+                  onChange={(event) =>
+                    setLinuxPoll((value) => ({ ...value, publicPoll: event.target.value === 'true' }))
+                  }
+                >
+                  <option value="" disabled>
+                    请选择
+                  </option>
+                  <option value="true">显示投票人</option>
+                  <option value="false">匿名</option>
+                </select>
               </label>
               <label className="tiptap-field check">
                 <input
@@ -4259,7 +4274,9 @@ export function ComposerEditorRuntime() {
             <p className="hint">将保留 {linuxPoll.unknownAttributes.length} 个原站未知属性。</p>
           ) : null}
           {builderError ? <p className="error">{builderError}</p> : null}
-          {linuxPollCapabilities?.canCreate === false ? <p className="error">当前账号不能创建投票</p> : null}
+          {!editingLinuxPoll && linuxPollCapabilities?.canCreate === false ? (
+            <p className="error">当前账号不能创建投票</p>
+          ) : null}
         </BuilderPanel>
       ) : null}
 

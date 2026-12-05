@@ -17,7 +17,7 @@ const yaohuoPaths = [
 
 // The real adapters own request construction and response parsing. Unmatched transport
 // never falls back to fetch, including unexpected reads, uploads or poll creation.
-export function createTopicProofTransport(outcome: TopicProofOutcome, allowUploads = false) {
+export function createTopicProofTransport(outcome: TopicProofOutcome, allowUploads = false, linuxDoUsername = 'proof') {
   const writes: { source: TopicCreationSource; path: string; method: string; fields: Record<string, number> }[] = [];
   const reads: string[] = [];
   let blockedRequests = 0;
@@ -45,7 +45,13 @@ export function createTopicProofTransport(outcome: TopicProofOutcome, allowUploa
         if (url.pathname === '/session/csrf') return json({ csrf: 'synthetic-only' });
         if (url.pathname === '/session/current.json')
           return json({
-            current_user: { id: 42, username: 'proof', trust_level: allowUploads ? 0 : 2, can_create_poll: true }
+            current_user: {
+              id: 42,
+              username: linuxDoUsername,
+              trust_level: allowUploads ? 0 : 2,
+              can_create_topic: true,
+              can_create_poll: true
+            }
           });
         if (url.pathname === '/site.json')
           return json({

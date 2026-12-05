@@ -136,7 +136,7 @@ export function buildYaohuoReplyRequest({
   sid
 }: {
   topicId: string | number;
-  classId: string | number;
+  classId?: string | number;
   content: string;
   face?: string;
   replyFloor?: string | number;
@@ -151,10 +151,11 @@ export function buildYaohuoReplyRequest({
     id: cleanPositiveInteger(topicId, '帖子 id'),
     siteid: '1000',
     lpage: '1',
-    classid: cleanPositiveInteger(classId, '分区 id'),
     g: replyFloor && toUserId ? '发表回复' : '快速回复'
   });
+  if (classId !== undefined) params.set('classid', cleanPositiveInteger(classId, '分区 id'));
   appendIfPresent(params, 'sid', sid);
+  if (Boolean(replyFloor) !== Boolean(toUserId)) throw new Error('妖火定向回复目标不完整');
   if (replyFloor && toUserId) {
     params.set('reply', cleanPositiveInteger(replyFloor, '楼层'));
     params.set('touserid', cleanPositiveInteger(toUserId, '用户 id'));
@@ -231,7 +232,7 @@ export function buildYaohuoVoteRequest({
   voteIds
 }: {
   topicId: string | number;
-  classId: string | number;
+  classId?: string | number;
   voteId?: string | number;
   voteIds?: (string | number)[];
 }): YaohuoActionRequest {
@@ -240,10 +241,8 @@ export function buildYaohuoVoteRequest({
     throw new Error('请选择投票选项');
   }
   const cleanVoteIds = rawVoteIds.map((id) => cleanPositiveInteger(id, '投票 id'));
-  const params = new URLSearchParams({
-    siteid: '1000',
-    classid: cleanPositiveInteger(classId, '分区 id')
-  });
+  const params = new URLSearchParams({ siteid: '1000' });
+  if (classId !== undefined) params.set('classid', cleanPositiveInteger(classId, '分区 id'));
   cleanVoteIds.forEach((id) => params.append('vid', id));
   params.set('vpage', '1');
   params.set('lpage', '2');

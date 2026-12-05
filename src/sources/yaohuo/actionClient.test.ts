@@ -23,9 +23,15 @@ function htmlResponse(body: string, status = 200, url = 'https://www.yaohuo.me/b
   return response;
 }
 
-function replyForm(token = 'fresh-form-token') {
+function messageResponse(html: string) {
+  return htmlResponse(html, 200, 'https://www.yaohuo.me/bbs/messagelist_add.aspx');
+}
+
+function replyForm(token = 'fresh-form-token', target?: { floor: number; userId: number }) {
   return `<form action="/bbs/book_re.aspx" method="post">
     <input name="id" value="123" type="hidden" />
+    <input name="classid" value="177" type="hidden" />
+    ${target ? `<input name="reply" value="${target.floor}" type="hidden" /><input name="touserid" value="${target.userId}" type="hidden" />` : ''}
     <input name="__CSRFToken" value="${token}" type="hidden" />
     <textarea name="content"></textarea>
   </form>`;
@@ -37,10 +43,14 @@ function replyFetcher(html: string) {
   );
 }
 
+function favoriteFetcher(result: () => Response) {
+  return vi.fn(async (url: string) => (url.endsWith('/bbs-123.html') ? htmlResponse(replyForm(), 200, url) : result()));
+}
+
 function voteContainer(token = 'fresh-vote-token') {
   return `<div class="vote-container" data-vote-url="/bbs/book_view_toVote.aspx" data-vote-csrf="${token}">
-    <button class="vote-button" data-siteid="1000" data-id="123" data-vid="7" data-vpage="1" data-lpage="1">选项一</button>
-    <button class="vote-button" data-siteid="1000" data-id="123" data-vid="8" data-vpage="1" data-lpage="1">选项二</button>
+    <button class="vote-button" data-siteid="1000" data-id="123" data-classid="177" data-vid="7" data-vpage="1" data-lpage="1">选项一</button>
+    <button class="vote-button" data-siteid="1000" data-id="123" data-classid="177" data-vid="8" data-vpage="1" data-lpage="1">选项二</button>
   </div>`;
 }
 
@@ -49,10 +59,54 @@ function voteFetcher(html: string) {
 }
 
 describe('runYaohuoAction', () => {
+  it.each([
+    { constraint: '', sent: true },
+    { constraint: '&classid=201', sent: true },
+    { constraint: '&classid=177', sent: false },
+    { constraint: '&classid=201&classid=177', sent: false }
+  ])('uses the verified board for a floor link with "$constraint"', async ({ constraint, sent }) => {
+    const onBoard = (value: string) => value.replace('value="177"', 'value="201"');
+    const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === 'POST') {
+        expect(new URLSearchParams(String(init.body)).get('classid')).toBe('201');
+        return htmlResponse('<div class="tip">评论成功</div>');
+      }
+      if (url.endsWith('/bbs-123.html')) return htmlResponse(onBoard(replyForm('fresh')), 200, url);
+      if (new URL(url).searchParams.has('tofloor'))
+        return htmlResponse(
+          `<a class="replyicon" href="/bbs/book_re.aspx?id=123&reply=11&touserid=22${constraint}">回复</a>`,
+          200,
+          url
+        );
+      return htmlResponse(onBoard(replyForm('fresh', { floor: 11, userId: 22 })), 200, url);
+    });
+    const result = runYaohuoAction({
+      request: buildYaohuoReplyRequest({
+        topicId: '123',
+        classId: '201',
+        content: '回帖',
+        replyFloor: 11,
+        toUserId: 22
+      }),
+      fetcher
+    });
+    if (sent) await expect(result).resolves.toMatchObject({ status: 'confirmed' });
+    else await expect(result).rejects.toThrow('定向回复');
+    expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(sent ? 1 : 0);
+  });
   it('reads a fresh reply form before each submit and preserves the intended reply fields', async () => {
     let reads = 0;
     const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
-      if (init?.method === 'GET') return htmlResponse(replyForm(`token-${++reads}`), 200, url);
+      if (init?.method === 'GET') {
+        if (url.endsWith('/bbs-123.html')) return htmlResponse(replyForm(`quick-${++reads}`), 200, url);
+        if (new URL(url).searchParams.has('tofloor'))
+          return htmlResponse(
+            '<a class="replyicon" href="/bbs/book_re.aspx?id=123&classid=177&reply=11&touserid=22">回复</a>',
+            200,
+            url
+          );
+        return htmlResponse(replyForm(`token-${reads}`, { floor: 11, userId: 22 }), 200, url);
+      }
       const body = new URLSearchParams(String(init?.body));
       return htmlResponse(
         `<div class="tip">${body.get('__CSRFToken') === `token-${reads}` && reads > 0 ? '评论成功' : '页面已过期，请刷新后重试'}</div>`
@@ -78,10 +132,12 @@ describe('runYaohuoAction', () => {
         ...Object.fromEntries(new URLSearchParams(request.body)),
         __CSRFToken: `token-${attempt}`
       });
-      expect(init?.headers).toMatchObject({ referer: 'https://www.yaohuo.me/bbs-123.html' });
+      expect(init?.headers).toMatchObject({
+        referer: 'https://www.yaohuo.me/bbs/book_re.aspx?id=123&classid=177&reply=11&touserid=22'
+      });
     }
     expect(reads).toBe(2);
-    expect(fetcher).toHaveBeenCalledTimes(4);
+    expect(fetcher).toHaveBeenCalledTimes(8);
   });
 
   it.each([
@@ -139,7 +195,7 @@ describe('runYaohuoAction', () => {
       content: '收到',
       fields: { action: 'add', toid: '9', ajax: '1' }
     });
-    const fetcher = vi.fn(async () => htmlResponse(html));
+    const fetcher = vi.fn(async () => messageResponse(html));
 
     await expect(runYaohuoAction({ request, fetcher })).resolves.toEqual({
       status: 'confirmed',
@@ -155,7 +211,7 @@ describe('runYaohuoAction', () => {
         content: '收到',
         fields: { action: 'add', toid: '9', ajax: '1' }
       });
-      const fetcher = vi.fn(async () => htmlResponse(html));
+      const fetcher = vi.fn(async () => messageResponse(html));
 
       await expect(runYaohuoAction({ request, fetcher })).resolves.toEqual({
         status: 'unknown',
@@ -180,7 +236,7 @@ describe('runYaohuoAction', () => {
       content: '收到',
       fields: { action: 'add', toid: '9', ajax: '1' }
     });
-    const fetcher = vi.fn(async () => htmlResponse(` \n${code}\t `));
+    const fetcher = vi.fn(async () => messageResponse(` \n${code}\t `));
 
     await expect(runYaohuoAction({ request, fetcher })).rejects.toMatchObject({ message, serverRejected: true });
     expect(fetcher).toHaveBeenCalledTimes(1);
@@ -197,7 +253,7 @@ describe('runYaohuoAction', () => {
       await expect(
         runYaohuoAction({
           request: { ...request, body: body.toString() },
-          fetcher: vi.fn(async () => htmlResponse('OK'))
+          fetcher: vi.fn(async () => messageResponse('OK'))
         })
       ).resolves.toEqual({ status: 'unknown', message: '操作结果无法确认，请刷新原帖核对' });
     }
@@ -207,21 +263,21 @@ describe('runYaohuoAction', () => {
     const request = buildYaohuoMessageReplyRequest({ content: '收到', fields: { action: 'add', toid: '9' } });
 
     await expect(
-      runYaohuoAction({ request, fetcher: vi.fn(async () => htmlResponse('<div class="tip">发送成功</div>')) })
+      runYaohuoAction({ request, fetcher: vi.fn(async () => messageResponse('<div class="tip">发送成功</div>')) })
     ).resolves.toEqual({ status: 'unknown', message: '操作结果无法确认，请刷新原帖核对' });
     await expect(
-      runYaohuoAction({ request, fetcher: vi.fn(async () => htmlResponse('<div class="tip">发送信息成功！</div>')) })
+      runYaohuoAction({ request, fetcher: vi.fn(async () => messageResponse('<div class="tip">发送信息成功！</div>')) })
     ).resolves.toEqual({ status: 'confirmed', message: '发送信息成功！' });
   });
 
   it('identifies a private reply rejection only from the action notice', async () => {
     const request = buildYaohuoMessageReplyRequest({ content: '收到', fields: { action: 'add', toid: '9' } });
     await expect(
-      runYaohuoAction({ request, fetcher: vi.fn(async () => htmlResponse('<div class="tip">内容不能为空</div>')) })
+      runYaohuoAction({ request, fetcher: vi.fn(async () => messageResponse('<div class="tip">内容不能为空</div>')) })
     ).rejects.toMatchObject({ serverRejected: true });
     await expect(
-      runYaohuoAction({ request, fetcher: vi.fn(async () => htmlResponse('<main>之前的消息：失败</main>')) })
-    ).rejects.not.toMatchObject({ serverRejected: true });
+      runYaohuoAction({ request, fetcher: vi.fn(async () => messageResponse('<main>之前的消息：失败</main>')) })
+    ).resolves.toMatchObject({ status: 'unknown' });
   });
 
   it('sends yaohuo writes through the native read-only cookie jar', async () => {
@@ -271,7 +327,7 @@ describe('runYaohuoAction', () => {
   });
 
   it('runs the live favorite action once and accepts its favorites-page redirect', async () => {
-    const fetcher = vi.fn(async () =>
+    const fetcher = favoriteFetcher(() =>
       htmlResponse(
         `
       <html>
@@ -297,8 +353,9 @@ describe('runYaohuoAction', () => {
       fetcher
     });
 
-    expect(fetcher).toHaveBeenCalledTimes(1);
-    expect(fetcher).toHaveBeenCalledWith(
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(fetcher).toHaveBeenNthCalledWith(
+      2,
       'https://www.yaohuo.me/bbs/Share.aspx?action=fav&siteid=1000&classid=177&id=123',
       expect.objectContaining({
         method: 'GET',
@@ -311,6 +368,19 @@ describe('runYaohuoAction', () => {
       message: '收藏成功',
       favoriteId: 987
     });
+  });
+
+  it('does not send the favorite action with a stale board', async () => {
+    const fetcher = vi.fn(async (url: string) =>
+      htmlResponse(replyForm().replace('value="177"', 'value="201"'), 200, url)
+    );
+    await expect(
+      runYaohuoAction({
+        request: buildYaohuoFavoriteRequest({ topicId: '123', classId: '177' }),
+        fetcher
+      })
+    ).rejects.toThrow('原站未确认妖火收藏目标或版块');
+    expect(fetcher.mock.calls.map(([url]) => new URL(url).pathname)).toEqual(['/bbs-123.html']);
   });
 
   it('reads a fresh cancellation token and posts the intended favorite record once', async () => {
@@ -609,7 +679,7 @@ describe('runYaohuoAction', () => {
       expect(Object.fromEntries(body)).toMatchObject({
         __CSRFToken: `fresh-vote-token-${attempt}`,
         siteid: '1000',
-        classid: '',
+        classid: '177',
         id: '123',
         vpage: '1',
         lpage: '1'
@@ -666,7 +736,7 @@ describe('runYaohuoAction', () => {
   });
 
   it('does not report long full pages without a tip as submitted', async () => {
-    const fetcher = vi.fn(async () =>
+    const fetcher = favoriteFetcher(() =>
       htmlResponse(`
       <html>
         <head><title>妖火论坛</title></head>
@@ -691,7 +761,7 @@ describe('runYaohuoAction', () => {
   });
 
   it('does not treat a cross-origin favorites path as a successful favorite', async () => {
-    const fetcher = vi.fn(async () =>
+    const fetcher = favoriteFetcher(() =>
       htmlResponse(
         `
       <html><body>
@@ -787,7 +857,9 @@ describe('runYaohuoAction', () => {
       })
     ).rejects.toThrow('评论失败');
 
-    const deniedFavoriteFetcher = vi.fn(async () => htmlResponse('<html>权限不足</html>'));
+    const deniedFavoriteFetcher = favoriteFetcher(() =>
+      htmlResponse('<html>权限不足</html>', 200, 'https://www.yaohuo.me/bbs/Share.aspx?id=123')
+    );
     await expect(
       runYaohuoAction({
         request: buildYaohuoFavoriteRequest({ topicId: '123', classId: '177' }),
@@ -818,7 +890,13 @@ describe('runYaohuoAction', () => {
   });
 
   it('rejects yaohuo failure text inside nested tip markup', async () => {
-    const fetcher = vi.fn(async () => htmlResponse('<div class="tip"><span>提示</span>权限不足</div>'));
+    const fetcher = favoriteFetcher(() =>
+      htmlResponse(
+        '<div class="tip"><span>提示</span>权限不足</div>',
+        200,
+        'https://www.yaohuo.me/bbs/Share.aspx?id=123'
+      )
+    );
 
     await expect(
       runYaohuoAction({

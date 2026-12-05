@@ -15,9 +15,6 @@ export function createEditorPollCapabilities() {
     get pending() {
       return work.kind === 'pending';
     },
-    get value() {
-      return result.kind === 'loaded' ? result.value : null;
-    },
     get snapshot() {
       const value = result.kind === 'loaded' ? result.value : null;
       const error = result.kind === 'failed' ? result.error : '';

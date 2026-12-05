@@ -254,7 +254,7 @@ describe('background notification digest', () => {
     const originalOrder = items.map((item) => item.id);
     const parse = vi.spyOn(Date, 'parse');
     try {
-      expect(buildSourceNotificationDigest('nodeseek', items).body).toBe('作者59回复了你的主题，另有 59 条新互动');
+      expect(buildSourceNotificationDigest('nodeseek', items).body).toBe('作者59发表了回复，另有 59 条新互动');
       expect(parse).toHaveBeenCalledTimes(items.length);
       expect(items.map((item) => item.id)).toEqual(originalOrder);
     } finally {
@@ -279,7 +279,7 @@ describe('background notification digest', () => {
       target: { type: 'information' }
     }));
 
-    expect(buildSourceNotificationDigest('nodeseek', items).body).toBe(`${actor}回复了你的主题，另有 1 条新互动`);
+    expect(buildSourceNotificationDigest('nodeseek', items).body).toBe(`${actor}发表了回复，另有 1 条新互动`);
     expect(() => buildSourceNotificationDigest('nodeseek', [])).toThrow('没有可投递的新消息');
   });
 
@@ -315,7 +315,7 @@ describe('background notification digest', () => {
 
     expect(digest).toEqual({
       title: 'NodeSeek',
-      body: '张三回复了你的主题，另有 1 条新互动',
+      body: '张三发表了回复，另有 1 条新互动',
       data: { source: 'nodeseek' }
     });
     const serialized = JSON.stringify(digest);
@@ -1521,7 +1521,7 @@ describe('background notification digest', () => {
     expect(recordedIds).not.toContain('new-60');
     expect(presentDigest).toHaveBeenCalledTimes(1);
     expect(presentDigest.mock.calls[0]?.[1]).toMatchObject({
-      body: '用户0回复了你的主题，另有 59 条新互动'
+      body: '用户0发表了回复，另有 59 条新互动'
     });
   });
 
@@ -2300,7 +2300,7 @@ describe('background notification digest', () => {
       'store:wz-message-nodeseek-nodeseek%3A7-a',
       'dismiss:old-digest'
     ]);
-    expect(presentDigest.mock.calls[0]?.[1]).toMatchObject({ body: '乙回复了你的主题' });
+    expect(presentDigest.mock.calls[0]?.[1]).toMatchObject({ body: '乙发表了回复' });
     expect(JSON.stringify(presentDigest.mock.calls[0]?.[1])).not.toContain('标题');
   });
 

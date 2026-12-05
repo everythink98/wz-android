@@ -1,12 +1,16 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Alert, AppState, Image } from 'react-native';
+import { useQueryClient } from '@tanstack/react-query';
+import { forumQueryKeys, linuxDoPollCapabilitiesQuery } from '@/platform/query/serverState';
 import { withPickedAttachmentCopies } from '@/platform/media/pickedAttachmentCopies';
 import type { Topic } from '@/domain/forum/models';
 import {
   applyTopicCategory,
   applyTopicEditReceipt,
   draftFromTopicEdit,
+  hasLinuxDoTopicMetadataConflict,
   normalizedTopicEditInput,
+  sameTopicTag,
   topicSubmissionWithReceipt,
   emptyTopicDraft,
   validateTopicDraft,
@@ -66,6 +70,8 @@ import { buildNodeSeekPollCreateRequest } from '@/sources/nodeseek/actionRequest
 import { runNodeSeekAction } from '@/sources/nodeseek/actionClient';
 import { currentNodeImageApiKeyGeneration } from '@/sources/nodeimage/credentials';
 import { fetchLinuxDoTemplates, recordLinuxDoTemplateUse } from '@/sources/linuxdo/templates';
+import { fetchLinuxDoPollCapabilities } from '@/sources/linuxdo/pollCapabilities';
+import type { LinuxDoPollCapabilities } from '@/domain/forum/linuxDoPoll';
 import { resolveLinuxDoUpload } from '@/sources/linuxdo/uploadUrls';
 import { sourceErrorFromUnknown } from '@/sources/sourceErrors';
 import { forumResponseAccountFailure } from '@/sources/sessionFailure';
@@ -189,6 +195,7 @@ export function useTopicComposerController({
   onAccepted: () => void;
   onEdited?: (source: TopicCreationSource, topicId: string) => void;
 }) {
+  const queryClient = useQueryClient();
   const initialSource = intent.kind === 'edit' ? intent.source : intent.initialSource;
   const editTopicId = intent.kind === 'edit' ? intent.topicId : undefined;
   const target = editTopicId ? `edit:${editTopicId}` : 'create';
@@ -744,6 +751,12 @@ export function useTopicComposerController({
       const read = async () => {
         const access = await requestAccess(value);
         const options = { ...access, signal };
+        const pollKey = forumQueryKeys.linuxDoPollCapabilities(access.ticket.identityKey, access.ticket.sessionEpoch);
+        const started = Date.now();
+        const rememberPollRules = (pollCapabilities: LinuxDoPollCapabilities) => {
+          if ((queryClient.getQueryState(pollKey)?.dataUpdatedAt ?? 0) <= started)
+            queryClient.setQueryData(pollKey, pollCapabilities);
+        };
         if (value.edit) {
           const editing = await runtimeRef.current.getTopicEditContext({
             source: value.source,
@@ -753,6 +766,7 @@ export function useTopicComposerController({
             signal
           });
           assertOwner(value, access.ticket);
+          if (editing.rules.source === 'linuxdo') rememberPollRules(editing.rules.pollCapabilities);
           return { context: editing.rules, editing };
         }
         const context =
@@ -762,6 +776,7 @@ export function useTopicComposerController({
               ? await runtimeRef.current.getLinuxDoTopicCreationContext({ source: 'linuxdo', signal })
               : await loadYaohuoTopicCreationContext(options);
         assertOwner(value, access.ticket);
+        if (context.source === 'linuxdo') rememberPollRules(context.pollCapabilities);
         return { context, editing: null };
       };
       const resolved = await readWithVerification(value, signal, ['rules'], read);
@@ -1365,6 +1380,31 @@ export function useTopicComposerController({
             !(await confirmOnCurrentRoute('确认发布金额', `本帖包含 ${amount} 妖晶的悬赏或派币设置。`, '确认发布'))
           )
             return;
+        }
+      }
+      if (value.source === 'linuxdo' && (!editing || !hasLinuxDoTopicMetadataConflict(value, editing))) {
+        const originalTags = value.edit?.original.tags ?? [];
+        const newTags = value.tags.filter((tag) => !tag.id && !originalTags.some((known) => sameTopicTag(tag, known)));
+        for (const tag of newTags) {
+          assertCurrent();
+          const latest = await searchLinuxDoTopicTags({
+            ...access,
+            categoryId: value.categoryId,
+            query: tag.name,
+            selectedTags: value.tags
+          });
+          assertCurrent();
+          const match = latest.tags.find((known) => sameTopicTag(tag, known));
+          if (latest.forbidden || latest.forbiddenMessage || match) {
+            setErrors({
+              tags:
+                latest.forbiddenMessage ||
+                (latest.forbidden || match?.disabled
+                  ? match?.disabledReason || `此标签不可使用：${tag.name}`
+                  : `标签「${match?.name}」已存在，请从原站结果重新选择`)
+            });
+            return;
+          }
         }
       }
       assertCurrent();
@@ -2002,7 +2042,7 @@ export function useTopicComposerController({
   );
 
   const runLinuxDoEditorService = async <T>(
-    run: (access: Awaited<ReturnType<typeof requestAccess>>) => Promise<T>,
+    run: (access: Awaited<ReturnType<typeof requestAccess>>, draft: TopicDraft) => Promise<T>,
     unavailable = '当前站点不支持模板'
   ) => {
     const value = draftRef.current;
@@ -2010,7 +2050,7 @@ export function useTopicComposerController({
     const showVerification = captureLinuxDoVerification();
     const access = await requestAccess(value);
     try {
-      return await run(access);
+      return await run(access, value);
     } catch (cause) {
       if (sourceErrorFromUnknown('linuxdo', cause).kind === 'verification-required')
         showVerification(value, errorMessage(cause), access.ticket);
@@ -2020,6 +2060,17 @@ export function useTopicComposerController({
   const editorServices = {
     useTemplate: (id: string) => runLinuxDoEditorService((access) => recordLinuxDoTemplateUse({ ...access, id })),
     loadTemplates: () => runLinuxDoEditorService(fetchLinuxDoTemplates),
+    loadPollCapabilities: () =>
+      runLinuxDoEditorService(async (access, value) => {
+        const { identityKey, sessionEpoch } = access.ticket;
+        const rules = await queryClient.fetchQuery(
+          linuxDoPollCapabilitiesQuery(identityKey, sessionEpoch, ({ signal }) =>
+            fetchLinuxDoPollCapabilities({ ...access, signal, expectedIdentityKey: identityKey })
+          )
+        );
+        assertOwner(value, access.ticket);
+        return rules;
+      }, '当前站点不支持 LinuxDo 投票配置'),
     resolveUpload: (shortUrl: string) =>
       runLinuxDoEditorService((access) => resolveLinuxDoUpload({ ...access, shortUrl }), '当前站点不支持该附件')
   };

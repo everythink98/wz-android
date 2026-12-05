@@ -69,6 +69,7 @@ export interface NotificationUnreadSnapshot {
 
 export interface NotificationMessage {
   id: string;
+  postNumber?: number;
   author: string;
   contentHtml?: string;
   contentText?: string;
@@ -102,11 +103,15 @@ export interface NotificationDetail {
   historyNotice?: string;
   topic?: Topic;
   unreadMessageIds?: string[];
+  privateLastReadPostNumber?: number;
 }
+
+export type PrivateTopicTimings = { topicTime: number; timings: Readonly<Record<number, number>> };
 
 export interface NotificationMarkResult {
   confirmed: boolean;
   message?: string;
+  remainingUnread?: boolean;
 }
 
 export type NotificationReplyResult = NotificationMarkResult;

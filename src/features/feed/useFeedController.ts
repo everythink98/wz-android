@@ -15,6 +15,7 @@ import { applyFeedFilter, mergeCategories, mergeTopics, type ReadingFilter } fro
 import { topicKey } from '@/domain/reader/readerData';
 import type { ReaderView } from '@/domain/reader/readerRecordState';
 import { applyFeedTopicUpdate } from '@/sources/linuxdo/reader';
+import { YAOHUO_CATEGORIES } from '@/sources/yaohuo/protocol';
 import {
   aggregateForumReadPlan,
   forumReadSites,
@@ -335,6 +336,11 @@ export function useFeedController({
       sourceCategoriesReadPlan.cacheScope
     ),
     enabled: feedActive && !linuxDoVerificationActive && needsSourceCategories,
+    ...(sourceCategoriesSource === 'yaohuo' &&
+    sourceCategoriesReadPlan.state === 'ready' &&
+    sourceCategoriesReadPlan.lane === 'authenticated'
+      ? { refetchOnReconnect: true }
+      : {}),
     queryFn: async ({ signal }: { signal: AbortSignal }) => {
       const trace = beginDiagnosticTrace('feed', 'categories', { source: feedSource });
       try {
@@ -362,9 +368,18 @@ export function useFeedController({
     () =>
       mergeCategories(
         catalogCategories,
-        feedSource !== 'all' && feedSourceIncluded ? sourceCategoriesQuery.data?.items || [] : []
+        feedSource !== 'all' && feedSourceIncluded
+          ? sourceCategoriesQuery.data?.items ||
+              (feedSource === 'yaohuo' && sourceCategoriesQuery.isError ? YAOHUO_CATEGORIES : [])
+          : []
       ),
-    [catalogCategories, feedSource, feedSourceIncluded, sourceCategoriesQuery.data?.items]
+    [
+      catalogCategories,
+      feedSource,
+      feedSourceIncluded,
+      sourceCategoriesQuery.data?.items,
+      sourceCategoriesQuery.isError
+    ]
   );
   const feedCategories = useMemo(
     () =>
@@ -424,6 +439,7 @@ export function useFeedController({
             cursor: pageParam.cursor,
             limit: 30,
             category: categoryFilter || undefined,
+            categories: feedCategories,
             feedFilter,
             signal
           },
@@ -587,6 +603,15 @@ export function useFeedController({
   const filterFavorites = appliedReadingFilter === 'favorite' ? readerData.favorites : emptyMembership;
   const filterHistory =
     appliedReadingFilter === 'read' || appliedReadingFilter === 'unread' ? readerData.history : emptyMembership;
+  const yaohuoCategoryNames = useMemo(
+    () =>
+      new Map(
+        feedCategories
+          .filter((category) => category.source === 'yaohuo')
+          .map((category) => [category.id, category.name])
+      ),
+    [feedCategories]
+  );
   const shownFeedItems = useMemo(
     () =>
       applyFeedFilter(
@@ -594,8 +619,12 @@ export function useFeedController({
         { favorites: filterFavorites, history: filterHistory },
         appliedReadingFilter,
         serverReading
-      ),
-    [activeFeedState.items, appliedReadingFilter, filterFavorites, filterHistory, serverReading]
+      ).map((topic) => {
+        const name =
+          topic.source === 'yaohuo' && topic.categoryId ? yaohuoCategoryNames.get(topic.categoryId) : undefined;
+        return name && name !== topic.category ? { ...topic, category: name } : topic;
+      }),
+    [activeFeedState.items, appliedReadingFilter, filterFavorites, filterHistory, serverReading, yaohuoCategoryNames]
   );
   const settledFeedOutcomeKind = !feedSourceRequestEnabled
     ? 'empty'
@@ -838,20 +867,36 @@ export function useFeedController({
     try {
       await queryClient.cancelQueries({ queryKey: feedQueryKey, exact: true });
       if (activeFeedRead.current !== owner || !refreshIntent.owns(refresh)) return;
-      await refreshFeedFirstPage();
+      const catalog = readGateway.getReadPlan('yaohuo', 'categories');
+      const readCatalog =
+        (feedSource === 'all' || feedSource === 'yaohuo') &&
+        enabledFeedSources.includes('yaohuo') &&
+        catalog.state === 'ready' &&
+        catalog.lane === 'authenticated';
+      await Promise.all([
+        refreshFeedFirstPage(),
+        readCatalog &&
+          queryClient.invalidateQueries({
+            queryKey: forumQueryKeys.categories('yaohuo', sessionEpochs, undefined, catalog.cacheScope),
+            exact: true
+          })
+      ]);
     } finally {
       refreshIntent.finished(refresh);
       publishRefresh();
     }
   }, [
     currentFeedRead,
+    enabledFeedSources,
     refreshFeedFirstPage,
     feedQueryKey,
     feedSource,
     linuxDoBlock,
     queryClient,
+    readGateway,
     refreshIntent,
-    publishRefresh
+    publishRefresh,
+    sessionEpochs
   ]);
 
   const changeFeedSource = useCallback(

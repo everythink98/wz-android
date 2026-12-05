@@ -1631,6 +1631,8 @@ describe('Discourse notifications', () => {
           id: 202,
           title: '与 discobot 的私信',
           slug: 'discobot-message',
+          archetype: 'private_message',
+          details: { can_create_post: true },
           created_at: '2026-08-03T10:00:00Z',
           bumped_at: '2026-08-03T10:01:00Z',
           posts_count: 2,
@@ -2126,12 +2128,106 @@ describe('Discourse notifications', () => {
     expect(new URL(fetcher.mock.calls[0]?.[0] || '').pathname).toBe('/posts/777.json');
   });
 
+  it('rejects a converted private topic before displaying its public posts or sending a reply', async () => {
+    const fetcher = vi.fn(async (_input: string, _init?: RequestInit) =>
+      jsonResponse({
+        id: 201,
+        title: '公开主题',
+        created_at: '2026-08-03T10:00:00Z',
+        archetype: 'regular',
+        details: { can_create_post: true },
+        post_stream: { stream: [100], posts: [{ id: 100, post_number: 1, username: 'alice', cooked: '<p>正文</p>' }] }
+      })
+    );
+    const item = {
+      source: 'linuxdo' as const,
+      id: 'private-topic:201',
+      kind: 'private-message' as const,
+      actor: { name: 'Alice' },
+      title: '旧私信',
+      createdAt: null,
+      unread: true,
+      target: { type: 'private-conversation' as const, conversationId: '201' }
+    };
+    const access = { fetcher, identityKey: 'linuxdo:7', userId: '7', username: 'alice' };
+    await expect(linuxDoNotificationAdapter.loadDetail(item, access)).rejects.toThrow('已转为公开主题');
+    await expect(linuxDoNotificationAdapter.replyToConversation(item, '草稿', access)).rejects.toThrow(
+      '已转为公开主题'
+    );
+    expect(fetcher.mock.calls.every(([, init]) => (init?.method || 'GET') === 'GET')).toBe(true);
+  });
+
+  it('confirms only the visible section of a private topic after submitting its real post timings', async () => {
+    const item = {
+      source: 'linuxdo' as const,
+      id: 'private-topic:201',
+      kind: 'private-message' as const,
+      actor: { name: 'Alice' },
+      title: '私信',
+      createdAt: null,
+      unread: true,
+      target: { type: 'private-conversation' as const, conversationId: '201' }
+    };
+    let lastRead = 1;
+    const fetcher = vi.fn(async (input: string, init?: RequestInit) => {
+      const path = new URL(input).pathname;
+      if (path === '/session/csrf') return jsonResponse({ csrf: 'fixture' });
+      if (path === '/topics/timings') {
+        expect(init?.method).toBe('POST');
+        expect(Object.fromEntries(new URLSearchParams(String(init?.body)))).toEqual({
+          topic_id: '201',
+          topic_time: '1524',
+          'timings[2]': '1524'
+        });
+        lastRead = 2;
+        return new Response(null, { status: 204 });
+      }
+      expect(path).toBe('/t/201.json');
+      return jsonResponse({
+        id: 201,
+        title: '私信',
+        archetype: 'private_message',
+        details: {},
+        created_at: '2026-08-03T10:00:00Z',
+        last_read_post_number: lastRead,
+        highest_post_number: 3,
+        posts_count: 3,
+        post_stream: {
+          stream: [801, 820, 973],
+          posts: [801, 820, 973].map((id, index) => ({
+            id,
+            post_number: index + 1,
+            username: 'alice',
+            cooked: '<p>一条消息</p>'
+          }))
+        }
+      });
+    });
+    const access = { fetcher, identityKey: 'linuxdo:7', userId: '7' };
+    const detail = await linuxDoNotificationAdapter.loadDetail(item, access);
+    expect(detail.messages?.[1]).toMatchObject({ id: '820', postNumber: 2 });
+    expect(detail.reply?.disabledReason).toBeTruthy();
+    await expect(linuxDoNotificationAdapter.replyToConversation(item, '保留草稿', access)).rejects.toThrow(
+      '没有此主题的回复权限'
+    );
+    await expect(
+      linuxDoNotificationAdapter.markRead(item, detail, access, {
+        topicTime: 1524,
+        timings: { 2: 1524 }
+      })
+    ).resolves.toEqual({ confirmed: true, remainingUnread: true });
+    expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
+    expect(new URL(fetcher.mock.calls.at(-1)![0]).pathname).toBe('/t/201.json');
+  });
+
   it('loads a Discourse private topic as an ordered replyable conversation', async () => {
     const fetcher = vi.fn(async (_input: string, _init?: RequestInit) =>
       jsonResponse({
         id: 201,
         title: '私信主题',
         slug: 'secret-topic',
+        archetype: 'private_message',
+        details: { can_create_post: true },
         created_at: '2026-08-03T10:00:00Z',
         bumped_at: '2026-08-03T10:01:00Z',
         posts_count: 2,
@@ -2183,8 +2279,8 @@ describe('Discourse notifications', () => {
     ]);
     const detailUrl = new URL(fetcher.mock.calls[0]?.[0] || '');
     expect(detailUrl.pathname).toBe('/t/201.json');
-    expect(detailUrl.searchParams.get('track_visit')).toBe('true');
-    expect(detailUrl.searchParams.get('forceLoad')).toBe('true');
+    expect(detailUrl.searchParams.has('track_visit')).toBe(false);
+    expect(detailUrl.searchParams.has('forceLoad')).toBe(false);
     expect(detail.topic).toMatchObject({ isPrivateMessage: true });
     expect(new Headers(fetcher.mock.calls[0]?.[1]?.headers).has('Discourse-Track-View')).toBe(false);
     await expect(
@@ -2194,7 +2290,7 @@ describe('Discourse notifications', () => {
         userId: '7',
         username: 'alice'
       })
-    ).resolves.toEqual({ confirmed: true });
+    ).resolves.toEqual({ confirmed: false, message: '需要先阅读可见的私信楼层' });
     expect(fetcher).toHaveBeenCalledTimes(1);
     const ownActorDetail = await linuxDoNotificationAdapter.loadDetail(
       { ...item, actor: { id: 'Alice', name: '本人' } },
@@ -2280,9 +2376,11 @@ describe('Discourse notifications', () => {
 
   it('replies to a linux.do private topic with the original Markdown post request', async () => {
     const fetcher = vi.fn(async (input: string, _init?: RequestInit) =>
-      new URL(input).pathname === '/session/csrf'
-        ? jsonResponse({ csrf: 'token' })
-        : jsonResponse({ id: 102, post_number: 3 })
+      new URL(input).pathname === '/t/201.json'
+        ? jsonResponse({ id: 201, archetype: 'private_message', details: { can_create_post: true } })
+        : new URL(input).pathname === '/session/csrf'
+          ? jsonResponse({ csrf: 'token' })
+          : jsonResponse({ id: 102, post_number: 3 })
     );
     const item = {
       source: 'linuxdo' as const,

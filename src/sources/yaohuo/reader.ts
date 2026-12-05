@@ -1,9 +1,11 @@
-import { fetchWithTimeout, type Fetcher } from '@/platform/network/request';
+import { fetchWithTimeout, withAbortableTimeout, type Fetcher } from '@/platform/network/request';
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
 import { normalizeMediaReferrerPolicyHeader } from '@/domain/forum/mediaReferrer';
 import { elementText, forumNodeText, parseHtml, parsePositiveInteger } from '@/domain/forum/html';
 import type {
   FeedResponse,
+  CategoriesResponse,
+  Category,
   RepliesResponse,
   ReplyOrder,
   ReplyWindowPosition,
@@ -19,7 +21,14 @@ import {
   YAOHUO_BBS_REFERER,
   YAOHUO_LOGIN_URL,
   requireYaohuoRequestUrl,
-  extractYaohuoTopicParts
+  extractYaohuoTopicParts,
+  matchesYaohuoParameter,
+  nextYaohuoPageHref,
+  queryValue,
+  yaohuoBoardFromListLink,
+  yaohuoNextPageLinks,
+  YAOHUO_CATEGORIES,
+  yaohuoReplyForm
 } from './protocol';
 import {
   annotateSourceDiagnosticSummary,
@@ -35,8 +44,6 @@ export interface DirectRequestOptions {
 type YaohuoHtmlRequestOptions = DirectRequestOptions & {
   validateLogin?: boolean;
 };
-
-const DEFAULT_CLASS_ID = '177';
 
 function yaohuoUrl(path: string, params: Record<string, string | number>) {
   const query = new URLSearchParams();
@@ -132,6 +139,9 @@ export async function getYaohuoFeedDirect({
   category,
   page = 1,
   limit = 30,
+  cursor,
+  scope,
+  categories,
   yaohuoFetcher,
   signal,
   timeoutMs
@@ -139,33 +149,26 @@ export async function getYaohuoFeedDirect({
   category?: string;
   page?: number;
   limit?: number;
+  cursor?: string;
+  scope?: string;
+  categories?: readonly Category[];
   yaohuoFetcher?: Fetcher;
   signal?: AbortSignal;
   timeoutMs?: number;
 }): Promise<FeedResponse> {
-  const classId = category?.trim();
-  const { page: pageResult, root } = await fetchYaohuoDocument(
-    classId
-      ? yaohuoUrl('/bbs/book_list.aspx', {
-          action: 'new',
-          classid: classId,
-          page,
-          siteid: '1000'
-        })
-      : yaohuoUrl('/bbs/book_list.aspx', {
-          gettotal: '2025',
-          action: 'new',
-          ...(page > 1 ? { page } : {})
-        }),
-    yaohuoFetcher,
-    { signal, timeoutMs }
-  );
+  const classId = category?.trim() || undefined;
+  const list = { kind: 'feed' as const, classId, scope };
+  const requestUrl = originYaohuoListUrl(list, page, cursor);
+  page = Number(queryValue(new URL(requestUrl), 'page')) || 1;
+  const { page: pageResult, root } = await fetchYaohuoDocument(requestUrl, yaohuoFetcher, { signal, timeoutMs });
 
-  return parseYaohuoListDocument(root, pageResult.html, {
+  const result = parseYaohuoListDocument(root, pageResult.html, {
     classId: classId || undefined,
     page,
-    limit
+    limit,
+    categories
   });
+  return continueYaohuoList(result, root, requestUrl, pageResult.url, list, page);
 }
 
 export async function searchYaohuoDirect({
@@ -173,6 +176,9 @@ export async function searchYaohuoDirect({
   page = 1,
   limit = 30,
   category = '0',
+  cursor,
+  scope,
+  categories,
   yaohuoFetcher,
   signal,
   timeoutMs
@@ -181,30 +187,140 @@ export async function searchYaohuoDirect({
   page?: number;
   limit?: number;
   category?: string;
+  cursor?: string;
+  scope?: string;
+  categories?: readonly Category[];
   yaohuoFetcher?: Fetcher;
   signal?: AbortSignal;
   timeoutMs?: number;
 }): Promise<SearchResponse> {
-  const searchPath = page > 1 ? '/bbs/book_list_search.aspx' : '/bbs/book_list.aspx';
-  const { page: pageResult, root } = await fetchYaohuoDocument(
-    yaohuoUrl(searchPath, {
-      action: 'search',
-      type: 'title',
-      key: query,
-      classid: category,
-      page,
-      siteid: '1000',
-      getTotal: '2021'
-    }),
-    yaohuoFetcher,
-    { signal, timeoutMs }
-  );
+  const list = { kind: 'search' as const, query, classId: category, scope };
+  const requestUrl = originYaohuoListUrl(list, page, cursor);
+  page = Number(queryValue(new URL(requestUrl), 'page')) || 1;
+  const { page: pageResult, root } = await fetchYaohuoDocument(requestUrl, yaohuoFetcher, { signal, timeoutMs });
 
-  return parseYaohuoSearchDocument(root, pageResult.html, {
+  const result = parseYaohuoSearchDocument(root, pageResult.html, {
     classId: category,
     page,
-    limit
+    limit,
+    categories
   });
+  return continueYaohuoList(result, root, requestUrl, pageResult.url, list, page);
+}
+
+type YaohuoListScope = { classId?: string; scope?: string } & ({ kind: 'feed' } | { kind: 'search'; query: string });
+
+function canonicalYaohuoListUrl(list: YaohuoListScope, page: number, path: string, total?: string) {
+  return yaohuoUrl(path, {
+    action: list.kind === 'search' ? 'search' : 'new',
+    ...(list.kind === 'search' ? { type: 'title', key: list.query } : {}),
+    ...(list.classId ? { classid: list.classId } : {}),
+    ...(list.kind === 'search' || list.classId || page > 1 ? { page } : {}),
+    ...(list.kind === 'search' || list.classId ? { siteid: '1000' } : {}),
+    ...(total && /^\d{1,15}$/.test(total) ? { getTotal: total } : {})
+  });
+}
+
+function matchYaohuoListUrl(url: URL, list: YaohuoListScope) {
+  if (url.origin !== YAOHUO_BASE_URL || url.username || url.password) return false;
+  const path = url.pathname.toLowerCase();
+  if (path !== '/bbs/book_list.aspx' && !(list.kind === 'search' && path === '/bbs/book_list_search.aspx'))
+    return false;
+  const action = queryValue(url, 'action');
+  const site = queryValue(url, 'siteid');
+  const keys = [...url.searchParams.keys()].map((key) => key.toLowerCase());
+  if (
+    ['page', 'classid', 'action', 'siteid', 'key', 'type', 'gettotal'].some(
+      (key) => keys.filter((value) => value === key).length > 1
+    )
+  )
+    return false;
+  return (
+    (!site || site === '1000') &&
+    (queryValue(url, 'classid') || '0') === (list.classId || '0') &&
+    (list.kind === 'search'
+      ? action === 'search' && queryValue(url, 'type') === 'title' && queryValue(url, 'key') === list.query
+      : (!action || action === 'new') && !queryValue(url, 'key'))
+  );
+}
+
+function originYaohuoListUrl(list: YaohuoListScope, page: number, cursor?: string) {
+  if (cursor) {
+    try {
+      const [scope, href] = JSON.parse(cursor);
+      const url = new URL(href);
+      if (scope === (list.scope ?? null) && matchYaohuoListUrl(url, list) && Number(queryValue(url, 'page')) === page)
+        return canonicalYaohuoListUrl(list, page, url.pathname, queryValue(url, 'gettotal'));
+    } catch {
+      // Restart a cursor from another read scope.
+    }
+    page = 1;
+  }
+  return canonicalYaohuoListUrl(
+    list,
+    page,
+    list.kind === 'search' && page > 1 ? '/bbs/book_list_search.aspx' : '/bbs/book_list.aspx'
+  );
+}
+
+function continueYaohuoList<T extends FeedResponse | SearchResponse>(
+  result: T,
+  root: ReturnType<typeof parseHtml>,
+  requestUrl: string,
+  responseUrl: string,
+  list: YaohuoListScope,
+  page: number
+): T {
+  const response = new URL(responseUrl);
+  if (!matchYaohuoListUrl(response, list) || Number(queryValue(response, 'page') || 1) !== page)
+    throw new Error('妖火未确认请求的列表入口');
+  const href = nextYaohuoPageHref(root);
+  let next: URL | undefined;
+  if (href) {
+    nextYaohuoPageHref(root, (candidate) => {
+      try {
+        const url = new URL(candidate, response);
+        const nextPage = Number(queryValue(url, 'page'));
+        if (!matchYaohuoListUrl(url, list) || !Number.isSafeInteger(nextPage) || nextPage <= page) return false;
+        next = url;
+        return true;
+      } catch {
+        return false;
+      }
+    });
+  } else {
+    const total = root.querySelector('input[name="getTotal"], input#Action_getTotal')?.getAttribute('value');
+    if (result.items.length && /^\d{1,15}$/.test(total || '') && Number(total) > page * 15)
+      next = new URL(canonicalYaohuoListUrl(list, page + 1, new URL(requestUrl).pathname, total));
+  }
+  const nextPage = next ? Number(queryValue(next, 'page')) : 0;
+  const safeNext =
+    next && Number.isSafeInteger(nextPage) && nextPage > page
+      ? canonicalYaohuoListUrl(list, nextPage, next.pathname.toLowerCase(), queryValue(next, 'gettotal'))
+      : undefined;
+  return Object.assign(result, {
+    hasMore: Boolean(safeNext),
+    nextPage: safeNext ? nextPage : null,
+    nextCursor: safeNext ? JSON.stringify([list.scope ?? null, safeNext]) : null
+  });
+}
+
+export async function getYaohuoCategoriesDirect(
+  yaohuoFetcher: Fetcher | undefined,
+  options: DirectRequestOptions & { localOnly?: boolean }
+): Promise<CategoriesResponse> {
+  if (options.localOnly) return { items: YAOHUO_CATEGORIES, errors: {} };
+  const { page, root } = await fetchYaohuoDocument(YAOHUO_BBS_REFERER, yaohuoFetcher, options);
+  if (new URL(page.url).pathname.toLowerCase() !== '/bbs/') throw new Error('妖火未返回浏览目录');
+  const byId = new Map<string, Category>();
+  for (const link of root.querySelectorAll('a[href]')) {
+    if (link.closest('.listdata, .bbscontent, .recontent, blockquote')) continue;
+    const id = yaohuoBoardFromListLink(link.getAttribute('href') || '', page.url);
+    const name = elementText(link).trim();
+    if (id && name && !byId.has(id)) byId.set(id, { source: 'yaohuo', id, name });
+  }
+  if (!byId.size) throw new Error('妖火未返回浏览目录');
+  return { items: [...byId.values()], errors: {} };
 }
 
 export async function getYaohuoTopicDirect({
@@ -228,19 +344,16 @@ export async function getYaohuoTopicDirect({
     url: topicPage.url
   });
 
-  const favoritePage = await fetchYaohuoHtml(
-    yaohuoUrl('/bbs/favlist.aspx', {
-      key: detail.title || topic.title
-    }),
+  const favorite = await getYaohuoFavoriteState({
+    id,
+    title: detail.title || topic.title,
     yaohuoFetcher,
-    { signal, timeoutMs }
-  ).catch((error) => {
-    if (signal?.aborted) {
-      throw error;
-    }
+    signal,
+    timeoutMs
+  }).catch((error) => {
+    if (signal?.aborted) throw error;
     return null;
   });
-  const favoriteId = favoritePage ? parseYaohuoFavoriteRecordId(favoritePage.html, detail.id || id) : undefined;
 
   const result = {
     ...detail,
@@ -249,13 +362,9 @@ export async function getYaohuoTopicDirect({
       ...(topicPage.referrerPolicy ? { documentPolicy: topicPage.referrerPolicy } : {})
     },
     categoryId: detail.categoryId || topic.categoryId,
-    category: detail.category || topic.category,
-    ...(favoritePage
-      ? {
-          bookmarked: Boolean(favoriteId),
-          bookmarkId: favoriteId
-        }
-      : {}),
+    category:
+      detail.categoryId === topic.categoryId ? topic.category || detail.category : detail.category || topic.category,
+    ...(favorite ?? {}),
     replyCount:
       detail.replyCount === 0
         ? 0
@@ -272,13 +381,79 @@ export async function getYaohuoTopicDirect({
     validCount: 1
   });
   const summary = sourceDiagnosticSummary(mergedResult);
-  return !favoritePage && summary
+  return !favorite && summary
     ? annotateSourceDiagnosticSummary(mergedResult, {
         ...summary,
         partialErrorCount: summary.partialErrorCount + 1,
         hasDegradation: true
       })
     : mergedResult;
+}
+
+export async function getYaohuoFavoriteState({
+  id,
+  title,
+  yaohuoFetcher,
+  signal,
+  timeoutMs
+}: { id: string; title: string; yaohuoFetcher?: Fetcher } & DirectRequestOptions): Promise<{
+  bookmarked: boolean;
+  bookmarkId?: number;
+} | null> {
+  if (!title.trim() || !/^[1-9]\d*$/.test(id)) return null;
+  return withAbortableTimeout(
+    async (ownedSignal) => {
+      const path = '/bbs/favlist.aspx';
+      let url = yaohuoUrl(path, { key: title });
+      for (let page = 1; ;) {
+        const { page: response, root } = await fetchYaohuoDocument(url, yaohuoFetcher, {
+          signal: ownedSignal,
+          timeoutMs
+        });
+        const location = new URL(response.url);
+        if (
+          location.pathname.toLowerCase() !== path ||
+          !matchesYaohuoParameter(location.searchParams, 'key', title) ||
+          !matchesYaohuoParameter(location.searchParams, 'page', String(page), page === 1)
+        )
+          return null;
+        const bookmarkId = parseYaohuoFavoriteRecordId(response.html, id);
+        if (bookmarkId) return { bookmarked: true, bookmarkId };
+        const ownPage =
+          /收藏夹|我的收藏/.test(elementText(root.querySelector('title'))) &&
+          Boolean(
+            root.querySelector('.modern-list-item, .empty, .empty-state') ||
+            /暂无收藏|没有收藏|没有符合条件|未找到.*收藏/.test(elementText(root))
+          );
+        if (
+          !ownPage ||
+          root
+            .querySelectorAll('.modern-list-item a[href]')
+            .some((link) => extractYaohuoTopicParts(link.getAttribute('href')).id === id)
+        )
+          return null;
+        const links = yaohuoNextPageLinks(root);
+        if (!links.length) return { bookmarked: false };
+        const nextPage = page + 1;
+        const valid = links.some((link) => {
+          try {
+            const next = new URL(requireYaohuoRequestUrl(link, location.href));
+            return (
+              next.pathname.toLowerCase() === path &&
+              matchesYaohuoParameter(next.searchParams, 'key', title) &&
+              matchesYaohuoParameter(next.searchParams, 'page', String(nextPage))
+            );
+          } catch {
+            return false;
+          }
+        });
+        if (!valid) return null;
+        page = nextPage;
+        url = yaohuoUrl(path, { key: title, page });
+      }
+    },
+    { signal, timeoutMs: timeoutMs ?? 30000 }
+  );
 }
 
 export async function getYaohuoRepliesDirect({
@@ -314,16 +489,31 @@ export async function getYaohuoRepliesDirect({
   if (targetFloor !== undefined && (!Number.isSafeInteger(targetFloor) || targetFloor <= 0)) {
     throw new Error('妖火目标楼层不正确');
   }
+  if (!categoryId) {
+    const current = await fetchYaohuoDocument(`${YAOHUO_BASE_URL}/bbs-${topicIdValue(id)}.html`, yaohuoFetcher, {
+      signal,
+      timeoutMs
+    });
+    assertYaohuoTopicIdentity(current.page.url, id);
+    categoryId =
+      yaohuoReplyForm(current.root, id, current.page.url)?.fields.get('classid') ||
+      parseYaohuoTopicHtml(current.page.html, { id, url: current.page.url }).categoryId;
+  }
+  if (!categoryId || !/^[1-9]\d*$/.test(categoryId)) throw new Error('原站未确认妖火主题版块');
   const { page: pageResult, root: pageRoot } = await fetchYaohuoDocument(
     yaohuoUrl('/bbs/book_re.aspx', {
       id: topicIdValue(id),
-      classid: categoryId || DEFAULT_CLASS_ID,
+      classid: categoryId,
       ...(targetFloor ? { tofloor: targetFloor } : { page })
     }),
     yaohuoFetcher,
     { signal, timeoutMs }
   );
   assertYaohuoTopicIdentity(pageResult.url, id);
+  const pageUrl = new URL(pageResult.url);
+  const pageClassId = queryValue(pageUrl, 'classid');
+  if (pageUrl.pathname.toLowerCase() !== '/bbs/book_re.aspx' || (pageClassId && pageClassId !== categoryId))
+    throw new Error('妖火未确认请求的回复版块');
 
   const urlPage = pageResult.returnedUrl ? Number(new URL(pageResult.returnedUrl).searchParams.get('page')) : undefined;
   const pageField = parsePositiveInteger(
@@ -337,7 +527,21 @@ export async function getYaohuoRepliesDirect({
   const result = parseYaohuoRepliesDocument(pageRoot, {
     url: pageResult.url,
     page: resolvedPage,
-    limit
+    limit,
+    acceptsNextPage: (href) => {
+      try {
+        const candidate = new URL(requireYaohuoRequestUrl(href, pageResult.url));
+        const targetId = queryValue(candidate, 'id');
+        const targetClassId = queryValue(candidate, 'classid');
+        return (
+          candidate.pathname.toLowerCase() === '/bbs/book_re.aspx' &&
+          (targetId === id || (href.startsWith('?') && !targetId)) &&
+          (targetClassId === categoryId || (href.startsWith('?') && !targetClassId))
+        );
+      } catch {
+        return false;
+      }
+    }
   });
   const items = result.items;
   const identifiedReplyPage =
@@ -423,7 +627,12 @@ export async function getYaohuoRepliesDirect({
     : !hasRowDegradation && edgeConfirmed
       ? ('complete' as const)
       : ('partial' as const);
-  const olderPage = order === 'oldest' && position.kind === 'start' ? null : minFloor > 1 ? result.nextPage : null;
+  const olderPage =
+    order === 'oldest' && position.kind === 'start'
+      ? null
+      : result.nextPage && (minFloor > 1 || hasRowDegradation)
+        ? result.nextPage
+        : null;
   const newerPage = resolvedPage > 1 ? resolvedPage - 1 : null;
   return Object.assign(result, {
     items: order === 'newest' ? [...items].reverse() : items,

@@ -1,6 +1,6 @@
 import { isRecord, recordText } from '@/domain/forum/html';
 import { discourseDisplayName } from '@/sources/discourse/model';
-import { linuxDoPreloadedData, parseLinuxDoRecord } from './preloadedData';
+import { parseLinuxDoRecord } from './preloadedData';
 import type {
   CreateTopicInput,
   CreateTopicResult,
@@ -9,24 +9,13 @@ import type {
   TopicTag,
   TopicTagSearchResult
 } from '@/domain/forum/topicComposer';
-import { fetchWithTimeout, type Fetcher } from '@/platform/network/request';
-import { withBrowserFetchIntent } from '@/platform/network/browserFetchIntent';
-import {
-  acceptForumReadResponse,
-  collectForumReadResponses,
-  rejectForumReadResponse
-} from '@/sources/forumSourceReadAttempt';
-import {
-  cloudflareChallengeDiagnostics,
-  isCloudflareChallengeResponse,
-  LinuxDoCloudflareError
-} from '@/platform/network/cloudflareChallenge';
-import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
+import type { Fetcher } from '@/platform/network/request';
+import { LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
 import { runLinuxDoAction } from './actionClient';
-import { LINUXDO_BASE_URL, linuxDoRequestError } from './protocol';
-import { normalizeLinuxDoPollCapabilities } from './pollCapabilities';
+import { loadLinuxDoComposerRules } from './pollCapabilities';
+import { LINUXDO_BASE_URL } from './protocol';
 
-type Options = { fetcher: Fetcher; userAgent: string; signal?: AbortSignal };
+type Options = { fetcher: Fetcher; userAgent: string; signal?: AbortSignal; expectedIdentityKey?: string };
 type TopicCreationReceiptPolicy = 'ordinary-errors' | 'uncertain-response';
 
 function positive(value: unknown, fallback: number) {
@@ -43,54 +32,9 @@ function normalizeTag(value: unknown): TopicTag | null {
 }
 
 export async function loadLinuxDoTopicCreationContext(options: Options): Promise<TopicCreationContext> {
-  const { fetcher, userAgent, signal } = options;
-  const required = collectForumReadResponses(fetcher);
-  const browserFetchIntent = { owner: 'topic', priority: 'foreground' } as const;
-  const [siteValue, sessionValue, bootstrapResponse] = await Promise.all([
-    runLinuxDoAction({
-      ...options,
-      fetcher: required.fetcher,
-      browserFetchIntent,
-      request: { path: '/site.json', method: 'GET', headers: {} }
-    }),
-    runLinuxDoAction({
-      ...options,
-      fetcher: required.fetcher,
-      browserFetchIntent,
-      request: { path: '/session/current.json', method: 'GET', headers: {} }
-    }),
-    fetchWithTimeout(
-      `${LINUXDO_BASE_URL}/latest`,
-      withBrowserFetchIntent(
-        { headers: { Accept: 'text/html', 'User-Agent': await resolveWebViewUserAgent(userAgent, signal) } },
-        browserFetchIntent
-      ),
-      { fetcher, signal }
-    )
-  ]);
-  const html = await bootstrapResponse.text();
-  const preload = linuxDoPreloadedData(html);
-  const hasPreloadedRules = Object.keys(parseLinuxDoRecord(preload.siteSettings ?? preload.site_settings)).length > 0;
-  if (
-    isCloudflareChallengeResponse(bootstrapResponse) ||
-    (!hasPreloadedRules &&
-      isCloudflareChallengeResponse({
-        status: bootstrapResponse.status,
-        headers: bootstrapResponse.headers,
-        bodyText: html
-      }))
-  )
-    throw Object.assign(
-      new LinuxDoCloudflareError(bootstrapResponse),
-      cloudflareChallengeDiagnostics(bootstrapResponse, html)
-    );
-  if (!bootstrapResponse.ok)
-    throw linuxDoRequestError(`linux.do 发帖规则读取失败：HTTP ${bootstrapResponse.status}`, bootstrapResponse.status);
-  const site = parseLinuxDoRecord(siteValue);
-  const session = parseLinuxDoRecord(sessionValue);
+  const { site, session, settings, pollCapabilities } = await loadLinuxDoComposerRules(options, true);
   const currentUser = parseLinuxDoRecord(session.current_user);
   const staff = currentUser.staff === true || currentUser.admin === true || currentUser.moderator === true;
-  const settings = parseLinuxDoRecord(preload.siteSettings ?? preload.site_settings ?? site.site_settings);
   if (!Object.keys(currentUser).length)
     throw Object.assign(new Error('请重新检测 linux.do 登录后读取发帖权限'), {
       source: 'linuxdo',
@@ -141,9 +85,6 @@ export async function loadLinuxDoTopicCreationContext(options: Options): Promise
     .map((extension) => extension.trim().replace(/^\./, '').toLowerCase())
     .filter(Boolean);
   if (!allowedExtensions.length) throw new Error('linux.do 未返回附件类型规则');
-  required.accept();
-  if (hasPreloadedRules) acceptForumReadResponse(bootstrapResponse);
-  else rejectForumReadResponse(bootstrapResponse);
   return {
     source: 'linuxdo',
     categories,
@@ -154,19 +95,14 @@ export async function loadLinuxDoTopicCreationContext(options: Options): Promise
     defaultCategoryId: String(settings.default_composer_category || ''),
     maxTags: positive(settings.max_tags_per_topic, 8),
     maxTagLength: positive(settings.max_tag_length, 20),
-    canCreateTag:
-      typeof currentUser.can_create_tag === 'boolean'
-        ? currentUser.can_create_tag
-        : staff ||
-          (typeof currentUser.trust_level === 'number' &&
-            typeof settings.min_trust_to_create_tag === 'number' &&
-            currentUser.trust_level >= settings.min_trust_to_create_tag),
+    canCreateTopic: currentUser.can_create_topic === true,
+    canCreateTag: settings.tagging_enabled !== false && site.can_create_tag === true,
     postVotingEnabled: settings.post_voting_enabled === true,
     allowedExtensions,
     maxImageBytes: positive(settings.max_image_size_kb, 4096) * 1024,
     maxAttachmentBytes: positive(settings.max_attachment_size_kb, 4096) * 1024,
     canUploadAttachments: staff || Number(currentUser.trust_level) > 0 || Number(settings.newuser_max_attachments) > 0,
-    pollCapabilities: normalizeLinuxDoPollCapabilities({ ...site, site_settings: settings }, session)
+    pollCapabilities
   };
 }
 
@@ -184,7 +120,8 @@ export async function searchLinuxDoTopicTags({
     request: { path: `/tags/filter/search?${params}`, method: 'GET', headers: {} }
   });
   if (!isRecord(data)) throw new Error('linux.do 未返回标签搜索结果');
-  const results = Array.isArray(data.results) ? data.results : Array.isArray(data.tags) ? data.tags : [];
+  const results = Array.isArray(data.results) ? data.results : Array.isArray(data.tags) ? data.tags : undefined;
+  if (!results) throw new Error('linux.do 未返回标签搜索结果');
   const required = parseLinuxDoRecord(data.required_tag_group);
   const groupName =
     typeof required.name === 'string'
@@ -193,10 +130,13 @@ export async function searchLinuxDoTopicTags({
         ? data.required_tag_group
         : '';
   return {
-    tags: results
-      .filter((tag) => !isRecord(tag) || tag.disabled !== true)
-      .map(normalizeTag)
-      .filter((tag): tag is TopicTag => Boolean(tag)),
+    tags: results.flatMap((row) => {
+      const tag = normalizeTag(row);
+      if (!tag) return [];
+      return isRecord(row) && row.disabled === true
+        ? [{ ...tag, disabled: true, ...(typeof row.title === 'string' ? { disabledReason: row.title } : {}) }]
+        : [tag];
+    }),
     ...(typeof data.forbidden === 'string' ? { forbidden: data.forbidden } : {}),
     ...(typeof data.forbidden_message === 'string' ? { forbiddenMessage: data.forbidden_message } : {}),
     ...(groupName

@@ -1032,6 +1032,68 @@ describe('linux.do AI search controller', () => {
     expect(showLinuxDoVerification).toHaveBeenCalledTimes(1);
   });
 
+  it('retains partial SOV2EX matches and retries the same first and later pages without duplicate results', async () => {
+    const topic = (id: string): Topic => ({
+      ...standardTopic,
+      id,
+      source: 'v2ex',
+      url: `https://www.v2ex.com/t/${id}`
+    });
+    const searchTopics = jest
+      .fn<ReadGateway['searchTopics']>()
+      .mockResolvedValueOnce({ items: [topic('1')], errors: {}, timedOut: true, hasMore: false, nextPage: null })
+      .mockResolvedValueOnce({ items: [topic('2')], errors: {}, hasMore: true, nextPage: 2 })
+      .mockResolvedValueOnce({ items: [topic('3')], errors: {}, timedOut: true, hasMore: false, nextPage: null })
+      .mockResolvedValueOnce({ items: [topic('3'), topic('4')], errors: {}, hasMore: false, nextPage: null });
+    const hook = await renderSearchController(createGateway({ searchTopics }));
+    const group = () => hook.result.current.searchGroups[0];
+    await act(async () => {
+      await hook.result.current.runSearch({ source: 'v2ex', query: 'partial' });
+    });
+    await waitFor(() => expect(group()).toMatchObject({ items: [topic('1')], retainedResults: { retryPage: 1 } }));
+    await act(async () => {
+      await hook.result.current.loadMoreSearchSource('v2ex', 1, true);
+    });
+    await waitFor(() => expect(group()).toMatchObject({ items: [topic('1'), topic('2')], nextPage: 2 }));
+    await act(async () => {
+      await hook.result.current.loadMoreSearchSource('v2ex', 2);
+    });
+    await waitFor(() =>
+      expect(group()).toMatchObject({ items: [topic('1'), topic('2'), topic('3')], retainedResults: { retryPage: 2 } })
+    );
+    await act(async () => {
+      await hook.result.current.loadMoreSearchSource('v2ex', 2, true);
+    });
+    await waitFor(() => expect(group()?.items).toEqual(['1', '2', '3', '4'].map(topic)));
+    expect(group()?.error).toBeUndefined();
+    expect(searchTopics.mock.calls.map(([options]) => options.page)).toEqual([1, 1, 2, 2]);
+  });
+
+  it('allows retrying an empty SOV2EX preview on the original page', async () => {
+    const topic: Topic = { ...standardTopic, source: 'v2ex', url: 'https://www.v2ex.com/t/1' };
+    const readV2ex = jest
+      .fn()
+      .mockReturnValueOnce({ items: [], errors: {}, timedOut: true, hasMore: false, nextPage: null })
+      .mockReturnValueOnce({ items: [topic], errors: {}, hasMore: false, nextPage: null });
+    const searchTopics = jest.fn<ReadGateway['searchTopics']>(async ({ source }) =>
+      source === 'v2ex' ? (readV2ex() as SearchResponse) : { items: [], errors: {}, hasMore: false, nextPage: null }
+    );
+    const hook = await renderSearchController(createGateway({ searchTopics }));
+    const group = () => hook.result.current.searchGroups.find(({ source }) => source === 'v2ex');
+    await act(async () => {
+      await hook.result.current.runSearch({ source: 'all', query: 'partial-overview' });
+    });
+    await waitFor(() => expect(group()).toMatchObject({ items: [], timedOut: true, error: expect.any(String) }));
+    await act(async () => {
+      hook.result.current.retrySearchSource('v2ex');
+    });
+    await waitFor(() => expect(group()?.items).toEqual([topic]));
+    expect(group()?.error).toBeUndefined();
+    expect(
+      searchTopics.mock.calls.filter(([options]) => options.source === 'v2ex').map(([options]) => options.page)
+    ).toEqual([1, 1]);
+  });
+
   it('does not auto-open login or verification panels for aggregated search', async () => {
     const showLinuxDoVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
     const showNodeSeekVerification = jest.fn<(message?: string) => void>();

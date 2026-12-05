@@ -36,7 +36,7 @@ describe('topic action decision', () => {
     ['yaohuo', '本帖已结束，无法回复'],
     ['linuxdo', '本帖已关闭，无法回复']
   ] as const)('forbids replies and uploads on closed %s topics while preserving bookmarks', (source, message) => {
-    const ended: TopicDetail = { ...topic, source, closed: true };
+    const ended: TopicDetail = { ...topic, source, closed: true, canCreatePost: false };
     for (const action of ['reply', 'upload'] as const) {
       const decision = decideTopicAction({ account: loggedIn, action, topic: ended, objectAllowed: true });
       expect(decision.allowed).toBe(false);

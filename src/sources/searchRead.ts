@@ -58,6 +58,8 @@ export async function searchTopics({
   limit = source === 'yaohuo' ? 30 : 20,
   page = 1,
   continuation,
+  cursor,
+  yaohuoScope,
   categories = [],
   fetcher,
   nodeSeekAuthenticated,
@@ -73,6 +75,8 @@ export async function searchTopics({
   limit?: number;
   page?: number;
   continuation?: LinuxDoSearchContinuation;
+  cursor?: string;
+  yaohuoScope?: string;
   categories?: Category[];
   fetcher?: Fetcher;
   nodeSeekAuthenticated?: boolean;
@@ -88,6 +92,9 @@ export async function searchTopics({
     const response = await searchYaohuoDirect({
       query: adapterQuery,
       page,
+      cursor,
+      scope: yaohuoScope,
+      categories,
       limit,
       category: filter?.source === 'yaohuo' ? filter.category : undefined,
       yaohuoFetcher: fetcher,

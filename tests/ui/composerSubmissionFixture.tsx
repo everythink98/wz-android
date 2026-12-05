@@ -109,9 +109,22 @@ export function createComposerTransport(
       }
       if (url.origin === 'https://linux.do' && url.pathname === '/session/csrf' && method === 'GET')
         return new Response(JSON.stringify({ csrf: 'synthetic-csrf' }));
+      if (url.origin === 'https://linux.do' && method === 'GET') {
+        const topic = url.pathname.match(/^\/t\/(\d+)(?:\/(2))?\.json$/);
+        if (topic) {
+          prepareRequestToSend(init);
+          const id = Number(topic[1]);
+          return Response.json({
+            id,
+            archetype: 'regular',
+            details: { can_create_post: true },
+            ...(topic[2] && { post_stream: { posts: [{ id: 101, topic_id: id, post_number: 2, can_edit: true }] } })
+          });
+        }
+      }
       if (url.origin === 'https://www.yaohuo.me' && url.pathname === '/bbs-42.html' && method === 'GET')
         return new Response(
-          '<form action="/bbs/book_re.aspx"><input name="id" value="42"><input name="__CSRFToken" value="synthetic-csrf"></form>'
+          '<form action="/bbs/book_re.aspx" method="post"><input type="hidden" name="id" value="42"><input type="hidden" name="classid" value="177"><input type="hidden" name="__CSRFToken" value="synthetic-csrf"><textarea name="content"></textarea></form>'
         );
       const allowed =
         (url.origin === 'https://www.nodeseek.com' &&

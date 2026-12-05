@@ -80,7 +80,7 @@ export async function loadLinuxDoTopicEditContext(
     additionalReward: false
   };
   if (!Object.values(permissions).some(Boolean)) throw new Error('原站不允许编辑此主帖');
-  const rules = await loadLinuxDoTopicCreationContext(options);
+  const rules = await loadLinuxDoTopicCreationContext({ ...options, expectedIdentityKey: identityKey });
   required.accept();
   return {
     source: 'linuxdo',
