@@ -165,7 +165,11 @@ export function LinuxDoCreditScreen({
         </View>
       }
       ListEmptyComponent={
-        busy ? <LoadingState text="读取 LDC 记录中" /> : !error && loaded ? <EmptyText text="暂无收支记录" /> : null
+        busy ? (
+          <LoadingState text="读取 LDC 记录中" />
+        ) : !error && loaded ? (
+          <EmptyText text="暂无收支记录" />
+        ) : undefined
       }
       renderItem={({ item }) => {
         const direction = item.direction === 'income' ? '收入' : item.direction === 'expense' ? '支出' : '金额';
@@ -215,7 +219,7 @@ export function LinuxDoCreditScreen({
               <Text style={styles.meta}>没有更多了</Text>
             )}
           </View>
-        ) : null
+        ) : undefined
       }
     />
   );

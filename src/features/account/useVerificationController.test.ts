@@ -2207,7 +2207,11 @@ describe('bounded recovery sessions', () => {
       resume: vi.fn(async () => 'completed' as const)
     };
     const privateReads = [
-      forumQueryKeys.levelProfile({ source: 'linuxdo', sessionEpochs: initialForumSessionEpochs }),
+      forumQueryKeys.levelProfile({
+        source: 'linuxdo',
+        sessionEpochs: initialForumSessionEpochs,
+        readPlanScope: 'authenticated:0'
+      }),
       forumQueryKeys.accountData({
         source: 'linuxdo',
         kind: 'ldc-account',

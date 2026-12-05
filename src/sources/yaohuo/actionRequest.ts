@@ -85,24 +85,27 @@ function yaohuoDeleteUrl(deletePath: string, expected?: YaohuoDeleteTarget) {
   ) {
     throw new Error('妖火删除链接不正确');
   }
-  cleanPositiveInteger(url.searchParams.get('reid') || '', '回复 id');
-  cleanPositiveInteger(url.searchParams.get('id') || '', '帖子 id');
+  const replyId = url.searchParams.get('reid') || '';
+  const topicId = url.searchParams.get('id') || '';
+  cleanPositiveInteger(replyId, '回复 id');
+  cleanPositiveInteger(topicId, '帖子 id');
   cleanPositiveInteger(url.searchParams.get('classid') || '', '分区 id');
-  if (
-    expected &&
-    (url.searchParams.get('id') !== expected.topicId ||
-      (expected.replyId !== undefined && url.searchParams.get('reid') !== expected.replyId))
-  ) {
+  if (expected && (topicId !== expected.topicId || (expected.replyId !== undefined && replyId !== expected.replyId))) {
     throw new Error('妖火删除目标与当前回复不一致');
   }
   url.protocol = 'https:';
   url.hostname = 'www.yaohuo.me';
-  return url;
+  return { url, topicId, replyId };
 }
 
 export function normalizeYaohuoReplyDeletePath(deletePath: string, expected?: YaohuoDeleteTarget) {
-  const url = yaohuoDeleteUrl(deletePath, expected);
+  const { url } = yaohuoDeleteUrl(deletePath, expected);
   return `${url.pathname}${url.search}`;
+}
+
+export function yaohuoReplyDeleteIdentity(deletePath: string, expectedTopicId: string) {
+  const { topicId, replyId } = yaohuoDeleteUrl(deletePath, { topicId: expectedTopicId });
+  return { topicId: topicId.trim().replace(/^0+/, ''), replyId: replyId.trim().replace(/^0+/, '') };
 }
 
 export function extractYaohuoSid(cookieHeader: string) {
@@ -176,7 +179,7 @@ export function buildYaohuoDeleteReplyRequest({
   expectedTopicId: string;
   sid?: string;
 }): YaohuoActionRequest {
-  const url = yaohuoDeleteUrl(deletePath, { topicId: expectedTopicId });
+  const { url } = yaohuoDeleteUrl(deletePath, { topicId: expectedTopicId });
   appendIfPresent(url.searchParams, 'sid', sid);
   return {
     path: `${url.pathname}${url.search}`,

@@ -2,6 +2,7 @@ import { useRef, useState } from 'react';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import type { WebView } from 'react-native-webview';
 import { projectTestAccountSessions } from '../../../../helpers/accountSessions';
+import { linuxDoConnectHtml } from '../../../../fixtures/linuxDoConnectEvidence';
 import type { SessionSite, SiteSessionViewModels } from '@/domain/session/siteSessionState';
 import { createSiteSessionStates } from '@/domain/session/siteSessionState';
 import { createAccountHostStyles } from '@/features/account/accountHostStyles';
@@ -12,6 +13,8 @@ import { LinuxDoLevelPanel } from '@/features/more/components/LinuxDoLevelPanel'
 import { NodeSeekServicesPanel } from '@/features/more/components/NodeSeekServicesPanel';
 import { createMoreScreenStyles } from '@/features/more/styles';
 import { emptyCredentialSummaries, type CredentialSummaries } from '@/platform/storage/credentialVault';
+import { buildDiscourseLevelProfileFromSummary } from '@/sources/discourse/level';
+import { parseLinuxDoConnectProgress } from '@/sources/linuxdo/connectLevel';
 import type { LinuxDoLevelProfile } from '@/sources/linuxdo/level';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import type { VisualScenarioDefinition } from '../../types';
@@ -156,87 +159,26 @@ function NodeSeekServicesScenario() {
 }
 
 function createLinuxDoLevelProfile(): LinuxDoLevelProfile {
-  return {
+  const summary = buildDiscourseLevelProfileFromSummary({
     username: 'visual-linuxdo',
-    currentLevel: 1,
-    targetLevel: 2,
+    trust_level: 3,
+    days_visited: 9,
+    topics_entered: 36,
+    posts_read_count: 248,
+    time_read: 6420,
+    likes_given: 7,
+    likes_received: 3,
+    post_count: 6,
+    topic_count: 2
+  });
+  const { requirements, achievedCount } = parseLinuxDoConnectProgress(linuxDoConnectHtml, summary);
+  return {
+    ...summary,
     source: 'connect',
     estimate: false,
-    note: '示例进度，不连接站点。',
-    requirements: [
-      {
-        key: 'days_visited',
-        label: '访问天数',
-        current: 9,
-        required: 15,
-        met: false,
-        direction: 'minimum',
-        ratio: 0.6,
-        displayCurrent: '9',
-        displayRequired: '15',
-        displayChange: '较上次 +2'
-      },
-      {
-        key: 'likes_received',
-        label: '获赞',
-        current: 3,
-        required: 1,
-        met: true,
-        direction: 'minimum',
-        ratio: 1,
-        displayCurrent: '3',
-        displayRequired: '1'
-      },
-      {
-        key: 'connect:被举报帖子',
-        label: '被举报帖子',
-        current: 2,
-        required: 5,
-        met: true,
-        direction: 'maximum',
-        ratio: 0.4,
-        displayCurrent: '2',
-        displayRequired: '5',
-        change: 1,
-        displayChange: '较上次 +1'
-      },
-      {
-        key: 'connect:被禁言',
-        label: '被禁言',
-        current: 0,
-        required: 0,
-        met: true,
-        direction: 'maximum',
-        ratio: 0,
-        displayCurrent: '0',
-        displayRequired: '已通过'
-      },
-      {
-        key: 'connect:被封禁',
-        label: '被封禁',
-        current: 1,
-        required: 0,
-        met: false,
-        direction: 'maximum',
-        ratio: 1,
-        displayCurrent: '1',
-        displayRequired: '需为 0',
-        change: 1,
-        displayChange: '较上次 +1'
-      }
-    ],
-    activity: {
-      daysVisited: 9,
-      topicsEntered: 36,
-      postsReadCount: 248,
-      timeRead: 6420,
-      likesGiven: 7,
-      likesReceived: 3,
-      postCount: 6,
-      topicCount: 2
-    },
-    achievedCount: 3,
-    totalCount: 5,
+    requirements,
+    achievedCount,
+    totalCount: requirements.length,
     fetchedAt: FIXED_TIME
   };
 }
@@ -399,7 +341,7 @@ export const accountVisualScenarios: readonly VisualScenarioDefinition[] = [
     id: 'account.services.linuxdo-level',
     kind: 'rendered',
     tags: ['account', 'linuxdo', 'level', 'official-requirements'],
-    title: 'linux.do 等级·官方要求',
+    title: 'linux.do 等级·保持 3 级',
     render: () => <LinuxDoLevelScenario />
   },
   {

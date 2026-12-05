@@ -295,7 +295,7 @@ describe('Backup status controller', () => {
 
   it('reports a rejected import and leaves the selected document untouched', async () => {
     const notify = jest.fn();
-    const importBackup = jest.fn(async () => {
+    const importBackup = jest.fn(async (_json: string) => {
       throw new Error('备份格式不兼容');
     });
     const hook = await renderHook(() =>
@@ -327,7 +327,7 @@ describe('Backup status controller', () => {
     const json = exportReaderBackupJson(createEmptyReaderData());
     mockReadBackupDocument.mockResolvedValue(json);
     const notify = jest.fn(),
-      importBackup = jest.fn(async () => undefined);
+      importBackup = jest.fn(async (_json: string) => undefined);
     const hook = await renderHook(() =>
       useBackupStatusController({ notify, importBackup, exportBackup: async () => '{}' })
     );

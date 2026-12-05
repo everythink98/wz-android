@@ -283,7 +283,7 @@ export function TopicSelectionPanel({
             ListEmptyComponent={
               tagResult && !loading && !tagSearchError && !canCreate ? (
                 <Text style={[styles.muted, styles.empty]}>没有可选标签，请调整搜索词</Text>
-              ) : null
+              ) : undefined
             }
             renderItem={({ item }) => {
               const selected = tags.some((tag) => tag.name === item.name);
@@ -322,7 +322,7 @@ export function TopicSelectionPanel({
                     onQueryChange('');
                   }}
                 />
-              ) : null
+              ) : undefined
             }
           />
           <View style={styles.footer}>

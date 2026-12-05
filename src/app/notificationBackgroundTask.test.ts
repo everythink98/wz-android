@@ -28,6 +28,7 @@ const mocks = vi.hoisted(() => ({
   dismissExact: vi.fn(async () => undefined),
   loadReaderSettings: vi.fn(),
   listPage: vi.fn<NotificationAdapter['listPage']>(),
+  readChatDirectory: vi.fn<NonNullable<NotificationAdapter['chatDelivery']>['readDirectory']>(),
   probeAccess: vi.fn<NotificationWorkerDependencies['network']['probeAccess']>(),
   presentDigest: vi.fn<NotificationWorkerDependencies['system']['presentDigest']>(),
   reconcile: vi.fn(async () => undefined),
@@ -58,7 +59,7 @@ vi.mock('@/platform/network/networkProxy', () => ({
 }));
 vi.mock('@/sources/notificationAdapters', () => ({
   notificationAdapters: {
-    linuxdo: { listPage: mocks.listPage },
+    linuxdo: { listPage: mocks.listPage, chatDelivery: { readDirectory: mocks.readChatDirectory } },
     nodeseek: { listPage: mocks.listPage },
     yaohuo: { listPage: mocks.listPage }
   }
@@ -93,6 +94,7 @@ beforeEach(() => {
   mocks.loadReaderSettings.mockReset();
   vi.mocked(withReaderSettings).mockClear();
   mocks.listPage.mockReset();
+  mocks.readChatDirectory.mockReset().mockResolvedValue({ channels: [], unreadThreads: [] });
   mocks.probeAccess.mockReset();
   mocks.presentDigest.mockReset().mockImplementation(async (_source, _digest, identifier) => identifier);
   mocks.reconcile.mockClear();

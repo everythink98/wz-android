@@ -1,9 +1,8 @@
 diff --git a/node_modules/@react-native-community/slider/android/src/main/java/com/reactnativecommunity/slider/ReactSlider.java b/node_modules/@react-native-community/slider/android/src/main/java/com/reactnativecommunity/slider/ReactSlider.java
-index 19808941..2aab9172 100644
+index 19808941..90fa627d 100644
 --- a/node_modules/@react-native-community/slider/android/src/main/java/com/reactnativecommunity/slider/ReactSlider.java
 +++ b/node_modules/@react-native-community/slider/android/src/main/java/com/reactnativecommunity/slider/ReactSlider.java
-@@ -7,8 +7,10 @@ import android.graphics.Canvas;
- import android.graphics.Paint;
+@@ -8,8 +8,10 @@ import android.graphics.Paint;
  import android.graphics.PorterDuff;
  import android.graphics.drawable.BitmapDrawable;
  import android.os.Build;
@@ -13,6 +12,7 @@ index 19808941..2aab9172 100644
 +import android.view.MotionEvent;
  import android.view.accessibility.AccessibilityEvent;
  import android.view.accessibility.AccessibilityManager;
+ import androidx.appcompat.widget.AppCompatSeekBar;
 @@ -33,6 +35,37 @@ import com.facebook.react.modules.i18nmanager.I18nUtil;
   * <p>Note that the slider is _not_ a controlled component (setValue isn't called during dragging).
   */
@@ -51,11 +51,50 @@ index 19808941..2aab9172 100644
  
    /**
     * If step is 0 (unset) we default to this total number of steps. Don't use 100 which leads to
+@@ -60,6 +93,7 @@ public class ReactSlider extends AppCompatSeekBar {
+   private double mStep = 0;
+ 
+   private double mStepCalculated = 0;
++  private float secondaryProgressFraction;
+ 
+   private String mAccessibilityUnits;
+ 
+@@ -233,12 +267,22 @@ public class ReactSlider extends AppCompatSeekBar {
+       mStepCalculated = (mMaxValue - mMinValue) / (double) DEFAULT_TOTAL_STEPS;
+     }
+     setMax(getTotalSteps());
++    updateSecondaryProgress();
+     setKeyProgressIncrement(1);
+     updateLowerLimit();
+     updateUpperLimit();
+     updateValue();
+   }
+ 
++  void setSecondaryProgressFraction(float fraction) {
++    secondaryProgressFraction = Float.isFinite(fraction) ? Math.max(0f, Math.min(1f, fraction)) : 0f;
++    updateSecondaryProgress();
++  }
++
++  private void updateSecondaryProgress() {
++    setSecondaryProgress(Math.round(secondaryProgressFraction * getMax()));
++  }
++
+   /** Update limit based on props limit, max and min
+    * Fallback to upper limit if invalid configuration provided
+   */
 diff --git a/node_modules/@react-native-community/slider/android/src/main/java/com/reactnativecommunity/slider/ReactSliderManager.java b/node_modules/@react-native-community/slider/android/src/main/java/com/reactnativecommunity/slider/ReactSliderManager.java
-index bdd08f18..1c5ac92f 100644
+index bdd08f18..3daa5832 100644
 --- a/node_modules/@react-native-community/slider/android/src/main/java/com/reactnativecommunity/slider/ReactSliderManager.java
 +++ b/node_modules/@react-native-community/slider/android/src/main/java/com/reactnativecommunity/slider/ReactSliderManager.java
-@@ -72,8 +72,10 @@ public class ReactSliderManager extends SimpleViewManager<ReactSlider> implement
+@@ -1,6 +1,7 @@
+ package com.reactnativecommunity.slider;
+ 
+ import android.content.Context;
++import android.content.res.ColorStateList;
+ import android.view.View;
+ import android.widget.SeekBar;
+ import androidx.annotation.Nullable;
+@@ -72,8 +73,10 @@ public class ReactSliderManager extends SimpleViewManager<ReactSlider> implement
  
              @Override
              public void onStopTrackingTouch(SeekBar seekbar) {
@@ -67,3 +106,68 @@ index bdd08f18..1c5ac92f 100644
                int reactTag = seekbar.getId();
  
                EventDispatcher eventDispatcher = UIManagerHelper.getEventDispatcherForReactTag(reactContext, reactTag);
+@@ -150,6 +153,18 @@ public class ReactSliderManager extends SimpleViewManager<ReactSlider> implement
+     ReactSliderManagerImpl.setMaximumTrackTintColor(view, color);
+   }
+ 
++  @Override
++  @ReactProp(name = "secondaryProgressFraction", defaultFloat = 0f)
++  public void setSecondaryProgressFraction(ReactSlider view, float fraction) {
++    view.setSecondaryProgressFraction(fraction);
++  }
++
++  @Override
++  @ReactProp(name = "secondaryTrackTintColor", customType = "Color")
++  public void setSecondaryTrackTintColor(ReactSlider view, Integer color) {
++    view.setSecondaryProgressTintList(color == null ? null : ColorStateList.valueOf(color));
++  }
++
+   @Override
+   @ReactProp(name = "inverted", defaultBoolean = false)
+   public void setInverted(ReactSlider view, boolean inverted) {
+diff --git a/node_modules/@react-native-community/slider/dist/RNCSliderNativeComponent.js b/node_modules/@react-native-community/slider/dist/RNCSliderNativeComponent.js
+index 969ff943..ac1fc06b 100644
+--- a/node_modules/@react-native-community/slider/dist/RNCSliderNativeComponent.js
++++ b/node_modules/@react-native-community/slider/dist/RNCSliderNativeComponent.js
+@@ -1 +1,8 @@
+-Object.defineProperty(exports,"__esModule",{value:true});exports.default=exports.__INTERNAL_VIEW_CONFIG=void 0;var _reactNative=require("react-native");var NativeComponentRegistry=require('react-native/Libraries/NativeComponent/NativeComponentRegistry');var _require=require('react-native/Libraries/NativeComponent/ViewConfigIgnore'),ConditionallyIgnoredEventHandlers=_require.ConditionallyIgnoredEventHandlers;var nativeComponentName='RNCSlider';var __INTERNAL_VIEW_CONFIG=exports.__INTERNAL_VIEW_CONFIG={uiViewClassName:"RNCSlider",bubblingEventTypes:{topChange:{phasedRegistrationNames:{captured:"onChangeCapture",bubbled:"onChange"}},topRNCSliderValueChange:{phasedRegistrationNames:{captured:"onRNCSliderValueChangeCapture",bubbled:"onRNCSliderValueChange"}}},directEventTypes:{topRNCSliderSlidingStart:{registrationName:"onRNCSliderSlidingStart"},topRNCSliderSlidingComplete:{registrationName:"onRNCSliderSlidingComplete"}},validAttributes:Object.assign({accessibilityUnits:true,accessibilityIncrements:true,disabled:true,inverted:true,vertical:true,tapToSeek:true,maximumTrackImage:{process:function(req){return'default'in req?req.default:req;}(require('react-native/Libraries/Image/resolveAssetSource'))},maximumTrackTintColor:{process:require('react-native/Libraries/StyleSheet/processColor').default},maximumValue:true,minimumTrackImage:{process:function(req){return'default'in req?req.default:req;}(require('react-native/Libraries/Image/resolveAssetSource'))},minimumTrackTintColor:{process:require('react-native/Libraries/StyleSheet/processColor').default},minimumValue:true,step:true,testID:true,thumbImage:{process:function(req){return'default'in req?req.default:req;}(require('react-native/Libraries/Image/resolveAssetSource'))},thumbTintColor:{process:require('react-native/Libraries/StyleSheet/processColor').default},thumbSize:true,trackImage:{process:function(req){return'default'in req?req.default:req;}(require('react-native/Libraries/Image/resolveAssetSource'))},value:true,lowerLimit:true,upperLimit:true},ConditionallyIgnoredEventHandlers({onChange:true,onRNCSliderSlidingStart:true,onRNCSliderSlidingComplete:true,onRNCSliderValueChange:true}))};var _default=exports.default=NativeComponentRegistry.get(nativeComponentName,function(){return __INTERNAL_VIEW_CONFIG;});
+\ No newline at end of file
++Object.defineProperty(exports,"__esModule",{value:true});exports.default=exports.__INTERNAL_VIEW_CONFIG=void 0;var _reactNative=require("react-native");var NativeComponentRegistry=require('react-native/Libraries/NativeComponent/NativeComponentRegistry');var _require=require('react-native/Libraries/NativeComponent/ViewConfigIgnore'),ConditionallyIgnoredEventHandlers=_require.ConditionallyIgnoredEventHandlers;var nativeComponentName='RNCSlider';var __INTERNAL_VIEW_CONFIG=exports.__INTERNAL_VIEW_CONFIG={uiViewClassName:"RNCSlider",bubblingEventTypes:{topChange:{phasedRegistrationNames:{captured:"onChangeCapture",bubbled:"onChange"}},topRNCSliderValueChange:{phasedRegistrationNames:{captured:"onRNCSliderValueChangeCapture",bubbled:"onRNCSliderValueChange"}}},directEventTypes:{topRNCSliderSlidingStart:{registrationName:"onRNCSliderSlidingStart"},topRNCSliderSlidingComplete:{registrationName:"onRNCSliderSlidingComplete"}},validAttributes:Object.assign({accessibilityUnits:true,accessibilityIncrements:true,disabled:true,inverted:true,vertical:true,tapToSeek:true,maximumTrackImage:{process:function(req){return'default'in req?req.default:req;}(require('react-native/Libraries/Image/resolveAssetSource'))},maximumTrackTintColor:{process:require('react-native/Libraries/StyleSheet/processColor').default},maximumValue:true,minimumTrackImage:{process:function(req){return'default'in req?req.default:req;}(require('react-native/Libraries/Image/resolveAssetSource'))},minimumTrackTintColor:{process:require('react-native/Libraries/StyleSheet/processColor').default},minimumValue:true,step:true,testID:true,thumbImage:{process:function(req){return'default'in req?req.default:req;}(require('react-native/Libraries/Image/resolveAssetSource'))},thumbTintColor:{process:require('react-native/Libraries/StyleSheet/processColor').default},thumbSize:true,trackImage:{process:function(req){return'default'in req?req.default:req;}(require('react-native/Libraries/Image/resolveAssetSource'))},value:true,lowerLimit:true,upperLimit:true},ConditionallyIgnoredEventHandlers({onChange:true,onRNCSliderSlidingStart:true,onRNCSliderSlidingComplete:true,onRNCSliderValueChange:true}))};
++Object.assign(__INTERNAL_VIEW_CONFIG.validAttributes, {
++  secondaryProgressFraction: true,
++  secondaryTrackTintColor: {
++    process: require('react-native/Libraries/StyleSheet/processColor').default
++  }
++});
++var _default=exports.default=NativeComponentRegistry.get(nativeComponentName,function(){return __INTERNAL_VIEW_CONFIG;});
+\ No newline at end of file
+diff --git a/node_modules/@react-native-community/slider/src/RNCSliderNativeComponent.ts b/node_modules/@react-native-community/slider/src/RNCSliderNativeComponent.ts
+index 62f97abd..b16d598a 100644
+--- a/node_modules/@react-native-community/slider/src/RNCSliderNativeComponent.ts
++++ b/node_modules/@react-native-community/slider/src/RNCSliderNativeComponent.ts
+@@ -26,6 +26,8 @@ export interface NativeProps extends ViewProps {
+   minimumTrackImage?: ImageSource;
+   minimumTrackTintColor?: ColorValue;
+   minimumValue?: Double;
++  secondaryProgressFraction?: WithDefault<Float, 0>;
++  secondaryTrackTintColor?: ColorValue;
+   onChange?: BubblingEventHandler<Event>;
+   onRNCSliderSlidingStart?: DirectEventHandler<Event>;
+   onRNCSliderSlidingComplete?: DirectEventHandler<Event>;
+diff --git a/node_modules/@react-native-community/slider/typings/index.d.ts b/node_modules/@react-native-community/slider/typings/index.d.ts
+index 64033960..099c1350 100644
+--- a/node_modules/@react-native-community/slider/typings/index.d.ts
++++ b/node_modules/@react-native-community/slider/typings/index.d.ts
+@@ -85,6 +85,12 @@ export interface SliderProps
+    */
+   maximumTrackTintColor?: string;
+ 
++  /** Android secondary progress, as a fraction of the slider range. */
++  secondaryProgressFraction?: number;
++
++  /** Android color for the secondary progress track. */
++  secondaryTrackTintColor?: string;
++
+   /**
+    * Initial maximum value of the slider. Default value is 1.
+    */

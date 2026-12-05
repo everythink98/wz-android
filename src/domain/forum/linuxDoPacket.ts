@@ -13,10 +13,19 @@ function packetPath(url: string) {
 
 // The author encodes each activity ID as a single emoji path segment.
 const activityPath = /^\/🧧\/[^\p{ASCII}]+$/u;
+const coverSuffix = /\/🖼\uFE0F?(?:\.svg)?$/u;
+
+export function linuxDoPacketActivityPath(url: string) {
+  const path = packetPath(url);
+  if (!path) return null;
+  const suffix = coverSuffix.exec(path);
+  const activity = suffix ? path.slice(0, suffix.index) : path.replace(/\/$/, '');
+  return activityPath.test(activity) ? activity : null;
+}
 
 export function isLinuxDoPacketCover(url: string) {
   const path = packetPath(url);
-  const suffix = path && /\/🖼\uFE0F?(?:\.svg)?$/u.exec(path);
+  const suffix = path && coverSuffix.exec(path);
   return Boolean(path && suffix && activityPath.test(path.slice(0, suffix.index)));
 }
 

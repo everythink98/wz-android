@@ -133,7 +133,7 @@ export function ReplyFloorMenu({
       onRequestClose={onClose}
     >
       {choices.count > 0 ? (
-        <VirtualizedList<number>
+        <VirtualizedList
           accessibilityLabel="选择楼层"
           data={choices}
           getItem={(data: FloorChoices, index) => ('first' in data ? data.first + index : data.floors[index])}

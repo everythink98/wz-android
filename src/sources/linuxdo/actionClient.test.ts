@@ -1,5 +1,21 @@
 import { describe, expect, it, vi } from 'vitest';
 
+it.each([
+  { method: 'POST', path: '/posts.json' },
+  { method: 'PUT', path: '/posts/789.json' }
+] as const)(
+  'does not classify an untyped 409 for %s as a definite rejection outside the opening edit',
+  async (action) => {
+    await expect(
+      runLinuxDoAction({
+        request: { ...action, headers: {} },
+        csrfToken: 'fixture',
+        fetcher: async () => Response.json({ errors: ['未确认的冲突'] }, { status: 409 })
+      })
+    ).rejects.toMatchObject({ status: 409, serverRejected: false });
+  }
+);
+
 it.each([401, 409, 429])('preserves HTTP %s when the write response is JSON null', async (status) => {
   const request = { method: 'POST' as const, path: '/posts.json', headers: {} };
   await expect(

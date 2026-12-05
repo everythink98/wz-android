@@ -29,6 +29,10 @@ import {
   readReaderPage,
   readReaderSnapshot,
   readReaderSnapshotWithRows,
+  READER_DATABASE_VERSION,
+  removePrivateReaderRecords,
+  validatePrivateReaderCleanupInput,
+  verifyPrivateReaderCleanup,
   ReaderTransaction
 } from './readerDatabase';
 
@@ -46,21 +50,25 @@ async function connect() {
   assertUsable();
   const db = await openDatabaseAsync(DATABASE_NAME, { useNewConnection: true });
   try {
-    await db.execAsync('PRAGMA busy_timeout = 3000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
+    await db.execAsync(
+      'PRAGMA busy_timeout = 3000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA secure_delete = ON;'
+    );
     const version = await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version');
-    if (version && version.user_version > 1) throw new Error('本机资料版本较新，未修改原资料。');
-    if (!version?.user_version) await db.execAsync(readerSchema);
-    else {
-      const tables = await db.getAllAsync<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table'");
-      if (
-        ['reader_meta', 'reader_counts', 'reader_records', 'reader_deleted'].some(
-          (name) => !tables.some((table) => table.name === name)
-        )
-      ) {
-        throw new Error('本机数据库不完整，未回退或重置资料。');
-      }
+    const userVersion = version?.user_version ?? 0;
+    if (userVersion > READER_DATABASE_VERSION) throw new Error('本机资料版本较新，未修改原资料。');
+    if (!userVersion) {
+      await db.execAsync(readerSchema);
+      return { db, userVersion: READER_DATABASE_VERSION };
     }
-    return db;
+    const tables = await db.getAllAsync<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table'");
+    if (
+      ['reader_meta', 'reader_counts', 'reader_records', 'reader_deleted'].some(
+        (name) => !tables.some((table) => table.name === name)
+      )
+    ) {
+      throw new Error('本机数据库不完整，未回退或重置资料。');
+    }
+    return { db, userVersion };
   } catch (error) {
     return closeAfterFailure(db, error);
   }
@@ -76,7 +84,7 @@ async function closeAfterFailure(db: SQLiteDatabase, error: unknown): Promise<ne
 }
 
 async function withTemporaryDatabase<T>(read: (db: SQLiteDatabase) => Promise<T>): Promise<T> {
-  const db = await connect();
+  const { db } = await connect();
   let result: T;
   try {
     result = await read(db);
@@ -152,8 +160,33 @@ async function cleanupLegacy(db: SQLiteDatabase) {
 
 async function readVerifiedSnapshot(db: SQLiteDatabase) {
   await readReaderBootstrap(db);
-  const { data, rows } = await readReaderSnapshotWithRows(db);
-  return { data: validateStoredReaderData(data), rows };
+  return readReaderSnapshotWithRows(db);
+}
+
+async function truncateReaderWal(db: SQLiteDatabase) {
+  const result = await db.getFirstAsync<{ busy: number; log: number; checkpointed: number }>(
+    'PRAGMA wal_checkpoint(TRUNCATE)'
+  );
+  if (result?.busy !== 0 || result.checkpointed !== result.log) throw new Error('本机私信清理尚未完成 WAL 截断。');
+}
+
+async function cleanupPrivateRecords(db: SQLiteDatabase, userVersion: number) {
+  if (userVersion >= READER_DATABASE_VERSION) return;
+  await transaction(db, true, async () => {
+    const cleanup = await validatePrivateReaderCleanupInput(db);
+    await removePrivateReaderRecords(db, cleanup);
+  });
+  // Older schemas may still contain private bytes after logical deletion or an interrupted scrub.
+  await withTemporaryDatabase((fresh) => transaction(fresh, false, () => verifyPrivateReaderCleanup(fresh)));
+  await db.execAsync('VACUUM');
+  await truncateReaderWal(db);
+  await db.execAsync(`PRAGMA user_version = ${READER_DATABASE_VERSION}`);
+  try {
+    await truncateReaderWal(db);
+  } catch (error) {
+    await db.execAsync(`PRAGMA user_version = ${userVersion}`);
+    throw error;
+  }
 }
 
 async function verifyCommitted(expected?: ReaderData | Pick<ReaderData, 'settings'>) {
@@ -189,10 +222,11 @@ async function readLegacySnapshot(recoverMalformedJson = false): Promise<ReaderD
 }
 
 async function initializeDatabase() {
-  const db = await connect();
+  const { db, userVersion } = await connect();
   try {
     const meta = await readReaderMeta(db);
     if (meta && !['ready', 'cleanup_pending'].includes(meta.status)) throw new Error('本机资料状态不完整，未重置。');
+    if (meta) await cleanupPrivateRecords(db, userVersion);
     if (!meta) {
       const started = performance.now();
       const trace = createTrace('reader-data', 'migrate');
@@ -207,6 +241,7 @@ async function initializeDatabase() {
           if (JSON.stringify(actual) !== JSON.stringify(data)) throw new Error('资料迁移核对失败，未清理旧资料。');
         });
         await verifyCommitted(data);
+        if (userVersion < READER_DATABASE_VERSION) await cleanupPrivateRecords(db, userVersion);
         finishDiagnosticTrace(trace, 'success', { state: 'cleanup-pending', elapsedMs: performance.now() - started });
       } catch (error) {
         finishDiagnosticTrace(trace, 'failure', {
@@ -334,12 +369,15 @@ function mergeBackup(
 
 async function recoverBackup(parsed: ReturnType<typeof parseReaderBackupJson>) {
   // This branch owns the connection until committed readback and cleanup permit retention.
-  const db = await connect();
+  const { db, userVersion } = await connect();
   try {
     const meta = await readReaderMeta(db);
+    if (meta && !['ready', 'cleanup_pending'].includes(meta.status)) throw new Error('本机资料状态不完整，未重置。');
+    if (meta) await cleanupPrivateRecords(db, userVersion);
     const legacy = meta ? undefined : await readLegacySnapshot(true);
     const { state, merged } = await mergeBackup(db, parsed, { legacy });
     await verifyCommitted(merged);
+    if (!meta && userVersion < READER_DATABASE_VERSION) await cleanupPrivateRecords(db, userVersion);
     await cleanupLegacy(db);
     retainDatabase(db);
     return state;
@@ -375,9 +413,11 @@ export function loadReaderSettings() {
 }
 
 export async function withReaderSettings<T>(run: (read: () => Promise<ReaderSettings>) => Promise<T>): Promise<T> {
-  const owner = await enqueue(async () =>
-    connection.kind === 'retained' ? connection : { kind: 'temporary' as const, db: await connect() }
-  );
+  const owner = await enqueue(async () => {
+    if (connection.kind === 'retained') return connection;
+    const { db } = await connect();
+    return { kind: 'temporary' as const, db };
+  });
   if (owner.kind === 'retained') return run(loadReaderSettings);
   // Queue each read separately so foreground settings writes can run while the worker waits on the network.
   let result: T;

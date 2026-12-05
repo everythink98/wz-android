@@ -1,5 +1,6 @@
+import { nativeHostMocks, getNativeAnimatedStyle } from '../nativeHostMocks';
 import { composerHostMessages } from '../composerHostMessages';
-import { Alert, TextInput } from 'react-native';
+import { Alert } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { beforeEach, afterEach, describe, expect, it, jest } from '@jest/globals';
 import { cleanup } from '@testing-library/react-native';
@@ -19,7 +20,6 @@ import { MessageSubmissionFixture } from '../composerMessageFixture';
 import { uploadYaohuoReplyImage } from '@/sources/yaohuo/imageUpload';
 import { appendReplyImageMarkup, replyImageMarkupForSource } from '@/sources/imageUpload';
 import { MAX_COMPOSER_MARKDOWN_LENGTH, type ComposerSnapshot } from '@/domain/forum/structuredComposer';
-import { getAnimatedStyle } from 'react-native-reanimated';
 
 jest.mock('react-native-reanimated', () => ({
   ...jest.requireActual<typeof import('react-native-reanimated')>('react-native-reanimated'),
@@ -196,12 +196,12 @@ describe('composer submission through the production controller and sheet', () =
     await fireEvent.press(view.getByText('打开测试回复'));
     if (source === 'yaohuo') {
       const panel = view.getByTestId('composer-bottom-sheet');
-      expect(TextInput.prototype.focus).not.toHaveBeenCalled();
+      expect(nativeHostMocks.textInput.focus).not.toHaveBeenCalled();
       await fireEvent(view.getByTestId('composer-bottom-sheet-content'), 'layout', {
         nativeEvent: { layout: { x: 0, y: 0, width: 360, height: 320 } }
       });
-      await waitFor(() => expect(TextInput.prototype.focus).toHaveBeenCalled());
-      expect(getAnimatedStyle(panel).opacity).toBe(1);
+      await waitFor(() => expect(nativeHostMocks.textInput.focus).toHaveBeenCalled());
+      expect(getNativeAnimatedStyle(panel).opacity).toBe(1);
     } else await ready(view);
     return { view, transport };
   }

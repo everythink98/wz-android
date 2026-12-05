@@ -36,6 +36,19 @@ const detail: NotificationDetail = {
 };
 
 describe('notification image preview descriptors', () => {
+  it('keeps distinct accessible names on both pages of a message gallery', () => {
+    const images = '<img src="/one.png" alt="第一张说明"><img src="/two.png" alt="第二张说明">';
+    const descriptors = notificationImagePreviewDescriptors(
+      { ...detail, contentHtml: images, messages: [] },
+      'https://linux.do'
+    );
+    const catalog = projectImagePreviewCatalog(prepareImagePreviewCatalog(descriptors, 360, 1), {
+      contentSource: 'linuxdo',
+      sessionIdentity: 'linuxdo:7'
+    });
+    expect(catalog.items.map((item) => item.alt)).toEqual(['第一张说明', '第二张说明']);
+  });
+
   it('preserves visible image order, lightbox originals, relative URLs and referrer policy while excluding emoji', () => {
     const descriptors = notificationImagePreviewDescriptors(detail, 'https://linux.do/t/201');
     expect(descriptors[0]).toMatchObject({

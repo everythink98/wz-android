@@ -1,6 +1,6 @@
 import { registerRootComponent } from 'expo';
 import { useCallback, useMemo, useRef, useState, type RefObject } from 'react';
-import { Button, PixelRatio, Pressable, Text, View, useWindowDimensions, type ReadOnlyElement } from 'react-native';
+import { Button, PixelRatio, Pressable, Text, View, useWindowDimensions, type ViewInstance } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { FlashList, type FlashListRef } from '@shopify/flash-list';
 import { RenderHTMLConfigProvider, TRenderEngineProvider, type CustomBlockRenderer } from 'react-native-render-html';
@@ -51,7 +51,7 @@ function TableRow({
   width: number;
   row: Extract<ReturnType<typeof compileForumContent>['rows'][number], { type: 'table' | 'codeBlock' }>;
   copy: () => void;
-  rowRef: RefObject<View | null>;
+  rowRef: RefObject<ViewInstance | null>;
 }) {
   const marker = useTopicSelectionRowRef(opening ? 'table' : undefined);
   const content = <TopicContentBlock contentWidth={width} row={row} selectable={false} />;
@@ -70,7 +70,9 @@ function TableRow({
   );
 }
 
-function codeScroller(root: ReadOnlyElement): ReadOnlyElement | undefined {
+type NativeElement = NonNullable<ViewInstance['firstElementChild']>;
+
+function codeScroller(root: NativeElement): NativeElement | undefined {
   if (root.tagName.toLowerCase().includes('scrollview')) return root;
   for (const child of Array.from(root.children)) {
     const scroll = codeScroller(child);
@@ -81,8 +83,8 @@ function codeScroller(root: ReadOnlyElement): ReadOnlyElement | undefined {
 function TableScene({ opening, wide, code }: { opening: boolean; wide: boolean; code: boolean }) {
   const { width, height } = useWindowDimensions();
   const list = useRef<FlashListRef<string>>(null);
-  const anchor = useRef<View>(null);
-  const rowRef = useRef<View>(null);
+  const anchor = useRef<ViewInstance>(null);
+  const rowRef = useRef<ViewInstance>(null);
   const counts = useRef({ selects: 0, copies: 0, childTaps: 0, childHolds: 0, active: false, samples: 0 });
   const [reading, setReading] = useState('waiting');
   const row = useMemo(() => {

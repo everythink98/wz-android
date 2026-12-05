@@ -40,6 +40,10 @@ export type ReaderCommand =
   | { type: 'clear-history'; at: string }
   | { type: 'settings'; patch: ReaderSettingsUpdate };
 
+export function readerCommandTargetsPrivateTopic(command: ReaderCommand) {
+  return 'topic' in command && command.topic.isPrivateMessage === true;
+}
+
 export interface ReaderChange {
   membership: { collection: ReaderCollection; key: string; present: boolean }[];
   counts: Partial<Record<ReaderCollection, number>>;
@@ -95,6 +99,7 @@ export function applyReaderChange(
 
 export function readerCommandChange(current: ReaderState, command: ReaderCommand) {
   const change: Pick<ReaderChange, 'membership' | 'counts' | 'settings'> = { membership: [], counts: {} };
+  if (readerCommandTargetsPrivateTopic(command)) return change;
   const set = (collection: ReaderCollection, key: string, present: boolean) => {
     if (Object.hasOwn(current[collection], key) === present) return;
     change.membership.push({ collection, key, present });

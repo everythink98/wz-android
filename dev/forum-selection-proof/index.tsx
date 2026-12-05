@@ -1,7 +1,7 @@
 import 'expo-dev-client';
 import { registerRootComponent } from 'expo';
 import { useRef, useState } from 'react';
-import { Button, Text, View, useWindowDimensions } from 'react-native';
+import { Button, Text, View, useWindowDimensions, type TextInstance } from 'react-native';
 import { FlashList, type FlashListRef } from '@shopify/flash-list';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { compileForumContent } from '@/domain/forum/topicContentSplit';
@@ -36,7 +36,15 @@ const items = rows.map((row) => ({
   selectionToken: row.selectionToken
 }));
 
-function ProofRow({ item, width, refs }: { item: (typeof rows)[number]; width: number; refs: Map<number, Text> }) {
+function ProofRow({
+  item,
+  width,
+  refs
+}: {
+  item: (typeof rows)[number];
+  width: number;
+  refs: Map<number, TextInstance>;
+}) {
   const marker = useTopicSelectionRowRef(item.key);
   const horizontal = item.index >= 1 && item.index <= 3;
   const text = (
@@ -74,7 +82,7 @@ function ProofRow({ item, width, refs }: { item: (typeof rows)[number]; width: n
 function ForumSelectionProof() {
   const { width } = useWindowDimensions();
   const list = useRef<FlashListRef<(typeof rows)[number]>>(null);
-  const refs = useRef(new Map<number, Text>());
+  const refs = useRef(new Map<number, TextInstance>());
   const [result, setResult] = useState('Measure reads actual Fabric text positions.');
   function measure() {
     const positions: number[] = [];

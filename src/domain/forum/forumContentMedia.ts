@@ -611,7 +611,7 @@ function upgradeBlockImageSources(
   return descriptors;
 }
 
-function forumImagePreviewDescriptorFromAttributes(
+export function forumImagePreviewDescriptorFromAttributes(
   attributes: Record<string, string | undefined>,
   lightboxOriginal = '',
   resolveImageUrl: ForumImageUrlResolver = analyzeForumImageUrl,

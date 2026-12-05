@@ -179,6 +179,7 @@ function notificationResponse(
           body: null,
           data: { source, ...(openReceiptId ? { openReceiptId } : {}) },
           categoryIdentifier: null,
+          threadIdentifier: null,
           sound: null
         },
         trigger: null

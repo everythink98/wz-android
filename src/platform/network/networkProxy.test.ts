@@ -179,12 +179,13 @@ describe('network proxy settings', () => {
     await expect(loadNetworkProxyState()).rejects.toThrow('代理配置已损坏');
   });
 
-  it('preserves older inactive profiles without rewriting them when a valid profile is active', async () => {
-    const older = { ...socksProfile, id: 'older', host: 'proxy.example:1080' };
+  it.each(['proxy.example:1080', '2001:'])('preserves the older inactive host %s for correction', async (host) => {
+    const older = { ...socksProfile, id: 'older', host };
     const saved = { enabled: true, activeId: socksProfile.id, profiles: [socksProfile, older] };
     vi.mocked(SecureStore.getItemAsync).mockResolvedValueOnce(JSON.stringify(saved));
     await expect(loadNetworkProxyState()).resolves.toEqual(saved);
     expect(validateNetworkProxyProfile(older).host).toBeDefined();
+    expect(validateNetworkProxyProfile({ ...older, host: '[2001:db8::1]' })).toEqual({});
     expect(SecureStore.setItemAsync).not.toHaveBeenCalled();
   });
 

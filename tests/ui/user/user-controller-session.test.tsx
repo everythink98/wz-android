@@ -241,7 +241,7 @@ describe('user query controller', () => {
       username: 'alice',
       url: 'https://www.yaohuo.me/space-7.html'
     };
-    const onRetryIdentityStatus = jest.fn(async () => undefined);
+    const onRetryIdentityStatus = jest.fn(async (_source: Source) => undefined);
     const getUserProfile = jest.fn<UserFixtureRead>(async () => {
       throw Object.assign(new Error('登录状态核对失败，请重试'), {
         kind: 'ordinary' as const,

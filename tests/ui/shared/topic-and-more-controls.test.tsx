@@ -1,3 +1,4 @@
+import { nativeHostMocks } from '../nativeHostMocks';
 import { beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { onlineManager, QueryClient } from '@tanstack/react-query';
 import { act, fireEvent, render, waitFor } from '../render';
@@ -328,7 +329,7 @@ describe('Topic and More controls', () => {
   });
 
   it('offers direct theme and layout choices and reserves the dropdown for fonts', async () => {
-    const measurement = jest.spyOn(View.prototype, 'measureInWindow').mockImplementation((callback) => {
+    const measurement = jest.spyOn(nativeHostMocks.view, 'measureInWindow').mockImplementation((callback) => {
       callback(20, 160, 225, 210);
     });
     const onUpdateSettings = jest.fn();
@@ -372,7 +373,7 @@ describe('Topic and More controls', () => {
   });
 
   it('shares imported fonts while offline and handles a canceled picker', async () => {
-    const measurement = jest.spyOn(View.prototype, 'measureInWindow').mockImplementation((callback) => {
+    const measurement = jest.spyOn(nativeHostMocks.view, 'measureInWindow').mockImplementation((callback) => {
       callback(20, 160, 225, 225);
     });
     const family = `WzLocalFont_${'a'.repeat(64)}` as const;
@@ -414,7 +415,7 @@ describe('Topic and More controls', () => {
 
   it('keeps a prior font picker failure out of the reopened settings panel', async () => {
     const measurement = jest
-      .spyOn(View.prototype, 'measureInWindow')
+      .spyOn(nativeHostMocks.view, 'measureInWindow')
       .mockImplementation((callback) => callback(20, 160, 225, 225));
     const operation = Promise.withResolvers<never>();
     const chooseFont = jest.mocked(pickLocalReaderFont).mockReturnValueOnce(operation.promise);
@@ -451,7 +452,7 @@ describe('Topic and More controls', () => {
       scale: 3,
       fontScale: 1
     });
-    const measurement = jest.spyOn(View.prototype, 'measureInWindow').mockImplementation((callback) => {
+    const measurement = jest.spyOn(nativeHostMocks.view, 'measureInWindow').mockImplementation((callback) => {
       callback(180, 160, 164, 48);
     });
     const font = downloadableReaderFonts.find((entry) => entry.name === 'Inter')!;
@@ -540,7 +541,7 @@ describe('Topic and More controls', () => {
   it.each(['success', 'failure'] as const)(
     'observes the same font download after reading settings is removed and reopened (%s)',
     async (outcome) => {
-      const measurement = jest.spyOn(View.prototype, 'measureInWindow').mockImplementation((callback) => {
+      const measurement = jest.spyOn(nativeHostMocks.view, 'measureInWindow').mockImplementation((callback) => {
         callback(180, 160, 164, 48);
       });
       const font = downloadableReaderFonts.find((entry) => entry.name === 'Inter')!;
@@ -593,7 +594,7 @@ describe('Topic and More controls', () => {
   );
 
   it('keeps the chosen font after a failed download and allows another tap to retry', async () => {
-    const measurement = jest.spyOn(View.prototype, 'measureInWindow').mockImplementation((callback) => {
+    const measurement = jest.spyOn(nativeHostMocks.view, 'measureInWindow').mockImplementation((callback) => {
       callback(20, 160, 225, 225);
     });
     const font = downloadableReaderFonts.find((entry) => entry.name === 'Inter')!;
@@ -628,7 +629,7 @@ describe('Topic and More controls', () => {
   });
 
   it('offers an installed font without the download error after importing it from the other group', async () => {
-    const measurement = jest.spyOn(View.prototype, 'measureInWindow').mockImplementation((callback) => {
+    const measurement = jest.spyOn(nativeHostMocks.view, 'measureInWindow').mockImplementation((callback) => {
       callback(180, 160, 164, 48);
     });
     const font = downloadableReaderFonts.find((entry) => entry.name === 'Inter')!;
@@ -670,7 +671,7 @@ describe('Topic and More controls', () => {
   });
 
   it('offers to reinstall a catalog font that cannot be opened', async () => {
-    const measurement = jest.spyOn(View.prototype, 'measureInWindow').mockImplementation((callback) => {
+    const measurement = jest.spyOn(nativeHostMocks.view, 'measureInWindow').mockImplementation((callback) => {
       callback(20, 160, 225, 44);
     });
     const font = downloadableReaderFonts.find((entry) => entry.name === 'Inter')!;

@@ -24,16 +24,172 @@ import {
   readNotificationDeliveryScope,
   recordNotificationDelivery,
   recordNotificationSnapshot,
+  rememberChatDeliveryWork,
   resetNotificationSourceIdentity,
   saveNotificationState,
   setGlobalNotificationIntent,
   setSourceNotificationIntent
 } from './notificationStore';
 import * as sourceCatalog from '@/domain/forum/sourceCatalog';
+import type { ChatDeliveryState, ChatWork } from '@/domain/notifications/chatDelivery';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 
 beforeEach(() => storage.clear());
 const legacyNodeSeekScope = { identityKey: 'nodeseek:7', deliveryGeneration: 0 };
+
+describe('chat delivery persistence', () => {
+  const source = 'linuxdo';
+  const scope = { identityKey: 'linuxdo:alice', deliveryGeneration: 0 };
+  const at = '2026-12-04T08:00:00.000Z';
+  const time = Date.parse(at);
+  const anchor = { orderedIds: [89, 90], latestCreatedAtMs: time };
+  const ready = {
+    version: 4,
+    window: { kind: 'complete', firstPageTimeMs: time },
+    channels: { 71: { phase: 'observed', anchor, bounded: true, threadActivity: false }, 72: { phase: 'pending' } },
+    threads: { '72:7': { phase: 'pending', cursor: 99, anchor: { orderedIds: [99] } } },
+    pending: []
+  } satisfies ChatDeliveryState;
+  const baseline = {
+    intentEnabled: true,
+    identityKey: scope.identityKey,
+    baselineReady: true,
+    deliveredIds: ['old']
+  };
+
+  it.each([
+    { title: 'known anchor before the candidate', id: 88, order: [89, 88], createdAtMs: time, outcome: 'deliver' },
+    { title: 'known anchor after the candidate', id: 91, order: [91, 89], createdAtMs: time, outcome: 'absorb' },
+    { title: 'equal time and no surviving anchor', id: 91, order: [91], createdAtMs: time, outcome: 'defer' },
+    { title: 'missing time after a surviving anchor', id: 91, order: [90, 91], outcome: 'deliver' },
+    { title: 'later time and no surviving anchor', id: 88, order: [88], createdAtMs: time + 1000, outcome: 'deliver' },
+    { title: 'older timestamp with a higher ID', id: 91, order: [91], createdAtMs: time - 1000, outcome: 'absorb' }
+  ])('uses scoped chronology with $title', ({ id, order, createdAtMs, outcome }) => {
+    const chatId = 'chat-message:' + id;
+    const result = advanceNotificationDelivery({ ...baseline, chat: ready }, scope.identityKey, [], {
+      chat: {
+        window: { kind: 'complete' },
+        notifications: [],
+        channels: new Map([
+          [
+            '71',
+            {
+              coverage: 'bounded',
+              messages: order.map((orderedId) => ({
+                id: orderedId,
+                createdAtMs: orderedId === id ? createdAtMs : time,
+                status: 'unread'
+              }))
+            }
+          ]
+        ]),
+        tails: new Map(),
+        confirmations: new Map()
+      }
+    });
+
+    expect(result.newIds).toEqual(outcome === 'deliver' ? [chatId] : []);
+    expect(result.state.deliveredIds.includes(chatId)).toBe(outcome !== 'defer');
+  });
+
+  it('commits tail completion and quiet IDs together, then restores the exact pending work on rollback', async () => {
+    const state = defaultNotificationState();
+    state.globalEnabled = true;
+    state.sources[source] = { ...baseline, chat: ready };
+    await saveNotificationState(state);
+
+    const work: ChatWork = {
+      target: { kind: 'thread', channelId: '72', threadId: '7', messageId: 102 },
+      rule: { kind: 'after-baseline', cutoffSecond: Math.floor(time / 1000) }
+    };
+    await rememberChatDeliveryWork(scope, [work], async () => undefined);
+    const checkpoint = (await loadNotificationState()).sources[source];
+    expect(checkpoint).toEqual({ ...baseline, chat: { ...ready, pending: [work] } });
+    const result = await recordNotificationDelivery(
+      source,
+      scope,
+      ['new'],
+      {
+        lastSuccessAt: at,
+        chat: {
+          window: { kind: 'complete' },
+          notifications: [],
+          directory: {
+            channels: [{ channelId: '72', unreadCount: 1, threadActivity: true, muted: false, isRead: false }],
+            unreadThreads: [{ channelId: '72', threadId: '7' }]
+          },
+          channels: new Map([['72', { coverage: 'complete', messages: [{ id: 940, status: 'unread' }] }]]),
+          tails: new Map([['72:7', { anchor: { orderedIds: [100] }, progress: { kind: 'complete' } }]]),
+          confirmations: new Map([[102, { status: 'skip' }]])
+        }
+      },
+      { expectedNewIds: ['new'], previousIdentifier: undefined, notificationIdentifier: 'staged' }
+    );
+
+    expect(result).toMatchObject({ committed: true, newIds: ['new'] });
+    expect(result.state.sources[source]).toMatchObject({
+      notificationIdentifier: 'staged',
+      deliveredIds: expect.arrayContaining(['new', 'chat-message:940', 'chat-message:102', 'old']),
+      chat: {
+        pending: [],
+        channels: { 72: { phase: 'observed' } },
+        threads: { '72:7': { phase: 'observed', anchor: { orderedIds: [99, 100] } } }
+      }
+    });
+    await result.rollback();
+    expect((await loadNotificationState()).sources[source]).toEqual({ ...checkpoint, lastSuccessAt: at });
+    expect((await resetNotificationSourceIdentity(source, 'linuxdo:bob')).sources[source]).toMatchObject({
+      identityKey: 'linuxdo:bob',
+      baselineReady: false,
+      deliveredIds: []
+    });
+    expect((await loadNotificationState()).sources[source].chat).toBeUndefined();
+    await rememberChatDeliveryWork(scope, [work], async () => undefined);
+    expect((await loadNotificationState()).sources[source].chat).toBeUndefined();
+  });
+
+  it.each([undefined, 2, 3])(
+    'discards unprovable legacy chat evidence while preserving the ordinary delivery baseline (%s)',
+    (version) => {
+      const state = normalizeNotificationState({
+        sources: {
+          linuxdo: {
+            ...baseline,
+            deliveryGeneration: 5,
+            notificationIdentifier: 'current',
+            chatBaselineReady: true,
+            chatBaselineVersion: version,
+            chatChannelBaselineBoundary: { 71: { maxId: 90, threadCutoffCreatedAtMs: time } },
+            chatThreadBaselineBoundary: { '72:7': { maxId: 99 } },
+            chatUnscannedBaselineThreadKeys: ['72:7']
+          }
+        }
+      }).sources.linuxdo;
+      expect(state).toEqual({ ...baseline, deliveryGeneration: 5, notificationIdentifier: 'current' });
+    }
+  );
+
+  it.each([
+    { channels: { '01': { phase: 'pending' } } },
+    { channels: { ['__proto__']: { phase: 'pending' } } },
+    { threads: { ['__proto__']: { phase: 'pending' } } },
+    { threads: { '72:07': { phase: 'pending' } } },
+    { threads: { '72:7': { phase: 'pending', cursor: 0 } } },
+    { threads: { '72:7': { phase: 'pending', cursor: Number.MAX_SAFE_INTEGER + 1 } } },
+    {
+      pending: [
+        { target: { kind: 'thread', channelId: '72', threadId: '7', messageId: 102 }, rule: { kind: 'after-baseline' } }
+      ]
+    },
+    { window: { kind: 'truncated' } },
+    { window: { kind: 'complete', firstPageTimeMs: Infinity } }
+  ])('requires a fresh chat baseline when persisted evidence is invalid (%o)', (malformed) => {
+    const state = normalizeNotificationState({
+      sources: { linuxdo: { ...baseline, chat: { ...ready, ...malformed } } }
+    }).sources.linuxdo;
+    expect(state).toEqual(baseline);
+  });
+});
 
 describe('notification delivery state', () => {
   it.each(['[]', 'null', '{}', '{"version":2,"sources":{}}', '{"version":1,"sources":[]}'])(

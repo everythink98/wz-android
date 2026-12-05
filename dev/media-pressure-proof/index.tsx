@@ -305,7 +305,7 @@ function Proof({ scenario }: { scenario: Scenario }) {
   );
   const write = useRef((next: string, details: object = {}) => {
     phase.current = next;
-    new File(Paths.cache, 'media-pressure-proof.json').write(
+    new File(Paths.cache, 'media-pressure-proof.json').writeSync(
       JSON.stringify({
         ...diagnosticBuildContext(),
         ...scenario,
@@ -660,7 +660,7 @@ function Root() {
   const [scenario, setScenario] = useState<Scenario | null>(null);
   useEffect(() => {
     let acceptInitial = true;
-    const accept = (url: string | null) => {
+    const accept = (url: string | null | undefined) => {
       if (!url) return;
       let parsed: URL;
       try {

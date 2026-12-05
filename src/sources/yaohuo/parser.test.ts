@@ -68,6 +68,14 @@ describe('yaohuo reply parsing', () => {
     }
   });
 
+  it('retains view words, floor references and user numbers inside the actual reply text', () => {
+    const reply = parseUserReplies(
+      '<div class="line1"><a href="/userinfo-7.html">火友</a> (7) <span>#71</span> 请查看 <b>#42</b> 的说明 (7) 2026-05-20 10:30 <a href="/bbs-66.html">查看</a></div>',
+      { id: '7', username: '火友' }
+    )[0];
+    expect(reply).toMatchObject({ floor: 71, excerpt: '请查看 #42 的说明 (7)', topicId: '66' });
+  });
+
   it('keeps dates cited in profile reply text while reading its trailing activity timestamp', () => {
     const cited = '活动在 2025-09-18 15:00 截止。';
     const row = (date: string) =>
@@ -412,10 +420,38 @@ describe('yaohuo reply parsing', () => {
     );
 
     expect(replies).toHaveLength(2);
-    expect(replies.map((reply) => reply.id)).toEqual([
-      '66:71:2026-05-20T02:30:00.000Z',
-      '66:70:2026-05-19T01:10:00.000Z'
-    ]);
+    expect(replies.map((reply) => reply.id)).toEqual(['66:71', '66:70']);
+  });
+
+  it('keeps the same reply identity on overlapping pages with relative timestamps', () => {
+    const now = Date.parse('2026-12-04T08:00:00Z');
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    const row = '<div>火友 (7) #71 妖火回复内容。 3分钟前 <a href="/bbs-66.html">查看</a></div>';
+    const user = { id: '7', username: '火友' };
+    try {
+      const first = parseUserReplies(row, user)[0];
+      clock.mockReturnValue(now + 5000);
+      const second = parseUserReplies(row, user)[0];
+      expect(first).toMatchObject({ floor: 71, createdAt: '2026-12-04T07:57:00.000Z' });
+      expect(second).toMatchObject({ id: first.id, createdAt: '2026-12-04T07:57:05.000Z', topicUrl: first.topicUrl });
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('drops the link-only duplicate of a relative-time reply when the clock advances between rows', () => {
+    let now = Date.parse('2026-12-04T08:00:00Z');
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now++);
+    try {
+      const replies = parseUserReplies(
+        `<div>火友 3分钟前 <a href="/bbs-66.html">查看</a></div>
+         <div>火友 (7) #71 妖火回复内容。 3分钟前 <a href="/bbs-66.html">查看</a></div>`,
+        { id: '7', username: '火友' }
+      );
+      expect(replies).toMatchObject([{ floor: 71, excerpt: '妖火回复内容。' }]);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it('ignores outer containers that wrap multiple user reply rows', () => {

@@ -27,12 +27,7 @@ it.each(['src/TaskManager.ts', 'build/TaskManager.js'])(
         require(name: string) {
           if (name === './NativeHeadlessJsTaskSupport') return { default: { notifyTaskFinished: rnFinished } };
           if (name === './HeadlessJsTaskError') return class HeadlessJsTaskError extends Error {};
-          if (
-            ['../Utilities/SceneTracker', './DeprecatedPerformanceLoggerStub', './DisplayMode', 'invariant'].includes(
-              name
-            )
-          )
-            return {};
+          if (['./DeprecatedPerformanceLoggerStub', './DisplayMode', 'invariant'].includes(name)) return {};
           throw new Error(`Unexpected RN dependency ${name}`);
         }
       }
@@ -50,15 +45,14 @@ it.each(['src/TaskManager.ts', 'build/TaskManager.js'])(
         console: { ...console, error: vi.fn() },
         require(name: string) {
           if (name === 'react-native') return { AppRegistry: registry };
+          if (name === 'expo') return { Platform: { OS: 'android' }, UnavailabilityError: Error };
           if (name === 'expo-modules-core')
             return {
-              Platform: { OS: 'android' },
               LegacyEventEmitter: class {
                 addListener(_name: string, callback: typeof onEvent) {
                   onEvent = callback;
                 }
-              },
-              UnavailabilityError: Error
+              }
             };
           if (name === './ExpoTaskManager') return { __esModule: true, default: nativeManager };
           throw new Error(`Unexpected Expo dependency ${name}`);

@@ -9,6 +9,9 @@ import { act, fireEvent, render, waitFor, within } from '../render';
 import React, { useLayoutEffect as useObservedLayoutEffect } from 'react';
 import { Dimensions, NativeModules, PixelRatio, Pressable, StyleSheet, Text } from 'react-native';
 import { ImagePreviewModal } from '@/ui/media/ImagePreviewModal';
+import { compileForumContent } from '@/domain/forum/topicContentSplit';
+import { notificationImagePreviewDescriptors } from '@/features/notifications/notificationImagePreview';
+import { prepareImagePreviewCatalog, projectImagePreviewCatalog } from '@/platform/media/imagePreviewCatalog';
 import { ForumSessionEpochProvider, mediaSessionIdentityForSource } from '@/platform/media/mediaSessionEpoch';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
@@ -1557,6 +1560,38 @@ describe('Image preview', () => {
     const after = StyleSheet.flatten(view.getByTestId('preview-zoom-content-0').props.style);
     expect(after).not.toMatchObject({ height: before.height, width: before.width });
     expect(after.width / after.height).toBeCloseTo(4);
+  });
+
+  it.each(['topic', 'message'] as const)('reports both image descriptions from a %s gallery', async (entry) => {
+    const html =
+      '<img src="https://linux.do/one.png" alt="第一张说明"><img src="https://linux.do/two.png" alt="第二张说明">';
+    const descriptors =
+      entry === 'topic'
+        ? compileForumContent({ html, role: 'opening', source: 'linuxdo' }).previewImages
+        : notificationImagePreviewDescriptors(
+            {
+              title: '私信',
+              notification: {
+                source: 'linuxdo',
+                id: 'fixture',
+                kind: 'private-message',
+                actor: { name: 'Fixture' },
+                title: '私信',
+                createdAt: null,
+                unread: false,
+                target: { type: 'private-conversation', conversationId: '201' }
+              },
+              contentHtml: html
+            },
+            'https://linux.do'
+          );
+    const { items } = projectImagePreviewCatalog(prepareImagePreviewCatalog(descriptors, 360, 1));
+    const view = await render(<ImagePreviewModal preview={previewProps(items)} {...callbacks()} />);
+    const firstPage = view.getByLabelText('图片预览，第 1 张，共 2 张');
+    expect(firstPage.props.accessibilityValue.text).toBe('第一张说明，第 1 张，共 2 张');
+    await fireEvent(firstPage, 'accessibilityAction', { nativeEvent: { actionName: 'increment' } });
+    const secondPage = view.getByLabelText('图片预览，第 2 张，共 2 张');
+    expect(secondPage.props.accessibilityValue.text).toBe('第二张说明，第 2 张，共 2 张');
   });
 
   it('exposes bounded adjustable page actions and Android Back closes the modal', async () => {

@@ -17,6 +17,21 @@ function topic(id: string, source: Topic['source'], category = '默认'): Topic 
 }
 
 describe('Android search list items', () => {
+  it('keeps repeated first-page cards in order with distinct keys stable through append', () => {
+    const first = topic('1', 'linuxdo');
+    const second = topic('2', 'linuxdo');
+    const group: SearchGroup = { source: 'linuxdo', label: 'linux.do', items: [first, first, second] };
+    const rows = (items: Topic[]) =>
+      buildSearchListItems({ groups: [{ ...group, items }], mode: 'source' }).filter((item) => item.type === 'topic');
+    const initial = rows(group.items);
+    expect(initial.map((item) => item.topic.id)).toEqual(['1', '1', '2']);
+    expect(new Set(initial.map((item) => item.key)).size).toBe(3);
+    expect(
+      rows([...group.items, topic('3', 'linuxdo')])
+        .slice(0, 3)
+        .map((item) => item.key)
+    ).toEqual(initial.map((item) => item.key));
+  });
   it('keeps an undisplayed cached page reachable and rejects a repeated page', () => {
     expect(nextSearchPage({ hasMore: true, nextPage: 3 }, 2)).toBe(3);
     expect(nextSearchPage({ hasMore: true, nextPage: 2 }, 2)).toBeUndefined();

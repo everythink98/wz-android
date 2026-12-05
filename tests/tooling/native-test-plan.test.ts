@@ -133,7 +133,7 @@ describe('Native behavior test selection', () => {
       ])
     );
     const screens = ':react-native-screens:testDebugUnitTest';
-    expect(relatedNativeTasks(['patches/react-native-screens+4.27.0.patch'])).toContain(screens);
+    expect(relatedNativeTasks(['patches/react-native-screens+4.30.1.patch'])).toContain(screens);
     expect(nativeTestTasks[screens].classes).toContain('com.swmansion.rnscreens.FeedPopAnimationTest');
   });
   it('runs migrated platform behavior and bridge owners directly in the library', () => {
@@ -159,9 +159,9 @@ describe('Native behavior test selection', () => {
     ['modules/forum-content-selection/android/src/main/renamed.kt', ':forum-content-selection:testDebugUnitTest'],
     ['src/features/topic/selection/TopicSelectionSurface.tsx', ':forum-content-selection:testDebugUnitTest'],
     ['scripts/run-forum-selection-native-tests.mjs', ':forum-content-selection:testDebugUnitTest'],
-    ['patches/react-native+0.86.3.patch', ':app:testReleaseUnitTest'],
-    ['patches/expo-document-picker+57.0.1.patch', ':app:testReleaseUnitTest'],
-    ['patches/expo-sharing+57.0.17.patch', ':app:testReleaseUnitTest'],
+    ['patches/react-native+0.88.1.patch', ':app:testReleaseUnitTest'],
+    ['patches/expo-document-picker+58.0.5.patch', ':app:testReleaseUnitTest'],
+    ['patches/expo-sharing+58.0.24.patch', ':app:testReleaseUnitTest'],
     ['src/platform/network/request.ts', ':app:testReleaseUnitTest'],
     [
       'modules/forum-platform/android/src/main/java/com/wz/reader/network/NetworkProxyRuntime.kt',
@@ -171,7 +171,7 @@ describe('Native behavior test selection', () => {
       'modules/forum-platform/android/src/main/java/com/wz/reader/svg/SvgRendererModule.kt',
       ':forum-platform:testDebugUnitTest'
     ],
-    ['patches/react-native+0.86.3.patch', ':react-native:packages:react-native:ReactAndroid:testDebugUnitTest'],
+    ['patches/react-native+0.88.1.patch', ':react-native:packages:react-native:ReactAndroid:testDebugUnitTest'],
     ['plugins/withForumPlatform.js', ':react-native:packages:react-native:ReactAndroid:testDebugUnitTest'],
     ['plugins/withForumPlatform.js', ':forum-platform:testDebugUnitTest'],
     ['src/platform/update/appUpdateDownload.ts', ':forum-platform:testDebugUnitTest'],
@@ -190,16 +190,16 @@ describe('Native behavior test selection', () => {
       ':app:testReleaseUnitTest'
     ],
     ['src/ui/composer/StructuredReplyComposer.tsx', ':app:testReleaseUnitTest'],
-    ['patches/expo-file-system+57.0.6.patch', ':expo-file-system:testDebugUnitTest'],
+    ['patches/expo-file-system+58.0.16.patch', ':expo-file-system:testDebugUnitTest'],
     ['src/platform/update/download.ts', ':expo-file-system:testDebugUnitTest'],
-    ['patches/expo-image+57.0.4.patch', ':expo-image:testDebugUnitTest'],
-    ['patches/expo-blur+57.0.3.patch', ':expo-blur:testDebugUnitTest'],
-    ['patches/expo-image+57.0.4.patch', ':forum-platform:testDebugUnitTest'],
+    ['patches/expo-image+58.0.19.patch', ':expo-image:testDebugUnitTest'],
+    ['patches/expo-blur+58.0.6.patch', ':expo-blur:testDebugUnitTest'],
+    ['patches/expo-image+58.0.19.patch', ':forum-platform:testDebugUnitTest'],
     ['tests/native/ComposerKeyboardTest.kt', ':app:testReleaseUnitTest'],
     ['tests/native/ComposerWebViewPrewarmTest.kt', ':app:testReleaseUnitTest'],
     ['tests/native/CreditWebViewNavigationTest.kt', ':app:testReleaseUnitTest'],
     ['tests/native/composer-keyboard.gradle', ':app:testReleaseUnitTest'],
-    ['patches/react-native-screens+4.27.0.patch', ':app:testReleaseUnitTest']
+    ['patches/react-native-screens+4.30.1.patch', ':app:testReleaseUnitTest']
   ])('schedules the JVM task for %s including %s', (file, task) => {
     expect(relatedNativeTasks([file])).toContain(task);
   });

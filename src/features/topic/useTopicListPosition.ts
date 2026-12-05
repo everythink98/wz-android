@@ -91,6 +91,10 @@ type PositionState =
   | { phase: 'handled'; commandKey: string }
   | { phase: 'awaiting-viewport' | 'interrupted' | 'positioned'; request: PositionRequest };
 
+function positionRowIndex(items: readonly TopicListItem[], targetIndex: number, rowKey: string) {
+  return items[targetIndex]?.key === rowKey ? targetIndex : items.findIndex((item) => item.key === rowKey);
+}
+
 export function useTopicFloorPositioning({
   active,
   topicKey,
@@ -159,7 +163,7 @@ export function useTopicFloorPositioning({
     const topBoundary = PixelRatio.roundToNearestPixel(-1);
     let pixel = -native.offset;
     if (request.rowKey) {
-      const index = items.findIndex((item) => item.key === request.rowKey);
+      const index = positionRowIndex(items, targetIndex, request.rowKey);
       if (index < 0) return;
       const host = list.current;
       const layout = host?.getLayout(index);
@@ -181,7 +185,7 @@ export function useTopicFloorPositioning({
       highlightTimer.current = setTimeout(() => setHighlightedKey(''), 1800);
     }
     readingEntry?.positioned();
-  }, [active, commandKey, items, list, loadedDetailKey, readingEntry, topicKey, viewport]);
+  }, [active, commandKey, items, list, loadedDetailKey, readingEntry, targetIndex, topicKey, viewport]);
   const cancel = useCallback(() => {
     position.current = { phase: 'handled', commandKey };
   }, [commandKey]);
@@ -209,7 +213,7 @@ export function useTopicFloorPositioning({
       current.phase === 'handled' ? current.commandKey : current.phase === 'idle' ? '' : current.request.commandKey;
     if (handled === commandKey) {
       const pendingRow = current.phase === 'awaiting-viewport' ? current.request.rowKey : undefined;
-      if (pendingRow && !items.some((item) => item.key === pendingRow) && !filtersActive) {
+      if (pendingRow && positionRowIndex(items, targetIndex, pendingRow) < 0 && !filtersActive) {
         if (targetIndex < 0 && !targetIsOpeningPost) {
           if (readingEntry?.windowReady !== false) {
             position.current = { phase: 'handled', commandKey };

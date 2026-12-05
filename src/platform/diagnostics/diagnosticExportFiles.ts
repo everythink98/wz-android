@@ -1,9 +1,11 @@
 import { Directory, File, Paths } from 'expo-file-system';
 import { nativeSecureRandomHex } from '@/platform/android/secureRandom';
+import { createKeyedSerialRunner } from '@/platform/concurrency/keyedSerialRunner';
 
 const LEASE_MS = 24 * 60 * 60 * 1000;
 const MAX_FILES = 32;
 const MAX_BYTES = 128 * 1024 * 1024;
+const exportWrites = createKeyedSerialRunner<null>();
 
 function exportDirectory() {
   return new Directory(Paths.document, 'diagnostic-exports');
@@ -19,7 +21,11 @@ export function pruneDiagnosticExports(now = Date.now()) {
   }
 }
 
-export async function createDiagnosticExport(content: string) {
+export function createDiagnosticExport(content: string) {
+  return exportWrites.run(null, () => writeDiagnosticExport(content));
+}
+
+async function writeDiagnosticExport(content: string) {
   const suffix = await nativeSecureRandomHex(16);
   const directory = exportDirectory();
   directory.create({ intermediates: true, idempotent: true });
@@ -33,7 +39,7 @@ export async function createDiagnosticExport(content: string) {
   const file = new File(directory, `diagnostic-${now}-${suffix}.txt`);
   file.create();
   try {
-    file.write(bytes);
+    await file.write(bytes);
     return file;
   } catch (error) {
     try {

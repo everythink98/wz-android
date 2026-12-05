@@ -929,32 +929,52 @@ describe('source gateway read contract', () => {
     expect(JSON.stringify(events)).not.toMatch(/cookie|token|LinuxDo UA/i);
   });
 
-  it('loads linux.do level access and enforces its session epoch inside the gateway', async () => {
-    let generation = 3;
-    const signal = new AbortController().signal;
-    const pending = Promise.withResolvers<{ username: string }>();
-    linuxDoLevelMocks.getLinuxDoLevelProfile.mockReturnValueOnce(pending.promise);
-    const gateway = createReadGateway({
-      currentSessionEpoch: () => generation,
-      fetcher: vi.fn(),
-      isSourceAuthenticated: (source) => source === 'linuxdo',
-      linuxDoUserAgent: () => 'safe-agent',
-      nodeSeekUserAgent: () => ''
-    });
+  it.each(['epoch', 'identity', 'disabled'] as const)(
+    'revokes the forum level reader when %s changes',
+    async (reason) => {
+      let generation = 3;
+      let username = 'alice';
+      let enabled = true;
+      const signal = new AbortController().signal;
+      const pending = Promise.withResolvers<{ username: string }>();
+      linuxDoLevelMocks.getLinuxDoLevelProfile.mockReturnValueOnce(pending.promise);
+      const gateway = createReadGateway({
+        getEnabledSources: () => (enabled ? ['linuxdo'] : []),
+        fetcher: vi.fn(),
+        readSessionRuntimeSnapshot: (source) => ({
+          source,
+          authenticated: true,
+          authSurfaceOpen: false,
+          identityKey: `${source}:${username}`,
+          identityTrust: 'confirmed',
+          sessionEpoch: generation,
+          sourceEnabled: enabled
+        }),
+        linuxDoUserAgent: () => 'safe-agent',
+        nodeSeekUserAgent: () => ''
+      });
 
-    const read = gateway.getLinuxDoLevelProfile({ source: 'linuxdo', signal });
-    await vi.waitFor(() => expect(linuxDoLevelMocks.getLinuxDoLevelProfile).toHaveBeenCalledTimes(1));
+      const read = gateway.getLinuxDoLevelProfile({ source: 'linuxdo', signal });
+      await vi.waitFor(() => expect(linuxDoLevelMocks.getLinuxDoLevelProfile).toHaveBeenCalledTimes(1));
 
-    expect(linuxDoLevelMocks.getLinuxDoLevelProfile).toHaveBeenCalledWith({
-      userAgent: 'safe-agent',
-      fetcher: expect.any(Function),
-      signal
-    });
+      expect(linuxDoLevelMocks.getLinuxDoLevelProfile).toHaveBeenCalledWith({
+        expectedUsername: 'alice',
+        userAgent: 'safe-agent',
+        fetcher: expect.any(Function),
+        isCurrent: expect.any(Function),
+        signal
+      });
 
-    generation += 1;
-    pending.resolve({ username: 'alice' });
-    await expect(read).rejects.toThrow('请求已取消');
-  });
+      const ownership = linuxDoLevelMocks.getLinuxDoLevelProfile.mock.lastCall?.[0];
+      expect(ownership.isCurrent()).toBe(true);
+      if (reason === 'epoch') generation += 1;
+      else if (reason === 'identity') username = 'bob';
+      else enabled = false;
+      expect(ownership.isCurrent()).toBe(false);
+      pending.resolve({ username: 'alice' });
+      await expect(read).rejects.toThrow('请求已取消');
+    }
+  );
 
   it('does not probe credentials before a public all-source read', async () => {
     const recordedEvents = captureDiagnosticEvents();

@@ -1,10 +1,109 @@
 import { jsonResponse } from '../../tests/helpers/jsonResponse';
 import { describe, expect, it, vi } from 'vitest';
 
+import { planChatReads, type ChatChannelHistory, type ChatThreadTail } from '@/domain/notifications/chatDelivery';
+import type { NotificationAdapterAccess } from './notificationAdapter';
 import { linuxDoNotificationAdapter } from './discourseNotifications';
 import { sourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 
+const reader = linuxDoNotificationAdapter.chatDelivery;
+
+async function readChannelHistory(access: NotificationAdapterAccess) {
+  const directory = await reader.readDirectory(access);
+  const { channels } = planChatReads(undefined, directory);
+  expect(channels).toHaveLength(1);
+  const observed: ChatChannelHistory[] = [];
+  await reader.readChannel(channels[0]!, access, (history) => observed.push(history));
+  return observed.at(-1)!;
+}
+
+const chatConversation = {
+  source: 'linuxdo',
+  id: 'chat-channel:71',
+  kind: 'chat',
+  actor: { name: 'Bob' },
+  title: 'Bob',
+  createdAt: null,
+  unread: true,
+  target: { type: 'chat-channel', channelType: 'direct', channelId: '71' }
+} as const;
+
+function chatDeliveryAccess(channel: Record<string, unknown>, messages: unknown[]) {
+  const fetcher = vi.fn(async (input: string) => {
+    const path = new URL(input).pathname;
+    if (path === '/chat/api/me/channels') {
+      return jsonResponse({
+        direct_message_channels: [{ id: 1, current_user_membership: { last_read_message_id: 0 }, ...channel }],
+        public_channels: [],
+        tracking: { channel_tracking: { 1: { unread_count: 1 } } }
+      });
+    }
+    expect(path).toBe('/chat/api/channels/1/messages');
+    return jsonResponse({ messages, meta: { can_load_more_past: false } });
+  });
+  return { identityKey: 'linuxdo:alice', userId: 'alice', fetcher };
+}
+
 describe('Discourse notifications', () => {
+  it.each([
+    ['Fri, 04 Dec 2026 08:02:00 GMT', '2026-12-04T08:02:00Z'],
+    ['Friday, 04-Dec-26 08:02:00 GMT', '2026-12-04T08:02:00Z'],
+    ['Fri Dec  4 08:02:00 2026', '2026-12-04T08:02:00Z'],
+    ['Friday, 04-Dec-76 08:02:00 GMT', '2076-12-04T08:02:00Z'],
+    ['Saturday, 04-Dec-76 08:02:01 GMT', '1976-12-04T08:02:01Z'],
+    ['Sat, 31 Dec 2016 23:59:60 GMT', '2016-12-31T23:59:59.999Z'],
+    ['Mon, 04 Dec 2026 08:02:00 GMT', null],
+    ['Sun, 29 Feb 2026 08:02:00 GMT', null],
+    ['Sat, 31 Dec 2016 22:59:60 GMT', null],
+    ['Fri, 04 Dec 2026 08:02:00 +0800', null],
+    ['2040', null],
+    ['invalid', null],
+    [null, null]
+  ])('only observes a valid notification response Date (%s)', async (date, expected) => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-12-04T08:02:00Z'));
+    try {
+      const page = await linuxDoNotificationAdapter.listPage({
+        identityKey: 'linuxdo:alice',
+        userId: 'alice',
+        fetcher: async () =>
+          Response.json({ notifications: [], total_rows_notifications: 0 }, date ? { headers: { Date: date } } : {})
+      });
+
+      expect(page.responseDateMs).toBe(expected ? Date.parse(expected) : undefined);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it.each([
+    { body: '{', status: 200 },
+    { body: '[]', status: 200 },
+    { body: '{}', status: 200 },
+    { body: '{"direct_message_channels":[],"public_channels":[]}', status: 200 },
+    { body: '{}', status: 500 }
+  ])('does not observe the Date of a rejected chat response ($status, $body)', async ({ body, status }) => {
+    await expect(
+      reader.readDirectory({
+        identityKey: 'linuxdo:alice',
+        userId: 'alice',
+        fetcher: async () => new Response(body, { status, headers: { Date: 'Fri, 04 Dec 2026 08:02:00 GMT' } })
+      })
+    ).rejects.toThrow();
+  });
+
+  it.each([
+    { notifications: [{ id: 1, notification_type: 2 }, {}], total_rows_notifications: 2 },
+    { notifications: [], total_rows_notifications: 1 }
+  ])('withholds the Date on incomplete notification pages (%o)', async (body) => {
+    const page = await linuxDoNotificationAdapter.listPage({
+      identityKey: 'linuxdo:alice',
+      userId: 'alice',
+      fetcher: async () => Response.json(body, { headers: { Date: 'Fri, 04 Dec 2026 08:02:00 GMT' } })
+    });
+    expect(page).toMatchObject({ quality: 'partial' });
+    expect(page).not.toHaveProperty('responseDateMs');
+  });
+
   it('preserves inline words and separates blocks in fallback notification titles', async () => {
     const page = await linuxDoNotificationAdapter.listPage({
       identityKey: 'linuxdo:7',
@@ -376,9 +475,889 @@ describe('Discourse notifications', () => {
       { id: 'likes', label: '赞' },
       { id: 'messages', label: '个人信息' },
       { id: 'chat', label: '聊天通知' },
+      { id: 'chat-conversations', label: '聊天室' },
       { id: 'other', label: '其他通知' }
     ]);
   });
+
+  it('loads chat conversations from the directory even when there are no chat notifications', async () => {
+    const fetcher = vi.fn(async (input: string) => {
+      expect(new URL(input).pathname).toBe('/chat/api/me/channels');
+      return jsonResponse({
+        direct_message_channels: [
+          {
+            id: 71,
+            slug: null,
+            title: 'Bob',
+            chatable: { group: false, users: [{ username: 'bob', avatar_template: '/avatar/{size}/1.png' }] },
+            last_message: { created_at: '2026-12-03T08:20:00Z', excerpt: '今天聊过的私聊' }
+          }
+        ],
+        public_channels: [{ id: 72, slug: 'general', unicode_title: '讨论区' }],
+        tracking: {
+          channel_tracking: { 71: { unread_count: 0 }, 72: { mention_count: 1, unread_count: 0 } },
+          thread_tracking: {}
+        }
+      });
+    });
+    const options = { categoryId: 'chat-conversations', identityKey: 'linuxdo:7', userId: '7', fetcher };
+    const page = await linuxDoNotificationAdapter.listPage(options);
+
+    expect(page).toMatchObject({
+      quality: 'complete',
+      cursor: null,
+      hasMore: false,
+      items: [
+        {
+          id: 'chat-channel:71',
+          title: 'Bob',
+          preview: '今天聊过的私聊',
+          createdAt: '2026-12-03T08:20:00.000Z',
+          unread: false,
+          target: { type: 'chat-channel', channelType: 'direct', channelId: '71' }
+        },
+        {
+          id: 'chat-channel:72',
+          title: '讨论区',
+          unread: true,
+          target: { type: 'chat-channel', channelType: 'public', channelId: '72' }
+        }
+      ]
+    });
+    const unreadPage = await linuxDoNotificationAdapter.listPage({ ...options, unreadOnly: true });
+    expect(unreadPage.quality).toBe('complete');
+    expect(unreadPage.items.map((item) => item.id)).toEqual(['chat-channel:72']);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it('requires a chat directory response to declare its channel lists', async () => {
+    await expect(
+      linuxDoNotificationAdapter.listPage({
+        categoryId: 'chat-conversations',
+        identityKey: 'linuxdo:7',
+        userId: '7',
+        fetcher: async () => jsonResponse({ notifications: [] })
+      })
+    ).rejects.toThrow('linux.do 聊天室列表格式不正确');
+  });
+
+  it.each([
+    { channels: [], quality: 'complete', ids: [] },
+    { channels: [{ id: 71 }, null], quality: 'partial', ids: ['chat-channel:71'] },
+    { channels: [{ id: 'invalid' }], quality: 'invalid', ids: [] }
+  ])('reports $quality for the corresponding chat directory rows', async ({ channels, quality, ids }) => {
+    const page = await linuxDoNotificationAdapter.listPage({
+      categoryId: 'chat-conversations',
+      identityKey: 'linuxdo:7',
+      userId: '7',
+      fetcher: async () => jsonResponse({ direct_message_channels: channels, public_channels: [] })
+    });
+    expect(page.quality).toBe(quality);
+    expect(page.items.map((item) => item.id)).toEqual(ids);
+  });
+
+  it('filters chat notifications at the source before paginating', async () => {
+    const fetcher = vi.fn(async (input: string) => {
+      const url = new URL(input);
+      if (url.pathname === '/site.json') {
+        return jsonResponse({ notification_types: { replied: 2, chat_mention: 29, chat_message: 30 } });
+      }
+      expect(url.pathname).toBe('/notifications');
+      expect(url.searchParams.get('filter_by_types')).toBe('chat_mention,chat_message');
+      expect(url.searchParams.get('offset')).toBe('30');
+      return jsonResponse({ notifications: [{ id: 1, notification_type: 30, read: true, data: {} }] });
+    });
+
+    const page = await linuxDoNotificationAdapter.listPage({
+      categoryId: 'chat',
+      cursor: '30',
+      identityKey: 'linuxdo:7',
+      userId: '7',
+      fetcher
+    });
+    expect(page.items.map((item) => item.id)).toEqual(['1']);
+  });
+
+  it('adds direct chat conversations to the first page of linux.do All Notifications', async () => {
+    const fetcher = vi.fn(async (input: string) => {
+      const url = new URL(input);
+      if (url.pathname === '/chat/api/me/channels') {
+        return jsonResponse({
+          direct_message_channels: [{ id: 71, title: 'Bob' }],
+          public_channels: [{ id: 72, title: '公共频道' }]
+        });
+      }
+      expect(url.pathname).toBe('/notifications');
+      const offset = Number(url.searchParams.get('offset'));
+      return jsonResponse({
+        notifications: [{ id: offset === 0 ? 42 : 43, notification_type: 2, read: true, data: {} }],
+        total_rows_notifications: 2
+      });
+    });
+    const access = { categoryId: 'all', identityKey: 'linuxdo:7', userId: '7', fetcher };
+    const first = await linuxDoNotificationAdapter.listPage(access);
+    expect(first).toMatchObject({ cursor: '1', hasMore: true, quality: 'complete' });
+    expect(first.items.map((item) => item.id)).toEqual(['42', 'chat-channel:71']);
+    const second = await linuxDoNotificationAdapter.listPage({ ...access, cursor: first.cursor });
+    expect(second.items.map((item) => item.id)).toEqual(['43']);
+    expect(fetcher.mock.calls.filter(([url]) => new URL(url).pathname === '/chat/api/me/channels')).toHaveLength(1);
+  });
+
+  it('keeps All Notifications available when the chat directory cannot be read', async () => {
+    const fetcher = async (input: string) =>
+      new URL(input).pathname === '/chat/api/me/channels'
+        ? new Response(JSON.stringify({ errors: ['unavailable'] }), { status: 503 })
+        : jsonResponse({ notifications: [{ id: 42, notification_type: 2, read: true, data: {} }] });
+
+    const page = await linuxDoNotificationAdapter.listPage({
+      categoryId: 'all',
+      identityKey: 'linuxdo:7',
+      userId: '7',
+      fetcher
+    });
+    expect(page.items.map((item) => item.id)).toEqual(['42']);
+    expect(page).toMatchObject({ quality: 'complete', historyNotice: expect.stringContaining('私聊') });
+  });
+
+  it('loads native chat messages and follows the oldest message id for history', async () => {
+    const fetcher = vi.fn(async (input: string, init?: RequestInit) => {
+      const url = new URL(input);
+      expect(url.pathname).toBe('/chat/api/channels/71/messages');
+      expect(init?.method ?? 'GET').toBe('GET');
+      expect(url.searchParams.get('page_size')).toBe('30');
+      if (url.searchParams.has('target_message_id')) {
+        expect(url.searchParams.get('target_message_id')).toBe('12');
+        expect(url.searchParams.get('direction')).toBe('past');
+        return jsonResponse({
+          messages: [{ id: 9, chat_channel_id: 71, message: '更早的聊天' }],
+          meta: { can_load_more_past: false }
+        });
+      }
+      return jsonResponse({
+        messages: [
+          {
+            id: 12,
+            chat_channel_id: 71,
+            user: { id: 9, username: 'bob', name: 'Bob' },
+            cooked: '<p>来自 Bob 的<strong>消息</strong></p>',
+            created_at: '2026-12-04T08:00:00Z'
+          },
+          { id: 15, chat_channel_id: 71, user: { id: 7, username: 'alice' }, message: '自己的消息' },
+          { id: 16, chat_channel_id: 71, deleted_at: '2026-12-04T08:06:00Z', message: '原站已删除的正文' },
+          {
+            id: 17,
+            chat_channel_id: 71,
+            uploads: [
+              {
+                url: '/uploads/default/chat-photo.png',
+                original_filename: '会话图片.png',
+                extension: 'png',
+                width: 480,
+                height: 320
+              }
+            ]
+          }
+        ],
+        meta: { can_load_more_past: true }
+      });
+    });
+    const access = { identityKey: 'linuxdo:alice', userId: 'alice', username: 'alice', fetcher };
+    const detail = await linuxDoNotificationAdapter.loadDetail(chatConversation, access);
+    expect(detail).toMatchObject({
+      title: 'Bob',
+      reply: { format: 'plain-text' },
+      messageHistory: { olderCursor: '12' },
+      messages: [
+        {
+          id: '12',
+          author: 'Bob',
+          contentHtml: expect.stringContaining('<strong>消息</strong>'),
+          mine: false,
+          createdAt: '2026-12-04T08:00:00.000Z'
+        },
+        { id: '15', author: 'alice', contentText: '自己的消息', mine: true },
+        { id: '16', contentText: '消息已删除' },
+        { id: '17', contentHtml: expect.stringContaining('https://linux.do/uploads/default/chat-photo.png') }
+      ]
+    });
+    const earlier = await linuxDoNotificationAdapter.loadEarlierMessages(chatConversation, '12', access);
+    expect(earlier).toMatchObject({ messages: [{ id: '9', contentText: '更早的聊天' }], olderCursor: null });
+  });
+
+  it.each([
+    [{ id: '9007199254740992' }, '聊天消息标识不正确'],
+    [{ chat_channel_id: true }, '其他会话的消息']
+  ])('rejects malformed chat detail message fields %o', async (fields, error) => {
+    const fetcher = vi.fn(async () =>
+      jsonResponse({
+        messages: [{ id: 12, chat_channel_id: 71, user: { username: 'bob' }, ...fields }],
+        meta: { can_load_more_past: false }
+      })
+    );
+
+    await expect(
+      linuxDoNotificationAdapter.loadDetail(chatConversation, {
+        identityKey: 'linuxdo:alice',
+        userId: 'alice',
+        fetcher
+      })
+    ).rejects.toThrow(error);
+  });
+
+  it.each(['alice', '12345'])('uses the LinuxDo username %s to classify and filter chat senders', async (username) => {
+    const messages = [
+      { id: 12, user: { id: 12345, username: 'other' }, message: 'Incoming' },
+      { id: 13, user: { id: 7, username: username.toUpperCase() }, message: 'Mine' },
+      { id: 14, user: { username: 'bob' }, message: 'Username only' }
+    ];
+    const fetcher = vi.fn(async (input: string) =>
+      new URL(input).pathname === '/chat/api/me/channels'
+        ? jsonResponse({
+            direct_message_channels: [{ id: 71, current_user_membership: { last_read_message_id: 11 } }],
+            public_channels: [],
+            tracking: { channel_tracking: { 71: { unread_count: 3 } } }
+          })
+        : jsonResponse({ messages, meta: { can_load_more_past: false } })
+    );
+    const access = { identityKey: `linuxdo:${username}`, userId: username, username, fetcher };
+    const detail = await linuxDoNotificationAdapter.loadDetail(chatConversation, access);
+    expect(detail.messages?.map(({ id, mine }) => [id, mine])).toEqual([
+      ['12', false],
+      ['13', true],
+      ['14', false]
+    ]);
+    const history = await readChannelHistory(access);
+    expect(history.messages).toMatchObject([
+      { id: 12, status: 'unread' },
+      { id: 13, status: 'self' },
+      { id: 14, status: 'unread' }
+    ]);
+  });
+
+  function pagedChatAccess(
+    pages: Record<string, { messages: Record<string, unknown>[]; more: boolean }>,
+    unread = 31,
+    readThrough = 10
+  ) {
+    const fetcher = vi.fn(async (input: string) => {
+      const url = new URL(input);
+      if (url.pathname === '/chat/api/me/channels')
+        return jsonResponse({
+          direct_message_channels: [{ id: 1, current_user_membership: { last_read_message_id: readThrough } }],
+          public_channels: [
+            { id: 2, current_user_membership: { muted: true } },
+            { id: 3, current_user_membership: { muted: false } }
+          ],
+          tracking: { channel_tracking: { 1: { unread_count: unread } } }
+        });
+      expect(url.pathname).toBe('/chat/api/channels/1/messages');
+      const target = url.searchParams.get('target_message_id');
+      if (target) expect(url.searchParams.get('direction')).toBe('past');
+      const { messages, more } = pages[target ?? 'latest'];
+      return jsonResponse({ messages, meta: { can_load_more_past: more } });
+    });
+    return { identityKey: 'linuxdo:alice', userId: 'alice', fetcher };
+  }
+
+  const pagedMessage = (id: number, username = 'bob', created_at = '2026-12-04T08:00:00Z') => ({
+    id,
+    created_at,
+    user: { username }
+  });
+
+  it('retains mention-only, watched-thread-only and overview-only channels in chat delivery', async () => {
+    const newestReply = '2026-12-04T08:00:12Z';
+    const fetcher = vi.fn(async (input: string) => {
+      expect(new URL(input).pathname).toBe('/chat/api/me/channels');
+      return jsonResponse({
+        direct_message_channels: [],
+        public_channels: Array.from({ length: 5 }, (_, index) => ({
+          id: index + 1,
+          current_user_membership: { last_read_message_id: null }
+        })),
+        tracking: {
+          channel_tracking: {
+            1: { unread_count: 0, mention_count: 1 },
+            2: { unread_count: 0, watched_threads_unread_count: 1 },
+            3: { unread_count: 0 },
+            4: { unread_count: 0 },
+            5: { unread_count: 0 }
+          }
+        },
+        unread_thread_overview: {
+          3: { 7: '2026-12-04T08:00:11Z' },
+          4: [{ thread_id: 8, last_reply_created_at: newestReply }],
+          5: []
+        }
+      });
+    });
+    const access = { identityKey: 'linuxdo:alice', userId: 'alice', fetcher };
+
+    const directory = await reader.readDirectory(access);
+    expect(directory.channels.filter(({ isRead }) => isRead).map(({ channelId }) => channelId)).toEqual(['5']);
+    expect(directory.channels.filter(({ threadActivity }) => threadActivity).map(({ channelId }) => channelId)).toEqual(
+      ['1', '2', '3', '4']
+    );
+    expect(directory.unreadThreads).toEqual([
+      { channelId: '3', threadId: '7', lastReplyCreatedAtMs: Date.parse('2026-12-04T08:00:11Z') },
+      { channelId: '4', threadId: '8', lastReplyCreatedAtMs: Date.parse(newestReply) }
+    ]);
+    expect(directory.responseDateMs).toBeUndefined();
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    const page = await linuxDoNotificationAdapter.listPage({
+      ...access,
+      categoryId: 'chat-conversations',
+      unreadOnly: true
+    });
+    expect(page.items.map((item) => item.id)).toEqual([
+      'chat-channel:1',
+      'chat-channel:2',
+      'chat-channel:3',
+      'chat-channel:4'
+    ]);
+  });
+
+  it.each([
+    { unread_thread_overview: [] },
+    { unread_thread_overview: { 1: true } },
+    { unread_thread_overview: { '01': { 7: null } } },
+    { unread_thread_overview: { 1: { 9007199254740992: null } } },
+    { unread_thread_overview: { 1: [{ thread_id: '07' }] } }
+  ])('rejects malformed thread overview $unread_thread_overview for delivery', async ({ unread_thread_overview }) => {
+    await expect(
+      reader.readDirectory({
+        identityKey: 'linuxdo:alice',
+        userId: 'alice',
+        fetcher: async () =>
+          jsonResponse({
+            direct_message_channels: [{ id: 1, current_user_membership: {} }],
+            public_channels: [],
+            tracking: { channel_tracking: { 1: { unread_count: 0 } } },
+            unread_thread_overview
+          })
+      })
+    ).rejects.toMatchObject({ reason: 'invalid_response' });
+  });
+
+  it('marks malformed thread tracking partial only on reads that depend on unread counts', async () => {
+    const access = {
+      identityKey: 'linuxdo:alice',
+      userId: 'alice',
+      fetcher: async (input: string) =>
+        new URL(input).pathname === '/notifications'
+          ? jsonResponse({ notifications: [], total_rows_notifications: 0 })
+          : jsonResponse({
+              direct_message_channels: [{ id: 1, current_user_membership: {} }],
+              public_channels: [],
+              tracking: { channel_tracking: { 1: { unread_count: 0 } } },
+              unread_thread_overview: { 1: { '07': null } }
+            })
+    };
+    await expect(
+      linuxDoNotificationAdapter.listPage({ ...access, categoryId: 'chat-conversations' })
+    ).resolves.toMatchObject({ quality: 'complete', items: [{ id: 'chat-channel:1' }] });
+    await expect(
+      linuxDoNotificationAdapter.listPage({ ...access, categoryId: 'chat-conversations', unreadOnly: true })
+    ).resolves.toMatchObject({ quality: 'partial' });
+    await expect(linuxDoNotificationAdapter.readUnreadSnapshot(access)).rejects.toMatchObject({
+      reason: 'invalid_response'
+    });
+  });
+
+  it('paginates chat delivery until it has 31 other-user unreads, even when a page already crosses the read watermark', async () => {
+    const newest = Array.from({ length: 30 }, (_, index) => pagedMessage(41 + index, index === 29 ? 'alice' : 'bob'));
+    const access = pagedChatAccess({
+      latest: {
+        messages: [...newest.slice(0, -2), { ...newest[28], deleted_at: '2026-12-04' }, newest[29]],
+        more: true
+      },
+      41: {
+        messages: [pagedMessage(21), pagedMessage(22), pagedMessage(23, 'alice'), pagedMessage(10), newest[0]],
+        more: true
+      },
+      21: { messages: [pagedMessage(5), pagedMessage(19), pagedMessage(21)], more: false }
+    });
+
+    const history = await readChannelHistory(access);
+    expect(history.coverage).toBe('complete');
+    expect(history.messages.filter(({ status }) => status === 'unread').map(({ id }) => id)).toEqual([
+      19,
+      21,
+      22,
+      ...Array.from({ length: 28 }, (_, index) => 41 + index)
+    ]);
+    expect(access.fetcher).toHaveBeenCalledTimes(4);
+  });
+
+  it('stops after three chat pages and keeps the server order, including own, read and deleted anchors', async () => {
+    const deleted = { ...pagedMessage(30), deleted_at: '2026-12-04' };
+    const access = pagedChatAccess({
+      latest: { messages: [deleted, pagedMessage(41)], more: true },
+      30: { messages: [pagedMessage(20, 'alice'), pagedMessage(21), deleted], more: true },
+      20: { messages: [pagedMessage(10), pagedMessage(90), pagedMessage(20, 'alice')], more: true }
+    });
+
+    const history = await readChannelHistory(access);
+    expect(access.fetcher).toHaveBeenCalledTimes(4);
+    expect(history.coverage).toBe('bounded');
+    expect(history.messages).toMatchObject([
+      { id: 10, status: 'read' },
+      { id: 90, status: 'unread' },
+      { id: 20, status: 'self' },
+      { id: 21, status: 'unread' },
+      { id: 30, status: 'deleted' },
+      { id: 41, status: 'unread' }
+    ]);
+  });
+
+  function threadDeliveryAccess(
+    unreadThreadOverview: unknown,
+    readThreadPage: (url: URL) => Response,
+    directoryDate?: string
+  ) {
+    const fetcher = vi.fn(async (input: string) => {
+      const url = new URL(input);
+      if (url.pathname !== '/chat/api/me/channels') return readThreadPage(url);
+      return Response.json(
+        {
+          direct_message_channels: [
+            { id: 1, current_user_membership: { muted: false } },
+            { id: 2, current_user_membership: { muted: true } }
+          ],
+          public_channels: [],
+          tracking: { channel_tracking: { 1: { unread_count: 0 }, 2: { unread_count: 0 } } },
+          unread_thread_overview: unreadThreadOverview
+        },
+        directoryDate ? { headers: { Date: directoryDate } } : {}
+      );
+    });
+    return { identityKey: 'linuxdo:alice', userId: 'alice', fetcher };
+  }
+
+  it('scans the thread tail forward using server order and retains the observed IDs and time', async () => {
+    const seenQueries: Record<string, string>[] = [];
+    const access = threadDeliveryAccess(
+      { 1: { 7: '2026-12-04T10:00:00.900Z' } },
+      (url) => {
+        expect(url.pathname).toBe('/chat/api/channels/1/threads/7/messages');
+        seenQueries.push(Object.fromEntries(url.searchParams));
+        const target = url.searchParams.get('target_message_id');
+        return Response.json(
+          {
+            messages: (target
+              ? [{ id: 103, created_at: '2026-12-04T10:00:02.000Z' }]
+              : [
+                  { id: 101, created_at: '2026-12-04T10:00:00.900Z' },
+                  { id: 105, created_at: '2026-12-04T10:00:00.950Z' },
+                  { id: 102, created_at: '2026-12-04T10:00:01.100Z' }
+                ]
+            ).map((message) => ({ ...message, chat_channel_id: 1, thread_id: 7 })),
+            meta: { can_load_more_future: !target }
+          },
+          target ? { headers: { Date: 'Fri, 04 Dec 2026 10:00:03 GMT' } } : {}
+        );
+      },
+      'Fri, 04 Dec 2026 10:00:00 GMT'
+    );
+
+    const directory = await reader.readDirectory(access);
+    const observed: ChatThreadTail[] = [];
+    await reader.readThreadTail(directory.unreadThreads[0]!, access, (result) => observed.push(result));
+    expect(seenQueries).toEqual([
+      { fetch_from_last_message: 'true', direction: 'future', page_size: '30' },
+      { target_message_id: '102', direction: 'future', page_size: '30' }
+    ]);
+    expect(observed.at(-1)).toEqual({
+      progress: { kind: 'complete' },
+      anchor: { orderedIds: [101, 105, 102, 103], latestCreatedAtMs: Date.parse('2026-12-04T10:00:02Z') }
+    });
+    expect(directory.responseDateMs).toBe(Date.parse('2026-12-04T10:00:00Z'));
+  });
+
+  it('records overflow after sixty thread tails or three pages and retries only pending unmuted threads', async () => {
+    const overview = Object.fromEntries(Array.from({ length: 61 }, (_, index) => [index + 1, null]));
+    const access = threadDeliveryAccess({ 1: overview, 2: { 1: null } }, (url) => {
+      expect(url.pathname).toMatch(/^\/chat\/api\/channels\/1\/threads\/\d+\/messages$/);
+      const threadId = Number(url.pathname.split('/')[6]);
+      const target = Number(url.searchParams.get('target_message_id'));
+      return jsonResponse({
+        messages: [{ id: target ? target + 1 : threadId, chat_channel_id: 1, thread_id: threadId }],
+        meta: { can_load_more_future: threadId === 1 }
+      });
+    });
+
+    const directory = await reader.readDirectory(access);
+    const requests = planChatReads(undefined, directory);
+    expect(requests.threads.map(({ threadId }) => threadId)).toEqual(
+      Array.from({ length: 60 }, (_, index) => String(index + 1))
+    );
+    const observed: ChatThreadTail[] = [];
+    await reader.readThreadTail(requests.threads[0]!, access, (tail) => observed.push(tail));
+    expect(access.fetcher).toHaveBeenCalledTimes(4);
+    expect(observed.at(-1)).toMatchObject({ progress: { kind: 'continue', cursor: 3 } });
+
+    const advanced = planChatReads(
+      {
+        version: 4,
+        window: { kind: 'complete' },
+        channels: {},
+        pending: [],
+        threads: { '1:61': { phase: 'pending' }, '1:62': { phase: 'pending' }, '2:1': { phase: 'pending' } }
+      },
+      directory
+    );
+    expect(advanced.threads).toMatchObject([{ channelId: '1', threadId: '61' }]);
+    await reader.readThreadTail(advanced.threads[0]!, access, (tail) => observed.push(tail));
+    expect(observed.at(-1)).toMatchObject({ progress: { kind: 'complete' }, anchor: { orderedIds: [61] } });
+  });
+
+  it.each([
+    { meta: { can_load_more_future: false } },
+    { messages: [], meta: {} },
+    { messages: [{ id: 7, thread_id: 8 }], meta: { can_load_more_future: false } },
+    { messages: [{ id: '9007199254740992' }], meta: { can_load_more_future: false } },
+    { messages: [{ id: 1 }], meta: { can_load_more_future: true } }
+  ])('rejects an invalid or stuck baseline thread tail %o', async (page) => {
+    const access = threadDeliveryAccess({ 1: { 7: null } }, () => jsonResponse(page));
+    await expect(reader.readThreadTail({ channelId: '1', threadId: '7' }, access, vi.fn())).rejects.toMatchObject({
+      reason: 'invalid_response'
+    });
+  });
+
+  it('rejects a chat delivery page that only echoes the cursor while claiming more history', async () => {
+    const access = pagedChatAccess({
+      latest: { messages: [pagedMessage(41)], more: true },
+      41: { messages: [pagedMessage(41)], more: true }
+    });
+
+    await expect(readChannelHistory(access)).rejects.toMatchObject({ reason: 'invalid_response' });
+  });
+
+  it.each([
+    [
+      { id: 91, user: { username: 'Bob' } },
+      { status: 'confirmed', createdAtMs: Date.parse('2026-12-04T08:00:00Z'), order: [91] }
+    ],
+    [{ id: 91, user: { username: ' ALICE ' } }, { status: 'skip' }],
+    [{ id: 91, deleted_at: '2026-12-04' }, { status: 'skip' }],
+    [{ id: 92, user: { username: 'bob' } }, '聊天讨论串消息标识不正确'],
+    [{ id: 91, chat_channel_id: true }, '聊天讨论串消息标识不正确'],
+    [{ id: 91, thread_id: 8 }, '聊天讨论串消息标识不正确'],
+    [{ id: 91 }, '聊天消息缺少发送者']
+  ])('validates a thread confirmation response %o', async (message, expected) => {
+    const fetcher = vi.fn(async (input: string, init?: RequestInit) => {
+      const url = new URL(input);
+      expect(init?.method ?? 'GET').toBe('GET');
+      expect(url.pathname).toBe('/chat/api/channels/1/threads/7/messages');
+      expect([...url.searchParams]).toEqual([['target_message_id', '91']]);
+      return jsonResponse({
+        messages: [{ chat_channel_id: 1, thread_id: 7, created_at: '2026-12-04T08:00:00Z', ...message }]
+      });
+    });
+    const confirmation = reader.confirmThread(
+      { kind: 'thread', channelId: '1', threadId: '7', messageId: 91 },
+      {
+        identityKey: 'linuxdo:alice',
+        userId: 'alice',
+        fetcher
+      }
+    );
+
+    if (typeof expected === 'string') await expect(confirmation).rejects.toMatchObject({ reason: 'invalid_response' });
+    else await expect(confirmation).resolves.toEqual(expected);
+  });
+
+  it.each([
+    ['boolean channel ID', { id: true }, '聊天室会话标识不正确'],
+    ['padded channel ID', { id: '01' }, '聊天室会话标识不正确'],
+    ['boolean watermark', { current_user_membership: { last_read_message_id: true } }, '聊天已读位置格式不正确'],
+    ['padded watermark', { current_user_membership: { last_read_message_id: '01' } }, '聊天已读位置格式不正确'],
+    ['boolean head ID', { last_message: { id: true } }, '聊天室最新消息标识不正确'],
+    ['padded head ID', { last_message: { id: '01' } }, '聊天室最新消息标识不正确'],
+    ['zero head ID', { last_message: { id: 0 } }, '聊天室最新消息标识不正确'],
+    ['alphabetic head ID', { last_message: { id: 'abc' } }, '聊天室最新消息标识不正确'],
+    ['non-object last message', { last_message: 'bad' }, '聊天室最新消息标识不正确']
+  ])('rejects %s before reading chat delivery messages', async (_name, channel, _error) => {
+    const access = chatDeliveryAccess(channel, [{ id: 2, user: { username: 'bob' } }]);
+
+    await expect(reader.readDirectory(access)).rejects.toMatchObject({ reason: 'invalid_response' });
+    expect(access.fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['boolean message ID', { id: true }],
+    ['padded message ID', { id: '01' }],
+    ['noncanonical message channel ID', { chat_channel_id: true }],
+    ['mismatched message channel ID', { chat_channel_id: '2' }]
+  ])('rejects %s during chat delivery', async (_name, message) => {
+    const access = chatDeliveryAccess({}, [{ id: 10, user: { username: 'bob' }, ...message }]);
+
+    await expect(readChannelHistory(access)).rejects.toMatchObject({ reason: 'invalid_response' });
+  });
+
+  it.each([
+    { head: null, watermark: 9, messageId: 10, unread: [10] },
+    { head: { id: null }, watermark: '9', messageId: '10', unread: [10] },
+    { head: undefined, watermark: null, messageId: 10, unread: [9, 10] },
+    { head: { id: 10 }, watermark: 0, messageId: 10, unread: [9, 10] },
+    { head: { id: '10' }, watermark: '0', messageId: '10', unread: [9, 10] }
+  ])('compares chat delivery IDs numerically with head $head and watermark $watermark', async (scenario) => {
+    const access = chatDeliveryAccess(
+      { id: '1', last_message: scenario.head, current_user_membership: { last_read_message_id: scenario.watermark } },
+      [
+        { id: '9', chat_channel_id: 1, user: { username: 'bob' } },
+        { id: scenario.messageId, chat_channel_id: '1', user: { username: 'bob' } }
+      ]
+    );
+
+    const history = await readChannelHistory(access);
+    expect(history.messages.filter(({ status }) => status === 'unread').map(({ id }) => id)).toEqual(scenario.unread);
+  });
+
+  it.each([
+    { sender: { id: 7 }, current: 'alice', author: '发送者未知' },
+    { sender: { id: 7, name: 'Alice' }, current: 'alice', author: 'Alice' },
+    { sender: { id: 7, username: 'bob' }, current: ' ', author: 'bob' }
+  ])(
+    'leaves chat attribution unknown without both usernames ($sender, $current)',
+    async ({ sender, current, author }) => {
+      const fetcher = vi.fn(async (input: string) =>
+        new URL(input).pathname === '/chat/api/me/channels'
+          ? jsonResponse({
+              direct_message_channels: [{ id: 71, current_user_membership: { last_read_message_id: 11 } }],
+              public_channels: [],
+              tracking: { channel_tracking: { 71: { unread_count: 1 } } }
+            })
+          : jsonResponse({
+              messages: [{ id: 12, user: sender, message: 'Message' }],
+              meta: { can_load_more_past: false }
+            })
+      );
+      const access = { identityKey: 'linuxdo:alice', userId: current, fetcher };
+      const detail = await linuxDoNotificationAdapter.loadDetail(chatConversation, access);
+      expect(detail.messages?.[0]).not.toHaveProperty('mine');
+      expect(detail.messages?.[0]?.author).toBe(author);
+      await expect(readChannelHistory(access)).rejects.toMatchObject({ reason: 'invalid_response' });
+    }
+  );
+
+  it.each([
+    { response: { success: 'OK', message_id: 18 }, confirmed: true },
+    { response: { success: 'OK' }, confirmed: false }
+  ])(
+    'sends a native chat reply and confirms it only with a message id ($confirmed)',
+    async ({ response, confirmed }) => {
+      const fetcher = vi.fn(async (input: string, init?: RequestInit) => {
+        const path = new URL(input).pathname;
+        if (path === '/session/csrf') return jsonResponse({ csrf: 'csrf-token' });
+        expect(path).toBe('/chat/71');
+        expect(init?.method).toBe('POST');
+        expect(new Headers(init?.headers).get('content-type')).toBe('application/x-www-form-urlencoded');
+        expect(Object.fromEntries(new URLSearchParams(String(init?.body)))).toEqual({ message: '收到，谢谢！' });
+        return jsonResponse(response);
+      });
+      await expect(
+        linuxDoNotificationAdapter.replyToConversation(chatConversation, '收到，谢谢！', {
+          identityKey: 'linuxdo:7',
+          userId: '7',
+          fetcher
+        })
+      ).resolves.toMatchObject({ confirmed });
+      expect(fetcher).toHaveBeenCalledTimes(2);
+    }
+  );
+
+  it('marks a chat read up to the last message returned by that conversation', async () => {
+    const fetcher = vi.fn(async (input: string, init?: RequestInit) => {
+      const path = new URL(input).pathname;
+      if (path === '/session/csrf') return jsonResponse({ csrf: 'csrf-token' });
+      expect(path).toBe('/chat/api/channels/71/read');
+      expect(init?.method).toBe('PUT');
+      expect(JSON.parse(String(init?.body))).toEqual({ message_id: '18' });
+      return jsonResponse({ success: 'OK' });
+    });
+    const detail = {
+      notification: chatConversation,
+      title: 'Bob',
+      messages: [{ id: '18', author: 'Bob', createdAt: null }]
+    };
+    await expect(
+      linuxDoNotificationAdapter.markRead(chatConversation, detail, {
+        identityKey: 'linuxdo:7',
+        userId: '7',
+        fetcher
+      })
+    ).resolves.toEqual({ confirmed: true });
+  });
+
+  it.each(['anchored', 'empty', 'deleted anchor'] as const)(
+    'opens a single chat notification with %s history and marks the notification ID read',
+    async (history) => {
+      const requests: string[] = [];
+      const fetcher = vi.fn(async (input: string, init?: RequestInit) => {
+        const url = new URL(input);
+        if (url.pathname === '/notifications')
+          return jsonResponse({
+            notifications: [
+              { id: 551, notification_type: 30, read: false, data: { chat_channel_id: 71, chat_message_id: 102 } },
+              { id: 552, notification_type: 30, read: false, data: { chat_channel_id: true, chat_message_id: '1/2' } }
+            ]
+          });
+        if (url.pathname === '/session/csrf') return jsonResponse({ csrf: 'fixture' });
+        if (url.pathname === '/notifications/mark-read') {
+          expect(init?.method).toBe('PUT');
+          expect(init?.body).toBe('id=551');
+          requests.push('mark-read');
+          return jsonResponse({ success: 'OK' });
+        }
+        expect(url.pathname).toBe('/chat/api/channels/71/messages');
+        const anchor = url.searchParams.get('target_message_id');
+        const direction = url.searchParams.get('direction');
+        requests.push(direction || anchor || 'latest');
+        if (history === 'deleted anchor' && anchor) return Response.json({ errors: ['Not found'] }, { status: 404 });
+        if (history !== 'anchored') return jsonResponse({ messages: [], meta: { can_load_more_past: false } });
+        if (direction === 'future') {
+          expect(anchor).toBe('103');
+          return jsonResponse({
+            messages: [{ id: 104, message: 'Later' }],
+            meta: { can_load_more_past: null, can_load_more_future: false }
+          });
+        }
+        expect(anchor).toBe('102');
+        return jsonResponse({
+          messages: [{ id: 101 }, { id: 102, message: 'Target' }, { id: 103 }],
+          meta: { can_load_more_past: true, can_load_more_future: true }
+        });
+      });
+      const access = { fetcher, identityKey: 'linuxdo:alice', userId: 'alice', username: 'alice' };
+      const page = await linuxDoNotificationAdapter.listPage(access);
+      const [item, invalid] = page.items;
+      expect(item?.target).toEqual({ type: 'chat-channel', channelId: '71' });
+      expect(item).toMatchObject({ remoteReadId: '551', chatMessageId: '102' });
+      expect(invalid?.target).toEqual({ type: 'information' });
+      expect(invalid?.chatMessageId).toBeUndefined();
+      const detail = await linuxDoNotificationAdapter.loadDetail(item!, access);
+      if (history === 'anchored') {
+        expect(detail).toMatchObject({
+          messageAnchorId: '102',
+          messageHistory: { olderCursor: '101', newerCursor: '103' }
+        });
+        await expect(linuxDoNotificationAdapter.loadLaterMessages(item!, '103', access)).resolves.toMatchObject({
+          messages: [{ id: '104', contentText: 'Later' }],
+          newerCursor: null
+        });
+      } else {
+        expect(detail.messages).toEqual([]);
+        expect(detail.messageAnchorId).toBeUndefined();
+      }
+      await expect(linuxDoNotificationAdapter.markRead(item!, detail, access)).resolves.toEqual({ confirmed: true });
+      expect(requests).toEqual([
+        '102',
+        ...(history === 'anchored' ? ['future'] : history === 'deleted anchor' ? ['latest'] : []),
+        'mark-read'
+      ]);
+    }
+  );
+
+  it.each([29, 30, 31, 33])('keeps a null chat thread ID on the regular target for type %i', async (type) => {
+    const fetcher = async () =>
+      jsonResponse({
+        notifications: [
+          {
+            id: 551,
+            notification_type: type,
+            ...(type === 33 ? { topic_id: 201, post_number: 4 } : {}),
+            data: { chat_channel_id: 71, chat_message_id: 102, chat_thread_id: null }
+          }
+        ]
+      });
+    const page = await linuxDoNotificationAdapter.listPage({ fetcher, identityKey: 'linuxdo:alice', userId: 'alice' });
+
+    expect(page.items).toMatchObject([
+      {
+        target:
+          type === 33
+            ? { type: 'topic-post', topicId: '201', postNumber: 4 }
+            : { type: 'chat-channel', channelId: '71' }
+      }
+    ]);
+  });
+
+  it.each([
+    { type: 29, thread: { chat_thread_id: 82 }, threadId: '82' },
+    ...['', 0, -1, 'abc', [], {}, false, true].map((threadId) => ({
+      type: 30,
+      thread: { chat_thread_id: threadId },
+      threadId: undefined
+    })),
+    { type: 40, thread: {}, threadId: undefined },
+    { type: 40, thread: { chat_thread_id: null }, threadId: undefined }
+  ])('lists chat thread type $type ($thread) read-only', async ({ type, thread, threadId }) => {
+    const fetcher = vi.fn(async (input: string) => {
+      expect(new URL(input).pathname).toBe('/notifications');
+      return jsonResponse({
+        notifications: [
+          {
+            id: 551,
+            title: 'Topic in a thread',
+            notification_type: type,
+            read: false,
+            data: { chat_channel_id: 71, chat_message_id: 102, excerpt: 'Thread preview', ...thread }
+          }
+        ]
+      });
+    });
+    const access = { identityKey: 'linuxdo:alice', userId: 'alice', fetcher };
+    const page = await linuxDoNotificationAdapter.listPage(access);
+    expect(page.quality).toBe('complete');
+    expect(page.items).toHaveLength(1);
+    const item = page.items[0]!;
+    expect(item).toMatchObject({ remoteReadId: '551', chatMessageId: '102', unread: true });
+    expect(item.target).toEqual({ type: 'chat-thread', channelId: '71', ...(threadId ? { threadId } : {}) });
+    const detail = await linuxDoNotificationAdapter.loadDetail(item, access);
+    expect(detail).toEqual({ notification: item, title: item.title, contentText: 'Thread preview' });
+    await expect(linuxDoNotificationAdapter.loadEarlierMessages(item, '102', access)).rejects.toThrow();
+    await expect(linuxDoNotificationAdapter.loadLaterMessages(item, '102', access)).rejects.toThrow();
+    await expect(linuxDoNotificationAdapter.replyToConversation(item, 'reply', access)).resolves.toMatchObject({
+      confirmed: false
+    });
+    await expect(linuxDoNotificationAdapter.markRead(item, detail, access)).resolves.toEqual({ confirmed: false });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { direction: 'past', messages: [] },
+    { direction: 'past', messages: [{ id: 102 }] },
+    { direction: 'future', messages: [] },
+    { direction: 'future', messages: [{ id: 102 }] }
+  ] as const)(
+    'ends $direction pagination at $messages with only the opposite direction remaining',
+    async ({ direction, messages }) => {
+      const fetcher = vi.fn(async (input: string) => {
+        const url = new URL(input);
+        expect(url.searchParams.get('direction')).toBe(direction);
+        expect(url.searchParams.get('target_message_id')).toBe('102');
+        return jsonResponse({
+          messages,
+          meta: { can_load_more_past: direction === 'future', can_load_more_future: direction === 'past' }
+        });
+      });
+      const access = { identityKey: 'linuxdo:alice', userId: 'alice', fetcher };
+      const load =
+        direction === 'past'
+          ? linuxDoNotificationAdapter.loadEarlierMessages
+          : linuxDoNotificationAdapter.loadLaterMessages;
+      const cursor = direction === 'past' ? 'olderCursor' : 'newerCursor';
+      await expect(load(chatConversation, '102', access)).resolves.toEqual({ messages: [], [cursor]: null });
+      fetcher.mockResolvedValueOnce(
+        jsonResponse({
+          messages: [{ id: 102 }],
+          meta: { can_load_more_past: true, can_load_more_future: true }
+        })
+      );
+      await expect(load(chatConversation, '102', access)).rejects.toThrow('聊天记录分页未前进');
+    }
+  );
 
   it('paginates the original Discourse type grouping beyond the recent menu window', async () => {
     const fetcher = vi.fn(async (input: string) => {
@@ -531,6 +1510,40 @@ describe('Discourse notifications', () => {
         target: { type: 'private-conversation', conversationId: '201' }
       })
     ]);
+  });
+
+  it('loads recent private conversations when the menu omits users', async () => {
+    const page = await linuxDoNotificationAdapter.listPage({
+      categoryId: 'messages',
+      identityKey: 'linuxdo:7',
+      userId: '7',
+      username: 'alice',
+      fetcher: async () =>
+        jsonResponse({
+          read_notifications: [],
+          unread_notifications: [],
+          topics: [
+            {
+              id: 201,
+              title: '私信主题',
+              bumped_at: '2026-08-03T10:00:00Z',
+              unread_posts: 2,
+              last_poster: { id: 9, username: 'bob', name: 'Bob' }
+            }
+          ]
+        })
+    });
+
+    expect(page.quality).toBe('complete');
+    expect(page.items).toMatchObject([
+      {
+        kind: 'private-message',
+        title: '私信主题',
+        unread: true,
+        target: { type: 'private-conversation', conversationId: '201' }
+      }
+    ]);
+    expect(page.items[0]?.actor).toEqual({ name: '私信会话' });
   });
 
   it.each([
@@ -895,6 +1908,103 @@ describe('Discourse notifications', () => {
     const url = new URL(fetcher.mock.calls[0]?.[0] || '');
     expect(url.searchParams.get('filter')).toBe('unread');
     expect(url.searchParams.get('limit')).toBe('60');
+  });
+
+  it('keeps the badge on for unread chats when ordinary notifications are empty', async () => {
+    let hasUnread = true;
+    const fetcher = vi.fn(async (input: string) => {
+      if (new URL(input).pathname === '/notifications') {
+        return jsonResponse({ total_rows_notifications: 0, notifications: [] });
+      }
+      expect(new URL(input).pathname).toBe('/chat/api/me/channels');
+      return jsonResponse({
+        direct_message_channels: [{ id: 71 }],
+        public_channels: [{ id: 72 }, { id: 73 }],
+        tracking: { channel_tracking: { 71: { unread_count: hasUnread ? 2 : 0 } } },
+        unread_thread_overview: hasUnread ? { 72: { 91: '2026-12-04T05:00:00Z' } } : {}
+      });
+    });
+    const access = { fetcher, identityKey: 'linuxdo:7', userId: '7' };
+
+    await expect(linuxDoNotificationAdapter.readUnreadSnapshot(access)).resolves.toMatchObject({ total: 2 });
+    hasUnread = false;
+    await expect(linuxDoNotificationAdapter.readUnreadSnapshot(access)).resolves.toMatchObject({ total: 0 });
+  });
+
+  it.each([
+    { channelTracking: undefined },
+    { channelTracking: [] },
+    { channelTracking: { 71: [] } },
+    { channelTracking: { 71: { unread_count: '1' } } },
+    { channelTracking: { 71: { unread_count: 1, mention_count: -1 } } },
+    { channelTracking: { 71: { unread_count: Number.MAX_SAFE_INTEGER + 1 } } }
+  ])(
+    'does not trust $channelTracking tracking even when a thread makes the badge nonempty',
+    async ({ channelTracking }) => {
+      const fetcher = vi.fn(async (input: string) =>
+        new URL(input).pathname === '/notifications'
+          ? jsonResponse({ total_rows_notifications: 0, notifications: [] })
+          : jsonResponse({
+              direct_message_channels: [{ id: 71 }],
+              public_channels: [],
+              tracking: { channel_tracking: channelTracking },
+              unread_thread_overview: { 71: { 91: '2026-12-04T05:00:00Z' } }
+            })
+      );
+      const access = { fetcher, identityKey: 'linuxdo:alice', userId: 'alice', username: 'alice' };
+      await expect(linuxDoNotificationAdapter.readUnreadSnapshot(access)).rejects.toMatchObject({ retryable: true });
+      await expect(reader.readDirectory(access)).rejects.toMatchObject({ retryable: true });
+      await expect(
+        linuxDoNotificationAdapter.listPage({ ...access, categoryId: 'chat-conversations', unreadOnly: true })
+      ).resolves.toMatchObject({ quality: 'partial' });
+      await expect(
+        linuxDoNotificationAdapter.listPage({ ...access, categoryId: 'chat-conversations' })
+      ).resolves.toMatchObject({ quality: 'complete', items: [{ id: 'chat-channel:71' }] });
+    }
+  );
+
+  it.each(['071', 'abc'])('rejects non-canonical channel tracking key %s for unread and delivery', async (key) => {
+    const fetcher = vi.fn(async (input: string) => {
+      const path = new URL(input).pathname;
+      if (path === '/notifications') return jsonResponse({ total_rows_notifications: 0, notifications: [] });
+      expect(path).toBe('/chat/api/me/channels');
+      return jsonResponse({
+        direct_message_channels: [{ id: 71 }],
+        public_channels: [],
+        tracking: { channel_tracking: { [key]: { unread_count: 1 } } }
+      });
+    });
+    const access = { fetcher, identityKey: 'linuxdo:alice', userId: 'alice' };
+
+    await expect(
+      Promise.allSettled([linuxDoNotificationAdapter.readUnreadSnapshot(access), reader.readDirectory(access)])
+    ).resolves.toMatchObject([
+      { status: 'rejected', reason: { retryable: true } },
+      { status: 'rejected', reason: { retryable: true } }
+    ]);
+    await expect(
+      linuxDoNotificationAdapter.listPage({ ...access, categoryId: 'chat-conversations', unreadOnly: true })
+    ).resolves.toMatchObject({ quality: 'partial' });
+  });
+
+  it('accepts a sparse channel tracking map for unread filtering and delivery', async () => {
+    const fetcher = vi.fn(async (input: string) => {
+      const path = new URL(input).pathname;
+      if (path === '/chat/api/me/channels') {
+        return jsonResponse({
+          direct_message_channels: [{ id: 71, current_user_membership: { last_read_message_id: 11 } }, { id: 72 }],
+          public_channels: [],
+          tracking: { channel_tracking: { 71: { unread_count: 1 } } }
+        });
+      }
+      expect(path).toBe('/chat/api/channels/71/messages');
+      return jsonResponse({ messages: [{ id: 12, user: { username: 'bob' } }], meta: { can_load_more_past: false } });
+    });
+    const access = { fetcher, identityKey: 'linuxdo:alice', userId: 'alice' };
+    await expect(readChannelHistory(access)).resolves.toMatchObject({ messages: [{ id: 12, status: 'unread' }] });
+    await expect(
+      linuxDoNotificationAdapter.listPage({ ...access, categoryId: 'chat-conversations', unreadOnly: true })
+    ).resolves.toMatchObject({ quality: 'complete', items: [{ id: 'chat-channel:71' }] });
   });
 
   it('matches the current Discourse notification type contract', async () => {

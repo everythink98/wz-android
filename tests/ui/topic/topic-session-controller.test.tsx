@@ -17,6 +17,7 @@ import type { ReadRecovery } from '@/platform/query/readRecovery';
 import { LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
 import { beginDiagnosticTrace, setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
+import { createEmptyReaderState, projectReaderCommand } from '@/domain/reader/readerRecordState';
 import { createReadGateway, type ReadGateway } from '@/sources/readGateway';
 import { applyPollVoteToReplies, applyPollVoteToTopic } from '@/domain/forum/topicActionState';
 import { resolveForumReadPlan } from '@/domain/forum/readPlan';
@@ -322,7 +323,7 @@ function renderTopicController({
   onOpenTopic?: (topic: Topic) => void;
   onReplyLocationResolved?: (location: TopicLocationTarget) => void;
   readGateway: TestReadGateway;
-  showLinuxDoVerification?: (message?: string, recovery?: ReadRecovery) => void;
+  showLinuxDoVerification?: Parameters<typeof useTopicController>[0]['showLinuxDoVerification'];
   showYaohuoLogin?: (message?: string) => void;
   location?: TopicLocationTarget;
   getLocation?: () => TopicLocationTarget | undefined;
@@ -1365,12 +1366,19 @@ describe('topic query controller', () => {
   it.each([true, false])(
     'keeps private conversations outside new reading and resume behavior (known before entry: %s)',
     async (known) => {
-      const privateTopic = { ...firstTopic, source: 'linuxdo' as const, isPrivateMessage: true };
-      const topic = known ? privateTopic : { ...firstTopic, source: 'linuxdo' as const };
-      const commit = jest.fn<Parameters<typeof useTopicController>[0]['commitReaderData']>();
+      const link = parseForumTopicLink('https://linux.do/t/1')!;
+      const privateTopic = { ...firstTopic, source: link.source, url: link.url, isPrivateMessage: true };
+      const topic = known ? privateTopic : link;
+      let library = createEmptyReaderState();
+      const commit = jest.fn<Parameters<typeof useTopicController>[0]['commitReaderData']>((command) => {
+        library = projectReaderCommand(library, command);
+      });
+      let account = 'alice';
+      let epoch = 1;
+      const getSessionEpochs = () => ({ ...initialForumSessionEpochs, linuxdo: epoch });
       const reading = createDiscourseReadingRuntime({
         queryClient: appQueryClient,
-        scope: () => 'alice',
+        scope: () => account,
         send: async () => undefined
       });
       reading.observe([{ topicId: '1', lastReadPostNumber: 100, highestPostNumber: 200 }], reading.startRequest());
@@ -1390,13 +1398,12 @@ describe('topic query controller', () => {
       }));
       const hook = await renderTopicController({
         topic,
+        getSessionEpochs,
         commitReaderData: commit,
         readGateway: { reading, getTopic, getTopicReading, getReplies }
       });
-      if (known) {
-        expect(commit).not.toHaveBeenCalled();
-        expect(getTopic.mock.calls[0][0].trackVisit).toBe(false);
-      }
+      expect(commit).not.toHaveBeenCalled();
+      if (known) expect(getTopic.mock.calls[0][0].trackVisit).toBe(false);
       await act(async () => finish({ ...firstDetail, ...privateTopic, replies: [], replyCount: 199 }));
       await waitFor(() => expect(hook.result.current.controller.topicReplies[0]?.floor).toBe(2));
       expect(hook.result.current.controller.readingRuntime).toBeUndefined();
@@ -1404,21 +1411,26 @@ describe('topic query controller', () => {
       expect(hook.result.current.controller.readingEntry.positionReady).toBe(true);
       expect(getReplies.mock.calls.map(([request]) => request.position.kind)).toEqual(['start']);
       expect(getTopicReading).not.toHaveBeenCalled();
-      if (known) {
-        expect(commit).toHaveBeenCalledTimes(1);
-        expect(commit).toHaveBeenCalledWith(
-          expect.objectContaining({ type: 'visit', topic: expect.objectContaining({ isPrivateMessage: true }) })
-        );
-      }
+      expect(commit).not.toHaveBeenCalled();
       await act(async () => hook.unmount());
       const cached = await renderTopicController({
         topic: privateTopic,
+        getSessionEpochs,
+        commitReaderData: commit,
         readGateway: { reading, getTopic, getTopicReading, getReplies }
       });
       await waitFor(() => expect(cached.result.current.controller.topicDetail).not.toBeNull());
       expect(cached.result.current.controller.readingRuntime).toBeUndefined();
       expect(cached.result.current.controller.readingEntry.location).toBeUndefined();
       expect(getTopicReading).not.toHaveBeenCalled();
+      account = 'bob';
+      epoch++;
+      getTopic.mockRejectedValueOnce(new Error('No access for this account'));
+      await cached.rerender(undefined);
+      await waitFor(() => expect(cached.result.current.controller.topicError).toBeTruthy());
+      expect(cached.result.current.controller.topicDetail).toBeNull();
+      expect(library.history).toEqual({});
+      expect(library.favorites).toEqual({});
       await act(async () => cached.unmount());
       reading.dispose();
     }
@@ -1455,6 +1467,139 @@ describe('topic query controller', () => {
     expect(commit).toHaveBeenCalledTimes(1);
     expect(send).not.toHaveBeenCalled();
     reading.dispose();
+  });
+
+  it.each([
+    'known floor',
+    'explicit opening',
+    'no reading record',
+    'leaves while pending',
+    'changes account while pending',
+    'backgrounds after detail',
+    'prefetch is revoked after detail',
+    'newer reading data while pending'
+  ] as const)('only adopts an authorized LinuxDo prefetch for %s', async (entry) => {
+    const topic = { ...firstTopic, source: 'linuxdo' as const, isPrivateMessage: false };
+    let account = 'alice';
+    let linuxdo = 0;
+    let appActive = true;
+    const reading = createDiscourseReadingRuntime({
+      queryClient: appQueryClient,
+      scope: () => account,
+      send: async () => undefined
+    });
+    if (entry !== 'no reading record') {
+      reading.observe([{ topicId: topic.id, lastReadPostNumber: 180, highestPostNumber: 200 }], reading.startRequest());
+    }
+    const detail = Promise.withResolvers<TopicDetail>();
+    const centeredPage = Promise.withResolvers<RepliesResponse>();
+    const getTopic = jest.fn<TestGetTopic>(() => detail.promise);
+    const getReplies = jest.fn<TestGetReplies>(({ position }) =>
+      position.kind === 'target'
+        ? centeredPage.promise
+        : Promise.resolve({ items: [], currentPage: 1, hasMore: false, nextPage: null })
+    );
+    const hook = await renderTopicController({
+      topic,
+      getAppActive: () => appActive,
+      getSessionEpochs: () => ({ ...initialForumSessionEpochs, linuxdo }),
+      location: entry === 'explicit opening' ? { kind: 'opening' } : undefined,
+      readGateway: { reading, getTopic, getReplies }
+    });
+    const adoptsPrefetch =
+      entry === 'known floor' || entry === 'newer reading data while pending' || entry === 'backgrounds after detail';
+    const usesFallback = entry === 'prefetch is revoked after detail';
+    const shouldPrefetch =
+      adoptsPrefetch || usesFallback || entry === 'leaves while pending' || entry === 'changes account while pending';
+    try {
+      await waitFor(() => expect(getTopic).toHaveBeenCalledTimes(1));
+      if (shouldPrefetch) {
+        await waitFor(() => expect(getReplies).toHaveBeenCalledTimes(1));
+        expect(getReplies.mock.calls[0]?.[0].position).toEqual({
+          kind: 'target',
+          target: { floor: 181, readingResume: true }
+        });
+        expect(hook.result.current.controller.topicReplies).toEqual([]);
+      } else {
+        expect(getReplies).not.toHaveBeenCalled();
+      }
+      if (entry === 'leaves while pending') {
+        await hook.unmount();
+        expect(getReplies.mock.calls[0]?.[0].signal?.aborted).toBe(true);
+        centeredPage.resolve({
+          items: [{ ...firstReply, floor: 181 }],
+          currentPage: 10,
+          hasMore: false,
+          nextPage: null
+        });
+        return;
+      }
+      if (entry === 'changes account while pending') {
+        account = 'bob';
+        linuxdo = 1;
+        await hook.rerender(undefined);
+        await waitFor(() => expect(getTopic).toHaveBeenCalledTimes(2));
+        expect(getReplies.mock.calls[0]?.[0].signal?.aborted).toBe(true);
+      }
+      if (entry === 'newer reading data while pending') {
+        reading.observe([{ topicId: topic.id, readPostNumbers: [182] }], reading.startRequest());
+      }
+      await act(async () => detail.resolve({ ...firstDetail, ...topic, replyCount: 199, replies: [] }));
+      if (entry === 'backgrounds after detail' || usesFallback) {
+        await waitFor(() =>
+          expect(hook.result.current.controller.readingEntry.location).toMatchObject({
+            kind: 'reply',
+            target: { floor: 181 }
+          })
+        );
+        expect(hook.result.current.controller.readingEntry.windowReady).toBe(false);
+      }
+      if (entry === 'backgrounds after detail') {
+        appActive = false;
+        await hook.rerender(undefined);
+        expect(getReplies.mock.calls[0]?.[0].signal?.aborted).toBe(false);
+        appActive = true;
+        await hook.rerender(undefined);
+      }
+      if (usesFallback) {
+        await act(async () => {
+          await appQueryClient.cancelQueries({ predicate: (query) => query.queryKey.includes('entry-resume') });
+        });
+        await waitFor(() => expect(getReplies).toHaveBeenCalledTimes(2));
+        expect(getReplies.mock.calls[0]?.[0].signal?.aborted).toBe(true);
+      }
+      await act(async () => {
+        centeredPage.resolve({
+          items: [{ ...firstReply, floor: 181 }],
+          currentPage: 10,
+          hasMore: false,
+          nextPage: null,
+          reading: { topicId: topic.id, readPostNumbers: [181] }
+        });
+      });
+      if (adoptsPrefetch || usesFallback) {
+        await waitFor(() => expect(hook.result.current.controller.topicReplies[0]?.floor).toBe(181));
+        expect(hook.result.current.controller.readingEntry.windowReady).toBe(true);
+        expect(hook.result.current.controller.readingEntry.location?.kind).toBe('reply');
+        expect(getReplies).toHaveBeenCalledTimes(usesFallback ? 2 : 1);
+        if (usesFallback) {
+          expect(getReplies.mock.calls[1]?.[1]).not.toHaveProperty('deferReadingObservation');
+          expect(reading.state()[topic.id]?.readPosts).toEqual({});
+        } else {
+          expect(reading.state()[topic.id]?.readPosts).toEqual(
+            entry === 'newer reading data while pending' ? { 182: true } : { 181: true }
+          );
+        }
+      } else {
+        await waitFor(() => expect(hook.result.current.controller.topicDetail).not.toBeNull());
+        const targetRequests = getReplies.mock.calls.filter(([request]) => request.position.kind === 'target');
+        expect(targetRequests).toHaveLength(entry === 'changes account while pending' ? 1 : 0);
+        expect(hook.result.current.controller.topicReplies.some((reply) => reply.floor === 181)).toBe(false);
+      }
+      await hook.unmount();
+    } finally {
+      reading.dispose();
+    }
   });
 
   it('releases reading entry when the current route target settles as stale', async () => {
@@ -2761,7 +2906,7 @@ describe('topic query controller', () => {
 
   it('retries an unknown strict Topic by reconciling identity without replaying transport', async () => {
     const topic = { ...firstTopic, source: 'yaohuo' as const, url: 'https://www.yaohuo.me/bbs-1.html' };
-    const onRetryIdentityStatus = jest.fn(async () => undefined);
+    const onRetryIdentityStatus = jest.fn(async (_source: Source) => undefined);
     const getTopic = jest.fn<TestGetTopic>(async () => {
       throw Object.assign(new Error('登录状态核对失败，请重试'), {
         kind: 'ordinary' as const,
@@ -2987,7 +3132,7 @@ describe('topic query controller', () => {
 
   it('never reconciles identity for a disabled Topic', async () => {
     const topic = { ...firstTopic, source: 'yaohuo' as const, url: 'https://www.yaohuo.me/bbs-1.html' };
-    const onRetryIdentityStatus = jest.fn(async () => undefined);
+    const onRetryIdentityStatus = jest.fn(async (_source: Source) => undefined);
     const getTopic = jest.fn<TestGetTopic>(async () => {
       throw Object.assign(new Error('内容源已停用'), { reason: 'source-disabled' });
     });
@@ -3732,14 +3877,19 @@ describe('topic query controller', () => {
     );
     const hook = await renderTopicController({ topic, commitReaderData, readGateway: { getTopic } });
     await waitFor(() => expect(hook.result.current.controller.topicDetail?.accessRequirement?.type).toBe('permission'));
-    expect(commitReaderData.mock.calls.map(([c]) => c.type)).toEqual(['visit']);
-    expect(commitReaderData.mock.calls[0][0]).toMatchObject({ topic: { isSummaryPlaceholder: true } });
+    expect(commitReaderData).not.toHaveBeenCalled();
     await hook.unmount();
   });
 
-  it('records a link-only linux.do visit once and publishes a separate summary when details arrive', async () => {
+  it('records a link-only linux.do visit once after the detail confirms an ordinary topic', async () => {
     const topic = parseForumTopicLink('https://linux.do/t/8123')!;
-    const loaded = { ...firstDetail, source: topic.source, id: topic.id, title: 'Loaded title' };
+    const loaded = {
+      ...firstDetail,
+      source: topic.source,
+      id: topic.id,
+      title: 'Loaded title',
+      isPrivateMessage: false
+    };
     const response = Promise.withResolvers<TopicDetail>();
     const commitReaderData = jest.fn<Parameters<typeof useTopicController>[0]['commitReaderData']>();
     const hook = await renderTopicController({
@@ -3747,20 +3897,31 @@ describe('topic query controller', () => {
       commitReaderData,
       readGateway: { getTopic: jest.fn<TestGetTopic>(() => response.promise) }
     });
-    expect(commitReaderData).toHaveBeenCalledWith(
-      expect.objectContaining({ type: 'visit', topic: expect.objectContaining({ isSummaryPlaceholder: true }) })
-    );
+    expect(commitReaderData).not.toHaveBeenCalled();
     await act(async () => response.resolve(loaded));
     await waitFor(() =>
       expect(commitReaderData).toHaveBeenCalledWith(
         expect.objectContaining({
-          type: 'topic-summary',
+          type: 'visit',
           topic: expect.objectContaining({ title: loaded.title })
         })
       )
     );
     expect(commitReaderData.mock.calls.filter(([c]) => c.type === 'visit')).toHaveLength(1);
     await hook.unmount();
+  });
+
+  it('does not register a linux.do summary if its loaded detail omits the archetype', async () => {
+    const topic = parseForumTopicLink('https://linux.do/t/8123')!;
+    const loaded: TopicDetail = { ...firstDetail, source: topic.source, id: topic.id, title: 'Unclassified detail' };
+    const commitReaderData = jest.fn<Parameters<typeof useTopicController>[0]['commitReaderData']>();
+    const hook = await renderTopicController({
+      topic,
+      commitReaderData,
+      readGateway: { getTopic: jest.fn<TestGetTopic>().mockResolvedValue(loaded) }
+    });
+    await waitFor(() => expect(hook.result.current.controller.topicDetail?.title).toBe(loaded.title));
+    expect(commitReaderData).not.toHaveBeenCalled();
   });
 
   it('keeps an explicit full refresh on the refreshed V2EX page window', async () => {
@@ -5004,6 +5165,88 @@ describe('topic query controller', () => {
     expect(getReplies.mock.calls.map(([request]) => replyRequestTarget(request)?.floor)).toEqual([90, 90]);
     await waitFor(() => expect(hook.result.current.controller.topicReplies).toEqual([target]));
   });
+
+  it.each(['false', 'rejection', 'throw'] as const)(
+    'settles a route target when verification entry returns a %s',
+    async (result) => {
+      const topic = { ...firstTopic, source: 'linuxdo' as const, url: 'https://linux.do/t/1' };
+      const detail = { ...firstDetail, ...topic };
+      const showLinuxDoVerification = jest.fn<Parameters<typeof useTopicController>[0]['showLinuxDoVerification']>(
+        () => {
+          if (result === 'throw') throw new Error('Verification entry unavailable');
+          if (result === 'rejection') return Promise.reject(new Error('Verification entry failed'));
+          return Promise.resolve(false);
+        }
+      );
+      const getReplies = jest.fn<TestGetReplies>().mockRejectedValue(new LinuxDoCloudflareError());
+      const hook = await renderTopicController({
+        topic,
+        location: { kind: 'reply', target: { floor: 90 } },
+        showLinuxDoVerification,
+        readGateway: { getTopic: async () => detail, getReplies }
+      });
+      await waitFor(() => expect(showLinuxDoVerification).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(hook.result.current.controller.readingEntry.location).toBeUndefined());
+      expect(getReplies).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  it.each(['account', 'blur', 'target', 'order'] as const)(
+    'drops deferred target verification after a %s change',
+    async (changed) => {
+      const topic = { ...firstTopic, source: 'linuxdo' as const, url: 'https://linux.do/t/1', isPrivateMessage: false };
+      const detail = { ...firstDetail, ...topic };
+      const pending = Promise.withResolvers<RepliesResponse>();
+      const reply = (floor: number) => ({ ...firstReply, floor, commentId: 100 + floor });
+      const getReplies = jest
+        .fn<TestGetReplies>(async ({ position }) => ({
+          items: position.kind === 'target' && position.target.floor ? [reply(position.target.floor)] : detail.replies,
+          currentPage: 1,
+          hasMore: false,
+          nextPage: null
+        }))
+        .mockReturnValueOnce(pending.promise);
+      const showLinuxDoVerification = jest.fn<Parameters<typeof useTopicController>[0]['showLinuxDoVerification']>();
+      let appActive = true;
+      let focused = true;
+      let epoch = 0;
+      let floor = 90;
+      const hook = await renderTopicController({
+        topic,
+        getAppActive: () => appActive,
+        getActive: () => focused,
+        getLocation: () => ({ kind: 'reply', target: { floor } }),
+        getSessionEpochs: () => ({ ...initialForumSessionEpochs, linuxdo: epoch }),
+        showLinuxDoVerification,
+        readGateway: { getTopic: async () => detail, getReplies }
+      });
+      await waitFor(() => expect(getReplies).toHaveBeenCalledTimes(1));
+      appActive = false;
+      await hook.rerender(undefined);
+      await act(() => pending.reject(new LinuxDoCloudflareError()));
+      expect(showLinuxDoVerification).not.toHaveBeenCalled();
+
+      if (changed === 'account') epoch++;
+      if (changed === 'blur') focused = false;
+      if (changed === 'target') floor = 91;
+      if (changed === 'order') await act(() => hook.result.current.session.commands.view.changeReplyOrder('newest'));
+      await hook.rerender(undefined);
+      appActive = true;
+      focused = true;
+      await hook.rerender(undefined);
+      if (changed === 'order') {
+        await waitFor(() => expect(hook.result.current.controller.readingEntry.location).toBeUndefined());
+        expect(getReplies.mock.calls.filter(([request]) => request.position.kind === 'target')).toHaveLength(1);
+      } else {
+        await waitFor(() => expect(hook.result.current.controller.topicReplies).toEqual([reply(floor)]));
+        expect(getReplies.mock.calls.flatMap(([request]) => replyRequestTarget(request)?.floor ?? [])).toEqual([
+          90,
+          floor
+        ]);
+      }
+      expect(showLinuxDoVerification).not.toHaveBeenCalled();
+    }
+  );
 
   it('retries a route target after its source session epoch advances', async () => {
     const topic = {

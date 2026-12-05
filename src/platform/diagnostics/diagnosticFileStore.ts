@@ -1,4 +1,4 @@
-import { File, Paths } from 'expo-file-system';
+import { File, type FileHandle, Paths } from 'expo-file-system';
 import { androidShareDidNotStart } from '@/platform/android/shareChooserError';
 import { createDiagnosticExport } from './diagnosticExportFiles';
 import type { DiagnosticEvent } from './diagnosticPolicy';
@@ -62,14 +62,7 @@ const diagnosticFlush: DiagnosticFlushState = {
 let droppedCount = 0;
 let writeFailureCount = 0;
 let rotationCount = 0;
-let activeLogHandle: {
-  handle: {
-    close: () => void;
-    offset: number | null;
-    writeBytes: (bytes: Uint8Array) => void;
-  };
-  uri: string;
-} | null = null;
+let activeLogHandle: { handle: FileHandle; uri: string } | null = null;
 
 function logFile(name: string) {
   return new File(Paths.cache, name);
@@ -115,7 +108,7 @@ function writeDiagnosticLogBytes(bytes: Uint8Array) {
     activeLogHandle = { handle, uri: current.uri };
     handle.offset = current.size;
   }
-  activeLogHandle.handle.writeBytes(bytes);
+  activeLogHandle.handle.writeBytesSync(bytes);
 }
 
 function joinedBytes(chunks: Uint8Array[], byteLength: number) {

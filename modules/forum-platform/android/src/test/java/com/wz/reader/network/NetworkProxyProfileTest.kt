@@ -4,7 +4,9 @@ import com.facebook.react.bridge.BridgeReactContext
 import com.facebook.react.bridge.JavaOnlyMap
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReadableMap
+import com.facebook.react.common.annotations.UnstableReactNativeAPI
 import com.facebook.react.internal.featureflags.ReactNativeFeatureFlagsForTests
+import com.facebook.react.modules.network.InspectorNetworkReporter
 import android.system.ErrnoException
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
@@ -46,16 +48,24 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.shadows.ShadowNetworkCapabilities
 import org.robolectric.shadows.ShadowNetworkInfo
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], manifest = Config.NONE)
 class NetworkProxyProfileTest {
-  @Test fun reactAbortAndInvalidationCancelTheActualCallsOnTheirRequestDispatcher() {
-    com.facebook.react.internal.featureflags.ReactNativeFeatureFlags.dangerouslyForceOverride(
-      object : com.facebook.react.internal.featureflags.ReactNativeFeatureFlagsDefaults() {
-        override fun enableNetworkEventReporting() = false
-      }
-    )
+  @OptIn(UnstableReactNativeAPI::class)
+  @Implements(InspectorNetworkReporter::class, isInAndroidSdk = false, callThroughByDefault = false)
+  class ShadowInspectorNetworkReporter {
+    companion object {
+      // RN loads the Android DevTools JNI library in this observer's class initializer.
+      @JvmStatic @Implementation fun __staticInitializer__() = Unit
+    }
+  }
+
+  @Test
+  @Config(shadows = [ShadowInspectorNetworkReporter::class])
+  fun reactAbortAndInvalidationCancelTheActualCallsOnTheirRequestDispatcher() {
     val entered = java.util.concurrent.LinkedBlockingQueue<Call>()
     val release = java.util.concurrent.CountDownLatch(1)
     val reading = java.util.concurrent.CountDownLatch(1)

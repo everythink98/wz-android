@@ -1,4 +1,4 @@
-import { sourceCatalog, sourceValues, type Source } from '@/domain/forum/sourceCatalog';
+import { sourceForForumHost, type Source } from '@/domain/forum/sourceCatalog';
 
 export type BrowserFetchOwner = 'feed' | 'topic' | 'user' | 'search' | 'account' | 'account-overview' | 'write';
 export type BrowserFetchPriority = 'background' | 'foreground' | 'write';
@@ -35,13 +35,7 @@ function forumReadSourceForUrl(input: string): Source | null {
   try {
     const url = new URL(input);
     if (url.protocol !== 'https:' || url.username || url.password) return null;
-    const host = url.hostname.toLowerCase();
-    return (
-      sourceValues.find((source) => {
-        const sourceHost = new URL(sourceCatalog[source].baseUrl).hostname.toLowerCase();
-        return host === sourceHost || host.endsWith(`.${sourceHost}`);
-      }) || null
-    );
+    return sourceForForumHost(url.hostname);
   } catch {
     return null;
   }

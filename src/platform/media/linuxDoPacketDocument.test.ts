@@ -139,14 +139,17 @@ describe('Linux Do packet covers', () => {
     const created = vi.spyOn(document, 'createElement');
     const postMessage = vi.fn();
     let account = 'reader';
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg"><style>.motion { animation: rise 1s both; }
+    @media (prefers-reduced-motion: reduce) { .motion { animation: none; } }</style>
+    <text class="motion">+7.20 LDC</text></svg>`;
     const fetcher = vi.fn(async (url: string, init: RequestInit) => {
       expect(init.cache).toBe('no-store');
       if (url === '/api/session') return Response.json({ user: { username: account } });
       expect(init.credentials).toBe(account === 'reader' ? 'same-origin' : 'omit');
-      return new Response('<svg/>', { headers: { 'content-type': 'image/svg+xml' } });
+      return new Response(svg, { headers: { 'content-type': 'image/svg+xml' } });
     });
     let blob = 0;
-    const urls = { createObjectURL: () => `blob:cover-${++blob}`, revokeObjectURL: vi.fn() };
+    const urls = { createObjectURL: vi.fn((_svg: Blob) => `blob:cover-${++blob}`), revokeObjectURL: vi.fn() };
     try {
       await runInNewContext(document.querySelector('script')!.textContent, {
         document,
@@ -154,6 +157,9 @@ describe('Linux Do packet covers', () => {
         AbortController,
         setTimeout,
         clearTimeout,
+        DOMParser: window.DOMParser,
+        XMLSerializer: window.XMLSerializer,
+        Blob,
         URL: urls,
         window: { ReactNativeWebView: { postMessage } }
       });
@@ -163,6 +169,11 @@ describe('Linux Do packet covers', () => {
         const previous = document.querySelector('img')!;
         document.dispatchEvent(new window.MessageEvent('message', { data: 'refresh' }));
         await vi.waitFor(() => expect(blob).toBe(username === 'reader' ? 1 : 2));
+        const replacementSvg = await urls.createObjectURL.mock.lastCall![0].text();
+        if (username === 'reader') {
+          expect(replacementSvg).toContain('@media all { .motion { animation: none; } }');
+          expect(replacementSvg).toContain('+7.20 LDC');
+        } else expect(replacementSvg).toBe(svg);
         expect(document.querySelector('img') === previous).toBe(true);
         expect(previous.hidden).toBe(username !== 'reader');
         const next = created.mock.results.at(-1)?.value as HTMLImageElement;

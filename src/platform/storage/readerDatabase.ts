@@ -6,11 +6,17 @@ import {
   createEmptyReaderData,
   MAX_DELETED_RECORDS,
   MAX_HISTORY_RECORDS,
+  hasKnownReaderTopicTitle,
+  hasMissingStoredTopicTitle,
+  hasPrivateFollowedTopics,
+  privateReaderTopicKeys,
+  readerDataVersion,
   topicKey,
-  topicSummary,
+  topicSummaryForStorage,
   userKey,
   userSummary,
   sanitizeReaderSettings,
+  validateStoredReaderData,
   validateStoredReaderRecords,
   type ReaderData,
   type ReaderSettings,
@@ -22,6 +28,7 @@ import {
   applyReaderSettings,
   createEmptyReaderState,
   readerCollections,
+  readerCommandTargetsPrivateTopic,
   type ReaderChange,
   type ReaderCollection,
   type ReaderCommand,
@@ -39,9 +46,16 @@ interface ReaderMeta {
 }
 type RecordRow = { kind: ReaderCollection; key: string; value: string; time: number; ordinal: number; bytes: number };
 type CountRow = { kind: ReaderCollection; records: number; deleted: number };
-type SnapshotRow = Pick<RecordRow, 'kind' | 'key' | 'value' | 'ordinal'>;
+type PayloadRow = Pick<RecordRow, 'kind' | 'key' | 'value'>;
+type SnapshotRow = PayloadRow & Pick<RecordRow, 'ordinal'>;
 type SnapshotRows = { records: SnapshotRow[]; deleted: SnapshotRow[] };
+type CleanupRow = PayloadRow & Pick<RecordRow, 'bytes'>;
+interface PrivateReaderCleanup {
+  privateKeys: string[];
+  followedUpdates: Omit<CleanupRow, 'kind'>[];
+}
 
+export const READER_DATABASE_VERSION = 3;
 export const readerSchema = `
 CREATE TABLE IF NOT EXISTS reader_meta (
   id INTEGER PRIMARY KEY CHECK(id = 1), status TEXT NOT NULL,
@@ -64,7 +78,7 @@ CREATE TABLE IF NOT EXISTS reader_deleted (
   PRIMARY KEY(kind, key)
 );
 CREATE INDEX IF NOT EXISTS reader_deleted_order ON reader_deleted(kind, time DESC, ordinal ASC);
-PRAGMA user_version = 1;
+PRAGMA user_version = ${READER_DATABASE_VERSION};
 `;
 
 export async function readReaderMeta(sql: ReaderSql) {
@@ -77,24 +91,134 @@ export function parseStoredReaderSettings(json: string) {
   return sanitizeReaderSettings(settings);
 }
 
+function decodeRecordRows(rows: Pick<RecordRow, 'key' | 'value'>[]): Record<string, unknown> {
+  return Object.fromEntries(rows.map(({ key, value }) => [key, JSON.parse(value)]));
+}
+
+function readerRowBytes(key: string, value: string) {
+  return utf8ByteLength(JSON.stringify(key)) + 1 + utf8ByteLength(value);
+}
+
+const topicCollectionRows = `kind IN ('history', 'favorites')`;
+
+// An empty collection adds no commas. Each nonempty collection adds one fewer comma than its row count.
+const readerBytesWithoutSettings = utf8ByteLength(JSON.stringify({ ...createEmptyReaderData(), settings: {} })) - 2;
+const readerBytesExpression = `${readerBytesWithoutSettings} + length(CAST(settings AS BLOB))
+  + COALESCE((SELECT SUM(bytes) + COUNT(*) - COUNT(DISTINCT kind) FROM reader_records), 0)
+  + COALESCE((SELECT SUM(bytes) + COUNT(*) - COUNT(DISTINCT kind) FROM reader_deleted), 0)`;
+
+export async function removePrivateReaderRecords(
+  sql: ReaderSql,
+  { privateKeys, followedUpdates }: PrivateReaderCleanup
+) {
+  if (!privateKeys.length && !followedUpdates.length) return;
+  for (let offset = 0; offset < privateKeys.length; offset += 50) {
+    const keys = privateKeys.slice(offset, offset + 50);
+    const where = `${topicCollectionRows} AND key IN (${keys.map(() => '?').join(',')})`;
+    await sql.runAsync(`DELETE FROM reader_deleted WHERE ${where}`, keys);
+    await sql.runAsync(`DELETE FROM reader_records WHERE ${where}`, keys);
+  }
+  if (privateKeys.length) {
+    await sql.runAsync(`UPDATE reader_counts SET
+      records = (SELECT COUNT(*) FROM reader_records WHERE kind = reader_counts.kind),
+      deleted = (SELECT COUNT(*) FROM reader_deleted WHERE kind = reader_counts.kind)`);
+  }
+  for (const { key, value, bytes } of followedUpdates) {
+    await sql.runAsync(
+      "UPDATE reader_records SET value=?, bytes=? WHERE kind='followedUsers' AND key=?",
+      value,
+      bytes,
+      key
+    );
+  }
+  await sql.runAsync(`UPDATE reader_meta SET bytes = ${readerBytesExpression} WHERE id = 1`);
+}
+
+async function validateReaderCleanupAccounting(sql: ReaderSql) {
+  const { settings } = await readReaderBootstrap(sql);
+  const accounting = await sql.getFirstAsync<{ valid: number }>(
+    `SELECT bytes = ${readerBytesExpression} AND NOT EXISTS (
+      SELECT 1 FROM reader_counts
+      WHERE deleted <> (SELECT COUNT(*) FROM reader_deleted WHERE kind = reader_counts.kind)
+    ) AND NOT EXISTS (
+      SELECT 1 FROM reader_deleted WHERE kind NOT IN (SELECT kind FROM reader_counts)
+    ) AS valid FROM reader_meta WHERE id = 1`
+  );
+  if (!accounting?.valid) throw new Error('本机资料删除计数或字节数核对失败。');
+  return settings;
+}
+
+export async function validatePrivateReaderCleanupInput(sql: ReaderSql): Promise<PrivateReaderCleanup> {
+  const settings = await validateReaderCleanupAccounting(sql);
+  const records = await sql.getAllAsync<CleanupRow>('SELECT kind, key, value, bytes FROM reader_records');
+  const deleted = await sql.getAllAsync<CleanupRow>('SELECT kind, key, value, bytes FROM reader_deleted');
+  const rows = [...records, ...deleted];
+  if (rows.some((row) => row.key === '__proto__')) {
+    throw new Error('本机资料记录或删除标记包含保留键，未修改原资料。');
+  }
+  // The logical total has been checked against the registered bytes. Verify those against raw storage before decoding.
+  if (rows.some((row) => readerRowBytes(row.key, row.value) !== row.bytes)) {
+    throw new Error('本机资料记录字节数核对失败，未修改原资料。');
+  }
+  const raw = decodeReaderSnapshot(settings, records, deleted);
+  const privateKeys = [...privateReaderTopicKeys(raw)];
+  for (const key of privateKeys) {
+    delete raw.favorites[key];
+    delete raw.history[key];
+    delete raw.deletedRecords.favorites[key];
+    delete raw.deletedRecords.history[key];
+  }
+  const { followedUsers } = validateStoredReaderData(raw);
+  const followedUpdates: PrivateReaderCleanup['followedUpdates'] = [];
+  for (const [key, record] of Object.entries(raw.followedUsers)) {
+    if (!hasPrivateFollowedTopics(record)) continue;
+    const value = JSON.stringify(followedUsers[key]);
+    followedUpdates.push({ key, value, bytes: readerRowBytes(key, value) });
+  }
+  return { privateKeys, followedUpdates };
+}
+
+export async function verifyPrivateReaderCleanup(sql: ReaderSql) {
+  await validateReaderCleanupAccounting(sql);
+  const records = decodeReaderCollections(
+    await sql.getAllAsync<PayloadRow>('SELECT kind, key, value FROM reader_records')
+  );
+  if (privateReaderTopicKeys(records).size || Object.values(records.followedUsers).some(hasPrivateFollowedTopics)) {
+    throw new Error('本机私信清理核对失败。');
+  }
+}
+
+function decodeReaderCollections(rows: PayloadRow[]): Record<ReaderCollection, Record<string, unknown>> {
+  const decode = (kind: ReaderCollection) => decodeRecordRows(rows.filter((row) => row.kind === kind));
+  return { favorites: decode('favorites'), history: decode('history'), followedUsers: decode('followedUsers') };
+}
+
+function decodeReaderSnapshot(settings: ReaderSettings, records: PayloadRow[], deleted: PayloadRow[]) {
+  if ([...records, ...deleted].some((row) => !readerCollections.includes(row.kind))) {
+    throw new Error('本机资料集合无法识别，未修改原资料。');
+  }
+  return {
+    version: readerDataVersion,
+    ...decodeReaderCollections(records),
+    deletedRecords: decodeReaderCollections(deleted),
+    settings
+  };
+}
+
 export async function readReaderSnapshotWithRows(sql: ReaderSql) {
   const meta = await readReaderMeta(sql);
   if (!meta) throw new Error('本机资料尚未完成迁移。');
-  const data = createEmptyReaderData();
-  data.settings = parseStoredReaderSettings(meta.settings);
+  const settings = parseStoredReaderSettings(meta.settings);
   const records = await sql.getAllAsync<SnapshotRow>(
     'SELECT kind, key, value, ordinal FROM reader_records ORDER BY ordinal'
   );
-  for (const row of records) {
-    (data[row.kind] as Record<string, StoredReaderRecord>)[row.key] = JSON.parse(row.value);
-  }
   const deleted = await sql.getAllAsync<SnapshotRow>(
     'SELECT kind, key, value, ordinal FROM reader_deleted ORDER BY ordinal'
   );
-  for (const row of deleted) {
-    data.deletedRecords[row.kind][row.key] = JSON.parse(row.value);
-  }
-  return { data, rows: { records, deleted } };
+  return {
+    data: validateStoredReaderData(decodeReaderSnapshot(settings, records, deleted)),
+    rows: { records, deleted }
+  };
 }
 
 export async function readReaderSnapshot(sql: ReaderSql): Promise<ReaderData> {
@@ -182,11 +306,19 @@ export async function readReaderPage(sql: ReaderSql, request: ReaderPageRequest)
   );
   const page = rows.slice(0, 50);
   const last = page[page.length - 1];
+  const records = decodeRecordRows(page);
+  const missingTitles =
+    request.collection === 'followedUsers' ? [] : page.filter(({ key }) => hasMissingStoredTopicTitle(records[key]));
+  const counterparts = missingTitles.length
+    ? decodeRecordRows(
+        await sql.getAllAsync<Pick<RecordRow, 'key' | 'value'>>(
+          `SELECT key, value FROM reader_records WHERE kind = ? AND key IN (${missingTitles.map(() => '?').join(',')})`,
+          [request.collection === 'history' ? 'favorites' : 'history', ...missingTitles.map(({ key }) => key)]
+        )
+      )
+    : undefined;
   return {
-    records: validateStoredReaderRecords(
-      request.collection,
-      Object.fromEntries(page.map((row) => [row.key, JSON.parse(row.value)]))
-    ),
+    records: validateStoredReaderRecords(request.collection, records, counterparts),
     ...(rows.length > 50 && last ? { next: { time: last.time, ordinal: last.ordinal } } : {})
   };
 }
@@ -252,7 +384,7 @@ export class ReaderTransaction {
   ) {
     const json = JSON.stringify(value);
     if (old?.value === json) return;
-    const bytes = utf8ByteLength(JSON.stringify(key)) + 1 + utf8ByteLength(json);
+    const bytes = readerRowBytes(key, json);
     const column = deleted ? 'deleted' : 'records';
     this.meta.bytes += bytes - (old?.bytes || 0) + (!old && this.counts[kind][column] > 0 ? 1 : 0);
     if (!old) {
@@ -358,7 +490,7 @@ export class ReaderTransaction {
       for (const row of rows) {
         const old = oldDeleted.get(row.key);
         if (old?.value === json) continue;
-        const bytes = utf8ByteLength(JSON.stringify(row.key)) + 1 + utf8ByteLength(json);
+        const bytes = readerRowBytes(row.key, json);
         this.meta.bytes += bytes - (old?.bytes || 0) + (!old && this.counts[kind].deleted > 0 ? 1 : 0);
         if (!old) this.counts[kind].deleted++;
         params.push(kind, row.key, json, Date.parse(at), old?.ordinal ?? this.meta.nextOrdinal++, bytes);
@@ -375,12 +507,23 @@ export class ReaderTransaction {
   }
 
   async apply(command: ReaderCommand) {
+    if (readerCommandTargetsPrivateTopic(command)) return;
     if (command.type === 'topic-summary') {
       if (command.topic.isSummaryPlaceholder) return;
-      const topic = topicSummary(command.topic);
-      for (const kind of ['history', 'favorites'] as const) {
-        const existing = await this.row(kind, topicKey(topic));
-        if (existing) await this.put(kind, topicKey(topic), { ...JSON.parse(existing.value), topic }, existing);
+      const key = topicKey(command.topic);
+      const history = await this.row('history', key);
+      const favorite = await this.row('favorites', key);
+      if (history || favorite) {
+        const previous: TopicRecord | undefined = history ? JSON.parse(history.value) : undefined;
+        const saved: TopicRecord | undefined = favorite ? JSON.parse(favorite.value) : undefined;
+        if (history && previous) {
+          const topic = topicSummaryForStorage(command.topic, previous.topic, saved?.topic);
+          await this.put('history', key, { ...previous, topic }, history);
+        }
+        if (favorite && saved) {
+          const topic = topicSummaryForStorage(command.topic, saved.topic, previous?.topic);
+          await this.put('favorites', key, { ...saved, topic }, favorite);
+        }
       }
       return;
     }
@@ -389,16 +532,16 @@ export class ReaderTransaction {
       return;
     }
     if (command.type === 'visit') {
-      const topic = topicSummary(command.topic);
-      const key = topicKey(topic);
+      const key = topicKey(command.topic);
       const existing = await this.row('history', key);
       const previous: TopicRecord | undefined = existing ? JSON.parse(existing.value) : undefined;
       const favorite = await this.row('favorites', key);
       const savedFavorite: TopicRecord | undefined = favorite ? JSON.parse(favorite.value) : undefined;
+      const topic = topicSummaryForStorage(command.topic, previous?.topic, savedFavorite?.topic);
       const previousTopic = previous?.topic;
       const knownTopic =
         previousTopic && !previousTopic.isSummaryPlaceholder ? previousTopic : (savedFavorite?.topic ?? previousTopic);
-      const visitTopic = topic.isSummaryPlaceholder ? (knownTopic ?? topic) : topic;
+      const visitTopic = topic.isSummaryPlaceholder && knownTopic ? topicSummaryForStorage(knownTopic, topic) : topic;
       const limit = Math.max(MAX_HISTORY_RECORDS, this.counts.history.records);
       await this.put(
         'history',
@@ -412,21 +555,28 @@ export class ReaderTransaction {
         existing
       );
       await this.remove('history', key, true);
-      if (favorite && savedFavorite && !topic.isSummaryPlaceholder)
-        await this.put('favorites', key, { ...savedFavorite, topic }, favorite);
+      if (favorite && savedFavorite && !topic.isSummaryPlaceholder) {
+        const favoriteTopic = topicSummaryForStorage(command.topic, savedFavorite.topic, previousTopic);
+        await this.put('favorites', key, { ...savedFavorite, topic: favoriteTopic }, favorite);
+      }
       await this.trim('history', limit);
       return;
     }
     if (command.type === 'favorite' || command.type === 'follow') {
       const kind = command.type === 'favorite' ? 'favorites' : 'followedUsers';
-      const record: StoredReaderRecord =
-        command.type === 'favorite'
-          ? { topic: topicSummary(command.topic), savedAt: command.at }
-          : { user: userSummary(command.user), followedAt: command.at };
-      const key = 'topic' in record ? topicKey(record.topic) : userKey(record.user);
+      const key = command.type === 'favorite' ? topicKey(command.topic) : userKey(command.user);
       const existing = await this.row(kind, key);
       if (command.enabled) {
-        if (!existing) await this.put(kind, key, record, existing);
+        if (!existing) {
+          if (command.type === 'favorite') {
+            const history = hasKnownReaderTopicTitle(command.topic) ? null : await this.row('history', key);
+            const previous: TopicRecord | undefined = history ? JSON.parse(history.value) : undefined;
+            const topic = topicSummaryForStorage(command.topic, previous?.topic);
+            await this.put(kind, key, { topic, savedAt: command.at }, existing);
+          } else {
+            await this.put(kind, key, { user: userSummary(command.user), followedAt: command.at }, existing);
+          }
+        }
         await this.remove(kind, key, true);
       } else if (existing) {
         await this.removeRows(kind, [existing]);
@@ -523,7 +673,7 @@ export class ReaderTransaction {
       const ordinal = ordinals[index]!;
       const json = JSON.stringify(value);
       if (old?.ordinal !== ordinal || old.value !== json) {
-        const bytes = utf8ByteLength(JSON.stringify(key)) + 1 + utf8ByteLength(json);
+        const bytes = readerRowBytes(key, json);
         params.push(kind, key, json);
         if (typeof value === 'string') {
           params.push(Date.parse(value), ordinal, bytes);

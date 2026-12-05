@@ -130,7 +130,7 @@ describe('LinuxDoCreditAuthModal WebView navigation and error seam', () => {
   });
 
   async function renderModal() {
-    const close = jest.fn(async () => undefined);
+    const close = jest.fn<ReturnType<typeof useLinuxDoCreditAuthController>['panel']['close']>(async () => undefined);
     const retry = jest.fn();
     const failSilent = jest.fn();
     const handleMessage = jest.fn();

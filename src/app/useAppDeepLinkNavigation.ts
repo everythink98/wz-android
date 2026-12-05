@@ -17,7 +17,7 @@ export function useAppDeepLinkNavigation(
   const pendingDestinationRef = useRef<PendingDestination>({ phase: 'empty' });
   useEffect(() => {
     let initialRead: InitialUrlReadState = { phase: 'waiting' };
-    const openUrl = (url: string | null, trace: DiagnosticTrace) => {
+    const openUrl = (url: string | null | undefined, trace: DiagnosticTrace) => {
       const destination = url ? parseInternalTopicOpenLink(url) || parseForumTopicDestination(url) : null;
       if (!destination) {
         finishDiagnosticTrace(trace, url ? 'blocked' : 'noop', { reason: url ? 'unsupported' : 'not_ready' });

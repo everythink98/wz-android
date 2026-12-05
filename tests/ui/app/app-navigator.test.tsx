@@ -1,3 +1,4 @@
+import { nativeHostMocks } from '../nativeHostMocks';
 import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { afterAll, afterEach, beforeAll, describe, expect, it, jest } from '@jest/globals';
 import { cleanup } from '@testing-library/react-native';
@@ -436,7 +437,7 @@ describe('App navigator UI state', () => {
 
   it('keeps the clock and native callbacks usable without recording every navigation frame', async () => {
     const clock = jest.spyOn(performance, 'now');
-    const measure = jest.spyOn(View.prototype, 'measure');
+    const measure = jest.spyOn(nativeHostMocks.view, 'measure');
     try {
       const view = await renderNavigator();
       expect(clock).toHaveBeenCalled();
@@ -453,7 +454,7 @@ describe('App navigator UI state', () => {
     expect({
       clockReturnsTime: Number.isFinite(performance.now()),
       recordingClock: jest.isMockFunction(performance.now),
-      recordingLayout: jest.isMockFunction(View.prototype.measure),
+      recordingLayout: jest.isMockFunction(nativeHostMocks.view.measure),
       recordingAnimation: jest.isMockFunction(animator.startAnimatingNode)
     }).toEqual({ clockReturnsTime: true, recordingClock: false, recordingLayout: false, recordingAnimation: false });
   });

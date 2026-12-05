@@ -1,4 +1,5 @@
 import type { ReaderData } from '@/domain/reader/readerData';
+import { READER_DATABASE_VERSION } from '@/platform/storage/readerDatabase';
 import { check } from '../proofCheck';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { assertPrivateSidecar } from './asyncStorage';
@@ -25,7 +26,7 @@ export async function stageProofReader(data: ReaderData, token: string, allowFre
         fresh || (owner?.application_id === namespace.applicationId && ownedKeys),
         'Refusing unowned proof database'
       );
-      check(version && version.user_version <= 1, 'Unsupported proof database version');
+      check(version && version.user_version <= READER_DATABASE_VERSION, 'Unsupported proof database version');
       await db.execAsync(`
         DROP TABLE IF EXISTS reader_deleted;
         DROP TABLE IF EXISTS reader_records;

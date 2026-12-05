@@ -1,6 +1,9 @@
+import { z } from 'zod';
 import { positiveInteger } from '@/domain/forum/numericValues';
 import { discourseTopicPath } from '@/domain/forum/topicLinkIdentity.cjs';
 import {
+  absoluteUrl,
+  escapeHtmlAttribute,
   escapeHtmlText,
   hasRenderableHtmlContent,
   isRecord,
@@ -13,31 +16,57 @@ import {
 import type { Reply, TopicPoll } from '@/domain/forum/models';
 import type { DiscoursePostPolicy } from '@/domain/forum/discoursePolicy';
 import { discoursePostPolicy } from '@/sources/discourse/policy';
-import { notificationPageQuality } from '@/domain/notifications/notificationQuality';
+import { notificationPageError, notificationPageQuality } from '@/domain/notifications/notificationQuality';
 import {
   annotateSourceDiagnosticSummary,
-  copySourceDiagnosticSummary
+  copySourceDiagnosticSummary,
+  mergeSourceDiagnosticSummaries
 } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import type {
   ForumNotification,
   NotificationCategory,
   NotificationDetail,
   NotificationMarkResult,
+  NotificationMessage,
   NotificationMessagePage,
   NotificationPage,
   NotificationReplyResult
 } from '@/domain/notifications/models';
+import {
+  CHAT_HISTORY_PAGE_LIMIT,
+  CHAT_HISTORY_PAGE_SIZE,
+  chatApiId,
+  chatApiNumericId,
+  chatHistoryAnchor,
+  maxDefined,
+  type ChatChannelHistory,
+  type ChatChannelRequest,
+  type ChatDeliveryReader,
+  type ChatDirectory,
+  type ChatHistoryMessage,
+  type ChatThread,
+  type ChatThreadConfirmation,
+  type ChatThreadRequest,
+  type ChatThreadTail,
+  type ChatThreadTarget
+} from '@/domain/notifications/chatDelivery';
 import type { NotificationAdapter, NotificationAdapterAccess, NotificationListOptions } from './notificationAdapter';
 import { discourseAvatarUrl } from '@/sources/discourse/content';
 import { discourseDisplayName } from '@/sources/discourse/model';
-import { fetchLinuxDoJson, getLinuxDoConversationPage, getLinuxDoReply } from '@/sources/linuxdo/reader';
+import {
+  fetchLinuxDoJson,
+  fetchLinuxDoJsonWithMeta,
+  getLinuxDoConversationPage,
+  getLinuxDoReply
+} from '@/sources/linuxdo/reader';
 import { LINUXDO_BASE_URL } from '@/sources/linuxdo/protocol';
 import { runLinuxDoAction } from '@/sources/linuxdo/actionClient';
 import { sanitizeLinuxDoContentHtml } from '@/sources/linuxdo/parser';
 import { buildDiscourseActionRequest, type DiscourseActionRequest } from '@/sources/discourse/actionRequest';
-import { discourseReplyReceipt } from './replyReceipt';
+import { discourseChatReplyReceipt, discourseReplyReceipt } from './replyReceipt';
 import { sourceErrorFromUnknown } from './sourceErrors';
 import { isCanceledRequest } from '@/platform/network/errors';
+import { RequestCanceledError } from '@/platform/network/request';
 
 const typeKinds = new Map<number, ForumNotification['kind']>([
   [1, 'mention'],
@@ -59,6 +88,7 @@ const knownSystemTypes = new Set([
   4, 8, 9, 10, 11, 12, 13, 14, 17, 18, 20, 21, 22, 23, 24, 26, 27, 28, 30, 31, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43,
   44, 45, 800, 801, 802, 900
 ]);
+const chatMessageNotificationTypes = new Set([29, 30, 32, 33, 40]);
 
 const discourseCoreCategories = [
   { id: 'all', label: '所有通知' },
@@ -68,11 +98,16 @@ const discourseCoreCategories = [
 ] as const satisfies readonly NotificationCategory[];
 
 const discourseChatCategory = { id: 'chat', label: '聊天通知' } as const satisfies NotificationCategory;
+const discourseChatConversationsCategory = {
+  id: 'chat-conversations',
+  label: '聊天室'
+} as const satisfies NotificationCategory;
 const discourseOtherCategory = { id: 'other', label: '其他通知' } as const satisfies NotificationCategory;
 const discourseChatTypeNames = new Set([
   'chat_invitation',
   'chat_mention',
   'chat_message',
+  'chat_group_mention',
   'chat_quoted',
   'chat_watched_thread'
 ]);
@@ -115,25 +150,22 @@ function notificationTypeNames(site: Record<string, unknown>) {
   return Array.isArray(types) ? types.filter((value): value is string => typeof value === 'string') : [];
 }
 
-function notificationTypeIds(site: Record<string, unknown>, names: readonly string[]) {
-  const types = site.notification_types;
-  if (!isRecord(types)) return new Set<number>();
-  return new Set(
-    names.flatMap((name) => {
-      const id = Number(types[name]);
-      return Number.isInteger(id) && id > 0 ? [id] : [];
-    })
-  );
-}
-
-async function categoryTypeIds(categoryId: string, options: NotificationListOptions) {
+async function categoryTypes(categoryId: string, options: NotificationListOptions) {
   if (categoryId === 'all') return undefined;
   const site = await fetchSite(options);
   const names =
     categoryId === 'other'
       ? notificationTypeNames(site).filter((name) => !discourseExcludedFromOtherTypeNames.has(name))
       : discourseCategoryTypeNames[categoryId as keyof typeof discourseCategoryTypeNames] || [];
-  return notificationTypeIds(site, names);
+  const types = site.notification_types;
+  const selected = new Map<number, string>();
+  if (isRecord(types)) {
+    for (const name of names) {
+      const id = positiveInteger(types[name]);
+      if (id) selected.set(id, name);
+    }
+  }
+  return selected;
 }
 
 function withoutOwnConversationActor(item: ForumNotification, ownUsername?: string): ForumNotification {
@@ -155,6 +187,13 @@ function discourseNotificationTitle(value: Record<string, unknown>, data: Record
   return textContentFromHtml(fancy, { includeImageAlt: true, preserveInlineText: true });
 }
 
+const discourseTimestamp = z.iso.datetime({ offset: true });
+
+function discourseCreatedAtMs(value: unknown) {
+  const parsed = discourseTimestamp.safeParse(typeof value === 'string' ? value.trim() : value);
+  return parsed.success ? maxDefined(Date.parse(parsed.data)) : undefined;
+}
+
 function parseNotification(value: unknown, ownUsername?: string): ForumNotification | null {
   if (!isRecord(value)) return null;
   const id = text(value, 'id');
@@ -172,26 +211,48 @@ function parseNotification(value: unknown, ownUsername?: string): ForumNotificat
   const slug = text(value, 'slug') || text(data, 'topic_slug');
   const baseUrl = LINUXDO_BASE_URL;
   const createdValue = text(value, 'created_at');
-  const title = discourseNotificationTitle(value, data) || text(data, 'message', 'badge_name') || '站内消息';
+  const createdAtMs = discourseCreatedAtMs(createdValue);
+  const createdAt = createdAtMs === undefined ? null : new Date(createdAtMs).toISOString();
+  const type = Number(value.notification_type);
+  const isChatMessageNotification = chatMessageNotificationTypes.has(type);
+  const isChatNotification = isChatMessageNotification || type === 31;
+  const chatChannelId = isChatNotification ? chatApiId(data.chat_channel_id) : undefined;
+  const chatMessageId = isChatMessageNotification ? chatApiId(data.chat_message_id) : undefined;
+  const chatThreadId = chatApiId(data.chat_thread_id);
+  const chatThread = chatThreadId || type === 40 || (isChatNotification && data.chat_thread_id != null);
+  const channelType: 'direct' | 'public' | undefined =
+    data.is_direct_message_channel === true
+      ? 'direct'
+      : data.is_direct_message_channel === false
+        ? 'public'
+        : undefined;
+  const title =
+    discourseNotificationTitle(value, data) ||
+    (chatChannelId && text(data, 'chat_channel_title')) ||
+    text(data, 'message', 'badge_name') ||
+    '站内消息';
   const preview = textContentFromHtml(text(data, 'excerpt', 'post_excerpt', 'description'));
   const avatarTemplate = text(value, 'acting_user_avatar_template') || text(data, 'avatar_template');
   const kind = notificationKind(value.notification_type);
   const topicUrl = topicId ? baseUrl + discourseTopicPath(topicId, slug, postNumber) : '';
-  const target = topicId
-    ? kind === 'private-message'
-      ? ({ type: 'private-conversation', conversationId: topicId } as const)
-      : postId
-        ? ({
-            type: 'topic-post',
-            topicId,
-            ...(postNumber ? { postNumber } : {}),
-            postId,
-            url: topicUrl
-          } as const)
-        : postNumber
-          ? ({ type: 'topic-post', topicId, postNumber, url: topicUrl } as const)
-          : ({ type: 'topic', topicId, url: topicUrl } as const)
-    : ({ type: 'information' } as const);
+  let target: ForumNotification['target'];
+  if (chatThread) {
+    target = {
+      type: 'chat-thread',
+      ...(chatChannelId ? { channelId: chatChannelId } : {}),
+      ...(chatThreadId ? { threadId: chatThreadId } : {})
+    };
+  } else if (topicId) {
+    if (kind === 'private-message') target = { type: 'private-conversation', conversationId: topicId };
+    else if (postId)
+      target = { type: 'topic-post', topicId, ...(postNumber ? { postNumber } : {}), postId, url: topicUrl };
+    else if (postNumber) target = { type: 'topic-post', topicId, postNumber, url: topicUrl };
+    else target = { type: 'topic', topicId, url: topicUrl };
+  } else if (chatChannelId) {
+    target = { type: 'chat-channel', channelId: chatChannelId, ...(channelType ? { channelType } : {}) };
+  } else {
+    target = { type: 'information' };
+  }
   return withoutOwnConversationActor(
     {
       source: 'linuxdo',
@@ -204,10 +265,12 @@ function parseNotification(value: unknown, ownUsername?: string): ForumNotificat
       },
       title,
       ...(preview ? { preview } : {}),
-      createdAt: toIsoString(createdValue) || null,
-      ...(!toIsoString(createdValue) && createdValue ? { displayTime: createdValue } : {}),
+      createdAt,
+      ...(!createdAt && createdValue ? { displayTime: createdValue } : {}),
       unread: value.read !== true,
       target,
+      ...(isChatMessageNotification ? { chatNotification: true } : {}),
+      ...(chatMessageId ? { chatMessageId } : {}),
       remoteGroup: String(value.notification_type ?? ''),
       remoteReadId: id
     },
@@ -215,7 +278,7 @@ function parseNotification(value: unknown, ownUsername?: string): ForumNotificat
   );
 }
 
-async function fetchNotifications(options: NotificationListOptions, offset: number, limit: number) {
+async function fetchNotifications(options: NotificationListOptions, offset: number, limit: number, types?: string) {
   const categoryId = options.categoryId || 'all';
   if (!['all', 'replies', 'likes', 'messages', 'chat', 'other'].includes(categoryId)) {
     throw new Error('linux.do 消息分类不正确');
@@ -223,15 +286,174 @@ async function fetchNotifications(options: NotificationListOptions, offset: numb
   const params: Record<string, string | number | (string | number)[]> = {
     offset,
     limit,
-    filter: options.unreadOnly ? 'unread' : 'all'
+    filter: options.unreadOnly ? 'unread' : 'all',
+    ...(types ? { filter_by_types: types } : {})
   };
-  return fetchLinuxDoJson<Record<string, unknown>>('/notifications', params, {
-    fetcher: options.fetcher,
-    linuxDoAccess: { authenticated: true, userAgent: options.userAgent },
-    signal: options.signal,
-    timeoutMs: options.timeoutMs,
-    browserFetchIntent: { owner: 'account', priority: 'background' }
-  });
+  return fetchLinuxDoJsonWithMeta<Record<string, unknown>>(
+    '/notifications',
+    params,
+    {
+      fetcher: options.fetcher,
+      linuxDoAccess: { authenticated: true, userAgent: options.userAgent },
+      signal: options.signal,
+      timeoutMs: options.timeoutMs,
+      browserFetchIntent: { owner: 'account', priority: 'background' }
+    },
+    { requireObject: true }
+  );
+}
+
+const chatTrackingCount = z.number().int().nonnegative();
+const chatTrackingEntry = z.object({
+  unread_count: chatTrackingCount,
+  mention_count: chatTrackingCount.optional(),
+  watched_threads_unread_count: chatTrackingCount.optional()
+});
+
+function parseUnreadThreadOverview(value: unknown) {
+  const threadsByChannel = new Map<string, ChatThread[]>();
+  if (!isRecord(value)) return { threadsByChannel, complete: value == null };
+  let complete = true;
+  for (const [key, overview] of Object.entries(value)) {
+    const channelId = chatApiId(key);
+    if (!channelId || (overview != null && !Array.isArray(overview) && !isRecord(overview))) {
+      complete = false;
+      continue;
+    }
+    const entries = Array.isArray(overview)
+      ? overview.map((entry: unknown) =>
+          isRecord(entry)
+            ? ([entry.thread_id ?? entry.id, entry.last_reply_created_at] as const)
+            : ([entry, undefined] as const)
+        )
+      : isRecord(overview)
+        ? Object.entries(overview)
+        : [];
+    const threads = new Map<string, ChatThread>();
+    for (const [id, lastReply] of entries) {
+      const threadId = chatApiId(id);
+      if (!threadId) {
+        complete = false;
+        continue;
+      }
+      const lastReplyCreatedAtMs = maxDefined(
+        threads.get(threadId)?.lastReplyCreatedAtMs,
+        discourseCreatedAtMs(lastReply)
+      );
+      threads.set(threadId, { channelId, threadId, lastReplyCreatedAtMs });
+    }
+    if (threads.size) threadsByChannel.set(channelId, [...threads.values()]);
+  }
+  return { threadsByChannel, complete };
+}
+
+async function fetchChatDirectory(options: NotificationAdapterAccess) {
+  const { data, responseDateMs } = await fetchLinuxDoJsonWithMeta<Record<string, unknown>>(
+    '/chat/api/me/channels',
+    undefined,
+    {
+      fetcher: options.fetcher,
+      linuxDoAccess: { authenticated: true, userAgent: options.userAgent },
+      signal: options.signal,
+      timeoutMs: options.timeoutMs,
+      browserFetchIntent: { owner: 'account', priority: 'background' }
+    },
+    { requireObject: true }
+  );
+  if (!Array.isArray(data.direct_message_channels) || !Array.isArray(data.public_channels)) {
+    throw new Error('linux.do 聊天室列表格式不正确');
+  }
+
+  const rawTracking = isRecord(data.tracking) ? data.tracking.channel_tracking : undefined;
+  const tracking = new Map<string, z.infer<typeof chatTrackingEntry>>();
+  let trackingComplete = isRecord(rawTracking);
+  if (isRecord(rawTracking)) {
+    for (const [channelId, counts] of Object.entries(rawTracking)) {
+      const parsed = chatTrackingEntry.safeParse(counts);
+      if (chatApiId(channelId) && parsed.success) tracking.set(channelId, parsed.data);
+      else trackingComplete = false;
+    }
+  }
+  const { threadsByChannel, complete } = parseUnreadThreadOverview(data.unread_thread_overview);
+  return {
+    directChannels: data.direct_message_channels as unknown[],
+    publicChannels: data.public_channels as unknown[],
+    trackingComplete: trackingComplete && complete,
+    tracking,
+    threadsByChannel,
+    responseDateMs
+  };
+}
+
+function chatChannelUnread(
+  counts: z.infer<typeof chatTrackingEntry> | undefined,
+  threads: readonly ChatThread[] | undefined
+) {
+  return Boolean(
+    counts?.unread_count || counts?.mention_count || counts?.watched_threads_unread_count || threads?.length
+  );
+}
+
+async function listChatConversations(options: NotificationListOptions): Promise<NotificationPage> {
+  const { directChannels, publicChannels, tracking, threadsByChannel, trackingComplete } =
+    await fetchChatDirectory(options);
+  const groups = [{ channelType: 'direct' as const, channels: directChannels }];
+  const channelGroups =
+    options.categoryId === 'all' ? groups : [...groups, { channelType: 'public' as const, channels: publicChannels }];
+  let filteredCount = 0;
+  const items = channelGroups.flatMap(({ channelType, channels }) =>
+    channels.flatMap((channel) => {
+      if (!isRecord(channel)) return [];
+      const id = chatApiId(channel.id);
+      if (!id) return [];
+      const lastMessage = isRecord(channel.last_message) ? channel.last_message : {};
+      const unread = chatChannelUnread(tracking.get(id), threadsByChannel.get(id));
+      if (options.unreadOnly && !unread) {
+        filteredCount += 1;
+        return [];
+      }
+
+      const title = text(channel, 'unicode_title', 'title') || (channelType === 'direct' ? '私聊' : '频道');
+      const chatable = channel.chatable;
+      const participants = isRecord(chatable) && Array.isArray(chatable.users) ? chatable.users : [];
+      const avatar =
+        channelType === 'direct' && participants.length === 1 && isRecord(participants[0])
+          ? text(participants[0], 'avatar_template')
+          : '';
+      return [
+        {
+          source: 'linuxdo',
+          id: `chat-channel:${id}`,
+          kind: 'chat',
+          actor: { name: title, ...(avatar ? { avatarUrl: discourseAvatarUrl(avatar, LINUXDO_BASE_URL) } : {}) },
+          title,
+          preview: lastMessage.deleted_at ? '' : text(lastMessage, 'excerpt'),
+          createdAt: toIsoString(text(lastMessage, 'created_at')) || null,
+          unread,
+          target: { type: 'chat-channel', channelType, channelId: id }
+        } satisfies ForumNotification
+      ];
+    })
+  );
+  const candidateCount = channelGroups.reduce((count, group) => count + group.channels.length, 0);
+  const validCount = items.length + filteredCount;
+  const trackingIncomplete = Boolean(options.unreadOnly && !trackingComplete);
+  return annotateSourceDiagnosticSummary(
+    {
+      items,
+      quality: notificationPageQuality(candidateCount, validCount, trackingIncomplete),
+      cursor: null,
+      hasMore: false
+    },
+    {
+      parserVariant: 'discourse-notifications',
+      candidateCount,
+      validCount,
+      filteredCount,
+      isExpectedEmpty: !trackingIncomplete && candidateCount === filteredCount,
+      hasDegradation: trackingIncomplete || validCount < candidateCount
+    }
+  );
 }
 
 async function fetchPrivateMessageTopics(options: NotificationListOptions) {
@@ -250,13 +472,12 @@ async function fetchPrivateMessageTopics(options: NotificationListOptions) {
 function privateMessageItems(data: Record<string, unknown>, ownUsername: string, unreadOnly: boolean) {
   if (
     !Array.isArray(data.topics) ||
-    !Array.isArray(data.users) ||
     !Array.isArray(data.unread_notifications) ||
     !Array.isArray(data.read_notifications)
   ) {
     throw new Error('linux.do 私信列表格式不正确');
   }
-  const users = data.users.filter(isRecord);
+  const users = Array.isArray(data.users) ? data.users.filter(isRecord) : [];
   const userById = new Map(users.map((user) => [text(user, 'id'), user]));
   let filteredCount = 0;
   const notifications = [...data.unread_notifications, ...data.read_notifications].flatMap((value) => {
@@ -396,14 +617,336 @@ function conversationMessages(
   };
 }
 
-async function runMarkRead(id: string | undefined, options: NotificationAdapterAccess) {
-  if (id && !/^\d+$/.test(id)) throw new Error('站内消息标识不正确');
-  const request: DiscourseActionRequest = {
-    path: '/notifications/mark-read',
-    method: 'PUT' as const,
-    headers: id ? { 'content-type': 'application/x-www-form-urlencoded' } : ({} as Record<string, string>),
-    ...(id ? { body: new URLSearchParams({ id }).toString() } : {})
+function requireChatChannelId(channelId: string) {
+  const id = chatApiId(channelId);
+  if (!id) throw new Error('聊天室会话标识不正确');
+  return id;
+}
+
+function chatMessageContent(message: Record<string, unknown>) {
+  if (message.deleted_at) return { contentText: '消息已删除' };
+  const cooked = sanitizeLinuxDoContentHtml(text(message, 'cooked'), undefined);
+  const body = text(message, 'message', 'excerpt');
+  const uploads = Array.isArray(message.uploads) ? message.uploads : [];
+  const attachments = uploads
+    .flatMap((upload) => {
+      if (!isRecord(upload)) return [];
+      const url = absoluteUrl(text(upload, 'url'), LINUXDO_BASE_URL);
+      if (!url || !/^https?:\/\//i.test(url)) return [];
+      const href = escapeHtmlAttribute(url);
+      if (cooked.includes(href)) return [];
+      const name = text(upload, 'original_filename') || '附件';
+      if (/^(?:png|jpe?g|gif|webp|avif|heic)$/i.test(text(upload, 'extension'))) {
+        const width = positiveInteger(upload.width);
+        const height = positiveInteger(upload.height);
+        const size = width && height ? ` width="${width}" height="${height}"` : '';
+        return [`<p><img src="${href}" alt="${escapeHtmlAttribute(name)}"${size}></p>`];
+      }
+      return [`<p><a href="${href}">${escapeHtmlText(name)}</a></p>`];
+    })
+    .join('');
+  if (hasRenderableHtmlContent(cooked)) return { contentHtml: cooked + attachments };
+  if (attachments) {
+    const plainHtml = body ? `<p>${escapeHtmlText(body).replace(/\r?\n/g, '<br>')}</p>` : '';
+    return { contentHtml: plainHtml + attachments };
+  }
+  return { contentText: body };
+}
+
+type ChatMessagePosition = { targetId: string; direction?: 'past' | 'future' };
+
+async function fetchChatMessages(
+  channelId: string,
+  options: NotificationAdapterAccess,
+  { position, background }: { position?: ChatMessagePosition; background?: boolean } = {}
+) {
+  if (position && !chatApiId(position.targetId)) throw new Error('聊天室历史游标不正确');
+  const data = await fetchLinuxDoJson<Record<string, unknown>>(
+    `/chat/api/channels/${requireChatChannelId(channelId)}/messages`,
+    {
+      page_size: CHAT_HISTORY_PAGE_SIZE,
+      ...(position ? { target_message_id: position.targetId } : {}),
+      ...(position?.direction ? { direction: position.direction } : {})
+    },
+    {
+      ...readOptions(options),
+      browserFetchIntent: background
+        ? { owner: 'account', priority: 'background' }
+        : { owner: 'topic', priority: 'foreground' }
+    },
+    { requireObject: true }
+  );
+  const flag = position?.direction === 'future' ? 'can_load_more_future' : 'can_load_more_past';
+  if (!Array.isArray(data.messages) || !isRecord(data.meta) || typeof data.meta[flag] !== 'boolean') {
+    throw new Error('linux.do 聊天消息格式不正确');
+  }
+  return {
+    messages: data.messages as unknown[],
+    canLoadMorePast: data.meta.can_load_more_past === true,
+    canLoadMoreFuture: data.meta.can_load_more_future === true
   };
+}
+
+function chatSender(user: Record<string, unknown>, options: NotificationAdapterAccess) {
+  const username = typeof user.username === 'string' ? user.username.trim() : '';
+  if (!username) return undefined;
+  // The LinuxDo account adapter uses a username as userId, including all-digit usernames.
+  const current = options.username?.trim() || options.userId.trim();
+  return { username, mine: current ? username.toLowerCase() === current.toLowerCase() : undefined };
+}
+
+async function chatMessages(channelId: string, options: NotificationAdapterAccess, position?: ChatMessagePosition) {
+  const data = await fetchChatMessages(channelId, options, { position });
+  const messages = data.messages
+    .map((value): NotificationMessage => {
+      if (!isRecord(value)) throw new Error('linux.do 聊天消息标识不正确');
+      const id = chatApiId(value.id);
+      if (!id) throw new Error('linux.do 聊天消息标识不正确');
+      if (value.chat_channel_id != null && chatApiId(value.chat_channel_id) !== channelId)
+        throw new Error('linux.do 返回了其他会话的消息');
+      const user = isRecord(value.user) ? value.user : {};
+      const sender = chatSender(user, options);
+      return {
+        id,
+        author: discourseDisplayName(user) || sender?.username || '发送者未知',
+        createdAt: toIsoString(text(value, 'created_at')) || null,
+        ...(sender?.mine === undefined ? {} : { mine: sender.mine }),
+        ...chatMessageContent(value)
+      };
+    })
+    .filter((message) => !position?.direction || message.id !== position.targetId);
+  const olderCursor = position?.direction !== 'future' && data.canLoadMorePast ? messages[0]?.id : null;
+  const newerCursor = position?.direction !== 'past' && data.canLoadMoreFuture ? messages.at(-1)?.id : null;
+  if (olderCursor === undefined || newerCursor === undefined)
+    throw new Error('linux.do 聊天记录分页未前进，请刷新后重试');
+  return { messages, olderCursor, newerCursor };
+}
+
+async function readChatDirectory(options: NotificationAdapterAccess): Promise<ChatDirectory> {
+  const { directChannels, publicChannels, tracking, trackingComplete, threadsByChannel, responseDateMs } =
+    await fetchChatDirectory(options);
+  if (!trackingComplete) throw notificationPageError('partial');
+
+  const channels = [...directChannels, ...publicChannels].map((value) => {
+    if (!isRecord(value)) throw notificationPageError('partial');
+    const channelId = chatApiId(value.id);
+    if (!channelId) throw notificationPageError('partial');
+    const membership = value.current_user_membership;
+    if (membership != null && !isRecord(membership)) throw notificationPageError('partial');
+    const muted = isRecord(membership) && membership.muted === true;
+    const counts = tracking.get(channelId);
+    const threads = threadsByChannel.get(channelId);
+    const unreadCount = counts?.unread_count;
+    const threadActivity = Boolean(counts?.mention_count || counts?.watched_threads_unread_count || threads?.length);
+    const marker = isRecord(membership) ? membership.last_read_message_id : undefined;
+    const readThrough = marker === null || marker === 0 || marker === '0' ? 0 : chatApiNumericId(marker);
+    if (marker !== undefined && readThrough === undefined) {
+      throw notificationPageError('partial');
+    }
+    const last = value.last_message;
+    if (last != null && !isRecord(last)) throw notificationPageError('partial');
+    const headId = isRecord(last) ? chatApiNumericId(last.id) : undefined;
+    if (isRecord(last) && last.id != null && headId === undefined) throw notificationPageError('partial');
+    return {
+      channelId,
+      unreadCount,
+      threadActivity,
+      muted,
+      ...(headId === undefined
+        ? {}
+        : {
+            head: {
+              id: headId,
+              createdAtMs: discourseCreatedAtMs(isRecord(last) ? last.created_at : undefined)
+            }
+          }),
+      ...(readThrough === undefined ? {} : { readThrough }),
+      isRead: !muted && Boolean(counts && isRecord(membership) && !chatChannelUnread(counts, threads))
+    };
+  });
+  return { channels, unreadThreads: [...threadsByChannel.values()].flat(), responseDateMs };
+}
+
+function chatHistoryMessage(value: unknown, channelId: string, threadId?: string) {
+  if (!isRecord(value)) throw notificationPageError('partial');
+  const id = chatApiNumericId(value.id);
+  const actualThreadId = chatApiId(value.thread_id);
+  if (
+    id === undefined ||
+    (value.chat_channel_id != null && chatApiId(value.chat_channel_id) !== channelId) ||
+    (value.thread_id != null &&
+      (actualThreadId === undefined || (threadId !== undefined && actualThreadId !== threadId)))
+  ) {
+    throw notificationPageError('partial');
+  }
+  return { id, createdAtMs: discourseCreatedAtMs(value.created_at), threadId: actualThreadId, value };
+}
+
+async function readChatChannel(
+  { channelId, readThrough, unreadCount, pendingMessageIds }: ChatChannelRequest,
+  options: NotificationAdapterAccess,
+  observe: (history: ChatChannelHistory) => void
+) {
+  const seen = new Set<number>();
+  let messages: ChatHistoryMessage[] = [];
+  let eligible = 0;
+  let position: ChatMessagePosition | undefined;
+  for (let page = 0; page < CHAT_HISTORY_PAGE_LIMIT; page++) {
+    const history = await fetchChatMessages(channelId, options, { position, background: true });
+    if (options.signal?.aborted) throw new RequestCanceledError();
+    const validated = history.messages.map((value) => {
+      const { value: row, ...message } = chatHistoryMessage(value, channelId);
+      if (row.deleted_at) return { ...message, status: 'deleted' as const };
+      if (message.id <= readThrough) return { ...message, status: 'read' as const };
+      const sender = isRecord(row.user) ? chatSender(row.user, options) : undefined;
+      if (sender?.mine === undefined) throw notificationPageError('partial');
+      return { ...message, status: sender.mine ? ('self' as const) : ('unread' as const) };
+    });
+    const unique = validated.filter(({ id }) => {
+      if (seen.has(id)) return false;
+      seen.add(id);
+      return true;
+    });
+    const anchor = validated[0]?.id;
+    if (history.canLoadMorePast && (!anchor || !unique.length)) {
+      throw notificationPageError('partial');
+    }
+    messages = [...unique, ...messages];
+    eligible += unique.filter(({ status }) => status === 'unread').length;
+    const reachedReadThrough =
+      readThrough > 0 &&
+      unreadCount !== undefined &&
+      eligible >= unreadCount &&
+      pendingMessageIds.every((id) => seen.has(id)) &&
+      validated.some(({ id }) => id <= readThrough);
+    const coverage = !history.canLoadMorePast
+      ? 'complete'
+      : reachedReadThrough || page + 1 === CHAT_HISTORY_PAGE_LIMIT
+        ? 'bounded'
+        : 'interrupted';
+    observe({ messages, coverage });
+    if (coverage !== 'interrupted' || !anchor) return;
+    position = { targetId: String(anchor), direction: 'past' };
+  }
+}
+
+function fetchChatThreadMessages(
+  channelId: string,
+  threadId: string,
+  params: Record<string, string | number>,
+  options: NotificationAdapterAccess
+) {
+  return fetchLinuxDoJson<Record<string, unknown>>(
+    '/chat/api/channels/' + channelId + '/threads/' + threadId + '/messages',
+    params,
+    { ...readOptions(options), browserFetchIntent: { owner: 'account', priority: 'background' } },
+    { requireObject: true }
+  );
+}
+
+async function readChatThreadTail(
+  { channelId, threadId, cursor: initialCursor }: ChatThreadRequest,
+  options: NotificationAdapterAccess,
+  observe: (tail: ChatThreadTail) => void
+) {
+  const seen = new Set(initialCursor === undefined ? [] : [initialCursor]);
+  const messages: { id: number; createdAtMs?: number }[] = [];
+  let cursor = initialCursor;
+  for (let page = 0; page < CHAT_HISTORY_PAGE_LIMIT; page++) {
+    const data = await fetchChatThreadMessages(
+      channelId,
+      threadId,
+      {
+        ...(cursor === undefined ? { fetch_from_last_message: 'true' } : { target_message_id: cursor }),
+        direction: 'future',
+        page_size: CHAT_HISTORY_PAGE_SIZE
+      },
+      options
+    ).catch((error: unknown) => {
+      if (
+        page !== 0 ||
+        initialCursor === undefined ||
+        options.signal?.aborted ||
+        !isRecord(error) ||
+        error.status !== 404
+      )
+        throw error;
+      return undefined;
+    });
+    if (options.signal?.aborted) throw new RequestCanceledError();
+    if (data === undefined) {
+      cursor = undefined;
+      seen.clear();
+      continue;
+    }
+    if (!Array.isArray(data.messages) || !isRecord(data.meta) || typeof data.meta.can_load_more_future !== 'boolean') {
+      throw notificationPageError('partial');
+    }
+
+    const validated = data.messages.map((value) => chatHistoryMessage(value, channelId, threadId));
+    const newestUnseen = validated
+      .filter(({ id }) => {
+        if (seen.has(id)) return false;
+        seen.add(id);
+        return true;
+      })
+      .at(-1)?.id;
+    if (data.meta.can_load_more_future && newestUnseen === undefined) throw notificationPageError('partial');
+    if (!validated.length && cursor === undefined) throw notificationPageError('partial');
+    messages.push(...validated.map(({ id, createdAtMs }) => ({ id, createdAtMs })));
+    const anchor = chatHistoryAnchor(messages);
+    if (newestUnseen === undefined || !data.meta.can_load_more_future) {
+      observe({ anchor, progress: { kind: 'complete' } });
+      return;
+    }
+    cursor = newestUnseen;
+    observe({ anchor, progress: { kind: 'continue', cursor } });
+  }
+}
+
+async function confirmChatThread(
+  { channelId, threadId, messageId }: ChatThreadTarget,
+  options: NotificationAdapterAccess
+): Promise<ChatThreadConfirmation> {
+  const data = await fetchChatThreadMessages(channelId, threadId, { target_message_id: messageId }, options);
+  if (!Array.isArray(data.messages)) throw notificationPageError('partial');
+  const messages = data.messages.map((message) => chatHistoryMessage(message, channelId, threadId));
+  const target = messages.find(({ id }) => id === messageId);
+  if (!target) throw notificationPageError('partial');
+  if (target.value.deleted_at) return { status: 'skip' };
+  const sender = isRecord(target.value.user) ? chatSender(target.value.user, options) : undefined;
+  if (sender?.mine === undefined) throw notificationPageError('partial');
+  return sender.mine
+    ? { status: 'skip' }
+    : {
+        status: 'confirmed',
+        createdAtMs: target.createdAtMs,
+        order: messages.map(({ id }) => id)
+      };
+}
+
+const chatDelivery = {
+  readDirectory: readChatDirectory,
+  readChannel: readChatChannel,
+  readThreadTail: readChatThreadTail,
+  confirmThread: confirmChatThread
+} satisfies ChatDeliveryReader<NotificationAdapterAccess>;
+
+async function runMarkRead(id: string | undefined, options: NotificationAdapterAccess, chatChannelId?: string) {
+  if (id && !/^\d+$/.test(id)) throw new Error('站内消息标识不正确');
+  const request: DiscourseActionRequest = chatChannelId
+    ? {
+        path: `/chat/api/channels/${requireChatChannelId(chatChannelId)}/read`,
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ message_id: id })
+      }
+    : {
+        path: '/notifications/mark-read',
+        method: 'PUT' as const,
+        headers: id ? { 'content-type': 'application/x-www-form-urlencoded' } : ({} as Record<string, string>),
+        ...(id ? { body: new URLSearchParams({ id }).toString() } : {})
+      };
   const result = await runLinuxDoAction({
     request,
     fetcher: options.fetcher,
@@ -442,7 +985,7 @@ export const linuxDoNotificationAdapter = {
     }
     const categories = [
       ...discourseCoreCategories,
-      ...(hasChat ? [discourseChatCategory] : []),
+      ...(hasChat ? [discourseChatCategory, discourseChatConversationsCategory] : []),
       discourseOtherCategory
     ] satisfies readonly NotificationCategory[];
     return annotateSourceDiagnosticSummary(categories, {
@@ -454,6 +997,7 @@ export const linuxDoNotificationAdapter = {
   },
 
   async listPage(options: NotificationListOptions): Promise<NotificationPage> {
+    if (options.categoryId === discourseChatConversationsCategory.id) return listChatConversations(options);
     const offset = Math.max(0, Number(options.cursor) || 0);
     const limit = Math.max(1, Math.min(60, options.limit || 30));
     if (options.categoryId === 'messages') {
@@ -469,8 +1013,8 @@ export const linuxDoNotificationAdapter = {
         result
       );
     }
-    const selectedTypeIds = await categoryTypeIds(options.categoryId || 'all', options);
-    if (selectedTypeIds?.size === 0)
+    const selectedTypes = await categoryTypes(options.categoryId || 'all', options);
+    if (selectedTypes?.size === 0)
       return annotateSourceDiagnosticSummary(
         { items: [], cursor: null, hasMore: false, quality: 'complete' },
         {
@@ -478,13 +1022,25 @@ export const linuxDoNotificationAdapter = {
           isExpectedEmpty: true
         }
       );
-    const data = await fetchNotifications(options, offset, limit);
+    const serverTypes =
+      options.categoryId === discourseChatCategory.id && selectedTypes
+        ? [...selectedTypes.values()].join(',')
+        : undefined;
+    const [{ data, responseDateMs }, chatDirectory] = await Promise.all([
+      fetchNotifications(options, offset, limit, serverTypes),
+      options.categoryId === 'all' && offset === 0
+        ? listChatConversations(options).catch((error: unknown) => {
+            if (options.signal?.aborted || isCanceledRequest(error)) throw error;
+            return null;
+          })
+        : undefined
+    ]);
     const rawRows = notificationRows(data);
     let filteredCount = 0;
     const items = rawRows.flatMap((row) => {
       const item = parseNotification(row, options.username);
       if (!item) return [];
-      if ((options.unreadOnly && !item.unread) || (selectedTypeIds && !selectedTypeIds.has(Number(item.remoteGroup)))) {
+      if ((options.unreadOnly && !item.unread) || (selectedTypes && !selectedTypes.has(Number(item.remoteGroup)))) {
         filteredCount++;
         return [];
       }
@@ -515,12 +1071,17 @@ export const linuxDoNotificationAdapter = {
       (Number.isSafeInteger(total) && total >= 0
         ? total > nextOffset
         : rawRows.length > 0 && (serverOffset !== undefined || data.load_more_notifications === true));
-    return annotateSourceDiagnosticSummary(
+    const quality =
+      Number.isSafeInteger(total) && total > offset && rawRows.length === 0
+        ? 'partial'
+        : notificationPageQuality(candidateCount, validCount);
+    const page = annotateSourceDiagnosticSummary(
       {
         items,
         cursor: hasMore ? String(nextOffset) : null,
         hasMore,
-        quality: notificationPageQuality(candidateCount, validCount)
+        quality,
+        ...(quality === 'complete' && responseDateMs !== undefined ? { responseDateMs } : {})
       },
       {
         parserVariant: 'discourse-notifications',
@@ -531,10 +1092,25 @@ export const linuxDoNotificationAdapter = {
         hasDegradation: candidateCount > validCount
       }
     );
+    if (chatDirectory === undefined) return page;
+    const incomplete = !chatDirectory || chatDirectory.quality !== 'complete';
+    return mergeSourceDiagnosticSummaries(
+      {
+        ...page,
+        items: [...page.items, ...(chatDirectory?.items ?? [])],
+        ...(incomplete ? { historyNotice: '私聊会话暂时未能完整加载。下拉刷新可重试。' } : {})
+      },
+      'discourse-notifications',
+      [page, chatDirectory],
+      {
+        partialErrorCount: incomplete ? 1 : 0,
+        isExpectedEmpty: !incomplete && candidateCount === filteredCount && chatDirectory.items.length === 0
+      }
+    );
   },
 
   async readUnreadSnapshot(options: NotificationAdapterAccess) {
-    const data = await fetchNotifications({ ...options, unreadOnly: true, limit: 60 }, 0, 60);
+    const { data } = await fetchNotifications({ ...options, unreadOnly: true, limit: 60 }, 0, 60);
     notificationRows(data);
     const rawTotal = data.total_rows_notifications ?? data.total_rows;
     const total = Number(rawTotal);
@@ -546,10 +1122,49 @@ export const linuxDoNotificationAdapter = {
     ) {
       throw new Error('linux.do 未读数量格式不正确');
     }
-    return { total, checkedAt: new Date().toISOString() };
+    if (total > 0) return { total, checkedAt: new Date().toISOString() };
+
+    const chat = await listChatConversations({ ...options, unreadOnly: true }).catch((error: unknown) => {
+      if (
+        options.signal?.aborted ||
+        isCanceledRequest(error) ||
+        sourceErrorFromUnknown('linuxdo', error).kind !== 'permission-denied'
+      ) {
+        throw error;
+      }
+      return null;
+    });
+    const unreadChats = chat?.items.length ?? 0;
+    const error = chat && notificationPageError(chat.quality);
+    if (error) throw error;
+    return { total: unreadChats, checkedAt: new Date().toISOString() };
   },
 
+  chatDelivery,
+
   async loadDetail(item: ForumNotification, options: NotificationAdapterAccess): Promise<NotificationDetail> {
+    if (item.target.type === 'chat-channel') {
+      const { channelId } = item.target;
+      const targetId = item.chatMessageId;
+      const history = await chatMessages(channelId, options, targetId ? { targetId } : undefined).catch(
+        (error: unknown) => {
+          if (!targetId || options.signal?.aborted || !isRecord(error) || error.status !== 404) throw error;
+          return chatMessages(channelId, options);
+        }
+      );
+      const messageAnchorId = targetId && history.messages.some(({ id }) => id === targetId) ? targetId : undefined;
+      return {
+        notification: item,
+        title: item.title,
+        messages: history.messages,
+        ...(messageAnchorId ? { messageAnchorId } : {}),
+        messageHistory: {
+          olderCursor: history.olderCursor,
+          ...(messageAnchorId || history.newerCursor ? { newerCursor: history.newerCursor } : {})
+        },
+        reply: { format: 'plain-text' }
+      };
+    }
     if (item.target.type === 'private-conversation') {
       const page = await getLinuxDoConversationPage(item.target.conversationId, {
         ...readOptions(options),
@@ -576,7 +1191,8 @@ export const linuxDoNotificationAdapter = {
           title: item.title,
           author: item.actor.name,
           url: item.target.url,
-          createdAt: item.createdAt || ''
+          createdAt: item.createdAt || '',
+          isSummaryPlaceholder: true
         }
       };
     }
@@ -623,7 +1239,8 @@ export const linuxDoNotificationAdapter = {
         author,
         url: item.target.url,
         createdAt,
-        replyCount: 0
+        replyCount: 0,
+        isSummaryPlaceholder: true
       }
     };
   },
@@ -633,6 +1250,13 @@ export const linuxDoNotificationAdapter = {
     cursor: string,
     options: NotificationAdapterAccess
   ): Promise<NotificationMessagePage> {
+    if (item.target.type === 'chat-channel') {
+      const { messages, olderCursor } = await chatMessages(item.target.channelId, options, {
+        targetId: cursor,
+        direction: 'past'
+      });
+      return { messages, olderCursor };
+    }
     if (item.target.type !== 'private-conversation') throw new Error('私信会话标识不正确');
     const page = await getLinuxDoConversationPage(item.target.conversationId, {
       ...readOptions(options),
@@ -641,11 +1265,39 @@ export const linuxDoNotificationAdapter = {
     return conversationMessages(page, options.username);
   },
 
+  async loadLaterMessages(item: ForumNotification, cursor: string, options: NotificationAdapterAccess) {
+    if (item.target.type !== 'chat-channel') throw new Error('聊天室会话标识不正确');
+    const { messages, newerCursor } = await chatMessages(item.target.channelId, options, {
+      targetId: cursor,
+      direction: 'future'
+    });
+    return { messages, newerCursor };
+  },
+
   async replyToConversation(
     item: ForumNotification,
     content: string,
     options: NotificationAdapterAccess
   ): Promise<NotificationReplyResult> {
+    if (item.target.type === 'chat-thread') return { confirmed: false, message: '请前往原站回复讨论串。' };
+    if (item.target.type === 'chat-channel') {
+      if (!content.trim()) throw new Error('请输入聊天回复');
+      const result = await runLinuxDoAction({
+        request: {
+          path: `/chat/${requireChatChannelId(item.target.channelId)}`,
+          method: 'POST',
+          headers: { 'content-type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({ message: content }).toString()
+        },
+        fetcher: options.fetcher,
+        signal: options.signal,
+        timeoutMs: options.timeoutMs,
+        userAgent: options.userAgent
+      });
+      const receipt = discourseChatReplyReceipt(result);
+      if (receipt.kind === 'rejected') throw Object.assign(new Error(receipt.message), { serverRejected: true });
+      return receipt.kind === 'confirmed' ? { confirmed: true } : { confirmed: false, message: receipt.message };
+    }
     if (item.target.type !== 'private-conversation' || !/^\d+$/.test(item.target.conversationId)) {
       throw new Error('私信会话标识不正确');
     }
@@ -670,17 +1322,18 @@ export const linuxDoNotificationAdapter = {
 
   async markRead(
     item: ForumNotification,
-    _detail: NotificationDetail,
+    detail: NotificationDetail,
     options: NotificationAdapterAccess
   ): Promise<NotificationMarkResult> {
-    if (
-      item.target.type === 'private-conversation' &&
-      !item.remoteReadId &&
-      item.id === `private-topic:${item.target.conversationId}`
-    )
+    if (item.target.type === 'chat-thread') return { confirmed: false };
+    if (item.remoteReadId) return runMarkRead(item.remoteReadId, options);
+    if (item.target.type === 'chat-channel') {
+      const latest = detail.messages?.at(-1);
+      return latest ? runMarkRead(latest.id, options, item.target.channelId) : { confirmed: false };
+    }
+    if (item.target.type === 'private-conversation' && item.id === `private-topic:${item.target.conversationId}`)
       return { confirmed: true };
-    const id = item.remoteReadId || item.id;
-    return runMarkRead(id, options);
+    return runMarkRead(item.id, options);
   },
 
   async markAllRead(options: NotificationAdapterAccess): Promise<NotificationMarkResult> {

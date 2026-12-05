@@ -52,6 +52,21 @@ ${sessionScript}
 let image=document.querySelector('img');
 const {cover,viewer}=image.dataset;
 let generation=0, displayedBlob, displayedPersonal=false;
+// Use the site's own reduced-motion styles when replacing a cover already on screen.
+async function withoutReplay(svg){
+  const source=await svg.text();
+  const doc=new DOMParser().parseFromString(source,'image/svg+xml');
+  if(doc.documentElement.localName!=='svg')return svg;
+  let changed=false;
+  for(const style of doc.getElementsByTagNameNS('http://www.w3.org/2000/svg','style')){
+    const css=style.textContent;
+    const quiet=css.replace(/@media\\s*\\(\\s*prefers-reduced-motion\\s*:\\s*reduce\\s*\\)(?=\\s*\\{)/g,'@media all');
+    if(quiet===css)continue;
+    style.textContent=quiet;
+    changed=true;
+  }
+  return changed?new Blob([new XMLSerializer().serializeToString(doc)],{type:'image/svg+xml'}):svg;
+}
 async function showCover(){
   const version=++generation;
   let personal=false;
@@ -60,6 +75,7 @@ async function showCover(){
   }
   if(version!==generation)return;
   if(displayedPersonal && !personal)image.hidden=true;
+  const replaceVisible=!image.hidden && displayedPersonal===personal;
   const next=version===1?image:document.createElement('img');
   next.alt='红包封面';
   let blob;
@@ -79,7 +95,8 @@ async function showCover(){
   try{
     const svg=await readWithTimeout(cover,{credentials:personal?'same-origin':'omit',headers:{Accept:'image/svg+xml,image/*;q=0.8'}},10000,async response=>{
       if(response.headers.get('content-type')?.split(';')[0].trim().toLowerCase()!=='image/svg+xml')throw Error();
-      return response.blob();
+      const received=await response.blob();
+      return replaceVisible?withoutReplay(received):received;
     });
     if(version===generation)next.src=blob=URL.createObjectURL(svg);
   }catch{failed();}

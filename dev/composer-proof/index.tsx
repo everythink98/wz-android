@@ -96,7 +96,7 @@ function Proof({ scenario }: { scenario: Scenario }) {
     };
   }, [transport]);
   useEffect(() => {
-    new File(Paths.cache, 'composer-proof.json').write(
+    new File(Paths.cache, 'composer-proof.json').writeSync(
       JSON.stringify({
         ...scenario,
         notice,

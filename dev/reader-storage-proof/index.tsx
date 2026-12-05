@@ -48,7 +48,7 @@ async function execute(mode: string, profile: string, token: string, status: (te
   const write = (checkpoint: string, details: object = {}) => {
     const file = new File(Paths.cache, 'reader-storage-proof.json');
     file.create({ overwrite: true });
-    file.write(
+    file.writeSync(
       JSON.stringify({
         ...diagnosticBuildContext(),
         mode,

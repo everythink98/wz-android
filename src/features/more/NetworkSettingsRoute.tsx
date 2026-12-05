@@ -248,9 +248,9 @@ function NetworkLogScreen({ focused }: { focused: boolean }) {
             <Text style={[styles.description, styles.logDay]}>
               {failuresOnly ? '最近没有失败记录。' : '还没有网络记录。访问论坛后可在这里查看。'}
             </Text>
-          ) : null
+          ) : undefined
         }
-        ListFooterComponent={visible.length === 80 ? <Text style={styles.logDay}>显示最近 80 条记录</Text> : null}
+        ListFooterComponent={visible.length === 80 ? <Text style={styles.logDay}>显示最近 80 条记录</Text> : undefined}
       />
     </View>
   );

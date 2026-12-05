@@ -9,12 +9,19 @@ const { injectMainApplicationPackage } = require('./androidPackageRegistration')
 
 module.exports = function withForumPlatform(config) {
   config = withAppBuildGradle(config, (mod) => {
-    const rule = "android.androidResources.noCompress.add('ttf')";
-    if (!mod.modResults.contents.includes(rule)) mod.modResults.contents += `\n${rule}\n`;
+    const rules = [
+      "android.androidResources.noCompress.add('ttf')",
+      'androidComponents.onVariants(androidComponents.selector().all()) { it.compileConfiguration.shouldResolveConsistentlyWith(it.runtimeConfiguration) }'
+    ];
+    for (const rule of rules) {
+      if (!mod.modResults.contents.includes(rule)) mod.modResults.contents += `\n${rule}\n`;
+    }
     return mod;
   });
   config = withGradleProperties(config, (config) => {
     AndroidConfig.BuildProperties.updateAndroidBuildProperty(config.modResults, 'expo.webp.animated', 'true');
+    // Let CMake shorten object paths for the host's Ninja on Windows.
+    AndroidConfig.BuildProperties.updateAndroidBuildProperty(config.modResults, 'expo.android.cmakeObjectPathMax', '0');
     return config;
   });
   config = withMainApplication(config, (config) => {

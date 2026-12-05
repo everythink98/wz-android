@@ -1,7 +1,15 @@
 import 'expo-dev-client';
 import { registerRootComponent } from 'expo';
 import { useRef, useState } from 'react';
-import { PixelRatio, ScrollView, Text, View, useWindowDimensions } from 'react-native';
+import {
+  PixelRatio,
+  ScrollView,
+  Text,
+  View,
+  useWindowDimensions,
+  type TextInstance,
+  type ViewInstance
+} from 'react-native';
 
 type CaseProps = {
   name: string;
@@ -13,8 +21,8 @@ type CaseProps = {
 };
 
 function LayoutCase({ name, prefix, width, wraps, lineHeight, suffix = '' }: CaseProps) {
-  const parent = useRef<Text>(null);
-  const child = useRef<View>(null);
+  const parent = useRef<TextInstance>(null);
+  const child = useRef<ViewInstance>(null);
   const [result, setResult] = useState('WAITING');
 
   function measure() {

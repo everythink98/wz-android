@@ -1,4 +1,4 @@
-import type { HTMLElement } from 'node-html-parser';
+import type { HTMLElement, Node } from 'node-html-parser';
 import { escapeHtmlAttribute, escapeHtmlText, forumNodeText, parseHtml } from '@/domain/forum/html';
 import { nodeSeekStardustMarkerRanges, type NodeSeekStardustReceive } from '@/domain/forum/structuredComposer';
 
@@ -12,12 +12,10 @@ function nodeSeekStardustPlaceholderHtml(receive: NodeSeekStardustReceive) {
   )}" data-one-time="${receive.oneTime ? 'true' : 'false'}"></${NODESEEK_STARDUST_PLACEHOLDER_TAG}>`;
 }
 
-function normalizeTextNode(parent: HTMLElement, childIndex: number) {
-  const child = parent.childNodes[childIndex];
-  if (!child || child.nodeType !== 3) return 0;
-  const text = forumNodeText(child);
+function replaceStardustText(node: Node) {
+  const text = forumNodeText(node);
   const ranges = nodeSeekStardustMarkerRanges(text).filter((range) => range.receive);
-  if (!ranges.length) return 0;
+  if (!ranges.length) return;
   let cursor = 0;
   const replacementHtml = ranges
     .map((range) => {
@@ -26,12 +24,7 @@ function normalizeTextNode(parent: HTMLElement, childIndex: number) {
       return `${prefix}${nodeSeekStardustPlaceholderHtml(range.receive!)}`;
     })
     .join('');
-  const replacement = parseHtml(`${replacementHtml}${escapeHtmlText(text.slice(cursor))}`).childNodes;
-  replacement.forEach((node) => {
-    node.parentNode = parent;
-  });
-  parent.childNodes.splice(childIndex, 1, ...replacement);
-  return replacement.length - 1;
+  return parseHtml(`${replacementHtml}${escapeHtmlText(text.slice(cursor))}`).childNodes;
 }
 
 function completeStardustMarker(value: string) {
@@ -41,32 +34,44 @@ function completeStardustMarker(value: string) {
 }
 
 export function normalizeNodeSeekStardustMarkers(root: HTMLElement) {
-  const pending = [{ element: root, index: 0 }];
+  const pending = [root];
   while (pending.length) {
-    const frame = pending.at(-1)!;
-    const { element } = frame;
-    if (frame.index === 0) {
-      const tag = String(element.rawTagName || '').toLowerCase();
-      if (tag === 'pre' || tag === 'code') {
-        pending.pop();
-        continue;
-      }
-      if (tag === 'a') {
-        const dataHref = element.getAttribute('data-href');
-        const receive = completeStardustMarker(dataHref ?? forumNodeText(element));
-        if (receive) element.replaceWith(nodeSeekStardustPlaceholderHtml(receive));
-        pending.pop();
-        continue;
-      }
-    }
-    if (frame.index >= element.childNodes.length) {
-      pending.pop();
+    const parent = pending.pop()!;
+    const parentTag = parent.rawTagName?.toLowerCase();
+    if (parentTag === 'pre' || parentTag === 'code') continue;
+    if (parentTag === 'a') {
+      const receive = completeStardustMarker(parent.getAttribute('data-href') ?? forumNodeText(parent));
+      if (receive) parent.replaceWith(nodeSeekStardustPlaceholderHtml(receive));
       continue;
     }
-    const index = frame.index++;
-    const child = element.childNodes[index];
-    if (child?.nodeType === 1) pending.push({ element: child as HTMLElement, index: 0 });
-    else frame.index += normalizeTextNode(element, index);
+    let replaced: Node[] | undefined;
+    const children = parent.childNodes;
+    for (let index = 0; index < children.length; index++) {
+      const child = children[index]!;
+      let replacement: Node[] | undefined;
+      if (child.nodeType === 1) {
+        const element = child as HTMLElement;
+        if (element.rawTagName?.toLowerCase() === 'a') {
+          const receive = completeStardustMarker(element.getAttribute('data-href') ?? forumNodeText(element));
+          if (receive) replacement = parseHtml(nodeSeekStardustPlaceholderHtml(receive)).childNodes;
+        } else {
+          pending.push(element);
+        }
+      } else if (child.nodeType === 3) {
+        replacement = replaceStardustText(child);
+      }
+      if (replacement) {
+        replaced ??= children.slice(0, index);
+        child.parentNode = null;
+        for (const node of replacement) {
+          node.parentNode = parent;
+          replaced.push(node);
+        }
+      } else {
+        replaced?.push(child);
+      }
+    }
+    if (replaced) parent.childNodes = replaced;
   }
 }
 

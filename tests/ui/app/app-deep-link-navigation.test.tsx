@@ -5,7 +5,7 @@ import { Linking } from 'react-native';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 afterEach(() => setDiagnosticWriter(null));
 
-const mockPushTopicRoute = jest.fn(() => true);
+const mockPushTopicRoute = jest.fn<typeof import('@/app/appNavigation').pushTopicRoute>(() => true);
 const mockAddEventListener =
   jest.fn<(type: 'url', listener: (event: { url: string }) => void) => { remove: () => void }>();
 const mockGetInitialURL = jest.fn<() => Promise<string | null>>();

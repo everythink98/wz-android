@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { WebView, WebViewMessageEvent } from 'react-native-webview';
-import type { AuthSurfaceCloseReason, AuthSurfaceTicket } from '@/domain/session/authSurfaceCoordinator';
+import type {
+  AuthSurfaceCloseReason,
+  AuthSurfaceHandoff,
+  AuthSurfaceTicket
+} from '@/domain/session/authSurfaceCoordinator';
 import type { AccountReconcileResult } from '@/domain/session/sessionContracts';
 import { siteSessionIdentityKey } from '@/domain/session/siteSessionState';
 import type { SessionRuntimeSnapshot } from '@/domain/session/writableSessionGate';
@@ -69,7 +73,10 @@ export function useLinuxDoCreditAuthController({
   appActive: boolean;
   beginSurface: (mode: CreditAuthMode) => AuthSurfaceTicket;
   canStartSilent: () => boolean;
-  finishSurface: (reason: AuthSurfaceCloseReason) => Promise<AccountReconcileResult> | null;
+  finishSurface: (
+    reason: AuthSurfaceCloseReason,
+    handoff?: AuthSurfaceHandoff
+  ) => Promise<AccountReconcileResult> | null;
   getUserAgent: () => string;
   notify: (message: string) => void;
   prepareCookieBarrier: () => Promise<void>;
@@ -93,7 +100,7 @@ export function useLinuxDoCreditAuthController({
   const [connectionFeedback, setConnectionFeedback] = useState<'idle' | 'connecting'>('idle');
   const busy = connectionFeedback === 'connecting';
   const close = useCallback(
-    (reason: AuthSurfaceCloseReason = 'close-button'): Promise<void> => {
+    (reason: AuthSurfaceCloseReason = 'close-button', handoff?: AuthSurfaceHandoff): Promise<void> => {
       ++authRef.current.manualIntent;
       const opening = creditOpening(authRef.current.opening);
       if (!opening) return creditClosing(authRef.current.closing)?.promise || Promise.resolve();
@@ -105,7 +112,7 @@ export function useLinuxDoCreditAuthController({
         webViewRef.current?.stopLoading();
       } finally {
         setPreparation({ phase: 'idle' });
-        const reconciliation = finishSurface(reason);
+        const reconciliation = handoff ? finishSurface(reason, handoff) : finishSurface(reason);
         const closing = Promise.resolve(reconciliation)
           .then((result) => {
             if (

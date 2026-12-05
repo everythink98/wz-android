@@ -2,6 +2,23 @@ package com.wz.reader
 
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.TimeUnit
+
+private val imageTaskProcessStartedAt = System.currentTimeMillis()
+private val imageTaskNames = mapOf(
+  "capture-" to Regex("capture--?\\d+\\.(?:part|png)"),
+  "image-" to Regex("image--?\\d+\\.(?:part|avif|bmp|gif|heif|jpg|png|svg|webp)")
+)
+
+internal fun pruneAbandonedImageTasks(directory: File, prefix: String) {
+  val pattern = imageTaskNames[prefix] ?: return
+  val cutoff = minOf(imageTaskProcessStartedAt, System.currentTimeMillis() - TimeUnit.DAYS.toMillis(1))
+  directory.listFiles()?.forEach { file ->
+    if (!pattern.matches(file.name)) return@forEach
+    val modified = file.lastModified()
+    if (modified > 0 && modified < cutoff && file.isFile) file.delete()
+  }
+}
 
 // The writer closes its streams before choosing the final extension. Until it returns, only a .part exists.
 internal inline fun writeTemporaryImage(
@@ -12,6 +29,7 @@ internal inline fun writeTemporaryImage(
 ): File {
   checkActive()
   check(directory.mkdirs() || directory.isDirectory) { "无法创建图片文件。" }
+  pruneAbandonedImageTasks(directory, prefix)
   val partial = File.createTempFile(prefix, ".part", directory)
   try {
     val extension = write(partial)

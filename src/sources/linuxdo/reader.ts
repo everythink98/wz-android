@@ -37,6 +37,7 @@ import { accessRequirementLevelValue, accessRequirementSpecificity } from '@/dom
 import { discoursePostPolicy } from '@/sources/discourse/policy';
 import { accessRequirementFromObject, accessRequirementFromText } from '@/domain/forum/accessRequirements';
 import { isCloudflareChallengeResponse, LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
+import { parseHttpDate } from '@/platform/network/httpDate';
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
 import {
   LINUXDO_BASE_URL as BASE_URL,
@@ -697,6 +698,7 @@ export function normalizeTopic(
     ...fields,
     source: 'linuxdo',
     ...(raw.archetype === 'private_message' ? { isPrivateMessage: true } : {}),
+    ...(raw.archetype === 'regular' ? { isPrivateMessage: false } : {}),
     ...(reading ? { reading } : {}),
     author: authorName,
     authorId: username || undefined,
@@ -842,7 +844,7 @@ async function linuxDoHeaders(
   };
 }
 
-export async function fetchLinuxDoJson<T>(
+async function fetchLinuxDoJsonResponse<T>(
   path: string,
   params: Record<string, string | number | (string | number)[]> | undefined,
   options: LinuxDoOptions = {},
@@ -856,7 +858,7 @@ export async function fetchLinuxDoJson<T>(
       url.searchParams.set(key, String(value));
     }
   }
-  const response = await fetchWithTimeout(
+  const { response, text } = await fetchWithTimeout(
     url.toString(),
     withBrowserFetchIntent(
       {
@@ -874,10 +876,10 @@ export async function fetchLinuxDoJson<T>(
       },
       options.browserFetchIntent || { owner: 'feed', priority: 'foreground' }
     ),
-    options
+    options,
+    async (response) => ({ response, text: await response.text() })
   );
-  const text = await response.text();
-  return proveForumReadResponse(response, () => {
+  const result = await proveForumReadResponse(response, () => {
     if (isCloudflareChallengeResponse({ status: response.status, headers: response.headers, bodyText: text })) {
       throw new LinuxDoCloudflareError(response);
     }
@@ -902,6 +904,16 @@ export async function fetchLinuxDoJson<T>(
     if (requestOptions.requireObject && !isRecord(data)) throw new Error('linux.do 返回内容格式不正确');
     return data as T;
   });
+  return { data: result, response };
+}
+
+export async function fetchLinuxDoJson<T>(...args: Parameters<typeof fetchLinuxDoJsonResponse<T>>) {
+  return (await fetchLinuxDoJsonResponse<T>(...args)).data;
+}
+
+export async function fetchLinuxDoJsonWithMeta<T>(...args: Parameters<typeof fetchLinuxDoJsonResponse<T>>) {
+  const { data, response } = await fetchLinuxDoJsonResponse<T>(...args);
+  return { data, responseDateMs: parseHttpDate(response.headers.get('date')) };
 }
 
 function topicStreamState(data: unknown) {
@@ -934,6 +946,8 @@ function normalizeLinuxDoFeedRows(
     if (!isRecord(raw)) return [];
     const topic = normalizeTopic(raw, categoryMap, discourseOriginalPoster(raw, users));
     if (!topic) return [];
+    // Forum feed endpoints list ordinary topics even when they omit the archetype.
+    topic.isPrivateMessage ??= false;
     topic.pinned = isLinuxDoFeedPin(raw, category, sitePins) || undefined;
     if (readingScope && !topic.isPrivateMessage) {
       const malformedReading = hasMalformedLinuxDoReadingField(raw);

@@ -1,4 +1,4 @@
-import { readFileSync, statSync, writeFileSync } from 'node:fs';
+import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
@@ -17,11 +17,11 @@ export const RELEASE_SIGNING_ENV_NAMES = Object.freeze([
 
 export const RELEASE_REQUIRED_TRACKED_INPUTS = Object.freeze([
   '.env',
-  'patches/@shopify+flash-list+2.3.2.patch',
-  'patches/expo-image+57.0.4.patch',
-  'patches/expo-video+57.0.3.patch',
-  'patches/react-native-pager-view+9.0.4.patch',
-  'patches/react-native+0.86.3.patch',
+  'patches/@shopify+flash-list+2.3.3.patch',
+  'patches/expo-image+58.0.19.patch',
+  'patches/expo-video+58.0.14.patch',
+  'patches/react-native-pager-view+9.0.7.patch',
+  'patches/react-native+0.88.1.patch',
   'patches/react-native-webview+14.0.1.patch',
   'plugins/withAndroidGradleJvmMemory.js',
   'src/ui/composer/css.d.ts',
@@ -102,14 +102,25 @@ export function assertCleanReleaseCheckout(status) {
   }
 }
 
-export function assertTrackedReleaseInputs(output) {
-  const tracked = new Set(
-    String(output)
-      .split(/\r?\n/)
-      .map((file) => file.trim().replace(/\\/g, '/'))
-      .filter(Boolean)
-  );
-  const missing = RELEASE_REQUIRED_TRACKED_INPUTS.filter((file) => !tracked.has(file));
+/** @param {string} rootDir */
+export function listDependencyPatches(rootDir) {
+  /** @type {string[]} */
+  const patches = [];
+  /** @param {string} directory */
+  function scan(directory) {
+    for (const name of readdirSync(directory)) {
+      const file = path.join(directory, name);
+      if (statSync(file).isDirectory()) scan(file);
+      else if (name.endsWith('.patch')) patches.push(path.relative(rootDir, file).split(path.sep).join('/'));
+    }
+  }
+  scan(path.join(rootDir, 'patches'));
+  return patches.sort();
+}
+
+export function assertTrackedReleaseInputs(output, requiredInputs) {
+  const tracked = new Set(String(output).split('\0'));
+  const missing = requiredInputs.filter((file) => !tracked.has(file));
   if (missing.length) {
     throw new Error(`正式发布缺少已跟踪输入：${missing.join(', ')}`);
   }

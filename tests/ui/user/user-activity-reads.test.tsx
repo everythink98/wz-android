@@ -245,7 +245,10 @@ describe('NodeSeek profile error recovery', () => {
       await act(async () => {
         refresh = hook.result.current.refreshUser();
       });
-      await waitFor(() => expect(fixture.urls.map(laneFor).slice(-2)).toEqual(['topics', 'replies']));
+      await waitFor(() => {
+        expect(fixture.urls.map(laneFor).slice(-2)).toEqual(['topics', 'replies']);
+        expect(hook.result.current.userBusy).toBe(true);
+      });
       const beforeDuplicate = fixture.urls.length;
       const whileRefreshing = {
         headerBusy: hook.result.current.userBusy,
@@ -514,6 +517,7 @@ describe('Yaohuo user activity pagination', () => {
         await act(async () => {
           await loadMore();
         });
+        await waitFor(() => expect(continuation().hasMore).toBe(false));
         const afterRedirect = continuation();
         await act(async () => {
           await loadMore();
@@ -581,8 +585,10 @@ describe('Yaohuo user activity pagination', () => {
       });
 
       expect(fixture.urls.filter((url) => laneFor(url) === lane).map(pageNumber)).toEqual(forward ? [1, 2, 3] : [1, 2]);
-      expect(activity()).toHaveLength(initialCount + (forward ? 2 : 1));
-      expect(hasMore()).toBe(false);
+      await waitFor(() => {
+        expect(activity()).toHaveLength(initialCount + (forward ? 2 : 1));
+        expect(hasMore()).toBe(false);
+      });
     } finally {
       await hook.unmount();
     }

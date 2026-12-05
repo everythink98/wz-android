@@ -4,7 +4,7 @@ import { act, fireEvent, render, within, waitFor } from '../render';
 import React, { useState } from 'react';
 import { Animated, Platform, StyleSheet, View } from 'react-native';
 import { BottomTabBarHeightContext } from '@react-navigation/bottom-tabs';
-import { getAnimatedStyle } from 'react-native-reanimated';
+import { getNativeAnimatedStyle } from '../nativeHostMocks';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { projectContentSourcePreferences } from '@/domain/reader/contentSourcePreferences';
 import { FeedScreen } from '@/features/feed/FeedScreen';
@@ -1281,7 +1281,7 @@ describe('Feed loading', () => {
     mockActionOpacityTiming.mockImplementation(() => 0.4);
     const view = await render(renderFeed(false, [topic], { onCreateTopic }));
     const actionOpacity = () =>
-      getAnimatedStyle(view.getByTestId('feed-create-topic-action', { includeHiddenElements: true })).opacity;
+      getNativeAnimatedStyle(view.getByTestId('feed-create-topic-action', { includeHiddenElements: true })).opacity;
     const scroll = async (y: number) =>
       act(async () => {
         view.getByTestId('feed-outcome-data-all-default').props.onScroll({

@@ -8,7 +8,7 @@ function searchResponse() {
   });
 }
 
-function pagedSearch(dropped: ReadonlySet<number> = new Set()) {
+function pagedSearch(dropped: ReadonlySet<number> = new Set(), lengths = [50, 50, 50, 50]) {
   const requests: number[] = [];
   const fetcher = vi.fn(async (input: string) => {
     const url = new URL(input);
@@ -16,11 +16,12 @@ function pagedSearch(dropped: ReadonlySet<number> = new Set()) {
     if (url.origin !== 'https://linux.do' || !['/search', '/search.json'].includes(url.pathname))
       throw new Error(`Unexpected local search request: ${url.pathname}`);
     const page = Number(url.searchParams.get('page'));
-    if (!Number.isSafeInteger(page) || page < 1 || page > 4) throw new Error('Unexpected upstream search page');
+    if (!Number.isSafeInteger(page) || page < 1 || page > lengths.length)
+      throw new Error('Unexpected upstream search page');
     requests.push(page);
     return Response.json({
-      topics: Array.from({ length: 50 }, (_, index) => {
-        const id = (page - 1) * 50 + index + 1;
+      topics: Array.from({ length: lengths[page - 1]! }, (_, index) => {
+        const id = lengths.slice(0, page - 1).reduce((sum, length) => sum + length, 0) + index + 1;
         return {
           ...(dropped.has(id) ? {} : { id }),
           slug: `topic-${id}`,
@@ -31,20 +32,60 @@ function pagedSearch(dropped: ReadonlySet<number> = new Set()) {
       }),
       posts: [],
       users: [],
-      grouped_search_result: { more_full_page_results: page < 4 }
+      grouped_search_result: { more_full_page_results: page < lengths.length }
     });
   });
-  const read = (page: number, limit: number) =>
+  const read = (
+    page: number,
+    limit: number,
+    continuation?: Awaited<ReturnType<typeof searchLinuxDo>>['continuation']
+  ) =>
     searchLinuxDo('pagination', {
       fetcher,
       limit,
       page,
+      continuation,
       linuxDoAccess: { authenticated: true, userAgent: 'LinuxDo WebView UA' }
     });
   return { requests, read };
 }
 
 describe('linux.do search', () => {
+  it('returns a fully buffered tail without hitting a rate-limited transport', async () => {
+    const source = pagedSearch(new Set(), [35, 40]);
+    const first = await source.read(1, 50);
+    expect(first.items).toHaveLength(50);
+    expect(first.hasMore).toBe(true);
+
+    const fetcher = vi.fn(async () => new Response('', { status: 429 }));
+    const last = await searchLinuxDo('pagination', {
+      fetcher,
+      limit: 50,
+      page: 2,
+      continuation: first.continuation,
+      linuxDoAccess: { authenticated: true, userAgent: 'LinuxDo WebView UA' }
+    });
+    expect(last.items.map((item) => Number(item.id))).toEqual(Array.from({ length: 25 }, (_, index) => index + 51));
+    expect(last).toMatchObject({ hasMore: false, nextPage: null });
+    expect(source.requests).toEqual([1, 2]);
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [25, 25, 25, 25],
+    [25, 50, 10, 30]
+  ])('continues through origin pages %j without overlapping or reloading them', async (...lengths) => {
+    const source = pagedSearch(new Set(), lengths);
+    const first = await source.read(1, 50);
+    const second = await source.read(2, 50, first.continuation);
+    const responses = second.hasMore ? [first, second, await source.read(3, 50, second.continuation)] : [first, second];
+    const count = lengths.reduce((sum, length) => sum + length, 0);
+    expect(responses.flatMap((part) => part.items.map((item) => Number(item.id)))).toEqual(
+      Array.from({ length: count }, (_, index) => index + 1)
+    );
+    expect(responses.at(-1)).toMatchObject({ hasMore: false, nextPage: null });
+    expect(source.requests).toEqual([1, 2, 3, 4]);
+  });
   it('propagates rate limiting during the optional CSRF read and stops an empty server page', async () => {
     const limited = vi.fn(async (url: string) =>
       url.endsWith('/session/csrf.json') ? new Response('', { status: 429 }) : Response.json({ topics: [] })
@@ -59,19 +100,42 @@ describe('linux.do search', () => {
     expect(empty).toMatchObject({ hasMore: false, nextPage: null });
   });
   it.each([
-    ['standard', searchLinuxDo],
-    ['semantic', searchLinuxDoSemantic]
-  ] as const)('requires a topics array for %s, including empty searches', async (_name, search) => {
-    const read = (body: string) =>
-      search('android', {
-        linuxDoAccess: { authenticated: true, userAgent: 'search-test' },
-        fetcher: async (url: string) => (url.endsWith('/session/csrf.json') ? Response.json({}) : new Response(body))
+    ['standard', searchLinuxDo, { noMatches: true }],
+    ['semantic', searchLinuxDoSemantic, {}]
+  ] as const)(
+    'distinguishes the %s zero-match envelope from an incomplete or failed response',
+    async (_name, search, expected) => {
+      const read = (body: string) =>
+        search('android', {
+          linuxDoAccess: { authenticated: true, userAgent: 'search-test' },
+          fetcher: async (url: string) => (url.endsWith('/session/csrf.json') ? Response.json({}) : new Response(body))
+        });
+      const empty = { posts: [], grouped_search_result: { post_ids: [], error: null } };
+      await expect(read(JSON.stringify(empty))).resolves.toMatchObject({
+        items: [],
+        hasMore: false,
+        nextPage: null,
+        ...expected
       });
-    for (const body of ['', '{}', '{"errors":["unavailable"]}', '{"topics":null}']) {
-      await expect(read(body)).rejects.toThrow();
+      await expect(read('{"topics":[]}')).resolves.toMatchObject({ items: [], hasMore: false, ...expected });
+
+      for (const body of [
+        '',
+        '{}',
+        JSON.stringify({ ...empty, topics: null }),
+        JSON.stringify({ ...empty, topics: {} }),
+        JSON.stringify({ ...empty, posts: [{ id: 1, topic_id: 2 }] }),
+        JSON.stringify({ ...empty, grouped_search_result: { post_ids: [1] } }),
+        JSON.stringify({ ...empty, topics: [], grouped_search_result: { post_ids: [1] } })
+      ]) {
+        await expect(read(body)).rejects.toThrow();
+      }
+      await expect(
+        read(JSON.stringify({ ...empty, grouped_search_result: { post_ids: [], error: '原站搜索繁忙' } }))
+      ).rejects.toThrow('原站搜索繁忙');
+      await expect(read(JSON.stringify({ ...empty, topics: [], errors: ['请求受限'] }))).rejects.toThrow('请求受限');
     }
-    await expect(read('{"topics":[]}')).resolves.toMatchObject({ items: [], hasMore: false });
-  });
+  );
 
   it.each([undefined, {}, { authenticated: false }])(
     'refuses search without authenticated proof %j before transport',
@@ -141,14 +205,16 @@ describe('linux.do search', () => {
 
   it.each([30, 50])('preserves raw search windows and their requests when all rows parse (limit %s)', async (limit) => {
     const source = pagedSearch();
+    let continuation: Awaited<ReturnType<typeof searchLinuxDo>>['continuation'];
     for (const page of [1, 2, 3, 4]) {
-      const result = await source.read(page, limit);
+      const result = await source.read(page, limit, continuation);
+      continuation = result.continuation;
       expect(result.items.map((topic) => Number(topic.id))).toEqual(
         Array.from({ length: limit }, (_, index) => (page - 1) * limit + index + 1)
       );
       expect(result).toMatchObject({ hasMore: page * limit < 200, nextPage: page * limit < 200 ? page + 1 : null });
     }
-    expect(source.requests).toEqual(limit === 30 ? [1, 1, 2, 2, 2, 3] : [1, 2, 3, 4]);
+    expect(source.requests).toEqual(limit === 30 ? [1, 2, 3] : [1, 2, 3, 4]);
   });
 
   it.each([30, 50])(
@@ -157,8 +223,10 @@ describe('linux.do search', () => {
       const dropped = new Set([1, 12, 25]);
       const source = pagedSearch(dropped);
       const ids: number[] = [];
+      let continuation: Awaited<ReturnType<typeof searchLinuxDo>>['continuation'];
       for (const page of [1, 2, 3, 4]) {
-        const result = await source.read(page, limit);
+        const result = await source.read(page, limit, continuation);
+        continuation = result.continuation;
         const pageIds = result.items.map((topic) => Number(topic.id));
         expect(pageIds).toEqual(
           Array.from({ length: limit }, (_, index) => (page - 1) * limit + index + 1).filter((id) => !dropped.has(id))
@@ -168,7 +236,7 @@ describe('linux.do search', () => {
       }
       expect(ids).toEqual(Array.from({ length: limit * 4 }, (_, index) => index + 1).filter((id) => !dropped.has(id)));
       expect(new Set(ids).size).toBe(ids.length);
-      expect(source.requests).toEqual(limit === 30 ? [1, 1, 2, 2, 2, 3] : [1, 2, 3, 4]);
+      expect(source.requests).toEqual(limit === 30 ? [1, 2, 3] : [1, 2, 3, 4]);
     }
   );
 
@@ -176,9 +244,10 @@ describe('linux.do search', () => {
     'continues after a completely malformed raw window without filling from the next window (limit %s)',
     async (limit) => {
       const source = pagedSearch(new Set(Array.from({ length: limit }, (_, index) => index + 1)));
-      await expect(source.read(1, limit)).resolves.toMatchObject({ items: [], hasMore: true, nextPage: 2 });
+      const first = await source.read(1, limit);
+      expect(first).toMatchObject({ items: [], hasMore: true, nextPage: 2 });
       expect(source.requests).toEqual([1]);
-      const next = await source.read(2, limit);
+      const next = await source.read(2, limit, first.continuation);
       expect(next.items.map((topic) => Number(topic.id))).toEqual(
         Array.from({ length: limit }, (_, index) => limit + index + 1)
       );
@@ -188,7 +257,7 @@ describe('linux.do search', () => {
   it('ends at an exhausted raw tail even when every returned row is malformed', async () => {
     const source = pagedSearch(new Set(Array.from({ length: 20 }, (_, index) => 181 + index)));
     await expect(source.read(7, 30)).resolves.toMatchObject({ items: [], hasMore: false, nextPage: null });
-    expect(source.requests).toEqual([4]);
+    expect(source.requests).toEqual([1, 2, 3, 4]);
   });
 
   it('retains fractional Array.slice endpoints without fetching past the requested raw interval', async () => {
@@ -203,9 +272,7 @@ describe('linux.do search', () => {
       { page: Infinity, limit: 30 },
       { page: 1, limit: Infinity }
     ]) {
-      const fetcher = vi.fn(async (input: string) =>
-        input.endsWith('/session/csrf.json') ? Response.json({ csrf: 'number-token' }) : searchResponse()
-      );
+      const fetcher = vi.fn(async () => searchResponse());
       await expect(
         searchLinuxDo('number boundary', {
           ...options,
@@ -213,8 +280,7 @@ describe('linux.do search', () => {
           linuxDoAccess: { authenticated: true, userAgent: 'LinuxDo WebView UA' }
         })
       ).resolves.toMatchObject({ items: [], hasMore: false, nextPage: null });
-      expect.soft(fetcher).toHaveBeenCalledTimes(1);
-      expect(fetcher.mock.calls[0]![0]).toBe('https://linux.do/session/csrf.json');
+      expect(fetcher).not.toHaveBeenCalled();
     }
   });
 

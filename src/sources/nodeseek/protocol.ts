@@ -20,6 +20,9 @@ import { isNodeSeekHost, sourceCatalog } from '@/domain/forum/sourceCatalog';
 
 export const NODESEEK_BASE_URL: string = sourceCatalog.nodeseek.baseUrl;
 export const NODESEEK_FLOORS_PER_PAGE = 10;
+// The site's search rejection template renders a centered message in place of results.
+export const NODESEEK_SEARCH_REJECTION_SELECTOR =
+  '#nsk-body > #nsk-body-left > div[style*="justify-content"][style*="2rem"] > div[style*="line-height"]:only-child';
 
 export type NodeSeekPageDocument = {
   embedded: Record<string, unknown> | null;

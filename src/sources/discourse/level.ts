@@ -1,6 +1,6 @@
 import { isRecord } from '@/domain/forum/html';
 
-export interface DiscourseLevelRequirement {
+export type DiscourseLevelRequirement = {
   key:
     | 'days_visited'
     | 'likes_given'
@@ -11,28 +11,17 @@ export interface DiscourseLevelRequirement {
     | 'time_read'
     | `connect:${string}`;
   label: string;
-  current: number;
   required: number;
   met: boolean;
-  direction: 'minimum' | 'maximum';
   ratio: number;
   displayCurrent: string;
   displayRequired: string;
   unit?: 'seconds';
   change?: number;
   displayChange?: string;
-}
+} & ({ direction: 'minimum'; current: number | undefined } | { direction: 'maximum'; current: number });
 
-interface DiscourseActivityStats {
-  daysVisited: number;
-  topicsEntered: number;
-  postsReadCount: number;
-  timeRead: number;
-  likesGiven: number;
-  likesReceived: number;
-  postCount: number;
-  topicCount: number;
-}
+type DiscourseActivityStats = ReturnType<typeof activityFromSummary>;
 
 export interface DiscourseLevelProfile {
   username: string;
@@ -72,22 +61,8 @@ const LEVEL_REQUIREMENTS: Record<number, LevelRequirementConfig[]> = {
     { key: 'topics_entered', label: '浏览话题', required: 20 },
     { key: 'posts_read_count', label: '已读帖子', required: 100 },
     { key: 'time_read', label: '阅读时长', required: 3600, unit: 'seconds' }
-  ],
-  2: [
-    { key: 'days_visited', label: '访问天数', required: 50 },
-    { key: 'likes_given', label: '送出赞', required: 30 },
-    { key: 'likes_received', label: '获赞', required: 20 },
-    { key: 'post_count', label: '帖子数量', required: 10 },
-    { key: 'topics_entered', label: '浏览话题', required: 500 },
-    { key: 'posts_read_count', label: '已读帖子', required: 20000 },
-    { key: 'time_read', label: '阅读时长', required: 36000, unit: 'seconds' }
   ]
 };
-
-export function numberValue(value: unknown) {
-  const number = Number(value);
-  return Number.isFinite(number) && number > 0 ? number : 0;
-}
 
 export function discourseAccountCount(value: unknown) {
   if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) return undefined;
@@ -127,27 +102,24 @@ export function displayDiscourseLevelChange(value: number, unit?: DiscourseLevel
   return `较上次 ${value > 0 ? '+' : '-'}${displayNumber(Math.abs(value), unit)}`;
 }
 
-function activityFromSummary(summary: DiscourseSummaryInput): DiscourseActivityStats {
+function activityFromSummary(summary: DiscourseSummaryInput) {
   return {
-    daysVisited: numberValue(summary.days_visited),
-    topicsEntered: numberValue(summary.topics_entered),
-    postsReadCount: numberValue(summary.posts_read_count),
-    timeRead: numberValue(summary.time_read),
-    likesGiven: numberValue(summary.likes_given),
-    likesReceived: numberValue(summary.likes_received),
-    postCount: numberValue(summary.post_count),
-    topicCount: numberValue(summary.topic_count)
+    daysVisited: discourseAccountCount(summary.days_visited),
+    topicsEntered: discourseAccountCount(summary.topics_entered),
+    postsReadCount: discourseAccountCount(summary.posts_read_count),
+    timeRead: discourseAccountCount(summary.time_read),
+    likesGiven: discourseAccountCount(summary.likes_given),
+    likesReceived: discourseAccountCount(summary.likes_received),
+    postCount: discourseAccountCount(summary.post_count),
+    topicCount: discourseAccountCount(summary.topic_count)
   };
-}
-
-function rawRequirementValue(summary: DiscourseSummaryInput, key: DiscourseLevelRequirement['key']) {
-  return numberValue(summary[key]);
 }
 
 function levelRequirementsMet(summary: DiscourseSummaryInput, level: number) {
   const requirements = LEVEL_REQUIREMENTS[level];
   return Boolean(
-    requirements?.length && requirements.every((item) => rawRequirementValue(summary, item.key) >= item.required)
+    requirements?.length &&
+    requirements.every((item) => (discourseAccountCount(summary[item.key]) ?? -1) >= item.required)
   );
 }
 
@@ -167,16 +139,25 @@ function levelValue(summary: DiscourseSummaryInput, user: Record<string, unknown
 
 function noteForLevel(level: number) {
   if (level >= 4) {
-    return '4 级通常由人工授予，这里只显示当前活跃数据。';
+    return '4 级由人工授予。';
   }
-  if (level >= 2) {
-    return '2 级以上涉及最近 100 天等滚动规则，此处为参考进度。';
+  if (level === 3) {
+    return '保持 3 级的要求由 Connect 提供。';
+  }
+  if (level === 2) {
+    return '升 3 级的要求由 Connect 提供。';
   }
   return '按 Discourse 信任等级规则和本机读取到的统计估算。';
 }
 
-function targetLevelFor(level: number) {
-  return level >= 4 ? null : level + 1;
+export function formatDiscourseLevelHeading({
+  currentLevel,
+  targetLevel
+}: Pick<DiscourseLevelProfile, 'currentLevel' | 'targetLevel'>) {
+  const level = `LV ${currentLevel}`;
+  if (currentLevel === 3) return `${level} · 保持 3 级`;
+  if (currentLevel >= 4) return `${level} · 人工授予`;
+  return targetLevel === null ? level : `${level} → LV ${targetLevel}`;
 }
 
 export function buildDiscourseLevelProfileFromSummary(summaryInput: DiscourseSummaryInput): DiscourseLevelProfile {
@@ -184,8 +165,8 @@ export function buildDiscourseLevelProfileFromSummary(summaryInput: DiscourseSum
   const username = String(summaryInput.username || user.username || '').trim();
   const currentLevel = levelValue(summaryInput, user);
   const requirements = (LEVEL_REQUIREMENTS[currentLevel] || []).map((config) => {
-    const current = rawRequirementValue(summaryInput, config.key);
-    const met = current >= config.required;
+    const current = discourseAccountCount(summaryInput[config.key]);
+    const met = current !== undefined && current >= config.required;
     return {
       key: config.key,
       label: config.label,
@@ -193,8 +174,8 @@ export function buildDiscourseLevelProfileFromSummary(summaryInput: DiscourseSum
       required: config.required,
       met,
       direction: 'minimum' as const,
-      ratio: config.required > 0 ? Math.min(current / config.required, 1) : met ? 1 : 0,
-      displayCurrent: displayNumber(current, config.unit),
+      ratio: current === undefined ? 0 : Math.min(current / config.required, 1),
+      displayCurrent: current === undefined ? '—' : displayNumber(current, config.unit),
       displayRequired: displayNumber(config.required, config.unit),
       ...(config.unit ? { unit: config.unit } : {})
     };
@@ -204,9 +185,9 @@ export function buildDiscourseLevelProfileFromSummary(summaryInput: DiscourseSum
     username: username || 'unknown',
     displayName: typeof user.name === 'string' ? user.name : undefined,
     currentLevel,
-    targetLevel: targetLevelFor(currentLevel),
+    targetLevel: currentLevel < 3 ? currentLevel + 1 : null,
     source: 'summary',
-    estimate: true,
+    estimate: requirements.length > 0,
     note: noteForLevel(currentLevel),
     requirements,
     activity: activityFromSummary(summaryInput),

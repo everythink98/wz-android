@@ -1997,7 +1997,7 @@
       "argument": "resize 投递捕获本次递增 generation 与尺寸。source、recyclingKey 和销毁使旧代失效。Runnable 到达后代际、尺寸、attach、source 任何一项不匹配即返回。",
       "boundary": "核对安装 SDK 与仓库 patch 中的本路径，假定 Android UI 线程顺序和 generation 未回绕。未测实际 Glide 重载帧。",
       "tests": [
-        "patches/expo-image+57.0.4.patch",
+        "patches/expo-image+58.0.19.patch",
         "tests/tooling/patch-artifacts.test.ts",
         "node_modules/expo-image/android/src/test/java/expo/modules/image/ExpoImageViewWrapperTest.kt",
         "tests/ui/topic/topic-image-loading.test.tsx"
@@ -2065,7 +2065,7 @@
       "argument": "Controller 创建时选定不可变的 requestGeneration listener。后续 View prop 更新只影响后建的 listener。当前 controller 事件的 generation 因而等于构建时的值。",
       "boundary": "JS 侧要提供并比较 generation 才能据此拒旧事件。Fresco 的底层时序和无 generation 的公共 API 不在此推导内。",
       "tests": [
-        "patches/react-native+0.86.3.patch",
+        "patches/react-native+0.88.1.patch",
         "tests/tooling/patch-artifacts.test.ts",
         "node_modules/react-native/ReactAndroid/src/test/java/com/facebook/react/views/image/ReactImageViewEventTest.kt"
       ]
@@ -2079,7 +2079,7 @@
       "argument": "禁用配置时清空弱引用和采样。启用后仅对仍属当前容器的子项比较新旧 frame，再请求按差值滚动并维护 correction。对应 scroll 派发使用更新后的 offset。",
       "boundary": "局部旧锚拒收得到证明。子项重排的物理位置需 Android 布局和滚动数据一致。",
       "tests": [
-        "patches/react-native+0.86.3.patch",
+        "patches/react-native+0.88.1.patch",
         "tests/tooling/patch-artifacts.test.ts",
         "node_modules/react-native/ReactAndroid/src/test/java/com/facebook/react/views/scroll/MaintainVisibleScrollPositionHelperTest.kt"
       ]
@@ -2093,7 +2093,7 @@
       "argument": "初始没有领取手势。开始后设置 nativeGestureStarted。UP/CANCEL 清理已领取手势，重复终止不再通知。清理临时进度层受 CANCEL 且未处于业务 isRefreshing 的分支约束。",
       "boundary": "Android 必须将 UP 或 CANCEL 投递到这个视图。指示器的最后一帧呈现由 SwipeRefreshLayout 实现。",
       "tests": [
-        "patches/react-native+0.86.3.patch",
+        "patches/react-native+0.88.1.patch",
         "tests/tooling/patch-artifacts.test.ts",
         "node_modules/react-native/ReactAndroid/src/test/java/com/facebook/react/views/swiperefresh/ReactSwipeRefreshLayoutTest.kt"
       ]
@@ -2107,7 +2107,7 @@
       "argument": "首次透明时保留已有 native Drawable，下次查询用当前 RN composite 的 nativeBackground 或原引用。恢复分支将同实例放回再清保存槽，保持 composite 的其他属性。",
       "boundary": "需要真实 Drawable/Android 视图的语义。像素和对象替换的外部所有者不在归纳内。",
       "tests": [
-        "patches/react-native+0.86.3.patch",
+        "patches/react-native+0.88.1.patch",
         "tests/tooling/patch-artifacts.test.ts",
         "node_modules/react-native/ReactAndroid/src/test/java/com/facebook/react/views/textinput/ReactTextInputUnderlineBackgroundTest.kt"
       ]
@@ -4221,7 +4221,7 @@
     },
     {
       "id": "PL-PATCH-animated-props-settlement",
-      "owner": "patches/react-native-reanimated+4.5.5.patch",
+      "owner": "patches/react-native-reanimated+4.7.1.patch",
       "symbol": "AnimatedPropsRegistry",
       "historicalDisposition": "validated",
       "batch": 26,

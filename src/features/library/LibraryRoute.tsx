@@ -168,8 +168,7 @@ export function LibraryRoute() {
     for (const record of records) {
       if (!('topic' in record)) continue;
       const { topic } = record;
-      if (topic.source !== 'linuxdo' || topic.isPrivateMessage || runtime.reader.data.history[`linuxdo:${topic.id}`])
-        continue;
+      if (topic.source !== 'linuxdo' || runtime.reader.data.history[`linuxdo:${topic.id}`]) continue;
       const key = `${readingScope}:${topic.id}`;
       if (readingAttempts.current.has(key)) continue;
       readingAttempts.current.add(key);

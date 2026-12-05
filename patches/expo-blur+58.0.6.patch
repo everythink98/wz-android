@@ -1,10 +1,10 @@
 diff --git a/node_modules/expo-blur/android/build.gradle b/node_modules/expo-blur/android/build.gradle
-index 56c71d5..dae4cab 100644
+index 13888a0..b7e5773 100644
 --- a/node_modules/expo-blur/android/build.gradle
 +++ b/node_modules/expo-blur/android/build.gradle
-@@ -12,8 +12,13 @@
+@@ -12,8 +12,13 @@ android {
      versionCode 1
-     versionName "57.0.3"
+     versionName "58.0.6"
    }
 +  testOptions.unitTests.includeAndroidResources = true
  }
@@ -16,34 +16,331 @@ index 56c71d5..dae4cab 100644
 +  testImplementation 'org.robolectric:robolectric:4.16'
 +  testImplementation 'org.mockito:mockito-inline:3.12.4'
  }
-diff --git a/node_modules/expo-blur/android/src/main/java/expo/modules/blur/ExpoBlurTargetView.kt b/node_modules/expo-blur/android/src/main/java/expo/modules/blur/ExpoBlurTargetView.kt
-index 7089679..c8a777d 100644
---- a/node_modules/expo-blur/android/src/main/java/expo/modules/blur/ExpoBlurTargetView.kt
-+++ b/node_modules/expo-blur/android/src/main/java/expo/modules/blur/ExpoBlurTargetView.kt
-@@ -109,6 +109,23 @@ class ExpoBlurTargetView(context: Context, appContext: AppContext) : ExpoView(co
-     return blurTargetView.indexOfChild(child)
+diff --git a/node_modules/expo-blur/android/src/main/java/eightbitlab/com/blurview/ViewportBlurView.kt b/node_modules/expo-blur/android/src/main/java/eightbitlab/com/blurview/ViewportBlurView.kt
+new file mode 100644
+index 0000000..6e7902a
+--- /dev/null
++++ b/node_modules/expo-blur/android/src/main/java/eightbitlab/com/blurview/ViewportBlurView.kt
+@@ -0,0 +1,93 @@
++package eightbitlab.com.blurview
++
++import android.content.Context
++import android.graphics.Canvas
++import android.graphics.Color
++import android.graphics.RenderEffect
++import android.graphics.RenderNode
++import android.graphics.Shader
++import android.graphics.drawable.Drawable
++import androidx.annotation.RequiresApi
++import kotlin.math.ceil
++
++open class ViewportBlurView(context: Context) : BlurView(context) {
++  @RequiresApi(31)
++  fun setupViewport(target: BlurTarget): BlurViewFacade {
++    blurController.destroy()
++    return ViewportBlurController(this, target).also { blurController = it }
++  }
++}
++
++@RequiresApi(31)
++private class ViewportBlurController(
++  private val view: BlurView,
++  private val target: BlurTarget,
++) : RenderNodeBlurController(view, target, Color.TRANSPARENT, BlurController.DEFAULT_SCALE_FACTOR, true) {
++  private val viewport = RenderNode("Blur viewport")
++  private val targetLocation = IntArray(2)
++  private val viewLocation = IntArray(2)
++  private var clearDrawable: Drawable? = null
++  private var tint = Color.TRANSPARENT
++  private var outset = 0
++  private var enabled = true
++
++  override fun setFrameClearDrawable(drawable: Drawable?): BlurViewFacade {
++    clearDrawable = drawable
++    return super.setFrameClearDrawable(drawable)
++  }
++
++  override fun setOverlayColor(color: Int): BlurViewFacade {
++    tint = color
++    return super.setOverlayColor(color)
++  }
++
++  override fun setBlurEnabled(enabled: Boolean): BlurViewFacade {
++    this.enabled = enabled
++    return super.setBlurEnabled(enabled)
++  }
++
++  override fun setBlurRadius(radius: Float): BlurViewFacade {
++    val pixels = radius * BlurController.DEFAULT_SCALE_FACTOR
++    // Keep the filter's kernel around the visible region and clamp at the real target edges.
++    outset = ceil(pixels * 3).toInt()
++    viewport.setRenderEffect(RenderEffect.createBlurEffect(pixels, pixels, Shader.TileMode.CLAMP))
++    return super.setBlurRadius(radius)
++  }
++
++  override fun draw(canvas: Canvas): Boolean {
++    if (!enabled) return true
++    if (!canvas.isHardwareAccelerated) return super.draw(canvas)
++    val source = target.renderNode
++    if (!source.hasDisplayList() || target.width == 0 || target.height == 0 || view.width == 0 || view.height == 0)
++      return super.draw(canvas)
++
++    target.getLocationOnScreen(targetLocation)
++    view.getLocationOnScreen(viewLocation)
++    val x = viewLocation[0] - targetLocation[0]
++    val y = viewLocation[1] - targetLocation[1]
++    val left = maxOf(x - outset, 0)
++    val top = maxOf(y - outset, 0)
++    val right = minOf(x + view.width + outset, target.width)
++    val bottom = minOf(y + view.height + outset, target.height)
++    val save = canvas.save()
++    canvas.clipRect(0, 0, view.width, view.height)
++    if (right > left && bottom > top) {
++      viewport.setPosition(left - x, top - y, right - x, bottom - y)
++      val recording = viewport.beginRecording()
++      recording.translate(-left.toFloat(), -top.toFloat())
++      clearDrawable?.draw(recording)
++      recording.drawRenderNode(source)
++      viewport.endRecording()
++      canvas.drawRenderNode(viewport)
++    }
++    Noise.apply(canvas, view.context, view.width, view.height)
++    if (tint != Color.TRANSPARENT) canvas.drawColor(tint)
++    canvas.restoreToCount(save)
++    return true
++  }
++
++  override fun destroy() {
++    viewport.discardDisplayList()
++    super.destroy()
++  }
++}
+diff --git a/node_modules/expo-blur/android/src/main/java/expo/modules/blur/BlurModule.kt b/node_modules/expo-blur/android/src/main/java/expo/modules/blur/BlurModule.kt
+index 9a6fc1c..61d07d1 100644
+--- a/node_modules/expo-blur/android/src/main/java/expo/modules/blur/BlurModule.kt
++++ b/node_modules/expo-blur/android/src/main/java/expo/modules/blur/BlurModule.kt
+@@ -16,6 +16,10 @@ class BlurModule : Module() {
+         view.setBlurTargetId(blurTargetId)
+       }
+ 
++      Prop("pauseWhenHidden") { view, pause: Boolean? ->
++        view.setPauseWhenHidden(pause == true)
++      }
++
+       Prop("intensity") { view: ExpoBlurView, intensity: Float ->
+         view.setBlurRadius(intensity)
+       }
+@@ -39,6 +43,10 @@ class BlurModule : Module() {
+       OnViewDidUpdateProps { view: ExpoBlurView ->
+         view.applyTint()
+       }
++
++      OnViewDestroys { view: ExpoBlurView ->
++        view.stopBlurUpdates()
++      }
+     }
+ 
+     View(ExpoBlurTargetView::class) {
+diff --git a/node_modules/expo-blur/android/src/main/java/expo/modules/blur/ExpoBlurView.kt b/node_modules/expo-blur/android/src/main/java/expo/modules/blur/ExpoBlurView.kt
+index 213c076..dce43f7 100644
+--- a/node_modules/expo-blur/android/src/main/java/expo/modules/blur/ExpoBlurView.kt
++++ b/node_modules/expo-blur/android/src/main/java/expo/modules/blur/ExpoBlurView.kt
+@@ -8,7 +8,7 @@ import android.graphics.Path
+ import android.graphics.RectF
+ import android.os.Build
+ import android.util.TypedValue
+-import eightbitlab.com.blurview.BlurView
++import eightbitlab.com.blurview.ViewportBlurView
+ import expo.modules.blur.enums.BlurMethod
+ import expo.modules.blur.enums.TintStyle
+ import expo.modules.kotlin.AppContext
+@@ -38,8 +38,23 @@ class ExpoBlurView(context: Context, appContext: AppContext) : ExpoView(context,
+   private val clippingRect = RectF()
+   private var borderRadii = FloatArray(8)
+   private var needsClippingPathUpdate = true
++  private var pauseWhileHidden = false
++  private var blurUpdatesEnabled = false
++  private var aggregatedVisible = false
++
++  private val blurView = object : ViewportBlurView(context) {
++    override fun onAttachedToWindow() {
++      super.onAttachedToWindow()
++      aggregatedVisible = isShown && windowVisibility == VISIBLE
++      if (pauseWhileHidden) setBlurAutoUpdate(blurUpdatesEnabled && aggregatedVisible)
++    }
+ 
+-  private val blurView = BlurView(context).also {
++    override fun onVisibilityAggregated(isVisible: Boolean) {
++      super.onVisibilityAggregated(isVisible)
++      aggregatedVisible = isVisible
++      if (pauseWhileHidden) setBlurAutoUpdate(blurUpdatesEnabled && isVisible)
++    }
++  }.also {
+     it.layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
+     addView(it)
+   }
+@@ -57,6 +72,17 @@ class ExpoBlurView(context: Context, appContext: AppContext) : ExpoView(context,
+     invalidate()
    }
  
-+  // Screens traverses the proxied children; their real parent must retain them during pop.
-+  override fun startViewTransition(view: View) {
-+    if (view === blurTargetView) {
-+      super.startViewTransition(view)
-+    } else {
-+      blurTargetView.startViewTransition(view)
-+    }
++  fun stopBlurUpdates() {
++    blurUpdatesEnabled = false
++    blurView.setBlurAutoUpdate(false)
 +  }
 +
-+  override fun endViewTransition(view: View) {
-+    if (view === blurTargetView) {
-+      super.endViewTransition(view)
-+    } else {
-+      blurTargetView.endViewTransition(view)
-+    }
++  fun setPauseWhenHidden(pause: Boolean) {
++    if (pauseWhileHidden == pause) return
++    pauseWhileHidden = pause
++    applyBlurAutoUpdate()
 +  }
 +
-   override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-     val width = MeasureSpec.getSize(widthMeasureSpec)
-     val height = MeasureSpec.getSize(heightMeasureSpec)
+   fun setBlurTargetId(blurTargetId: Int?) {
+     if (blurTargetId == this.blurTargetId) {
+       return
+@@ -89,52 +115,16 @@ class ExpoBlurView(context: Context, appContext: AppContext) : ExpoView(context,
+         applyBlurViewRadiusCompat(true, radius)
+       }
+ 
+-      BlurMethod.DIMEZIS_BLUR_VIEW_SDK_31_PLUS -> {
++      BlurMethod.DIMEZIS_VIEWPORT, BlurMethod.DIMEZIS_BLUR_VIEW_SDK_31_PLUS -> {
+         applyBlurViewRadiusCompat(Build.VERSION.SDK_INT >= 31, radius)
+       }
+     }
+   }
+ 
+   fun setBlurMethod(method: BlurMethod) {
++    if (blurMethod == method) return
+     blurMethod = method
+-    // re-configure if the method was changed from none -> dimezis at runtime
+-    if (method != BlurMethod.NONE && blurConfiguration != BlurViewConfiguration.DIMEZIS) {
+-      configureBlurView()
+-      applyTint()
+-      setBlurRadius(blurRadius)
+-    }
+-
+-    val safeMethod = if (blurTarget != null) {
+-      method
+-    } else {
+-      BlurMethod.NONE
+-    }
+-
+-    if (blurConfiguration == BlurViewConfiguration.UNCONFIGURED) {
+-      return
+-    }
+-
+-    when (safeMethod) {
+-      BlurMethod.NONE -> {
+-        blurView.setBlurEnabled(false)
+-      }
+-
+-      BlurMethod.DIMEZIS_BLUR_VIEW -> {
+-        blurView.setBlurEnabled(true)
+-        setBackgroundColor(Color.TRANSPARENT)
+-      }
+-
+-      BlurMethod.DIMEZIS_BLUR_VIEW_SDK_31_PLUS -> {
+-        val isNewSdk = Build.VERSION.SDK_INT >= 31
+-        blurView.setBlurEnabled(isNewSdk)
+-
+-        if (isNewSdk) {
+-          this.setBackgroundColor(Color.TRANSPARENT)
+-        }
+-      }
+-    }
+-    // Update of the blur to the current blurRadius value
+-    setBlurRadius(blurRadius)
++    configureBlurView()
+   }
+ 
+   fun applyBlurReduction(reductionFactor: Float) {
+@@ -156,7 +146,7 @@ class ExpoBlurView(context: Context, appContext: AppContext) : ExpoView(context,
+         applyBlurViewOverlayColorCompat(true)
+       }
+ 
+-      BlurMethod.DIMEZIS_BLUR_VIEW_SDK_31_PLUS -> {
++      BlurMethod.DIMEZIS_VIEWPORT, BlurMethod.DIMEZIS_BLUR_VIEW_SDK_31_PLUS -> {
+         applyBlurViewOverlayColorCompat(Build.VERSION.SDK_INT >= 31)
+       }
+     }
+@@ -192,9 +182,15 @@ class ExpoBlurView(context: Context, appContext: AppContext) : ExpoView(context,
+   }
+ 
+   private fun configureBlurView() {
+-    if (blurTarget == null || blurMethod == BlurMethod.NONE) {
++    // setupWith destroys the old controller without removing its pre-draw listener.
++    stopBlurUpdates()
++    if (blurTarget == null || blurMethod == BlurMethod.NONE ||
++      (Build.VERSION.SDK_INT < 31 &&
++        (blurMethod == BlurMethod.DIMEZIS_BLUR_VIEW_SDK_31_PLUS || blurMethod == BlurMethod.DIMEZIS_VIEWPORT))
++    ) {
+       blurView.setBlurEnabled(false)
+       blurConfiguration = BlurViewConfiguration.NONE
++      setBackgroundColor(tint.toBlurEffect(blurRadius))
+       return
+     }
+ 
+@@ -204,11 +200,17 @@ class ExpoBlurView(context: Context, appContext: AppContext) : ExpoView(context,
+     val dimezisBlurTarget = blurTarget?.blurTargetView
+       ?: throw BlurViewConfigurationException("The BlurView targeting blur target with id: $blurTargetId couldn't find the target")
+ 
+-    blurView.setupWith(dimezisBlurTarget)
+-      .setFrameClearDrawable(decorView.background)
+-      .setBlurRadius(blurRadius / blurReduction)
+-
++    val controller =
++      if (Build.VERSION.SDK_INT >= 31 && blurMethod == BlurMethod.DIMEZIS_VIEWPORT) {
++        blurView.setupViewport(dimezisBlurTarget)
++      } else {
++        blurView.setupWith(dimezisBlurTarget)
++      }
++    controller.setFrameClearDrawable(decorView.background)
+     blurConfiguration = BlurViewConfiguration.DIMEZIS
++    setBackgroundColor(Color.TRANSPARENT)
++    applyBlurViewOverlayColorCompat(true)
++    applyBlurViewRadiusCompat(true, blurRadius)
+   }
+ 
+   /**
+@@ -224,9 +226,13 @@ class ExpoBlurView(context: Context, appContext: AppContext) : ExpoView(context,
+     if (useBlur && blurTarget != null) {
+       // When setting a blur directly to 0 a "nativePtr is null" exception is thrown
+       // https://issuetracker.google.com/issues/241546169
+-      blurView.setBlurEnabled(radius != 0f)
+-      if (radius > 0f) {
+-        blurView.setBlurRadius(radius / blurReduction)
++      val effectiveRadius = radius / blurReduction
++      val enabled = effectiveRadius.isFinite() && effectiveRadius > 0f
++      blurView.setBlurEnabled(enabled)
++      blurUpdatesEnabled = enabled
++      applyBlurAutoUpdate()
++      if (enabled) {
++        blurView.setBlurRadius(effectiveRadius)
+         blurView.invalidate()
+       }
+     } else {
+@@ -234,6 +240,10 @@ class ExpoBlurView(context: Context, appContext: AppContext) : ExpoView(context,
+     }
+   }
+ 
++  private fun applyBlurAutoUpdate() {
++    blurView.setBlurAutoUpdate(blurUpdatesEnabled && (!pauseWhileHidden || aggregatedVisible))
++  }
++
+   private fun applyBlurViewOverlayColorCompat(useBlurView: Boolean) {
+     if (useBlurView && blurTarget != null) {
+       blurView.setOverlayColor(tint.toBlurEffect(blurRadius))
+diff --git a/node_modules/expo-blur/android/src/main/java/expo/modules/blur/enums/BlurMethod.kt b/node_modules/expo-blur/android/src/main/java/expo/modules/blur/enums/BlurMethod.kt
+index d6d3982..ebe70fc 100644
+--- a/node_modules/expo-blur/android/src/main/java/expo/modules/blur/enums/BlurMethod.kt
++++ b/node_modules/expo-blur/android/src/main/java/expo/modules/blur/enums/BlurMethod.kt
+@@ -5,5 +5,6 @@ import expo.modules.kotlin.types.Enumerable
+ enum class BlurMethod(val value: String) : Enumerable {
+   NONE("none"),
+   DIMEZIS_BLUR_VIEW("dimezisBlurView"),
+-  DIMEZIS_BLUR_VIEW_SDK_31_PLUS("dimezisBlurViewSdk31Plus")
++  DIMEZIS_BLUR_VIEW_SDK_31_PLUS("dimezisBlurViewSdk31Plus"),
++  DIMEZIS_VIEWPORT("dimezisViewport")
+ }
 diff --git a/node_modules/expo-blur/android/src/test/java/expo/modules/blur/ExpoBlurTargetViewTest.kt b/node_modules/expo-blur/android/src/test/java/expo/modules/blur/ExpoBlurTargetViewTest.kt
 new file mode 100644
 index 0000000..6e55d54
@@ -105,192 +402,9 @@ index 0000000..6e55d54
 +    bitmap.recycle()
 +  }
 +}
-diff --git a/node_modules/expo-blur/android/src/main/java/expo/modules/blur/ExpoBlurView.kt b/node_modules/expo-blur/android/src/main/java/expo/modules/blur/ExpoBlurView.kt
-index 71344c8d..0a0d4fb9 100644
---- a/node_modules/expo-blur/android/src/main/java/expo/modules/blur/ExpoBlurView.kt
-+++ b/node_modules/expo-blur/android/src/main/java/expo/modules/blur/ExpoBlurView.kt
-@@ -4,7 +4,7 @@ import android.annotation.SuppressLint
- import android.content.Context
- import android.graphics.Color
- import android.os.Build
--import eightbitlab.com.blurview.BlurView
-+import eightbitlab.com.blurview.ViewportBlurView
- import expo.modules.blur.enums.BlurMethod
- import expo.modules.blur.enums.TintStyle
- import expo.modules.kotlin.AppContext
-@@ -30,12 +30,38 @@ class ExpoBlurView(context: Context, appContext: AppContext) : ExpoView(context,
-   private var blurConfiguration = BlurViewConfiguration.NONE
-   private var blurTargetId: Int? = null
-   private var blurTarget: ExpoBlurTargetView? = null
-+  private var pauseWhileHidden = false
-+  private var blurUpdatesEnabled = false
-+  private var aggregatedVisible = false
-+
-+  private val blurView = object : ViewportBlurView(context) {
-+    override fun onAttachedToWindow() {
-+      super.onAttachedToWindow()
-+      aggregatedVisible = isShown && windowVisibility == VISIBLE
-+      if (pauseWhileHidden) setBlurAutoUpdate(blurUpdatesEnabled && aggregatedVisible)
-+    }
- 
--  private val blurView = BlurView(context).also {
-+    override fun onVisibilityAggregated(isVisible: Boolean) {
-+      super.onVisibilityAggregated(isVisible)
-+      aggregatedVisible = isVisible
-+      if (pauseWhileHidden) setBlurAutoUpdate(blurUpdatesEnabled && isVisible)
-+    }
-+  }.also {
-     it.layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
-     addView(it)
-   }
- 
-+  fun stopBlurUpdates() {
-+    blurUpdatesEnabled = false
-+    blurView.setBlurAutoUpdate(false)
-+  }
-+
-+  fun setPauseWhenHidden(pause: Boolean) {
-+    if (pauseWhileHidden == pause) return
-+    pauseWhileHidden = pause
-+    applyBlurAutoUpdate()
-+  }
-+
-   fun setBlurTargetId(blurTargetId: Int?) {
-     if (blurTargetId == this.blurTargetId) {
-       return
-@@ -66,50 +92,16 @@ class ExpoBlurView(context: Context, appContext: AppContext) : ExpoView(context,
-         applyBlurViewRadiusCompat(true, radius)
-       }
- 
--      BlurMethod.DIMEZIS_BLUR_VIEW_SDK_31_PLUS -> {
-+      BlurMethod.DIMEZIS_VIEWPORT, BlurMethod.DIMEZIS_BLUR_VIEW_SDK_31_PLUS -> {
-         applyBlurViewRadiusCompat(Build.VERSION.SDK_INT >= 31, radius)
-       }
-     }
-   }
- 
-   fun setBlurMethod(method: BlurMethod) {
-+    if (blurMethod == method) return
-     blurMethod = method
--    // re-configure if the method was changed from none -> dimezis at runtime
--    if (method != BlurMethod.NONE && blurConfiguration != BlurViewConfiguration.DIMEZIS) {
--      configureBlurView()
--      applyTint()
--      setBlurRadius(blurRadius)
--    }
--
--    val safeMethod = if (blurTarget != null) {
--      method
--    } else {
--      BlurMethod.NONE
--    }
--
--    if (blurConfiguration == BlurViewConfiguration.UNCONFIGURED) return
--
--    when (safeMethod) {
--      BlurMethod.NONE -> {
--        blurView.setBlurEnabled(false)
--      }
--
--      BlurMethod.DIMEZIS_BLUR_VIEW -> {
--        blurView.setBlurEnabled(true)
--        setBackgroundColor(Color.TRANSPARENT)
--      }
--
--      BlurMethod.DIMEZIS_BLUR_VIEW_SDK_31_PLUS -> {
--        val isNewSdk = Build.VERSION.SDK_INT >= 31
--        blurView.setBlurEnabled(isNewSdk)
--
--        if (isNewSdk) {
--          this.setBackgroundColor(Color.TRANSPARENT)
--        }
--      }
--    }
--    // Update of the blur to the current blurRadius value
--    setBlurRadius(blurRadius)
-+    configureBlurView()
-   }
- 
-   fun applyBlurReduction(reductionFactor: Float) {
-@@ -129,7 +121,7 @@ class ExpoBlurView(context: Context, appContext: AppContext) : ExpoView(context,
-         applyBlurViewOverlayColorCompat(true)
-       }
- 
--      BlurMethod.DIMEZIS_BLUR_VIEW_SDK_31_PLUS -> {
-+      BlurMethod.DIMEZIS_VIEWPORT, BlurMethod.DIMEZIS_BLUR_VIEW_SDK_31_PLUS -> {
-         applyBlurViewOverlayColorCompat(Build.VERSION.SDK_INT >= 31)
-       }
-     }
-@@ -147,9 +139,15 @@ class ExpoBlurView(context: Context, appContext: AppContext) : ExpoView(context,
-   }
- 
-   private fun configureBlurView() {
--    if (blurTarget == null || blurMethod == BlurMethod.NONE) {
-+    // setupWith destroys the old controller without removing its pre-draw listener.
-+    stopBlurUpdates()
-+    if (blurTarget == null || blurMethod == BlurMethod.NONE ||
-+      (Build.VERSION.SDK_INT < 31 &&
-+        (blurMethod == BlurMethod.DIMEZIS_BLUR_VIEW_SDK_31_PLUS || blurMethod == BlurMethod.DIMEZIS_VIEWPORT))
-+    ) {
-       blurView.setBlurEnabled(false)
-       blurConfiguration = BlurViewConfiguration.NONE
-+      setBackgroundColor(tint.toBlurEffect(blurRadius))
-       return
-     }
- 
-@@ -159,11 +157,17 @@ class ExpoBlurView(context: Context, appContext: AppContext) : ExpoView(context,
-     val dimezisBlurTarget = blurTarget?.blurTargetView
-       ?: throw BlurViewConfigurationException("The BlurView targeting blur target with id: $blurTargetId couldn't find the target")
- 
--    blurView.setupWith(dimezisBlurTarget)
--      .setFrameClearDrawable(decorView.background)
--      .setBlurRadius(blurRadius / blurReduction)
--
-+    val controller =
-+      if (Build.VERSION.SDK_INT >= 31 && blurMethod == BlurMethod.DIMEZIS_VIEWPORT) {
-+        blurView.setupViewport(dimezisBlurTarget)
-+      } else {
-+        blurView.setupWith(dimezisBlurTarget)
-+      }
-+    controller.setFrameClearDrawable(decorView.background)
-     blurConfiguration = BlurViewConfiguration.DIMEZIS
-+    setBackgroundColor(Color.TRANSPARENT)
-+    applyBlurViewOverlayColorCompat(true)
-+    applyBlurViewRadiusCompat(true, blurRadius)
-   }
- 
-   /**
-@@ -179,9 +183,13 @@ class ExpoBlurView(context: Context, appContext: AppContext) : ExpoView(context,
-     if (useBlur && blurTarget != null) {
-       // When setting a blur directly to 0 a "nativePtr is null" exception is thrown
-       // https://issuetracker.google.com/issues/241546169
--      blurView.setBlurEnabled(radius != 0f)
--      if (radius > 0f) {
--        blurView.setBlurRadius(radius / blurReduction)
-+      val effectiveRadius = radius / blurReduction
-+      val enabled = effectiveRadius.isFinite() && effectiveRadius > 0f
-+      blurView.setBlurEnabled(enabled)
-+      blurUpdatesEnabled = enabled
-+      applyBlurAutoUpdate()
-+      if (enabled) {
-+        blurView.setBlurRadius(effectiveRadius)
-         blurView.invalidate()
-       }
-     } else {
-@@ -189,6 +197,10 @@ class ExpoBlurView(context: Context, appContext: AppContext) : ExpoView(context,
-     }
-   }
- 
-+  private fun applyBlurAutoUpdate() {
-+    blurView.setBlurAutoUpdate(blurUpdatesEnabled && (!pauseWhileHidden || aggregatedVisible))
-+  }
-+
-   private fun applyBlurViewOverlayColorCompat(useBlurView: Boolean) {
-     if (useBlurView && blurTarget != null) {
-       blurView.setOverlayColor(tint.toBlurEffect(blurRadius))
 diff --git a/node_modules/expo-blur/android/src/test/java/expo/modules/blur/ExpoBlurViewTest.kt b/node_modules/expo-blur/android/src/test/java/expo/modules/blur/ExpoBlurViewTest.kt
 new file mode 100644
-index 00000000..51453160
+index 0000000..5145316
 --- /dev/null
 +++ b/node_modules/expo-blur/android/src/test/java/expo/modules/blur/ExpoBlurViewTest.kt
 @@ -0,0 +1,238 @@
@@ -532,37 +646,11 @@ index 00000000..51453160
 +    verify(canvas, times(2)).drawRenderNode(any(RenderNode::class.java))
 +  }
 +}
-diff --git a/node_modules/expo-blur/android/src/main/java/expo/modules/blur/BlurModule.kt b/node_modules/expo-blur/android/src/main/java/expo/modules/blur/BlurModule.kt
-index 837b7fe..f8f09fc 100644
---- a/node_modules/expo-blur/android/src/main/java/expo/modules/blur/BlurModule.kt
-+++ b/node_modules/expo-blur/android/src/main/java/expo/modules/blur/BlurModule.kt
-@@ -16,6 +16,10 @@ class BlurModule : Module() {
-         view.setBlurTargetId(blurTargetId)
-       }
- 
-+      Prop("pauseWhenHidden") { view, pause: Boolean? ->
-+        view.setPauseWhenHidden(pause == true)
-+      }
-+
-       Prop("intensity") { view: ExpoBlurView, intensity: Float ->
-         view.setBlurRadius(intensity)
-       }
-@@ -35,6 +39,10 @@ class BlurModule : Module() {
-       OnViewDidUpdateProps { view: ExpoBlurView ->
-         view.applyTint()
-       }
-+
-+      OnViewDestroys { view: ExpoBlurView ->
-+        view.stopBlurUpdates()
-+      }
-     }
- 
-     View(ExpoBlurTargetView::class) {
 diff --git a/node_modules/expo-blur/build/BlurView.js b/node_modules/expo-blur/build/BlurView.js
-index 427247c..8e8ce96 100644
+index 14dd855..04ee42b 100644
 --- a/node_modules/expo-blur/build/BlurView.js
 +++ b/node_modules/expo-blur/build/BlurView.js
-@@ -22,22 +22,25 @@ export default class BlurView extends React.Component {
+@@ -36,20 +36,25 @@ export default class BlurView extends React.Component {
          return this.blurViewRef?.current;
      }
      componentDidMount() {
@@ -571,7 +659,7 @@ index 427247c..8e8ce96 100644
 +            this._updateBlurTargetId();
          this._maybeWarnAboutBlurMethod();
          if (this.props.experimentalBlurMethod != null) {
-             console.warn('The `experimentalBlurMethod` prop has been depracated. Please use the `blurMethod` prop instead.');
+             console.warn('The `experimentalBlurMethod` prop has been deprecated. Please use the `blurMethod` prop instead.');
          }
      }
      componentDidUpdate(prevProps) {
@@ -583,28 +671,40 @@ index 427247c..8e8ce96 100644
      }
      _maybeWarnAboutBlurMethod() {
          const blurMethod = this._getBlurMethod();
-         if (Platform.OS === 'android' &&
--            (blurMethod === 'dimezisBlurView' || blurMethod === 'dimezisBlurViewSdk31Plus') &&
--            !this.props.blurTarget) {
+-        if (Platform.OS === 'android' && (blurMethod === 'dimezisBlurView' || blurMethod === 'dimezisBlurViewSdk31Plus') && !this.props.blurTarget) {
++        if (Platform.OS === 'android' &&
 +            blurMethod !== 'none' &&
 +            !this.props.blurTarget &&
 +            this.props.resolvedBlurTargetId === undefined) {
              // The fallback happens on the native side
              console.warn(`You have selected the "${blurMethod}" blur method, but the \`blurTarget\` prop has not been configured. The blur view will fallback to "none" blur method to avoid errors. You can learn more about the new BlurView API at: https://docs.expo.dev/versions/latest/sdk/blur-view/`);
          }
-@@ -54,8 +57,8 @@ export default class BlurView extends React.Component {
+@@ -66,7 +71,7 @@ export default class BlurView extends React.Component {
          return providedMethod ?? 'none';
      }
      render() {
 -        const { tint = 'default', intensity = 50, blurReductionFactor = 4, style, children, ...props } = this.props;
--        return (_jsxs(View, { ...props, style: [styles.container, style], children: [_jsx(NativeBlurView, { blurTargetId: this.state.blurTargetId, ref: this.blurViewRef, tint: tint, intensity: intensity, blurReductionFactor: blurReductionFactor, blurMethod: this._getBlurMethod(), style: StyleSheet.absoluteFill }), children] }));
 +        const { tint = 'default', intensity = 50, blurReductionFactor = 4, pauseWhenHidden, resolvedBlurTargetId, style, children, ...props } = this.props;
-+        return (_jsxs(View, { ...props, style: [styles.container, style], children: [_jsx(NativeBlurView, { blurTargetId: resolvedBlurTargetId ?? this.state.blurTargetId, ref: this.blurViewRef, tint: tint, intensity: intensity, blurReductionFactor: blurReductionFactor, blurMethod: this._getBlurMethod(), ...(Platform.OS === 'android' && pauseWhenHidden !== undefined ? { pauseWhenHidden } : {}), style: StyleSheet.absoluteFill }), children] }));
-     }
- }
- const styles = StyleSheet.create({
+         const nativeBlurViewRadiusStyle = getNativeBlurViewRadiusStyle(style);
+         const nativeBlurViewStyle = nativeBlurViewRadiusStyle ? [
+             StyleSheet.absoluteFill,
+@@ -84,12 +89,13 @@ export default class BlurView extends React.Component {
+             children: [
+                 /*#__PURE__*/ _jsx(NativeBlurView, {
+                     ...androidBlurViewProps,
+-                    blurTargetId: this.state.blurTargetId,
++                    blurTargetId: resolvedBlurTargetId ?? this.state.blurTargetId,
+                     ref: this.blurViewRef,
+                     tint: tint,
+                     intensity: intensity,
+                     blurReductionFactor: blurReductionFactor,
+                     blurMethod: this._getBlurMethod(),
++                    ...(Platform.OS === 'android' && pauseWhenHidden !== undefined ? { pauseWhenHidden } : {}),
+                     style: nativeBlurViewStyle
+                 }),
+                 children
 diff --git a/node_modules/expo-blur/build/BlurView.types.d.ts b/node_modules/expo-blur/build/BlurView.types.d.ts
-index 0b48f68..e52b7b2 100644
+index 8d36277..b3f1ad8 100644
 --- a/node_modules/expo-blur/build/BlurView.types.d.ts
 +++ b/node_modules/expo-blur/build/BlurView.types.d.ts
 @@ -11,7 +11,7 @@ import type { ViewProps, View } from 'react-native';
@@ -619,19 +719,19 @@ index 0b48f68..e52b7b2 100644
 @@ -25,6 +25,10 @@ export type BlurViewProps = {
       * @platform android
       */
-     blurTarget?: RefObject<View | null>;
+     blurTarget?: RefObject<ComponentRef<typeof View> | null>;
 +    /** @hidden Native tag resolved after the target was committed. */
 +    resolvedBlurTargetId?: number;
 +    /** Pause automatic backdrop updates when the native view is hidden on Android. */
 +    pauseWhenHidden?: boolean;
      /**
       * A tint mode which will be applied to the view.
-      * @default 'default'
+      *
 diff --git a/node_modules/expo-blur/src/BlurView.tsx b/node_modules/expo-blur/src/BlurView.tsx
-index b37ba33..e3e5ac9 100644
+index 71ee482..973b00f 100644
 --- a/node_modules/expo-blur/src/BlurView.tsx
 +++ b/node_modules/expo-blur/src/BlurView.tsx
-@@ -32,7 +32,7 @@ export default class BlurView extends React.Component<BlurViewProps, BlurViewSta
+@@ -52,7 +52,7 @@ export default class BlurView extends React.Component<BlurViewProps, BlurViewSta
    }
  
    componentDidMount(): void {
@@ -640,7 +740,7 @@ index b37ba33..e3e5ac9 100644
      this._maybeWarnAboutBlurMethod();
  
      if (this.props.experimentalBlurMethod != null) {
-@@ -43,7 +43,8 @@ export default class BlurView extends React.Component<BlurViewProps, BlurViewSta
+@@ -63,7 +63,8 @@ export default class BlurView extends React.Component<BlurViewProps, BlurViewSta
    }
  
    componentDidUpdate(prevProps: Readonly<BlurViewProps>): void {
@@ -650,7 +750,7 @@ index b37ba33..e3e5ac9 100644
        this._updateBlurTargetId();
      }
    }
-@@ -52,8 +53,9 @@ export default class BlurView extends React.Component<BlurViewProps, BlurViewSta
+@@ -72,8 +73,9 @@ export default class BlurView extends React.Component<BlurViewProps, BlurViewSta
      const blurMethod = this._getBlurMethod();
      if (
        Platform.OS === 'android' &&
@@ -662,7 +762,7 @@ index b37ba33..e3e5ac9 100644
      ) {
        // The fallback happens on the native side
        console.warn(
-@@ -80,6 +82,8 @@ export default class BlurView extends React.Component<BlurViewProps, BlurViewSta
+@@ -100,6 +102,8 @@ export default class BlurView extends React.Component<BlurViewProps, BlurViewSta
        tint = 'default',
        intensity = 50,
        blurReductionFactor = 4,
@@ -671,10 +771,10 @@ index b37ba33..e3e5ac9 100644
        style,
        children,
        ...props
-@@ -87,12 +91,13 @@ export default class BlurView extends React.Component<BlurViewProps, BlurViewSta
-     return (
+@@ -117,12 +121,13 @@ export default class BlurView extends React.Component<BlurViewProps, BlurViewSta
        <View {...props} style={[styles.container, style]}>
          <NativeBlurView
+           {...androidBlurViewProps}
 -          blurTargetId={this.state.blurTargetId}
 +          blurTargetId={resolvedBlurTargetId ?? this.state.blurTargetId}
            ref={this.blurViewRef}
@@ -683,11 +783,11 @@ index b37ba33..e3e5ac9 100644
            blurReductionFactor={blurReductionFactor}
            blurMethod={this._getBlurMethod()}
 +          {...(Platform.OS === 'android' && pauseWhenHidden !== undefined ? { pauseWhenHidden } : {})}
-           style={StyleSheet.absoluteFill}
+           style={nativeBlurViewStyle}
          />
          {children}
 diff --git a/node_modules/expo-blur/src/BlurView.types.ts b/node_modules/expo-blur/src/BlurView.types.ts
-index b80d44a..56dd890 100644
+index 1ebc1a1..e0c9f41 100644
 --- a/node_modules/expo-blur/src/BlurView.types.ts
 +++ b/node_modules/expo-blur/src/BlurView.types.ts
 @@ -12,7 +12,7 @@ import type { ViewProps, View } from 'react-native';
@@ -702,122 +802,11 @@ index b80d44a..56dd890 100644
 @@ -28,6 +28,10 @@ export type BlurViewProps = {
     * @platform android
     */
-   blurTarget?: RefObject<View | null>;
+   blurTarget?: RefObject<ComponentRef<typeof View> | null>;
 +  /** @hidden Native tag resolved after the target was committed. */
 +  resolvedBlurTargetId?: number;
 +  /** Pause automatic backdrop updates when the native view is hidden on Android. */
 +  pauseWhenHidden?: boolean;
    /**
     * A tint mode which will be applied to the view.
-    * @default 'default'
-diff --git a/node_modules/expo-blur/android/src/main/java/eightbitlab/com/blurview/ViewportBlurView.kt b/node_modules/expo-blur/android/src/main/java/eightbitlab/com/blurview/ViewportBlurView.kt
-new file mode 100644
-index 00000000..6e7902a7
---- /dev/null
-+++ b/node_modules/expo-blur/android/src/main/java/eightbitlab/com/blurview/ViewportBlurView.kt
-@@ -0,0 +1,93 @@
-+package eightbitlab.com.blurview
-+
-+import android.content.Context
-+import android.graphics.Canvas
-+import android.graphics.Color
-+import android.graphics.RenderEffect
-+import android.graphics.RenderNode
-+import android.graphics.Shader
-+import android.graphics.drawable.Drawable
-+import androidx.annotation.RequiresApi
-+import kotlin.math.ceil
-+
-+open class ViewportBlurView(context: Context) : BlurView(context) {
-+  @RequiresApi(31)
-+  fun setupViewport(target: BlurTarget): BlurViewFacade {
-+    blurController.destroy()
-+    return ViewportBlurController(this, target).also { blurController = it }
-+  }
-+}
-+
-+@RequiresApi(31)
-+private class ViewportBlurController(
-+  private val view: BlurView,
-+  private val target: BlurTarget,
-+) : RenderNodeBlurController(view, target, Color.TRANSPARENT, BlurController.DEFAULT_SCALE_FACTOR, true) {
-+  private val viewport = RenderNode("Blur viewport")
-+  private val targetLocation = IntArray(2)
-+  private val viewLocation = IntArray(2)
-+  private var clearDrawable: Drawable? = null
-+  private var tint = Color.TRANSPARENT
-+  private var outset = 0
-+  private var enabled = true
-+
-+  override fun setFrameClearDrawable(drawable: Drawable?): BlurViewFacade {
-+    clearDrawable = drawable
-+    return super.setFrameClearDrawable(drawable)
-+  }
-+
-+  override fun setOverlayColor(color: Int): BlurViewFacade {
-+    tint = color
-+    return super.setOverlayColor(color)
-+  }
-+
-+  override fun setBlurEnabled(enabled: Boolean): BlurViewFacade {
-+    this.enabled = enabled
-+    return super.setBlurEnabled(enabled)
-+  }
-+
-+  override fun setBlurRadius(radius: Float): BlurViewFacade {
-+    val pixels = radius * BlurController.DEFAULT_SCALE_FACTOR
-+    // Keep the filter's kernel around the visible region and clamp at the real target edges.
-+    outset = ceil(pixels * 3).toInt()
-+    viewport.setRenderEffect(RenderEffect.createBlurEffect(pixels, pixels, Shader.TileMode.CLAMP))
-+    return super.setBlurRadius(radius)
-+  }
-+
-+  override fun draw(canvas: Canvas): Boolean {
-+    if (!enabled) return true
-+    if (!canvas.isHardwareAccelerated) return super.draw(canvas)
-+    val source = target.renderNode
-+    if (!source.hasDisplayList() || target.width == 0 || target.height == 0 || view.width == 0 || view.height == 0)
-+      return super.draw(canvas)
-+
-+    target.getLocationOnScreen(targetLocation)
-+    view.getLocationOnScreen(viewLocation)
-+    val x = viewLocation[0] - targetLocation[0]
-+    val y = viewLocation[1] - targetLocation[1]
-+    val left = maxOf(x - outset, 0)
-+    val top = maxOf(y - outset, 0)
-+    val right = minOf(x + view.width + outset, target.width)
-+    val bottom = minOf(y + view.height + outset, target.height)
-+    val save = canvas.save()
-+    canvas.clipRect(0, 0, view.width, view.height)
-+    if (right > left && bottom > top) {
-+      viewport.setPosition(left - x, top - y, right - x, bottom - y)
-+      val recording = viewport.beginRecording()
-+      recording.translate(-left.toFloat(), -top.toFloat())
-+      clearDrawable?.draw(recording)
-+      recording.drawRenderNode(source)
-+      viewport.endRecording()
-+      canvas.drawRenderNode(viewport)
-+    }
-+    Noise.apply(canvas, view.context, view.width, view.height)
-+    if (tint != Color.TRANSPARENT) canvas.drawColor(tint)
-+    canvas.restoreToCount(save)
-+    return true
-+  }
-+
-+  override fun destroy() {
-+    viewport.discardDisplayList()
-+    super.destroy()
-+  }
-+}
-diff --git a/node_modules/expo-blur/android/src/main/java/expo/modules/blur/enums/BlurMethod.kt b/node_modules/expo-blur/android/src/main/java/expo/modules/blur/enums/BlurMethod.kt
-index d6d39820..ebe70fce 100644
---- a/node_modules/expo-blur/android/src/main/java/expo/modules/blur/enums/BlurMethod.kt
-+++ b/node_modules/expo-blur/android/src/main/java/expo/modules/blur/enums/BlurMethod.kt
-@@ -5,5 +5,6 @@ import expo.modules.kotlin.types.Enumerable
- enum class BlurMethod(val value: String) : Enumerable {
-   NONE("none"),
-   DIMEZIS_BLUR_VIEW("dimezisBlurView"),
--  DIMEZIS_BLUR_VIEW_SDK_31_PLUS("dimezisBlurViewSdk31Plus")
-+  DIMEZIS_BLUR_VIEW_SDK_31_PLUS("dimezisBlurViewSdk31Plus"),
-+  DIMEZIS_VIEWPORT("dimezisViewport")
- }
+    *

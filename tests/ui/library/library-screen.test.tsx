@@ -1,7 +1,8 @@
+import { nativeHostMocks } from '../nativeHostMocks';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { act, fireEvent, render, within } from '../render';
 import React, { useMemo, useState } from 'react';
-import { Alert, Dimensions, Platform, StyleSheet, View } from 'react-native';
+import { Alert, Dimensions, Platform, StyleSheet, View, type ViewInstance } from 'react-native';
 import type { LibraryTab } from '@/domain/forum/feed';
 import { createEmptyReaderData, type FollowedUserRecord, type TopicRecord } from '@/domain/reader/readerData';
 import { LibraryScreen } from '@/features/library/LibraryScreen';
@@ -301,7 +302,7 @@ afterEach(() => {
 beforeEach(() => {
   jest.spyOn(global, 'requestAnimationFrame').mockImplementation(() => 1);
   jest.spyOn(global, 'cancelAnimationFrame').mockImplementation(() => undefined);
-  jest.spyOn(View.prototype, 'measureInWindow').mockImplementation((callback) => callback(40, 200, 180, 44));
+  jest.spyOn(nativeHostMocks.view, 'measureInWindow').mockImplementation((callback) => callback(40, 200, 180, 44));
 });
 
 describe('Library presentation', () => {
@@ -405,8 +406,8 @@ describe('Library presentation', () => {
   });
 
   it('shows the category menu only after its current anchor has been measured', async () => {
-    const measurements: Parameters<View['measureInWindow']>[0][] = [];
-    jest.spyOn(View.prototype, 'measureInWindow').mockImplementation((callback) => measurements.push(callback));
+    const measurements: Parameters<ViewInstance['measureInWindow']>[0][] = [];
+    jest.spyOn(nativeHostMocks.view, 'measureInWindow').mockImplementation((callback) => measurements.push(callback));
     const view = await render(<LibraryHarness />);
     await fireEvent.press(view.getByTestId('library-source-v2ex'));
     await fireEvent.press(view.getByTestId('library-category-menu-button'));
@@ -428,7 +429,9 @@ describe('Library presentation', () => {
     'fits the category menu beside a right-side trigger in a $width dp viewport',
     async ({ width, triggerX, left, menuWidth }) => {
       jest.spyOn(Dimensions, 'get').mockReturnValue({ width, height: 800, scale: 1, fontScale: 1 });
-      jest.spyOn(View.prototype, 'measureInWindow').mockImplementation((callback) => callback(triggerX, 200, 52, 48));
+      jest
+        .spyOn(nativeHostMocks.view, 'measureInWindow')
+        .mockImplementation((callback) => callback(triggerX, 200, 52, 48));
       const view = await render(<LibraryHarness />);
       await fireEvent.press(view.getByTestId('library-source-v2ex'));
       await fireEvent.press(view.getByTestId('library-category-menu-button'));
@@ -446,8 +449,8 @@ describe('Library presentation', () => {
   it.each(['source', 'tab', 'inactive'] as const)(
     'ignores a delayed category measurement after the %s changes',
     async (change) => {
-      const measurements: Parameters<View['measureInWindow']>[0][] = [];
-      jest.spyOn(View.prototype, 'measureInWindow').mockImplementation((callback) => measurements.push(callback));
+      const measurements: Parameters<ViewInstance['measureInWindow']>[0][] = [];
+      jest.spyOn(nativeHostMocks.view, 'measureInWindow').mockImplementation((callback) => measurements.push(callback));
       const view = await render(<LibraryHarness />);
       await fireEvent.press(view.getByTestId('library-source-v2ex'));
       await fireEvent.press(view.getByTestId('library-category-menu-button'));
@@ -464,8 +467,8 @@ describe('Library presentation', () => {
   );
 
   it('keeps the current menu placement when an earlier measurement finishes last', async () => {
-    const measurements: Parameters<View['measureInWindow']>[0][] = [];
-    jest.spyOn(View.prototype, 'measureInWindow').mockImplementation((callback) => measurements.push(callback));
+    const measurements: Parameters<ViewInstance['measureInWindow']>[0][] = [];
+    jest.spyOn(nativeHostMocks.view, 'measureInWindow').mockImplementation((callback) => measurements.push(callback));
     const view = await render(<LibraryHarness />);
     await fireEvent.press(view.getByTestId('library-source-v2ex'));
     await fireEvent.press(view.getByTestId('library-category-menu-button'));
@@ -953,7 +956,7 @@ describe('Library presentation', () => {
 
   it('requires destructive confirmation before removing a favorite or clearing history', async () => {
     const onClearHistory = jest.fn<() => void>();
-    const onRemove = jest.fn<(topic: Topic) => void>();
+    const onRemove = jest.fn<React.ComponentProps<typeof LibraryScreen>['onRemove']>();
     const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
     const view = await render(
       <LibraryHarness enabledSources={['v2ex']} onClearHistory={onClearHistory} onRemove={onRemove} />
@@ -966,7 +969,7 @@ describe('Library presentation', () => {
     removeButtons?.find((button) => button.text === '取消')?.onPress?.();
     expect(onRemove).not.toHaveBeenCalled();
     removeButtons?.find((button) => button.text === '确定')?.onPress?.();
-    expect(onRemove).toHaveBeenCalledWith(records[0]?.topic, 'favorites');
+    expect(onRemove).toHaveBeenCalledWith(records[0].topic, 'favorites');
 
     await fireEvent.press(view.getByTestId('library-tab-history'));
     await fireEvent.press(view.getByLabelText('清空历史'));

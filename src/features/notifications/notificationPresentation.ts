@@ -25,7 +25,7 @@ export function notificationAccessibilityLabel(item: ForumNotification, title = 
     sourceCatalog[item.source].label,
     item.unread ? '未读' : '已读',
     item.actor.name,
-    notificationActionText(item.kind),
+    notificationActionText(item.kind, item.target),
     title
   ]
     .filter(Boolean)
@@ -54,12 +54,18 @@ export function notificationPreviewText(item: ForumNotification) {
 }
 
 export function notificationTitleText(item: ForumNotification, preview = notificationPreviewText(item)) {
+  if (item.target.type === 'chat-channel' && !item.remoteReadId) return '';
   return item.kind === 'private-message' && item.title.trim() === item.actor.name.trim()
     ? preview
     : summaryText(item, item.title);
 }
 
-export function notificationActionText(kind: ForumNotification['kind']) {
+export function notificationActionText(kind: ForumNotification['kind'], target?: ForumNotification['target']) {
+  if (target?.type === 'chat-thread') return '发来讨论串消息';
+  if (target?.type === 'chat-channel') {
+    if (target.channelType === 'direct') return '私聊';
+    return target.channelType === 'public' ? '频道' : '聊天室';
+  }
   if (kind === 'mention') return '提到了你';
   if (kind === 'reply') return '回复了你';
   if (kind === 'private-message') return '发来了私信';

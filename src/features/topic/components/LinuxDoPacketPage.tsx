@@ -1,9 +1,27 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type SetStateAction } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentProps,
+  type ContextType,
+  type ReactNode,
+  type Ref,
+  type SetStateAction
+} from 'react';
 import { View } from 'react-native';
 import { RecoverableEmptyState } from '@/ui/controls/FeedbackStates';
 import { LogIn } from 'lucide-react-native';
 import { WebView } from 'react-native-webview';
-import { allowLinuxDoPacketNavigation, LINUX_DO_PACKET_ORIGIN } from '@/domain/forum/linuxDoPacket';
+import {
+  allowLinuxDoPacketNavigation,
+  LINUX_DO_PACKET_ORIGIN,
+  linuxDoPacketActivityPath
+} from '@/domain/forum/linuxDoPacket';
+import { LinuxDoPacketRefreshes, LinuxDoPacketViewer } from '@/ui/content/LinuxDoPacketCover';
 import { LoginWebViewAction, LoginWebViewModal } from '@/ui/navigation/LoginWebViewModal';
 import { packetSessionDocument } from '@/platform/media/linuxDoPacketDocument';
 import type { LinuxDoPacketAuthorization } from '@/domain/session/sessionContracts';
@@ -23,6 +41,58 @@ type PageState =
 const returnPath = '/?wz_packet_connected=1';
 const returnUrl = LINUX_DO_PACKET_ORIGIN + returnPath;
 const connectUrl = LINUX_DO_PACKET_ORIGIN + '/api/auth/login?returnTo=' + encodeURIComponent(returnPath);
+
+export type TopicPacketPageHandle = { open: (url: string) => void };
+
+export function TopicPacketPage({
+  children,
+  focused,
+  scope,
+  ref,
+  viewer,
+  ...props
+}: Omit<ComponentProps<typeof LinuxDoPacketPage>, 'url' | 'onClose'> & {
+  children: ReactNode;
+  focused: boolean;
+  scope: string;
+  ref: Ref<TopicPacketPageHandle>;
+  viewer: ContextType<typeof LinuxDoPacketViewer>;
+}) {
+  const [state, setState] = useState<{
+    scope: string;
+    page: { url: string } | null;
+    refreshes: ReadonlyMap<string, number>;
+  }>(() => ({ scope, page: null, refreshes: new Map() }));
+  if (state.scope !== scope) setState({ scope, page: null, refreshes: new Map() });
+  else if (!focused && state.page) setState({ ...state, page: null });
+
+  useImperativeHandle(ref, () => ({ open: (url) => setState((current) => ({ ...current, page: { url } })) }), []);
+
+  const page = state.page;
+  return (
+    <LinuxDoPacketViewer.Provider value={viewer}>
+      <LinuxDoPacketRefreshes.Provider value={state.refreshes}>
+        {children}
+        {page ? (
+          <LinuxDoPacketPage
+            {...props}
+            key={JSON.stringify([page.url, props.username, scope])}
+            url={page.url}
+            onClose={() => {
+              const activity = linuxDoPacketActivityPath(page.url) ?? '/';
+              setState((current) => {
+                if (current.page !== page) return current;
+                const refreshes = new Map(current.refreshes);
+                refreshes.set(activity, (refreshes.get(activity) ?? 0) + 1);
+                return { ...current, page: null, refreshes };
+              });
+            }}
+          />
+        ) : null}
+      </LinuxDoPacketRefreshes.Provider>
+    </LinuxDoPacketViewer.Provider>
+  );
+}
 
 export function LinuxDoPacketPage({
   url,

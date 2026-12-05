@@ -2,7 +2,7 @@ import { registerRootComponent } from 'expo';
 import { Image } from 'expo-image';
 import * as FileSystem from 'expo-file-system/legacy';
 import { useEffect, useRef, useState } from 'react';
-import { Button, PixelRatio, ScrollView, Text, View } from 'react-native';
+import { Button, PixelRatio, ScrollView, Text, View, type ScrollViewInstance } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { TopicShareSheet } from '@/features/topic/components/TopicShareSheet';
@@ -21,7 +21,7 @@ const styleContext = { settings: resolveReaderStyleSettings(settings), theme: cr
 
 // This isolated entry captures through the production Fabric/Expo bridge and keeps its PNG for the native oracle.
 function TopicShareCaptureProof() {
-  const scrollRef = useRef<ScrollView>(null);
+  const scrollRef = useRef<ScrollViewInstance>(null);
   const mounted = useRef(true);
   const operation = useRef<AbortController | null>(null);
   const result = useRef<Awaited<ReturnType<typeof captureLongTopicImage>> | null>(null);

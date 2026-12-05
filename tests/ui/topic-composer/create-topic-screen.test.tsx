@@ -1,3 +1,4 @@
+import { nativeHostMocks, presetNativeTag } from '../nativeHostMocks';
 import { postedMessages } from '../composerHostMessages';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { NavigationContainer } from '@react-navigation/native';
@@ -5,7 +6,7 @@ import { parseForumTopicLink } from '@/domain/forum/links';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { cleanup } from '@testing-library/react-native';
 import { createContext, createRef, useRef, useState, type ComponentProps, type Ref } from 'react';
-import { Dimensions, StatusBar as NativeStatusBar, StyleSheet, Text, TextInput } from 'react-native';
+import { Dimensions, StatusBar as NativeStatusBar, StyleSheet, Text } from 'react-native';
 import * as ReactNative from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { KeyboardState } from 'react-native-keyboard-controller';
@@ -52,12 +53,12 @@ jest.mock('@/features/topic-composer/useTopicComposerController', () => ({
     return mockRouteController;
   }
 }));
-const originalSetSelection = TextInput.prototype.setSelection;
+const originalSetSelection = nativeHostMocks.textInput.setSelection;
 beforeAll(() => {
-  TextInput.prototype.setSelection = jest.fn();
+  nativeHostMocks.textInput.setSelection = jest.fn();
 });
 afterAll(() => {
-  TextInput.prototype.setSelection = originalSetSelection;
+  nativeHostMocks.textInput.setSelection = originalSetSelection;
 });
 let mockStructuredProps: ComponentProps<typeof StructuredReplyComposer>;
 let mockUseRealEditor = false;
@@ -631,12 +632,15 @@ describe('Create topic screen', () => {
     const native = require('react-native') as typeof ReactNative;
     const actualFindNodeHandle = native.findNodeHandle;
     const handle = jest.spyOn(native, 'findNodeHandle').mockImplementation((component) => {
-      const tag = actualFindNodeHandle(component);
-      if (tag !== null && component !== null && typeof component === 'object' && 'props' in component) {
+      const tag = presetNativeTag(component);
+      if (tag !== undefined && component && typeof component === 'object' && 'props' in component) {
         const props = component.props as { onKeyboardHidden?: (event: KeyboardHiddenAck) => void };
-        if (props.onKeyboardHidden) mockNativeKeyboardHosts.set(tag, props.onKeyboardHidden);
+        if (props.onKeyboardHidden) {
+          mockNativeKeyboardHosts.set(tag, props.onKeyboardHidden);
+          return tag;
+        }
       }
-      return tag;
+      return actualFindNodeHandle(component);
     });
     const dispatch = jest
       .spyOn(ReactNative.UIManager, 'dispatchViewManagerCommand')
@@ -961,7 +965,7 @@ describe('Create topic screen', () => {
     await press(view.getByLabelText(label));
     expect(view.getByLabelText(item)).toBeTruthy();
     expect(view.queryByLabelText('帖子标题')).toBeNull();
-    const focus = jest.mocked(TextInput.prototype.focus);
+    const focus = jest.mocked(nativeHostMocks.textInput.focus);
     const previousCalls = focus.mock.contexts.length;
     await fireEvent.press(view.getByRole('button', { name: '查看标题与标签' }));
     await waitFor(() =>
@@ -980,7 +984,9 @@ describe('Create topic screen', () => {
       return frames.length;
     });
     const blurredInputs: string[] = [];
-    const blur = jest.spyOn(TextInput.prototype, 'blur').mockImplementation(function (this: TextInput) {
+    const blur = jest.spyOn(nativeHostMocks.textInput, 'blur').mockImplementation(function (
+      this: typeof nativeHostMocks.textInput
+    ) {
       blurredInputs.push(this.props.accessibilityLabel || '');
     });
     const view = await render(<Harness initialDraft={draftFor('yaohuo')} />);
@@ -1696,7 +1702,7 @@ describe('Create topic screen', () => {
   it('requires a category before searching tags and resumes after category selection', async () => {
     const draft = { ...draftFor('linuxdo'), categoryId: '' };
     const searchTags = jest.fn(async () => ({ tags: [{ id: 1, name: '技术' }] }));
-    const changeCategory = jest.fn(async () => undefined);
+    const changeCategory = jest.fn(async (_categoryId: string) => undefined);
     const view = await render(<Harness initialDraft={draft} overrides={{ searchTags, changeCategory }} />);
 
     await press(view.getByLabelText('选择标签'));

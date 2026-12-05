@@ -73,7 +73,9 @@ afterEach(() => {
 
 describe('Network proxy settings', () => {
   it('allows tapping the current profile to retry a failed application', async () => {
-    const onSelectProfile = jest.fn(async () => undefined);
+    const onSelectProfile = jest.fn<React.ComponentProps<typeof NetworkProxyScreen>['onSelectProfile']>(
+      async () => undefined
+    );
     const view = await render(
       proxyScreen({
         applyStatus: 'failed',
@@ -106,6 +108,34 @@ describe('Network proxy settings', () => {
     expect(view.getByText('请填写服务器')).toBeTruthy();
     expect(view.getByText('端口必须是 1-65535')).toBeTruthy();
     expect(onUpsertProfile).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['2001:', '2001:db8::1'],
+    ['::::', '::'],
+    ['[2001:::1]', '[::1]'],
+    ['1234:5678', '::ffff:192.0.2.1']
+  ])('rejects malformed IPv6 %s under the installed React Native URL implementation', async (invalid, valid) => {
+    const originalURL = globalThis.URL;
+    globalThis.URL = jest.requireActual<{ URL: typeof URL }>('react-native/Libraries/Blob/URL').URL;
+    try {
+      const onUpsertProfile = jest.fn(async (_profile: NetworkProxyProfile) => undefined);
+      const view = await render(proxyScreen({ onUpsertProfile }));
+      await fireEvent.press(view.getByText('添加代理'));
+      await fireEvent.changeText(view.getByLabelText('名称'), 'IPv6 代理');
+      await fireEvent.changeText(view.getByLabelText('端口'), '1080');
+      await fireEvent.changeText(view.getByLabelText('服务器'), invalid);
+      await fireEvent.press(view.getByLabelText('确定'));
+      expect(onUpsertProfile).not.toHaveBeenCalled();
+      expect(view.getByText('服务器只填 IP 或域名')).toBeTruthy();
+
+      await fireEvent.changeText(view.getByLabelText('服务器'), valid);
+      await fireEvent.press(view.getByLabelText('确定'));
+      expect(onUpsertProfile).toHaveBeenCalledTimes(1);
+      expect(onUpsertProfile).toHaveBeenCalledWith(expect.objectContaining({ host: valid, port: 1080 }));
+    } finally {
+      globalThis.URL = originalURL;
+    }
   });
 
   it('keeps a valid draft editable after saving the proxy profile fails', async () => {

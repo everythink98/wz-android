@@ -1,7 +1,7 @@
 import { useStartupPageLayout } from '@/ui/navigation/startupPageLayout';
 import { memo, useCallback, useContext, useState, type RefObject } from 'react';
 import { BottomTabBarHeightContext } from '@react-navigation/bottom-tabs';
-import { ScrollView, StatusBar, View } from 'react-native';
+import { ScrollView, StatusBar, View, type ScrollViewInstance } from 'react-native';
 import { PortalHost, PortalProvider } from '@gorhom/portal';
 import { NavigationBackdropTarget, NavigationGlass } from '@/ui/navigation/NavigationGlass';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
@@ -23,7 +23,7 @@ export const MoreScreen = memo(function MoreScreen({
 }: {
   account: MoreAccountCapabilities;
   contentSourcesExpanded: boolean;
-  scrollRef?: RefObject<ScrollView | null>;
+  scrollRef?: RefObject<ScrollViewInstance | null>;
   update: MoreUpdateCapabilities;
   utilities: MoreUtilityCapabilities;
   onContentSourcesExpandedChange: (expanded: boolean) => void;

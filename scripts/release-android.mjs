@@ -13,6 +13,7 @@ import {
   assertCleanReleaseCheckout,
   assertReleaseNodeVersion,
   assertTrackedReleaseInputs,
+  listDependencyPatches,
   parseJavaVersionOutput,
   releaseEnvironment,
   resolveReleaseKeystorePath,
@@ -289,7 +290,8 @@ function cleanGitSha() {
   const status = runCapture('git', ['status', '--porcelain=v1', '--untracked-files=normal']);
   try {
     assertCleanReleaseCheckout(status);
-    assertTrackedReleaseInputs(runCapture('git', ['ls-files', '--', ...RELEASE_REQUIRED_TRACKED_INPUTS]));
+    const requiredInputs = [...new Set([...RELEASE_REQUIRED_TRACKED_INPUTS, ...listDependencyPatches(rootDir)])];
+    assertTrackedReleaseInputs(runCapture('git', ['ls-files', '-z', '--', ...requiredInputs]), requiredInputs);
   } catch (error) {
     failReleasePreflight(error);
   }
@@ -366,6 +368,7 @@ const smokeApkPath = path.join(
 
 if (releaseOptions['skip-verify']) {
   console.log('Explicit --skip-verify: using separately completed targeted regression; full verify is not run.');
+  run('npm', ['test', '--', 'tests/tooling/patch-artifacts.test.ts']);
 } else {
   run('npm', ['run', 'verify']);
 }

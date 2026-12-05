@@ -1,7 +1,8 @@
 import React from 'react';
 import * as ReactNative from 'react-native';
 import { AppState, BackHandler, DeviceEventEmitter, Dimensions, Keyboard, StyleSheet, Text } from 'react-native';
-import { beforeEach, describe, expect, it, jest } from '@jest/globals';
+import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
+import { presetNativeTag } from '../nativeHostMocks';
 import { act, fireEvent, render, within } from '../render';
 import { ComposerBottomSheet } from '@/ui/sheets/ComposerBottomSheet';
 
@@ -136,7 +137,12 @@ async function acknowledgeKeyboardHidden(view: Awaited<ReturnType<typeof render>
 }
 
 describe('Composer native keyboard viewport', () => {
+  const native = require('react-native') as typeof ReactNative;
+  const findNodeHandle = native.findNodeHandle;
   beforeEach(() => {
+    jest
+      .spyOn(native, 'findNodeHandle')
+      .mockImplementation((component) => presetNativeTag(component) ?? findNodeHandle(component));
     mockKeyboard.height.value = 0;
     mockWindowKeyboard.height.value = 0;
     mockWindowKeyboard.progress.value = 0;
@@ -147,6 +153,9 @@ describe('Composer native keyboard viewport', () => {
     mockAnimations.length = 0;
     mockAnimatedStyles.clear();
     jest.mocked(ReactNative.UIManager.dispatchViewManagerCommand).mockClear();
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
   });
   it('positions a newly opened sheet above an already visible keyboard', async () => {
     mockKeyboard.state.value = mockKeyboardState.UNKNOWN;
@@ -169,7 +178,6 @@ describe('Composer native keyboard viewport', () => {
     'acknowledges the actual $presentation panel at its no-IME height (fixed=$fixedContent, content=$measuredHeight)',
     async ({ fixedContent, presentation, measuredHeight }) => {
       const platform = jest.replaceProperty(ReactNative.Platform, 'OS', 'android');
-      const native = require('react-native') as typeof ReactNative;
       const handle = jest.spyOn(native, 'findNodeHandle').mockReturnValue(73);
       const dispatch = jest.spyOn(native.UIManager, 'dispatchViewManagerCommand').mockImplementation(() => undefined);
       let mounts = 0;

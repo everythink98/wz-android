@@ -19,6 +19,7 @@ import {
   useMutationState,
   useQueryClient,
   type InfiniteData,
+  type QueryClient,
   type QueryKey
 } from '@tanstack/react-query';
 import {
@@ -40,6 +41,7 @@ import {
   buildYaohuoReplyRequest,
   buildYaohuoVoteRequest,
   extractYaohuoSid,
+  yaohuoReplyDeleteIdentity,
   type YaohuoActionRequest
 } from '@/sources/yaohuo/actionRequest';
 import {
@@ -47,7 +49,12 @@ import {
   discourseImageUrlFromUploadResponse,
   type DiscourseAction
 } from '@/sources/discourse/actionRequest';
-import { discourseReplyReceipt, nodeSeekReplyReceipt, type ReplyWriteReceipt } from '@/sources/replyReceipt';
+import {
+  discourseReplyChangeReceipt,
+  discourseReplyReceipt,
+  nodeSeekReplyReceipt,
+  type ReplyWriteReceipt
+} from '@/sources/replyReceipt';
 import { loadLinuxDoReplyEditSource, runLinuxDoAction } from '@/sources/linuxdo/actionClient';
 import { linuxDoEditedReplyFromAction } from '@/sources/linuxdo/reader';
 import { fetchNodeSeekVoteInfo, isConfirmedNodeSeekAction, runNodeSeekAction } from '@/sources/nodeseek/actionClient';
@@ -228,11 +235,11 @@ function mutationFailure(error: unknown, outcome: HandledMutationError['outcome'
 
 type ReplyDelivery = { dispatchState: RequestDispatchState; status?: number };
 
-function observeReplyDelivery(fetcher: Fetcher, delivery?: ReplyDelivery): Fetcher {
+function observeReplyDelivery(fetcher: Fetcher, delivery?: ReplyDelivery, method?: string): Fetcher {
   if (!delivery) return fetcher;
   return async (input, init) => {
     const response = await fetcher(input, init);
-    if (init?.method === 'POST') delivery.status = response.status;
+    if (init?.method && (method ? init.method === method : init.method !== 'GET')) delivery.status = response.status;
     return response;
   };
 }
@@ -255,7 +262,69 @@ type LinuxDoRequestOptions = {
   beforeSend?: () => void;
   dispatchState?: RequestDispatchState;
   replyDelivery?: ReplyDelivery;
+  replyChangeTopicId?: string;
 };
+
+function assertReplyChangeReceipt(receipt: ReplyWriteReceipt) {
+  if (receipt.kind === 'rejected')
+    throw new HandledMutationError(receipt.message, 'failure', 'invalid_response', false, true);
+  if (receipt.kind !== 'confirmed') throw new HandledMutationError(receipt.message, 'failure', 'unconfirmed');
+}
+
+async function runReplyChange({
+  queryClient,
+  ticket,
+  actionKey,
+  isCurrent,
+  canRetry = isCurrent,
+  notify,
+  send
+}: {
+  queryClient: QueryClient;
+  ticket: WritableSessionTicket;
+  actionKey: string;
+  isCurrent: () => boolean;
+  canRetry?: () => boolean;
+  notify: (message: string) => void;
+  send: (delivery: ReplyDelivery, assertCurrent: () => void) => Promise<unknown>;
+}) {
+  const { source, identityKey, sessionEpoch } = ticket;
+  const receiptKey = forumWriteReceiptKeys.replyChange(source, { identityKey, sessionEpoch, actionKey });
+  const awaitingReceipt = queryClient.getQueryData(receiptKey) === 'unconfirmed';
+  const assertCurrent = () => {
+    if (!isCurrent() || (awaitingReceipt && !canRetry()))
+      throw new HandledMutationError('回复操作已取消', 'canceled', 'canceled');
+  };
+  assertCurrent();
+  if (awaitingReceipt) {
+    const retry = await new Promise<boolean>((resolve) =>
+      confirmTopicAction(
+        '上次回复操作结果未知',
+        '请先刷新原帖核对。确认仍需提交时再继续。',
+        '核对后重试',
+        () => resolve(true),
+        () => resolve(false)
+      )
+    );
+    if (!retry) throw new HandledMutationError('已取消重试', 'canceled', 'canceled');
+    assertCurrent();
+  }
+  const delivery: ReplyDelivery = { dispatchState: { mayHaveSent: false } };
+  try {
+    await send(delivery, assertCurrent);
+    queryClient.removeQueries({ queryKey: receiptKey, exact: true });
+  } catch (error) {
+    if (replyDeliveryIsUnconfirmed(delivery, error)) {
+      queryClient.setQueryData(receiptKey, 'unconfirmed');
+      const message = '回复操作结果未知，请刷新原帖核对。';
+      if (isCurrent()) notify(message);
+      if (isLinuxDoCloudflareError(error)) throw error;
+      throw new HandledMutationError(message, 'failure', 'unconfirmed');
+    }
+    if (isCurrent() && error instanceof HandledMutationError && error.outcome === 'failure') notify(error.message);
+    throw error;
+  }
+}
 
 function confirmTopicAction(
   title: string,
@@ -332,10 +401,15 @@ function isLoginRequiredError(error: unknown) {
   return Boolean(error && typeof error === 'object' && (error as { loginRequired?: unknown }).loginRequired);
 }
 
-function topicDeleteReplyActionKey(topicKeyValue: string, target: ReplyRefreshTarget) {
-  return `delete-reply:${topicKeyValue}:${target.kind}:${
-    target.kind === 'comment-id' ? target.commentId : target.deletePath
-  }`;
+function topicDeleteReplyActionKey(topic: Topic, target: ReplyRefreshTarget) {
+  if (target.kind === 'comment-id') return `delete-reply:${topicKey(topic)}:comment-id:${target.commentId}`;
+  try {
+    const { topicId, replyId } = yaohuoReplyDeleteIdentity(target.deletePath, topic.id);
+    return `delete-reply:yaohuo:${topicId}:reply-id:${replyId}`;
+  } catch {
+    // Request validation reports malformed links through the mutation's normal error path.
+    return `delete-reply:${topicKey(topic)}:delete-path:${target.deletePath}`;
+  }
 }
 
 function updateReplyCache(
@@ -1064,8 +1138,9 @@ function useTopicReplyActions({
           return;
         }
         const edit = { ...editTarget, contentMarkdown: submittedContent };
+        const actionKey = topicEditReplyActionKey(actionTopicKey, editTarget.commentId);
         await executeMutation(actionTopic as TopicDetail, {
-          actionKey: topicEditReplyActionKey(actionTopicKey, editTarget.commentId),
+          actionKey,
           busy: true,
           decision: {
             action: 'edit',
@@ -1131,57 +1206,74 @@ function useTopicReplyActions({
                 })),
               successMessage: '回复已更新'
             };
-            if (isNodeSeekActionTopic(actionTopic)) {
-              sentEditContent = await materializeNodeSeekPolls({
-                content: edit.contentMarkdown,
-                polls: submittedNodeSeekPolls,
-                ticket,
-                trace,
-                confirmReplacement,
-                beforeSend
-              });
-              await runNodeSeekRequest(
-                buildNodeSeekEditReplyRequest({
-                  commentId: edit.commentId,
-                  content: sentEditContent,
-                  csrfToken: ''
-                }),
-                trace,
-                ticket,
-                { beforeSend }
-              );
-              return completion;
-            }
-            const editRepliesKey = cacheKeys(actionTopic as TopicDetail, ticket).repliesKey;
-            const result = await runLinuxDoRequest(
-              {
-                type: 'edit-post',
-                postId: edit.commentId,
-                content: edit.contentMarkdown,
-                originalContent: editTarget.contentMarkdown
-              },
-              trace,
+            await runReplyChange({
+              queryClient,
               ticket,
-              {
-                beforeSend: () => {
-                  if (
-                    replyEditTargetIsCurrent(
-                      editTarget,
-                      ticket,
-                      actionTopic.source,
-                      actionTopic.id,
-                      queryClient.getQueryData<ReplyCache>(editRepliesKey)
-                    )
-                  ) {
-                    return;
-                  }
-                  detachReplyEdit(editTarget);
-                  notify(STALE_REPLY_EDIT_MESSAGE);
-                  throw new HandledMutationError(STALE_REPLY_EDIT_MESSAGE, 'blocked', 'permission_denied');
+              actionKey,
+              notify,
+              isCurrent: () =>
+                getReplyComposerIntent() === replyComposerIntent &&
+                topicComposer.getDraftRevision() === submittedDraftRevision &&
+                isWritableSessionTicketCurrent(ticket),
+              canRetry: canConfirm,
+              send: async (replyDelivery, assertCurrent) => {
+                if (isNodeSeekActionTopic(actionTopic)) {
+                  sentEditContent = await materializeNodeSeekPolls({
+                    content: edit.contentMarkdown,
+                    polls: submittedNodeSeekPolls,
+                    ticket,
+                    trace,
+                    confirmReplacement,
+                    beforeSend: assertCurrent
+                  });
+                  const result = await runNodeSeekRequest(
+                    buildNodeSeekEditReplyRequest({
+                      commentId: edit.commentId,
+                      content: sentEditContent,
+                      csrfToken: ''
+                    }),
+                    trace,
+                    ticket,
+                    { beforeSend: assertCurrent, replyDelivery }
+                  );
+                  assertReplyChangeReceipt(nodeSeekReplyReceipt(result));
+                  return;
                 }
+                const editRepliesKey = cacheKeys(actionTopic as TopicDetail, ticket).repliesKey;
+                const result = await runLinuxDoRequest(
+                  {
+                    type: 'edit-post',
+                    postId: edit.commentId,
+                    content: edit.contentMarkdown,
+                    originalContent: editTarget.contentMarkdown
+                  },
+                  trace,
+                  ticket,
+                  {
+                    replyDelivery,
+                    replyChangeTopicId: actionTopic.id,
+                    beforeSend: () => {
+                      assertCurrent();
+                      if (
+                        replyEditTargetIsCurrent(
+                          editTarget,
+                          ticket,
+                          actionTopic.source,
+                          actionTopic.id,
+                          queryClient.getQueryData<ReplyCache>(editRepliesKey)
+                        )
+                      ) {
+                        return;
+                      }
+                      detachReplyEdit(editTarget);
+                      notify(STALE_REPLY_EDIT_MESSAGE);
+                      throw new HandledMutationError(STALE_REPLY_EDIT_MESSAGE, 'blocked', 'permission_denied');
+                    }
+                  }
+                );
+                confirmedEdit = linuxDoEditedReplyFromAction(result, actionTopic.id, edit.commentId);
               }
-            );
-            confirmedEdit = linuxDoEditedReplyFromAction(result, actionTopic.id, edit.commentId);
+            });
             return completion;
           }
         });
@@ -1402,7 +1494,7 @@ function useTopicReplyActions({
       const refreshTarget: ReplyRefreshTarget = isYaohuoActionTopic(actionTopic)
         ? { kind: 'delete-path', deletePath: reply.deletePath! }
         : { kind: 'comment-id', commentId: reply.commentId! };
-      const actionTopicKey = topicKey(actionTopic);
+      const actionKey = topicDeleteReplyActionKey(actionTopic, refreshTarget);
       const targetPosition = replyCursorFor(
         queryClient.getQueryData<ReplyCache>(cacheKeys(actionTopic as TopicDetail).repliesKey),
         refreshTarget
@@ -1423,31 +1515,42 @@ function useTopicReplyActions({
         );
       };
       await executeMutation(actionTopic as TopicDetail, {
-        actionKey: topicDeleteReplyActionKey(actionTopicKey, refreshTarget),
+        actionKey,
         busy: true,
         decision: { action: 'delete', reply },
         trace,
         isCurrent,
         task: async (ticket) => {
-          await (isYaohuoActionTopic(actionTopic)
-            ? runYaohuoRequest(
-                (cookieHeader) =>
-                  buildYaohuoDeleteReplyRequest({
-                    deletePath: reply.deletePath || '',
-                    expectedTopicId: actionTopic.id,
-                    sid: extractYaohuoSid(cookieHeader)
-                  }),
-                trace,
-                ticket
-              )
-            : runLinuxDoRequest(
-                {
-                  type: 'delete-post',
-                  postId: reply.commentId || 0
-                },
-                trace,
-                ticket
-              ));
+          await runReplyChange({
+            queryClient,
+            ticket,
+            actionKey,
+            notify,
+            isCurrent,
+            send: (replyDelivery, beforeSend) =>
+              isYaohuoActionTopic(actionTopic)
+                ? runYaohuoRequest(
+                    (cookieHeader) =>
+                      buildYaohuoDeleteReplyRequest({
+                        deletePath: reply.deletePath || '',
+                        expectedTopicId: actionTopic.id,
+                        sid: extractYaohuoSid(cookieHeader)
+                      }),
+                    trace,
+                    ticket,
+                    replyDelivery,
+                    beforeSend
+                  )
+                : runLinuxDoRequest(
+                    {
+                      type: 'delete-post',
+                      postId: reply.commentId || 0
+                    },
+                    trace,
+                    ticket,
+                    { replyDelivery, beforeSend, replyChangeTopicId: actionTopic.id }
+                  )
+          });
           return {
             applyResult: ({ replyKeys }) => {
               patch();
@@ -2273,18 +2376,27 @@ export function useTopicActionsController({
       try {
         assertWritableTicket(ticket);
         if (draftRequest.path === '/bbs/book_re.aspx') assertReplyNotEnded();
+        const actionFetcher = withDiagnosticFetcher(trace, authenticatedFetcher);
+        const assertBeforeSend = () => {
+          assertWritableTicket(ticket);
+          if (draftRequest.path === '/bbs/book_re.aspx') assertReplyNotEnded();
+          beforeSend?.();
+        };
         const result = await runYaohuoAction({
           trace,
-          fetcher: (input, init) =>
-            withRequestBeforeSend(
-              observeReplyDelivery(withDiagnosticFetcher(trace, authenticatedFetcher), replyDelivery),
-              () => {
-                assertWritableTicket(ticket);
-                if (draftRequest.path === '/bbs/book_re.aspx') assertReplyNotEnded();
-                beforeSend?.();
-              },
-              init?.method === 'POST' ? replyDelivery?.dispatchState : undefined
-            )(input, init),
+          fetcher: (input, init) => {
+            const delivery = init?.method === 'POST' && draftRequest.method === 'POST' ? replyDelivery : undefined;
+            return withRequestBeforeSend(
+              observeReplyDelivery(actionFetcher, delivery, 'POST'),
+              assertBeforeSend,
+              delivery?.dispatchState
+            )(input, init);
+          },
+          deleteReplyCommitFetcher: withRequestBeforeSend(
+            observeReplyDelivery(actionFetcher, replyDelivery, 'GET'),
+            assertBeforeSend,
+            replyDelivery?.dispatchState
+          ),
           request: requestFactory(cookieRead.header)
         });
         if (result.status === 'unknown') {
@@ -2318,7 +2430,7 @@ export function useTopicActionsController({
       action: DiscourseAction,
       trace: DiagnosticTrace,
       ticket: WritableSessionTicket,
-      { beforeSend, dispatchState, replyDelivery }: LinuxDoRequestOptions = {}
+      { beforeSend, dispatchState, replyDelivery, replyChangeTopicId }: LinuxDoRequestOptions = {}
     ) => {
       assertWritableTicket(ticket);
       beforeSend?.();
@@ -2338,6 +2450,15 @@ export function useTopicActionsController({
           userAgent: linuxDoUserAgent()
         });
         const receipt = action.type === 'reply' ? discourseReplyReceipt(result, String(action.topicId)) : undefined;
+        if (replyChangeTopicId && (action.type === 'edit-post' || action.type === 'delete-post')) {
+          assertReplyChangeReceipt(
+            discourseReplyChangeReceipt(result, {
+              topicId: replyChangeTopicId,
+              postId: action.postId,
+              action: action.type
+            })
+          );
+        }
         const serverConfirmed = receipt
           ? receipt.kind === 'confirmed' || receipt.kind === 'enqueued'
           : !['toggle-reaction', 'set-like', 'create-boost'].includes(action.type);

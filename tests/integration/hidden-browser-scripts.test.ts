@@ -15,6 +15,7 @@ import {
 import { parseNodeSeekPageDocument } from '@/sources/nodeseek/protocol';
 import { getNodeSeekPageAccountOverview } from '@/sources/nodeseek/accountData';
 import { getCurrentUserIdentity } from '@/sources/sourceRead';
+import { searchNodeSeek } from '@/sources/nodeseek/reader';
 import { NODESEEK_LOGIN_PROBE_SCRIPT } from '@/platform/network/loginWebViewScripts';
 import { normalizeCategories, parseHtmlTopics } from '@/sources/nodeseek/feedParser';
 import { requirePreparedForumContent } from '@/domain/forum/topicContentSplit';
@@ -27,6 +28,7 @@ import {
   type BrowserFetchQueueRequest
 } from '@/features/account/browserFetchQueue';
 import type { BrowserFetchOwner } from '@/platform/network/browserFetchIntent';
+import { nodeSeekSearchRejectionHtml } from '../fixtures/nodeSeekSearchEvidence';
 
 function runNodeSeekBrowserFetchScript(
   url: string,
@@ -601,6 +603,37 @@ describe('hidden browser fetch scripts', () => {
     ).rejects.toMatchObject({ source: 'nodeseek', reason: 'cloudflare' });
     evaluateAgain();
     expect(postMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it('delivers a NodeSeek search rejection to the reader as soon as the page message is present', async () => {
+    vi.useFakeTimers();
+    try {
+      const message = '无合理搜索词字段😭';
+      const body = nodeSeekSearchRejectionHtml(message);
+      const { postMessage } = runNodeSeekBrowserFetchScript('/search?q=3+%E6%8A%98', body, 'search', 'NodeSeek');
+
+      expect(postMessage).toHaveBeenCalledTimes(1);
+      const payload = JSON.parse(postMessage.mock.calls[0]![0]);
+      expect(payload).toMatchObject({ challenge: false, html: expect.stringContaining(message) });
+      // Android can deliver the page before the HTTP error event reaches the bridge.
+      await expect(
+        searchNodeSeek('3 折', {
+          fetcher: async () => forumBrowserResponse(payload.html, payload.challenge, undefined, payload.url),
+          authenticated: true
+        })
+      ).rejects.toMatchObject({ message });
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps NodeSeek search verification ahead of the search rejection page', () => {
+    const body = nodeSeekSearchRejectionHtml('无合理搜索词字段😭');
+    const { postMessage } = runNodeSeekBrowserFetchScript('/search?q=3+%E6%8A%98', body, 'search', 'Just a moment...');
+
+    expect(postMessage).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(postMessage.mock.calls[0]![0])).toMatchObject({ challenge: true, html: '' });
   });
 
   it('waits for NodeSeek search results instead of returning the bare search form', () => {

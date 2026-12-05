@@ -37,7 +37,7 @@ export async function prepareUploadImage(file: UploadImageAsset, maxBytes: numbe
     const handle = original.open();
     let header: string;
     try {
-      header = String.fromCharCode(...handle.readBytes(12));
+      header = String.fromCharCode(...handle.readBytesSync(12));
     } finally {
       handle.close();
     }

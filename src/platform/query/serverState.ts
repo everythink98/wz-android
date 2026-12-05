@@ -44,6 +44,8 @@ const writeReceiptSourceKey = (source: Source) => [...writeReceiptRootKey, sourc
 
 export const forumWriteReceiptKeys = {
   source: writeReceiptSourceKey,
+  replyChange: (source: AccountDataSource, scope: { identityKey: string; sessionEpoch: number; actionKey: string }) =>
+    [...writeReceiptSourceKey(source), 'reply-change', scope] as const,
   nodeSeekPoll: (scope: { identityKey: string; sessionEpoch: number; pollId: string; kind: 'vote' | 'lock' }) =>
     [...writeReceiptSourceKey('nodeseek'), 'poll', scope] as const,
   discoursePolicy: (account?: { identityKey: string; sessionEpoch: number }) =>
@@ -335,8 +337,16 @@ export const forumQueryKeys = {
   }) => ['forum', source, 'notifications', 'snapshot', { identityKey, sessionEpoch }] as const,
   level: (source: Source) => ['forum', source, 'level'] as const,
   levelProfilePrefix,
-  levelProfile: ({ sessionEpochs, source }: { sessionEpochs: ForumSessionEpochs; source: Source }) =>
-    [...levelProfilePrefix(source), { sessionEpoch: sessionEpochKey(source, sessionEpochs) }] as const
+  levelProfile: ({
+    sessionEpochs,
+    source,
+    readPlanScope
+  }: {
+    sessionEpochs: ForumSessionEpochs;
+    source: Source;
+    readPlanScope: string;
+  }) =>
+    [...levelProfilePrefix(source), { sessionEpoch: sessionEpochKey(source, sessionEpochs), readPlanScope }] as const
 };
 
 export const forumMutationKeys = {

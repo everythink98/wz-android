@@ -1423,10 +1423,12 @@ describe('account status queries', () => {
   it('commits the changed snapshot before advancing the source scope', async () => {
     mockGetCurrentUser.mockImplementation(async ({ source }) => (source === 'nodeseek' ? nodeSeekUser : linuxUser));
     const committedSnapshots: AccountSessionSnapshot[] = [];
-    const onAccountStatusChanged = jest.fn(() => {
-      const snapshot = appQueryClient.getQueryData<AccountSessionSnapshot>(accountQueryKeys.snapshot('nodeseek'));
-      if (snapshot) committedSnapshots.push(snapshot);
-    });
+    const onAccountStatusChanged = jest.fn<Parameters<typeof useAccountStatusController>[0]['onAccountStatusChanged']>(
+      () => {
+        const snapshot = appQueryClient.getQueryData<AccountSessionSnapshot>(accountQueryKeys.snapshot('nodeseek'));
+        if (snapshot) committedSnapshots.push(snapshot);
+      }
+    );
     const { hook } = await renderStatusController({
       readNodeSeekCookieHeader: jest.fn(async () => 'session=safe'),
       onAccountStatusChanged
@@ -1785,7 +1787,7 @@ describe('account status queries', () => {
   });
 
   it('lets the linux.do current-session response decide identity when a candidate cookie has no _t', async () => {
-    const readManagedCookieHeader = jest.fn(async () => ({
+    const readManagedCookieHeader = jest.fn<ReadManagedCookieHeader>(async () => ({
       status: 'ok' as const,
       header: '_forum_session=current-session'
     }));
@@ -2296,7 +2298,7 @@ describe('account status queries', () => {
   });
 
   it('hydrates a verified Yaohuo self id before projecting the account', async () => {
-    const readManagedCookieHeader = jest.fn(async () => ({
+    const readManagedCookieHeader = jest.fn<ReadManagedCookieHeader>(async () => ({
       status: 'ok' as const,
       header: 'sidyaohuo=safe'
     }));
@@ -2314,7 +2316,7 @@ describe('account status queries', () => {
         url: 'https://www.yaohuo.me/bbs/userinfo.aspx?touserid=31'
       }
     });
-    const fetcher = jest.fn(async (input: string) => {
+    const fetcher = jest.fn<Parameters<typeof useAccountStatusController>[0]['fetcher']>(async (input) => {
       if (input === 'https://www.yaohuo.me/bbs/userinfo.aspx?touserid=31&siteid=1000') {
         return new Response('<div class="content">昵称:dave</div>');
       }

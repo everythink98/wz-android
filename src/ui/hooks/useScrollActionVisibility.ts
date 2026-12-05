@@ -56,7 +56,7 @@ export function useScrollActionVisibility({
     [active, paused]
   );
   const hidden = !active || paused || !visible;
-  const opacity = useDerivedValue(() => withTiming(visible ? 1 : 0, { duration: 160 }), [visible]);
+  const opacity = useDerivedValue(() => withTiming(visible ? 1 : 0, { duration: 160 }));
   const animatedStyle = useAnimatedStyle(() => ({
     opacity: !active || paused ? 0 : opacity.value
   }));

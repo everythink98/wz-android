@@ -65,8 +65,12 @@ def measured_cadence(processor, trace, bounds, period, *, window_ns=1_100_000_00
         SELECT DISTINCT i.n, CASE WHEN e.surface_frame_token IS NULL THEN 'display' ELSE 'app' END kind,e.ts,e.dur
         FROM inputs i JOIN expected_frame_timeline_slice e ON e.ts>=i.back AND e.ts<i.back+{integer(window_ns)}
         JOIN process p USING(upid)
-        WHERE (p.name GLOB '*surfaceflinger' AND e.surface_frame_token IS NULL)
-           OR (p.pid=i.pid AND p.name='com.wz.reader' AND e.layer_name GLOB '*MainActivity*')
+        WHERE (p.name IN ('/system/bin/surfaceflinger','surfaceflinger') AND e.surface_frame_token IS NULL)
+           OR (p.pid=i.pid AND e.surface_frame_token IS NOT NULL
+             AND e.layer_name GLOB 'TX - com.wz.reader/com.wz.reader.MainActivity#[0-9]*'
+             AND (p.name='com.wz.reader' OR (p.name IN ('zygote', 'zygote64') AND EXISTS (
+               SELECT 1 FROM process app WHERE app.name='com.wz.reader' AND app.uid=p.uid
+             ))))
         ORDER BY n,kind,ts
     """)
     samples = defaultdict(list)

@@ -4,7 +4,7 @@ import { Dimensions, StyleSheet, Text } from 'react-native';
 import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
 import { Search } from 'lucide-react-native';
 import { PaperProvider } from 'react-native-paper';
-import { getAnimatedStyle } from 'react-native-reanimated';
+import { getNativeAnimatedStyle } from '../nativeHostMocks';
 import { act, fireEvent, render, waitFor } from '../render';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { ReaderStyleProvider } from '@/ui/theme/ReaderStyleProvider';
@@ -242,7 +242,11 @@ describe('Shared action and form controls', () => {
             top: 0,
             transformOrigin: direction === 'rtl' ? 'right top' : 'left top'
           });
-          expect(getAnimatedStyle(labelView.parent).transform).toEqual([{ translateX }, { translateY }, { scale }]);
+          expect(getNativeAnimatedStyle(labelView.parent).transform).toEqual([
+            { translateX },
+            { translateY },
+            { scale }
+          ]);
         });
       };
 

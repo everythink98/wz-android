@@ -1,12 +1,12 @@
 import { parseHtml } from '@/domain/forum/html';
 import {
+  forumImagePreviewDescriptorFromAttributes,
   isForumStickerImage,
   isInlineForumImage,
   ORIGINAL_IMAGE_SOURCE_ATTR,
   selectImageOriginalSource,
   type ForumImagePreviewDescriptor
 } from '@/domain/forum/forumContentMedia';
-import { normalizeMediaReferrerPolicy } from '@/domain/forum/mediaReferrer';
 import type { NotificationDetail } from '@/domain/notifications/models';
 
 function resolveImageUrl(value: string | undefined, baseUrl: string | undefined) {
@@ -18,21 +18,22 @@ function resolveImageUrl(value: string | undefined, baseUrl: string | undefined)
   }
 }
 
+function resolveImageAttributes(attributes: Record<string, string>, baseUrl: string | undefined) {
+  return {
+    ...attributes,
+    [ORIGINAL_IMAGE_SOURCE_ATTR]: resolveImageUrl(attributes[ORIGINAL_IMAGE_SOURCE_ATTR], baseUrl),
+    'data-original': resolveImageUrl(attributes['data-original'], baseUrl),
+    'data-src': resolveImageUrl(attributes['data-src'], baseUrl),
+    src: resolveImageUrl(attributes.src, baseUrl)
+  };
+}
+
 export function notificationImageOriginalSource(
   attributes: Record<string, string>,
   lightboxHref: string | undefined,
   baseUrl: string | undefined
 ) {
-  return selectImageOriginalSource(
-    {
-      ...attributes,
-      [ORIGINAL_IMAGE_SOURCE_ATTR]: resolveImageUrl(attributes[ORIGINAL_IMAGE_SOURCE_ATTR], baseUrl),
-      'data-original': resolveImageUrl(attributes['data-original'], baseUrl),
-      'data-src': resolveImageUrl(attributes['data-src'], baseUrl),
-      src: resolveImageUrl(attributes.src, baseUrl)
-    },
-    resolveImageUrl(lightboxHref, baseUrl)
-  );
+  return selectImageOriginalSource(resolveImageAttributes(attributes, baseUrl), resolveImageUrl(lightboxHref, baseUrl));
 }
 
 export function notificationImagePreviewDescriptors(detail: NotificationDetail | undefined, baseUrl: string) {
@@ -43,17 +44,11 @@ export function notificationImagePreviewDescriptors(detail: NotificationDetail |
       const attributes = image.attributes;
       if (image.rawTagName !== 'forum-sticker' && !isForumStickerImage(attributes) && isInlineForumImage(attributes))
         continue;
-      descriptors.push({
-        source: resolveImageUrl(attributes.src, baseUrl) || '',
-        sourceSet: attributes.srcset,
-        dataSource: resolveImageUrl(attributes['data-src'], baseUrl),
-        dataOriginal: resolveImageUrl(attributes['data-original'], baseUrl),
-        originalSource: resolveImageUrl(attributes[ORIGINAL_IMAGE_SOURCE_ATTR], baseUrl),
-        lightboxOriginal: resolveImageUrl(image.closest('a.lightbox')?.getAttribute('href'), baseUrl),
-        width: attributes.width,
-        height: attributes.height,
-        referrerPolicy: normalizeMediaReferrerPolicy(attributes.referrerpolicy)
-      });
+      const descriptor = forumImagePreviewDescriptorFromAttributes(
+        resolveImageAttributes(attributes, baseUrl),
+        resolveImageUrl(image.closest('a.lightbox')?.getAttribute('href'), baseUrl)
+      );
+      if (descriptor) descriptors.push(descriptor);
     }
   }
   return descriptors;

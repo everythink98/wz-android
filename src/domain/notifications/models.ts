@@ -2,7 +2,7 @@ import type { Topic } from '@/domain/forum/models';
 import type { DiscoursePostPolicy } from '@/domain/forum/discoursePolicy';
 import type { NotificationSource } from '@/domain/forum/sourceCatalog';
 
-export type NotificationKind = 'mention' | 'reply' | 'private-message' | 'reaction' | 'system' | 'other';
+export type NotificationKind = 'mention' | 'reply' | 'private-message' | 'chat' | 'reaction' | 'system' | 'other';
 
 export interface NotificationCategory {
   id: string;
@@ -15,6 +15,8 @@ type NotificationTarget =
       { postId: string; postNumber?: number } | { postId?: string; postNumber: number }
     ))
   | { type: 'private-conversation'; conversationId: string }
+  | { type: 'chat-channel'; channelType?: 'direct' | 'public'; channelId: string }
+  | { type: 'chat-thread'; channelId?: string; threadId?: string }
   | { type: 'message-detail'; messageId: string; url: string }
   | { type: 'information' };
 
@@ -36,6 +38,8 @@ export interface ForumNotification {
   remoteGroup?: string;
   remoteCursor?: string;
   remoteReadId?: string;
+  chatMessageId?: string;
+  chatNotification?: true;
 }
 
 export interface NotificationPage {
@@ -43,11 +47,18 @@ export interface NotificationPage {
   items: ForumNotification[];
   cursor: string | null;
   hasMore: boolean;
+  responseDateMs?: number;
   historyNotice?: string;
 }
 
-export type NotificationDeliveryRow = Pick<ForumNotification, 'source' | 'id' | 'kind' | 'unread' | 'createdAt'> & {
+export type NotificationDeliveryRow = Pick<
+  ForumNotification,
+  'source' | 'id' | 'kind' | 'unread' | 'createdAt' | 'chatMessageId' | 'chatNotification'
+> & {
   actor: Pick<ForumNotification['actor'], 'name'>;
+  chatChannelId?: string;
+  chatThreadId?: string;
+  chatTargetKind?: 'channel' | 'thread';
 };
 
 export interface NotificationUnreadSnapshot {

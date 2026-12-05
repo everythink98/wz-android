@@ -1,7 +1,33 @@
+diff --git a/node_modules/expo-sharing/android/src/main/java/expo/modules/sharing/SharingExceptions.kt b/node_modules/expo-sharing/android/src/main/java/expo/modules/sharing/SharingExceptions.kt
+index afe16bb..dbf0363 100644
+--- a/node_modules/expo-sharing/android/src/main/java/expo/modules/sharing/SharingExceptions.kt
++++ b/node_modules/expo-sharing/android/src/main/java/expo/modules/sharing/SharingExceptions.kt
+@@ -2,14 +2,16 @@ package expo.modules.sharing
+ 
+ import expo.modules.kotlin.exception.CodedException
+ 
++private const val SHARE_NOT_STARTED = "ERR_SHARING_NOT_STARTED"
++
+ internal class SharingInProgressException :
+-  CodedException("Another share request is being processed now.")
++  CodedException(SHARE_NOT_STARTED, "Another share request is being processed now.", null)
+ 
+-internal class SharingFailedException(message: String, e: Exception) :
+-  CodedException(message, e.cause)
++internal class SharingFailedException(message: String, cause: Exception? = null) :
++  CodedException(SHARE_NOT_STARTED, message, cause)
+ 
+ internal class SharingInvalidArgsException(message: String?, e: Exception) :
+-  CodedException(message, e.cause)
++  CodedException(SHARE_NOT_STARTED, message, e.cause)
+ 
+ internal class FailedToResolveSharedDataException(message: String?, cause: Throwable? = null) :
+   CodedException(message ?: "Unexpected error while resolving shared data", cause)
 diff --git a/node_modules/expo-sharing/android/src/main/java/expo/modules/sharing/SharingModule.kt b/node_modules/expo-sharing/android/src/main/java/expo/modules/sharing/SharingModule.kt
+index 471b340..3eed3d8 100644
 --- a/node_modules/expo-sharing/android/src/main/java/expo/modules/sharing/SharingModule.kt
 +++ b/node_modules/expo-sharing/android/src/main/java/expo/modules/sharing/SharingModule.kt
-@@ -4,6 +4,8 @@
+@@ -4,6 +4,8 @@ import android.content.Context
  import android.content.Intent
  import android.content.pm.PackageManager
  import android.net.Uri
@@ -10,7 +36,7 @@ diff --git a/node_modules/expo-sharing/android/src/main/java/expo/modules/sharin
  import androidx.core.content.FileProvider
  import expo.modules.core.errors.InvalidArgumentException
  import expo.modules.kotlin.Promise
-@@ -13,19 +15,21 @@
+@@ -13,19 +15,21 @@ import expo.modules.kotlin.modules.ModuleDefinition
  import expo.modules.kotlin.services.FilePermissionService
  import java.io.File
  import java.net.URLConnection
@@ -36,7 +62,7 @@ diff --git a/node_modules/expo-sharing/android/src/main/java/expo/modules/sharin
        try {
          val fileToShare = getLocalFileFoUrl(url)
          val contentUri = FileProvider.getUriForFile(
-@@ -48,12 +52,23 @@
+@@ -48,12 +52,23 @@ class SharingModule : Module() {
            val packageName = it.activityInfo.packageName
            context.grantUriPermission(packageName, contentUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
          }
@@ -65,22 +91,21 @@ diff --git a/node_modules/expo-sharing/android/src/main/java/expo/modules/sharin
        }
      }
  
-@@ -78,10 +93,56 @@
+@@ -79,11 +94,57 @@ class SharingModule : Module() {
      }
  
      OnActivityResult { _, (requestCode) ->
 -      if (requestCode == REQUEST_CODE && pendingPromise != null) {
 -        pendingPromise?.resolve(null)
 -        pendingPromise = null
--      }
 +      if (requestCode in FIRST_CODE until END_CODE) {
 +        returnCode(requestCode)
 +        val completed = synchronized(this@SharingModule) {
 +          pending?.takeIf { it.openedWithCode == requestCode }?.also { pending = null }
 +        }
 +        completed?.promise?.resolve(null)
-+      }
-+    }
+       }
+     }
 +    OnActivityDestroys {
 +      // A recreated Activity receives the result for the same AppContext.
 +      if (appContext.currentActivity?.isFinishing == true) abandonShare(false)
@@ -123,10 +148,11 @@ diff --git a/node_modules/expo-sharing/android/src/main/java/expo/modules/sharin
 +      request.promise.reject(SharingFailedException("The share host stopped before opening the chooser."))
 +    } else {
 +      request.promise.reject("ERR_SHARING_RESULT_UNKNOWN", "The chooser opened but its result is unavailable.", null)
-     }
++    }
    }
  
-@@ -121,6 +182,24 @@
+   @Throws(InvalidArgumentException::class)
+@@ -122,6 +183,24 @@ class SharingModule : Module() {
      }
  
    companion object {
@@ -152,27 +178,3 @@ diff --git a/node_modules/expo-sharing/android/src/main/java/expo/modules/sharin
 +    }
    }
  }
-diff --git a/node_modules/expo-sharing/android/src/main/java/expo/modules/sharing/SharingExceptions.kt b/node_modules/expo-sharing/android/src/main/java/expo/modules/sharing/SharingExceptions.kt
---- a/node_modules/expo-sharing/android/src/main/java/expo/modules/sharing/SharingExceptions.kt
-+++ b/node_modules/expo-sharing/android/src/main/java/expo/modules/sharing/SharingExceptions.kt
-@@ -2,14 +2,16 @@
- 
- import expo.modules.kotlin.exception.CodedException
- 
-+private const val SHARE_NOT_STARTED = "ERR_SHARING_NOT_STARTED"
-+
- internal class SharingInProgressException :
--  CodedException("Another share request is being processed now.")
-+  CodedException(SHARE_NOT_STARTED, "Another share request is being processed now.", null)
- 
--internal class SharingFailedException(message: String, e: Exception) :
--  CodedException(message, e.cause)
-+internal class SharingFailedException(message: String, cause: Exception? = null) :
-+  CodedException(SHARE_NOT_STARTED, message, cause)
- 
- internal class SharingInvalidArgsException(message: String?, e: Exception) :
--  CodedException(message, e.cause)
-+  CodedException(SHARE_NOT_STARTED, message, e.cause)
- 
- internal class FailedToResolveSharedDataException(message: String?, cause: Throwable? = null) :
-   CodedException(message ?: "Unexpected error while resolving shared data", cause)

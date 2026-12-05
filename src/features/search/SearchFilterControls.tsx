@@ -1,5 +1,5 @@
 import { useRef } from 'react';
-import { Pressable, Text, TextInput, View, type TextInputProps } from 'react-native';
+import { Pressable, Text, TextInput, View, type TextInputProps, type TextInputInstance } from 'react-native';
 import { Check, ChevronRight, Search, X } from 'lucide-react-native';
 import Animated, { ReduceMotion, useAnimatedStyle, withTiming } from 'react-native-reanimated';
 import { recordUserInteraction } from '@/platform/network/userPresence';
@@ -81,7 +81,7 @@ export function FilterTextField({
   value: string;
   onChange: (value: string) => void;
 }) {
-  const inputRef = useRef<TextInput>(null);
+  const inputRef = useRef<TextInputInstance>(null);
   return (
     <>
       <View style={[styles.searchFilterRow, error && styles.searchFilterRowInvalid]}>

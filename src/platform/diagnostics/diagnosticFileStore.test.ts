@@ -101,7 +101,8 @@ vi.mock('expo-file-system', () => {
       return decoder.decode(boundary.files.get(this.uri) || new Uint8Array());
     }
 
-    write(content: string | Uint8Array) {
+    async write(content: string | Uint8Array) {
+      await Promise.resolve();
       if (boundary.failWrites) {
         throw new Error('disk full');
       }
@@ -123,7 +124,7 @@ vi.mock('expo-file-system', () => {
         get size() {
           return file.size;
         },
-        writeBytes(bytes: Uint8Array) {
+        writeBytesSync(bytes: Uint8Array) {
           boundary.writeCount += 1;
           if (boundary.failWrites) {
             throw new Error('disk full');
@@ -874,12 +875,12 @@ describe('diagnostic file store', () => {
     const open = vi.spyOn(File.prototype, 'open').mockImplementation(function (this: File) {
       const handle = originalOpen.call(this);
       const index = handles++;
-      const write = handle.writeBytes;
+      const write = handle.writeBytesSync;
       events.push(`open:${index}`);
       vi.spyOn(handle, 'close').mockImplementation(() => {
         events.push(`close:${index}`);
       });
-      vi.spyOn(handle, 'writeBytes').mockImplementation((bytes) => {
+      vi.spyOn(handle, 'writeBytesSync').mockImplementation((bytes) => {
         events.push(`write:${index}`);
         write.call(handle, bytes);
       });
@@ -1341,6 +1342,33 @@ describe('diagnostic file store', () => {
 });
 
 describe('diagnostic export leases', () => {
+  it('shares the diagnostic bytes only after the file write finishes', async () => {
+    const pending = Promise.withResolvers<void>();
+    const originalWrite = File.prototype.write;
+    const write = vi.spyOn(File.prototype, 'write').mockImplementationOnce(async function (this: File, ...args) {
+      await pending.promise;
+      await originalWrite.apply(this, args);
+    });
+    const exporting = exportDiagnosticLog(metadata);
+    try {
+      await vi.waitFor(() => expect(write).toHaveBeenCalledOnce());
+      expect(boundary.shared).toHaveLength(0);
+    } finally {
+      pending.resolve();
+      await exporting;
+      write.mockRestore();
+    }
+    expect(boundary.shared).toHaveLength(1);
+    expect(boundary.shared[0].content).toContain('"type":"diagnostic-metadata"');
+  });
+
+  it('rejects a failed export write and removes the partial file before sharing', async () => {
+    boundary.failWrites = true;
+    await expect(exportDiagnosticLog(metadata)).rejects.toThrow('disk full');
+    expect(boundary.shared).toHaveLength(0);
+    expect([...boundary.files.keys()].filter((uri) => uri.endsWith('.txt'))).toEqual([]);
+  });
+
   it('keeps the original receiver-readable file when exclusive creation finds an existing export', async () => {
     const clock = vi.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000);
     const randomSequence = boundary.randomSequence;
@@ -1383,6 +1411,20 @@ describe('diagnostic export leases', () => {
     boundary.files.set(`file:///documents/diagnostic-exports/diagnostic-${Date.now()}-0.txt`, existing);
     await expect(createDiagnosticExport('next')).rejects.toThrow('保留空间已满');
     expect(boundary.files.size).toBe(1);
+  });
+
+  it('admits one concurrent export when only one fits in the remaining byte budget', async () => {
+    const existing = new Uint8Array([1]);
+    Object.defineProperty(existing, 'byteLength', { value: 128 * 1024 * 1024 - 5 });
+    boundary.files.set(`file:///documents/diagnostic-exports/diagnostic-${Date.now()}-0.txt`, existing);
+
+    const results = await Promise.allSettled([createDiagnosticExport('first'), createDiagnosticExport('other')]);
+    expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+    expect(results).toContainEqual({
+      status: 'rejected',
+      reason: expect.objectContaining({ message: expect.stringContaining('保留空间已满') })
+    });
+    expect(boundary.files.size).toBe(2);
   });
   it('retains the file when the chooser rejects after sharing has been invoked', async () => {
     boundary.sharingRejects = true;

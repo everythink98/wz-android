@@ -3,6 +3,7 @@ import { useState } from 'react';
 import { Pressable, Text, View } from 'react-native';
 import { RefreshCw } from 'lucide-react-native';
 import type { LinuxDoLevelProfile } from '@/sources/linuxdo/level';
+import { formatDiscourseLevelHeading } from '@/sources/discourse/level';
 import type { SiteSessionViewModel } from '@/domain/session/siteSessionState';
 import { type ReaderTheme } from '@/ui/theme/tokens';
 import { AppButton, IconButton } from '@/ui/controls/ButtonControls';
@@ -16,7 +17,8 @@ const LINUXDO_LEVEL_TABS = [
 type LinuxDoLevelTab = (typeof LINUXDO_LEVEL_TABS)[number]['value'];
 const MAX_LEVEL_RISK_SEGMENTS = 20;
 
-function formatActivitySeconds(seconds: number) {
+function formatActivitySeconds(seconds: number | undefined) {
+  if (seconds === undefined) return undefined;
   const minutes = Math.floor(seconds / 60);
   if (minutes >= 60) {
     const hours = Math.floor(minutes / 60);
@@ -76,12 +78,9 @@ export function LinuxDoLevelPanel({
           <View style={styles.levelSummary}>
             <View style={styles.levelSummaryHeader}>
               <View style={styles.levelMetaRow}>
-                <Text style={styles.levelTitle}>
-                  LV {profile.currentLevel}
-                  {profile.targetLevel !== null ? ` → LV ${profile.targetLevel}` : ''}
-                </Text>
+                <Text style={styles.levelTitle}>{formatDiscourseLevelHeading(profile)}</Text>
                 <Text style={styles.levelBadge}>
-                  {profile.estimate ? '本机估算' : profile.source === 'connect' ? '官方要求' : '本机数据'}
+                  {profile.estimate ? '本机估算' : profile.source === 'connect' ? 'Connect 当前账号' : '本机数据'}
                 </Text>
                 {profile.totalCount ? (
                   <Text style={styles.meta}>
@@ -121,7 +120,7 @@ export function LinuxDoLevelPanel({
             <View style={styles.levelRequirementList}>
               {profile.requirements.length ? (
                 profile.requirements.map((item) => {
-                  const status = item.met ? '已通过' : '未通过';
+                  const status = item.current === undefined ? '暂无数据' : item.met ? '已通过' : '未通过';
                   const changeText =
                     item.direction === 'maximum' && item.change
                       ? `${item.displayChange} · ${item.change > 0 ? '变差' : '改善'}`
@@ -235,7 +234,7 @@ export function LinuxDoLevelPanel({
                         accessibilityValue={{
                           min: 0,
                           max: item.required,
-                          now: Math.min(Math.max(item.current, 0), item.required),
+                          now: item.current === undefined ? undefined : Math.min(item.current, item.required),
                           text: `${item.displayCurrent} / ${item.displayRequired}，${status}`
                         }}
                         style={styles.levelProgressTrack}
@@ -259,20 +258,20 @@ export function LinuxDoLevelPanel({
                     </View>
                   );
                 })
-              ) : (
-                <Text style={styles.meta}>当前等级不提供自动要求明细，只显示活跃数据。</Text>
+              ) : error ? null : (
+                <Text style={styles.meta}>{profile.note}</Text>
               )}
             </View>
           ) : (
             <View style={styles.levelStatGrid}>
-              <LevelStat label="访问天数" value={`${profile.activity.daysVisited}`} styles={styles} />
-              <LevelStat label="浏览话题" value={`${profile.activity.topicsEntered}`} styles={styles} />
-              <LevelStat label="已读帖子" value={`${profile.activity.postsReadCount}`} styles={styles} />
+              <LevelStat label="访问天数" value={profile.activity.daysVisited} styles={styles} />
+              <LevelStat label="浏览话题" value={profile.activity.topicsEntered} styles={styles} />
+              <LevelStat label="已读帖子" value={profile.activity.postsReadCount} styles={styles} />
               <LevelStat label="阅读时长" value={formatActivitySeconds(profile.activity.timeRead)} styles={styles} />
-              <LevelStat label="送出赞" value={`${profile.activity.likesGiven}`} styles={styles} />
-              <LevelStat label="获赞" value={`${profile.activity.likesReceived}`} styles={styles} />
-              <LevelStat label="帖子数量" value={`${profile.activity.postCount}`} styles={styles} />
-              <LevelStat label="主题数量" value={`${profile.activity.topicCount}`} styles={styles} />
+              <LevelStat label="送出赞" value={profile.activity.likesGiven} styles={styles} />
+              <LevelStat label="获赞" value={profile.activity.likesReceived} styles={styles} />
+              <LevelStat label="帖子数量" value={profile.activity.postCount} styles={styles} />
+              <LevelStat label="主题数量" value={profile.activity.topicCount} styles={styles} />
             </View>
           )}
         </>
@@ -287,11 +286,19 @@ export function LinuxDoLevelPanel({
   );
 }
 
-function LevelStat({ label, value, styles }: { label: string; value: string; styles: MoreScreenStyles }) {
+function LevelStat({
+  label,
+  value,
+  styles
+}: {
+  label: string;
+  value: string | number | undefined;
+  styles: MoreScreenStyles;
+}) {
   return (
     <View style={styles.levelStatItem}>
       <Text style={styles.levelStatLabel}>{label}</Text>
-      <Text style={styles.levelStatValue}>{value}</Text>
+      <Text style={styles.levelStatValue}>{value ?? '—'}</Text>
     </View>
   );
 }

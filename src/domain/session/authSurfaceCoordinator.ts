@@ -22,9 +22,9 @@ export type AuthSurfaceTicket = {
   sessionEpoch: number;
 };
 
-type AuthSurfaceLifecycle = AuthSurfaceTicket & {
-  phase: 'open' | 'reconciling';
-};
+export type AuthSurfaceHandoff = { handoffOwner?: number };
+
+type AuthSurfaceLifecycle = AuthSurfaceTicket & ({ phase: 'open' } | ({ phase: 'reconciling' } & AuthSurfaceHandoff));
 
 type ClosedAuthSurfaceTicket = AuthSurfaceTicket & {
   closeReason: AuthSurfaceCloseReason;
@@ -35,31 +35,63 @@ type AuthSurfaceRegistry = {
   generation: number;
   active: Partial<Record<AuthSurface, AuthSurfaceLifecycle>>;
   visible: AuthSurface | null;
+  nextVisibleInstance: number;
+  visibleInstance?: number;
+  pendingVisibleInstance?: number;
 };
+
+const linuxDoCompanions = ['linuxdo-credit', 'linuxdo-packet'] as const;
 
 const AUTH_SURFACES: readonly AuthSurface[] = [
   'linuxdo-login',
-  'linuxdo-credit',
-  'linuxdo-packet',
+  ...linuxDoCompanions,
   'nodeimage-auth',
   'nodeseek-login',
   'yaohuo-login'
 ];
 
 export function createAuthSurfaceRegistry(): AuthSurfaceRegistry {
-  return { generation: 0, active: {}, visible: null };
+  return { generation: 0, active: {}, visible: null, nextVisibleInstance: 0 };
+}
+
+export function prepareLinuxDoSurfaceOpen(registry: AuthSurfaceRegistry) {
+  return registry.visibleInstance ?? (registry.pendingVisibleInstance ??= ++registry.nextVisibleInstance);
 }
 
 export function showAuthSurface(registry: AuthSurfaceRegistry, surface: AuthSurface) {
+  registry.visibleInstance = surface === 'linuxdo-login' ? prepareLinuxDoSurfaceOpen(registry) : undefined;
+  if (surface === 'linuxdo-login') delete registry.pendingVisibleInstance;
   registry.visible = surface;
 }
 
 export function closeOtherAuthSurfaces(
   openingSurface: AuthSurface,
-  close: (surface: AuthSurface, reason: AuthSurfaceCloseReason) => void
+  close: (surface: AuthSurface, reason: AuthSurfaceCloseReason, handoff?: AuthSurfaceHandoff) => void,
+  handoff?: AuthSurfaceHandoff
 ) {
   for (const surface of AUTH_SURFACES) {
-    if (surface !== openingSurface) close(surface, 'switch-surface');
+    if (surface === openingSurface) continue;
+    if (handoff) close(surface, 'switch-surface', handoff);
+    else close(surface, 'switch-surface');
+  }
+}
+
+export function takeLinuxDoCompanionHandoffs(registry: AuthSurfaceRegistry) {
+  const closingInstance = registry.visibleInstance;
+  if (closingInstance === undefined) return [];
+  return linuxDoCompanions.flatMap((surface) => {
+    const ticket = registry.active[surface];
+    if (ticket?.phase !== 'reconciling' || ticket.handoffOwner !== closingInstance) return [];
+    delete ticket.handoffOwner;
+    return [ticket];
+  });
+}
+
+export function discardLinuxDoHandoffs(registry: AuthSurfaceRegistry) {
+  delete registry.pendingVisibleInstance;
+  for (const surface of linuxDoCompanions) {
+    const ticket = registry.active[surface];
+    if (ticket?.phase === 'reconciling') delete ticket.handoffOwner;
   }
 }
 
@@ -92,9 +124,13 @@ export function finishAuthSurface(
   registry: AuthSurfaceRegistry,
   surface: AuthSurface,
   closeReason: AuthSurfaceCloseReason,
-  retainWhileReconciling = false
+  retainWhileReconciling = false,
+  handoff?: AuthSurfaceHandoff
 ): ClosedAuthSurfaceTicket | null {
-  if (registry.visible === surface) registry.visible = null;
+  if (registry.visible === surface) {
+    registry.visible = null;
+    delete registry.visibleInstance;
+  }
   const lifecycle = registry.active[surface];
   if (!lifecycle || lifecycle.phase !== 'open') {
     return null;
@@ -110,7 +146,13 @@ export function finishAuthSurface(
   };
   // Disabling a source does not confirm any session changes made by its open page.
   if (retainWhileReconciling && closeReason !== 'authoritative-recovery') {
-    registry.active[surface] = { ...lifecycle, phase: 'reconciling' };
+    registry.active[surface] = {
+      ...lifecycle,
+      phase: 'reconciling',
+      ...(closeReason === 'switch-surface' && linuxDoCompanions.some((companion) => companion === surface)
+        ? handoff
+        : undefined)
+    };
   } else {
     delete registry.active[surface];
   }

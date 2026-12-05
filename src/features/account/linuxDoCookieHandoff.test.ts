@@ -11,14 +11,13 @@ describe('LinuxDo Cookie handoff ownership', () => {
     cookies.observeMount(true);
     void cookies.prepare({
       owner: owner.signal,
-      generation: 1,
       marker: marker.promise,
       ownerIsCurrent: () => true,
       apply: async () => {
         calls.push('prepared');
       }
     });
-    const close = cookies.close(1, async () => {
+    const close = cookies.close(async () => {
       calls.push('closed');
     });
     cookies.reconcileCompanions(() => credit.promise);
@@ -43,17 +42,53 @@ describe('LinuxDo Cookie handoff ownership', () => {
     const cookies = createLinuxDoCookieHandoff();
     const generations: number[] = [];
     cookies.observeMount(true);
-    const retired = cookies.close(1, async (generation) => {
+    cookies.invalidateBarrier();
+    const retired = cookies.close(async (generation) => {
       generations.push(generation);
     });
     const retiredResult = retired.catch(() => 'retired');
-    cookies.cancelHandoff();
-    const current = cookies.close(2, async (generation) => {
+    cookies.invalidateBarrier();
+    const current = cookies.close(async (generation) => {
       generations.push(generation);
     });
     cookies.observeMount(false);
     await expect(retiredResult).resolves.toBe('retired');
     await current;
     expect(generations).toEqual([2]);
+  });
+
+  it('releases the barrier without waiting for an invalidated marker or re-blocking after it resolves', async () => {
+    const cookies = createLinuxDoCookieHandoff();
+    const marker = Promise.withResolvers<void>();
+    const calls: boolean[] = [];
+    const prepared = cookies
+      .prepare({
+        owner: new AbortController().signal,
+        marker: marker.promise,
+        ownerIsCurrent: () => true,
+        apply: async () => {
+          calls.push(true);
+        }
+      })
+      .catch(() => undefined);
+
+    cookies.invalidateBarrier();
+    const close = cookies.close((generation) =>
+      cookies.releaseBarrier({
+        generation,
+        reason: 'source-change',
+        isCurrent: () => cookies.barrierGeneration === generation,
+        apply: async () => {
+          calls.push(false);
+        }
+      })
+    );
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const beforeMarker = [...calls];
+    marker.resolve();
+    await Promise.all([prepared, close]);
+
+    expect({ beforeMarker, calls }).toEqual({ beforeMarker: [false], calls: [false] });
+    expect(cookies.hasUnconfirmedRelease(cookies.barrierGeneration)).toBe(false);
   });
 });

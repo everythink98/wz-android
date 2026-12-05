@@ -232,6 +232,12 @@ describe('notification runtime repeated lifecycle pressure', () => {
       const fetcher = jest.fn<ReturnType<Fetcher>, Parameters<Fetcher>>(async (input, init) => {
         const url = new URL(input);
         if (source === 'linuxdo') {
+          if (url.pathname === '/chat/api/me/channels') {
+            expect(url.origin).toBe('https://linux.do');
+            expect(init?.method ?? 'GET').toBe('GET');
+            expect(url.search).toBe('');
+            return response({ direct_message_channels: [], public_channels: [] });
+          }
           expect(url.origin + url.pathname).toBe('https://linux.do/notifications');
           expect(url.searchParams.get('offset')).toBe('0');
           expect(url.searchParams.get('limit')).toBe('60');
@@ -325,7 +331,9 @@ describe('notification runtime repeated lifecycle pressure', () => {
             expect.any(Function)
           );
         }
-        expect(fetcher).toHaveBeenCalledTimes(2 * (1 + cycle + Math.floor(cycle / 5)));
+        const chatReads = fetcher.mock.calls.filter(([url]) => new URL(url).pathname === '/chat/api/me/channels');
+        expect(chatReads).toHaveLength(source === 'linuxdo' ? 1 + cycle : 0);
+        expect(fetcher.mock.calls.length - chatReads.length).toBe(2 * (1 + cycle + Math.floor(cycle / 5)));
         expect(mockWorkerPeak).toBe(1);
       }
       expect(runNotificationBackgroundWorker).toHaveBeenCalledTimes(source === 'linuxdo' ? 25 : 21);

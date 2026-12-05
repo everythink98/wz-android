@@ -20,8 +20,8 @@ import {
   publishReadNetworkRuntimeRotation
 } from '@/platform/network/readNetworkRuntime';
 import { proveForumReadResponse, runForumSourceReadAttempt } from '@/sources/forumSourceReadAttempt';
-import { withLinuxDoConnectSessionRecoveryIntent } from '@/sources/linuxdo/browserFallback';
 import { withBrowserFetchIntent, type BrowserFetchPriority } from '@/platform/network/browserFetchIntent';
+import type { ManagedCookieNativeModule } from '@/platform/network/managedCookies';
 import { prepareRequestToSend, withRequestBeforeSend } from '@/platform/network/request';
 
 jest.mock('react-native-webview', () => {
@@ -710,19 +710,17 @@ describe('session controller browser flow', () => {
     }
   });
 
-  it('cancels active and queued Connect work at handoff without changing account identity', async () => {
+  it('cancels active and queued LinuxDo challenge fallback work at handoff without changing account identity', async () => {
     const onSiteSessionEvent = jest.fn<(event: ScopedSiteSessionEvent) => void>();
     const hook = await renderSessionController(
-      jest.fn(async () => new Response('{}')),
+      jest.fn(async () => new Response('challenge', { status: 403, headers: { 'cf-mitigated': 'challenge' } })),
       onSiteSessionEvent
     );
     const epoch = hook.result.current.forumSessionEpochs.linuxdo;
     let requests!: Promise<Response | Error>[];
     await act(async () => {
       requests = [0, 1].map(() =>
-        hook.result.current
-          .forumFetchWithWebViewFallback('https://connect.linux.do/', withLinuxDoConnectSessionRecoveryIntent({}))
-          .catch((error: Error) => error)
+        hook.result.current.forumFetchWithWebViewFallback('https://linux.do/latest.json').catch((error: Error) => error)
       );
     });
     await waitFor(() => expect(hook.result.current.hiddenBrowserFetchRequests.linuxDo).not.toBeNull());
@@ -733,8 +731,8 @@ describe('session controller browser flow', () => {
       expect(results.every((result) => result instanceof Error)).toBe(true);
       await hook.result.current.completeLinuxDoBrowserFetch({
         id: oldId,
-        url: 'https://connect.linux.do/',
-        body: '<html>old identity</html>'
+        url: 'https://linux.do/latest.json',
+        body: '{"topic_list":{"topics":[]}}'
       });
     });
     expect(hook.result.current.hiddenBrowserFetchRequests.linuxDo).toBeNull();
@@ -814,7 +812,9 @@ describe('session controller browser flow', () => {
   ] as const)(
     'publishes an authoritative $source clear after legacy cleanup (partial failure: $legacyFailure)',
     async ({ source, legacyFailure }) => {
-      const clearManagedLoginCookies = jest.fn(async () => true);
+      const clearManagedLoginCookies = jest.fn<NonNullable<ManagedCookieNativeModule['clearManagedLoginCookies']>>(
+        async () => true
+      );
       NativeModules.NetworkProxyModule = { ...NativeModules.NetworkProxyModule, clearManagedLoginCookies };
       if (legacyFailure)
         jest.mocked(SecureStore.deleteItemAsync).mockRejectedValueOnce(new Error('legacy cleanup failed'));

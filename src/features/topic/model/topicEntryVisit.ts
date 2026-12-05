@@ -1,3 +1,14 @@
+import type { Topic, TopicDetail } from '@/domain/forum/models';
+import { isTopicAccessNotice } from './topicOpeningPresentation';
+
+export function readerTopicForEntry(topic: Topic, detail: TopicDetail | null) {
+  if (topic.isPrivateMessage === true || detail?.isPrivateMessage === true) return undefined;
+  if (topic.source !== 'linuxdo' || !topic.isSummaryPlaceholder) return topic;
+  return detail?.isPrivateMessage === false && !detail.isSummaryPlaceholder && !isTopicAccessNotice(detail)
+    ? detail
+    : undefined;
+}
+
 export function createTopicEntryVisit(key: string, initiallyCached: boolean) {
   let request: AbortSignal | undefined;
   let settled = false;

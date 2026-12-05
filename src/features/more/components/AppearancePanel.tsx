@@ -2,7 +2,7 @@ import { NavigationContext } from '@react-navigation/native';
 import Slider from '@react-native-community/slider';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Dimensions, Pressable, ScrollView, Text, View, type ViewStyle } from 'react-native';
+import { Dimensions, Pressable, ScrollView, Text, View, type ViewStyle, type ViewInstance } from 'react-native';
 import { useSafeAreaInsets, type EdgeInsets } from 'react-native-safe-area-context';
 import { ActivityIndicator, Divider, ProgressBar } from 'react-native-paper';
 import { Check, ChevronDown, FilePlus2, Minus, Plus } from 'lucide-react-native';
@@ -179,7 +179,7 @@ function SettingsPanel({
     }
     update(target === 'interface' ? { uiFontFamily: family } : { fontFamily: family });
   };
-  const openFontMenu = (target: ReaderFontTarget, trigger: View) => {
+  const openFontMenu = (target: ReaderFontTarget, trigger: ViewInstance) => {
     const cycle = selectionOwner.current?.signal;
     if (!cycle || cycle.aborted) return;
     trigger.measureInWindow((x, y, width, height) => {
@@ -488,9 +488,9 @@ function FontDropdown({
   onAddFont: () => void;
   onChange: (option: FontOption) => void;
   onClose: () => void;
-  onOpen: (trigger: View) => void;
+  onOpen: (trigger: ViewInstance) => void;
 }) {
-  const trigger = useRef<View>(null);
+  const trigger = useRef<ViewInstance>(null);
   const insets = useSafeAreaInsets();
   const busy = selecting || Boolean(download);
   const selected = items.find((item) => item.value === value && !item.download);

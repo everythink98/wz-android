@@ -1,8 +1,8 @@
+import { nativeHostMocks } from '../nativeHostMocks';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, waitFor } from '../render';
 import React from 'react';
-import { View } from 'react-native';
 import type { ComponentProps } from 'react';
 import { LibraryRoute } from '@/features/library/LibraryRoute';
 import { LibraryRouteRuntimeProvider } from '@/features/library/LibraryRouteRuntime';
@@ -122,7 +122,7 @@ async function mount(enabledSources: readonly Source[] = ['nodeseek'], data = cr
   return { ...view, client, runtime: value };
 }
 beforeEach(() => {
-  jest.spyOn(View.prototype, 'measureInWindow').mockImplementation((callback) => callback(40, 200, 180, 44));
+  jest.spyOn(nativeHostMocks.view, 'measureInWindow').mockImplementation((callback) => callback(40, 200, 180, 44));
   query.mockReset();
   categoryQuery.mockReset().mockResolvedValue(localCategories);
   mockFocused = true;

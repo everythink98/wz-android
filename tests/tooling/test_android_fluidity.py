@@ -29,6 +29,32 @@ def frame(token, start, expected, shown, app_type="Late Present"):
 
 
 class FluidityTests(unittest.TestCase):
+    def test_cadence_counts_same_pid_uid_and_layer_when_process_is_named_zygote(self):
+        period = 11_111_111
+        layer = 'TX - com.wz.reader/com.wz.reader.MainActivity#148'
+        with sqlite3.connect(':memory:') as database:
+            database.row_factory = sqlite3.Row
+            database.executescript('''
+                CREATE TABLE process(upid, pid, uid, name);
+                CREATE TABLE expected_frame_timeline_slice(upid, surface_frame_token, layer_name, ts, dur);
+                INSERT INTO process VALUES (1, 6, 10214, 'com.wz.reader'), (2, 7, 10214, 'com.wz.reader');
+            ''')
+            database.executemany('INSERT INTO expected_frame_timeline_slice VALUES (2,?,?,?,?)',
+                                 [(i, layer, i * period, period) for i in range(8)])
+
+            def cadence():
+                with patch('android_fluidity.query', side_effect=lambda _p, _t, sql: database.execute(sql).fetchall()):
+                    return android_fluidity.measured_cadence(None, None, [(1, 0, 7)], period)[1]['app']
+
+            self.assertEqual(cadence()['intervals'], 7)
+            database.execute("UPDATE process SET name='zygote64' WHERE pid=7")
+            self.assertEqual(cadence()['intervals'], 7)
+            database.execute('UPDATE process SET uid=10123 WHERE pid=7')
+            self.assertEqual(cadence()['intervals'], 0)
+            database.execute('UPDATE process SET uid=10214 WHERE pid=7')
+            database.execute("UPDATE expected_frame_timeline_slice SET layer_name='TX - other.app.MainActivity#1'")
+            self.assertEqual(cadence()['intervals'], 0)
+
     def test_window_frames_use_unique_presentations_for_the_exact_producer_and_layer(self):
         ms = 1_000_000
         layer = "TX - InputMethod's overlay_%#9"

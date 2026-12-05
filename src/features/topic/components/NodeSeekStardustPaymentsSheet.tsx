@@ -185,9 +185,9 @@ export function NodeSeekStardustPaymentsSheet({
             <Text accessibilityLiveRegion="polite" style={styles.total}>
               {formatStardustPaymentSummary(totals)}
             </Text>
-          ) : null
+          ) : undefined
         }
-        ListEmptyComponent={continuation?.kind === 'end' ? <EmptyText text="暂无付款记录" /> : null}
+        ListEmptyComponent={continuation?.kind === 'end' ? <EmptyText text="暂无付款记录" /> : undefined}
         renderItem={({ item }) => (
           <View style={styles.row}>
             <View style={styles.payer}>

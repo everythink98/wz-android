@@ -6,8 +6,10 @@ import {
   finishAuthSurface,
   hasAuthSurfaceBarrierForSource,
   isAuthSurfaceVisible,
+  prepareLinuxDoSurfaceOpen,
   releaseAuthSurface,
-  showAuthSurface
+  showAuthSurface,
+  takeLinuxDoCompanionHandoffs
 } from './authSurfaceCoordinator';
 
 describe('auth surface coordinator', () => {
@@ -195,6 +197,26 @@ describe('auth surface coordinator', () => {
     expect(hasAuthSurfaceBarrierForSource(registry, 'linuxdo')).toBe(false);
     expect(finishAuthSurface(registry, 'linuxdo-login', 'authoritative-recovery')).toBeNull();
     expect(isAuthSurfaceVisible(registry, 'linuxdo-login')).toBe(false);
+  });
+
+  it.each(['linuxdo-packet', 'linuxdo-credit'] as const)('hands %s to the visible login instance', (surface) => {
+    const registry = createAuthSurfaceRegistry();
+    const identity = { source: 'linuxdo', identityKey: 'linuxdo:7', sessionEpoch: 2 } as const;
+    const companion = beginAuthSurface(registry, { ...identity, surface }, false);
+    const visibleInstance = prepareLinuxDoSurfaceOpen(registry);
+    closeOtherAuthSurfaces(
+      'linuxdo-login',
+      (surface, reason, options) => finishAuthSurface(registry, surface, reason, true, options),
+      { handoffOwner: visibleInstance }
+    );
+    showAuthSurface(registry, 'linuxdo-login');
+    expect(prepareLinuxDoSurfaceOpen(registry)).toBe(visibleInstance);
+    beginAuthSurface(registry, { ...identity, surface: 'linuxdo-login' });
+
+    expect(takeLinuxDoCompanionHandoffs(registry)).toMatchObject([companion]);
+    expect(takeLinuxDoCompanionHandoffs(registry)).toEqual([]);
+    finishAuthSurface(registry, 'linuxdo-login', 'close-button', true);
+    expect(prepareLinuxDoSurfaceOpen(registry)).toBeGreaterThan(visibleInstance);
   });
 
   it('allows one visible surface while older close barriers reconcile', () => {

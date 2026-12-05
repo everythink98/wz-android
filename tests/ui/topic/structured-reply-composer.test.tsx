@@ -2194,7 +2194,7 @@ describe('StructuredReplyComposer', () => {
   });
 
   it('forwards LinuxDo poll capabilities and image lookup through the existing host-action seam', async () => {
-    const onResolveLinuxDoUpload = jest.fn(async () => 'https://cdn.example.com/photo.png');
+    const onResolveLinuxDoUpload = jest.fn(async (_shortUrl: string) => 'https://cdn.example.com/photo.png');
     const onLoadLinuxDoPollCapabilities = jest.fn(async () => ({
       groups: [{ id: 10, name: 'trust_level_1', displayName: '信任级别 1' }],
       canUseStaffResults: false

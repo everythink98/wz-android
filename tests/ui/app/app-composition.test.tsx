@@ -65,7 +65,7 @@ describe('App composition bootstrap', () => {
   it.each([
     { dark: false, barStyle: 'dark-content' },
     { dark: true, barStyle: 'light-content' }
-  ])('applies the Android status-bar contrast for dark=$dark', async ({ dark, barStyle }) => {
+  ] as const)('applies the Android status-bar contrast for dark=$dark', async ({ dark, barStyle }) => {
     const push = jest.spyOn(StatusBar, 'pushStackEntry');
     try {
       const styles = createAppStyles(createTheme(createEmptyReaderData().settings));
@@ -74,9 +74,9 @@ describe('App composition bootstrap', () => {
           <Text>Content</Text>
         </AppFrame>
       );
-      expect(push.mock.results.at(-1)?.value).toMatchObject({
+      expect(push).toHaveBeenLastCalledWith({ barStyle });
+      expect(push.mock.results.at(-1)?.value).toEqual({
         barStyle: { value: barStyle, animated: false },
-        backgroundColor: null,
         hidden: null
       });
       await view.unmount();

@@ -86,7 +86,11 @@ jest.mock('expo-file-system', () => {
       mockDeletedFiles.push(this.uri);
     }
     open() {
-      return { readBytes: () => Array.from('GIF89a1234567', (letter) => letter.charCodeAt(0)), close() {} };
+      return {
+        readBytesSync: (length: number) =>
+          Uint8Array.from('GIF89a1234567'.slice(0, length), (letter) => letter.charCodeAt(0)),
+        close() {}
+      };
     }
   }
   return { Directory, File, Paths: { document: 'file:///private', cache: 'file:///cache' } };
@@ -1515,7 +1519,7 @@ describe('topic draft lifecycle', () => {
 
   it('loads linux.do creation rules through the managed read capability instead of the write transport', async () => {
     const runtime = runtimeFor();
-    const loadRules = jest.fn(async () => ({
+    const loadRules = jest.fn<TopicComposerRouteRuntimeValue['getLinuxDoTopicCreationContext']>(async () => ({
       source: 'linuxdo' as const,
       categories: [{ id: '4', name: '技术', canCreate: true }],
       titleMin: 6,
@@ -1699,7 +1703,8 @@ describe('topic draft lifecycle', () => {
       const hook = await setup(saved, owner);
       let answer: (() => void) | undefined;
       jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => {
-        answer = buttons?.find((button) => button.text === '丢弃')?.onPress;
+        const press = buttons?.find((button) => button.text === '丢弃')?.onPress;
+        answer = press ? () => press() : undefined;
       });
       let discard!: Promise<void>;
       await act(() => {
@@ -1786,7 +1791,7 @@ describe('topic draft lifecycle', () => {
         return response(`<script>decode('${config}')</script>`);
       })
     );
-    const finishImageUpload = jest.fn(async () => {});
+    const finishImageUpload = jest.fn<StructuredReplyComposerHandle['finishImageUpload']>(async () => {});
     hook.result.current.editorRef.current = editorHandle({ finishImageUpload });
     await act(async () => {
       await hook.result.current.uploadFiles(saved.attachments);
@@ -1843,7 +1848,7 @@ describe('topic draft lifecycle', () => {
     const saved = storedDraft();
     saved.attachments = [attachment(saved)];
     const hook = await setup(saved, runtimeFor('123', fetcher));
-    const oldFinish = jest.fn(async () => {});
+    const oldFinish = jest.fn<StructuredReplyComposerHandle['finishImageUpload']>(async () => {});
     const newFinish = jest.fn(async () => {});
     hook.result.current.editorRef.current = editorHandle({ finishImageUpload: oldFinish });
     let pending!: Promise<string | undefined>;
@@ -2165,7 +2170,8 @@ describe('topic draft lifecycle', () => {
       await waitFor(() => expect(dispatched).toBe(true));
       let cancel: (() => void) | undefined;
       jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => {
-        cancel = buttons?.find((button) => button.text === '取消剩余上传')?.onPress;
+        const press = buttons?.find((button) => button.text === '取消剩余上传')?.onPress;
+        cancel = press ? () => press() : undefined;
       });
       let travel!: Promise<boolean | void>;
       await act(() => {

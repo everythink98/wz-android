@@ -1,5 +1,7 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
+import type { QueryClient, QueryFunction, QueryKey } from '@tanstack/react-query';
 import type { ReplyWindowPosition, SourceErrorInfo } from '@/domain/forum/models';
+import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import type { ReplyRefreshCommand } from './model/types';
 import type { ReplyWindowEdge } from './model/replyPagination';
 
@@ -9,15 +11,20 @@ export type ReplyFailure = { error: SourceErrorInfo; position: ReplyWindowPositi
 type ReplyWindowFailures = Record<ReplyWindowErrorSlot, ReplyFailure | null>;
 const EMPTY_FAILURES: ReplyWindowFailures = { start: null, end: null, refresh: null };
 export type ReplyWindowRun = Readonly<{ isCurrent: () => boolean; ownsIntent: () => boolean }>;
-type RouteRequest = Readonly<{ key: string; queryIdentity: string }>;
+export type RouteRequest = Readonly<{ key: string; queryIdentity: string }>;
 type RouteTarget =
-  { phase: 'empty' } | { phase: 'pending'; request: RouteRequest } | { phase: 'settled'; request: RouteRequest };
+  | { phase: 'empty' }
+  | { phase: 'pending'; request: RouteRequest }
+  | { phase: 'awaiting-verification'; request: RouteRequest; present: () => void }
+  | { phase: 'settled'; request: RouteRequest };
 
 function createWindowLifecycle(activeScope: () => string) {
   let currentRun: ReplyWindowRun | null = null;
   let location: { run: ReplyWindowRun; queryKey: readonly unknown[] } | null = null;
   let route: RouteTarget = { phase: 'empty' };
   const ownedCaches = new Map<string, readonly unknown[]>();
+  const isPendingRoute = (request: RouteRequest) =>
+    (route.phase === 'pending' || route.phase === 'awaiting-verification') && route.request === request;
   const beginRead = (scope: string) => {
     const run: ReplyWindowRun = {
       isCurrent: () => run.ownsIntent() && activeScope() === scope,
@@ -56,7 +63,17 @@ function createWindowLifecycle(activeScope: () => string) {
       return route.phase !== 'empty' && route.request.key === key && route.request.queryIdentity !== queryIdentity;
     },
     abandonPendingRoute() {
-      if (route.phase === 'pending') route = { phase: 'empty' };
+      if (route.phase === 'pending' || route.phase === 'awaiting-verification') route = { phase: 'empty' };
+    },
+    retireChangedRoute(key: string, queryIdentity: string) {
+      if (route.phase !== 'pending' && route.phase !== 'awaiting-verification') return false;
+      if (route.request.key !== key) route = { phase: 'empty' };
+      else if (route.request.queryIdentity !== queryIdentity) {
+        // A new order loads its own window without repeating the old route's target search.
+        route = { phase: 'settled', request: route.request };
+        return true;
+      }
+      return false;
     },
     forgetRouteWindow(queryIdentity: string) {
       if (route.phase === 'settled' && route.request.queryIdentity === queryIdentity) route = { phase: 'empty' };
@@ -66,8 +83,26 @@ function createWindowLifecycle(activeScope: () => string) {
       route = { phase: 'pending', request };
       return request;
     },
+    isPendingRoute,
+    deferRouteVerification(request: RouteRequest, present: () => void) {
+      if (route.phase === 'pending' && route.request === request) {
+        route = { phase: 'awaiting-verification', request, present };
+      }
+    },
+    resumeDeferredRouteVerification(key: string, queryIdentity: string) {
+      if (
+        route.phase !== 'awaiting-verification' ||
+        route.request.key !== key ||
+        route.request.queryIdentity !== queryIdentity
+      )
+        return false;
+      const { request, present } = route;
+      route = { phase: 'pending', request };
+      present();
+      return true;
+    },
     settleRoute(request: RouteRequest) {
-      if (route.phase !== 'pending' || route.request !== request) return false;
+      if (!isPendingRoute(request)) return false;
       route = { phase: 'settled', request };
       return true;
     }
@@ -105,4 +140,20 @@ export function useTopicReplyWindow(orderScope: string, activeScope: () => strin
     clearErrors,
     clearAllErrors
   };
+}
+
+export function useTopicReplyWindowPrefetch<T>(
+  queryClient: QueryClient,
+  queryKey: QueryKey,
+  enabled: boolean,
+  prepare: () => QueryFunction<T> | undefined
+) {
+  const latest = useCommittedRef(prepare);
+  useEffect(() => {
+    if (!enabled) return;
+    const queryFn = latest.current();
+    if (!queryFn) return;
+    void queryClient.prefetchQuery({ queryKey, queryFn });
+    return () => queryClient.removeQueries({ queryKey, exact: true });
+  }, [enabled, latest, queryClient, queryKey]);
 }

@@ -1,17 +1,58 @@
 import { CancelledError } from '@tanstack/react-query';
+import type { setLinuxDoCookieResponseBarrier } from '@/platform/network/managedCookies';
 
 type CookiePreparation = {
   owner: AbortSignal;
-  generation: number;
   promise: Promise<void>;
 };
 type MountReceipt = { phase: 'unmounted' } | { phase: 'mounted'; waiters: Set<() => void> };
+type CookieBarrierReason = Parameters<typeof setLinuxDoCookieResponseBarrier>[1];
+type CookieReleaseIntent = {
+  generation: number;
+  reason: CookieBarrierReason;
+  isCurrent: () => boolean;
+  apply: (reason: CookieBarrierReason) => Promise<void>;
+};
+type CookieRelease =
+  | { phase: 'applying'; intent: CookieReleaseIntent; promise: Promise<void> }
+  | { phase: 'unconfirmed'; intent: CookieReleaseIntent };
 
 export function createLinuxDoCookieHandoff() {
   let mount: MountReceipt = { phase: 'unmounted' };
   let preparation: CookiePreparation | null = null;
   let handoff: Promise<void> | null = null;
   let companion: Promise<void> | null = null;
+  let release: CookieRelease | null = null;
+  let barrierGeneration = 0;
+  const invalidateBarrier = () => {
+    barrierGeneration++;
+    preparation = null;
+    release = null;
+    handoff = null;
+  };
+  const currentRelease = (generation: number) =>
+    release?.intent.generation === generation && release.intent.isCurrent() ? release : null;
+  const releaseBarrier = (intent: CookieReleaseIntent) => {
+    if (!intent.isCurrent()) return Promise.reject(new CancelledError());
+    const apply = intent.apply(intent.reason);
+    const attempt: CookieRelease = {
+      phase: 'applying',
+      intent,
+      promise: apply.then(
+        () => {
+          if (release !== attempt || !intent.isCurrent()) throw new CancelledError();
+          release = null;
+        },
+        (error) => {
+          if (release !== attempt || !intent.isCurrent()) throw new CancelledError();
+          release = { phase: 'unconfirmed', intent };
+          throw error;
+        }
+      )
+    };
+    release = attempt;
+    return attempt.promise;
+  };
   const releaseWaiters = () => {
     if (mount.phase !== 'mounted') return;
     const waiters = [...mount.waiters];
@@ -27,6 +68,19 @@ export function createLinuxDoCookieHandoff() {
 
   return {
     awaitUnmount,
+    get barrierGeneration() {
+      return barrierGeneration;
+    },
+    invalidateBarrier,
+    releaseBarrier,
+    hasUnconfirmedRelease(generation: number) {
+      return currentRelease(generation) !== null;
+    },
+    retryRelease(generation: number) {
+      const pending = currentRelease(generation);
+      if (!pending) return Promise.resolve();
+      return pending.phase === 'applying' ? pending.promise : releaseBarrier(pending.intent);
+    },
     observeMount(mounted: boolean) {
       if (mounted) {
         if (mount.phase === 'unmounted') mount = { phase: 'mounted', waiters: new Set() };
@@ -37,24 +91,29 @@ export function createLinuxDoCookieHandoff() {
     },
     prepare({
       owner,
-      generation,
       marker,
       ownerIsCurrent,
       apply
     }: {
       owner: AbortSignal;
-      generation: number;
       marker?: Promise<void>;
       ownerIsCurrent: (owner: AbortSignal) => boolean;
-      apply: (generation: number) => Promise<void>;
+      apply: () => Promise<void>;
     }) {
-      handoff = null;
+      invalidateBarrier();
+      const generation = barrierGeneration;
       const next: CookiePreparation = {
         owner,
-        generation,
         promise: Promise.resolve(marker).then(() => {
-          if (next.owner.aborted || !ownerIsCurrent(next.owner) || preparation !== next) throw new CancelledError();
-          return apply(next.generation);
+          if (
+            barrierGeneration !== generation ||
+            preparation !== next ||
+            next.owner.aborted ||
+            !ownerIsCurrent(next.owner)
+          ) {
+            throw new CancelledError();
+          }
+          return apply();
         })
       };
       preparation = next;
@@ -68,8 +127,9 @@ export function createLinuxDoCookieHandoff() {
     adoptPreparation(previousOwner: AbortSignal, nextOwner: AbortSignal) {
       if (preparation?.owner === previousOwner) preparation.owner = nextOwner;
     },
-    close(generation: number, apply: (generation: number) => Promise<void>) {
+    close(apply: (generation: number) => Promise<void>) {
       if (handoff) return handoff;
+      const generation = barrierGeneration;
       const next = Promise.all([awaitUnmount(), preparation?.promise]).then(() => {
         if (handoff !== next) throw new CancelledError();
         return apply(generation);
@@ -100,6 +160,7 @@ export function createLinuxDoCookieHandoff() {
     release() {
       handoff = null;
       companion = null;
+      release = null;
       releaseWaiters();
     }
   };

@@ -224,7 +224,7 @@ type ManagedSemanticTopicSearchOptions = Omit<
 > & { query: string; source: 'linuxdo' };
 type ManagedLinuxDoLevelProfileOptions = Omit<
   Parameters<typeof getLocalLinuxDoLevelProfile>[0],
-  'fetcher' | 'userAgent'
+  'fetcher' | 'userAgent' | 'expectedUsername' | 'isCurrent'
 > & {
   source: 'linuxdo';
 };
@@ -232,6 +232,7 @@ type ReadGatewayReadContext = {
   plan?: ForumReadPlan | AggregateForumReadPlan;
   trace?: DiagnosticTrace;
   hasSelectedFeedTopic?: (id: string) => boolean;
+  deferReadingObservation?: boolean;
 };
 
 function normalizeEnabledSources(sources?: readonly Source[]) {
@@ -403,6 +404,7 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
         discourseAuth?: LinuxDoReadAuth;
         fetcher: Fetcher;
         fetcherForSource?: (source: Source) => Fetcher;
+        levelOwnership?: { expectedUsername: string; isCurrent: () => boolean };
         nodeSeekAuthenticated?: boolean;
         nodeSeekUserAgent?: string;
         preparation?: ReadPreparation;
@@ -484,10 +486,11 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
       planSources.every(
         (planSource) => getReadPlan(planSource, readOperation).cacheScope === planSnapshot.get(planSource)?.cacheScope
       );
+    const identityScoped = readOperation === 'account-data' || readOperation === 'level';
     const readIsCurrent = () =>
       enabledSourcesAreCurrent() &&
       readPlansAreCurrent() &&
-      (readOperation !== 'account-data' ||
+      (!identityScoped ||
         planSources.every(
           (planSource) =>
             isSessionSource(planSource) &&
@@ -666,7 +669,7 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
           withManagedReadIntent(
             withDiagnosticFetcher(
               trace,
-              readOperation === 'account-data' || preparation
+              identityScoped || preparation
                 ? withRequestBeforeSend(fetcher, () => {
                     if (!recoveryCommitIsEligible()) throw new RequestCanceledError();
                   })
@@ -685,6 +688,14 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
             fetcher: ownFetcher(fetcher, attempt),
             ...(source === 'all'
               ? { fetcherForSource: (planSource: Source) => ownFetcher(sourcePlanFetcher(planSource), attempt) }
+              : {}),
+            ...(readOperation === 'level' && linuxDoSession?.identityKey.startsWith('linuxdo:')
+              ? {
+                  levelOwnership: {
+                    expectedUsername: linuxDoSession.identityKey.slice('linuxdo:'.length),
+                    isCurrent: recoveryCommitIsEligible
+                  }
+                }
               : {}),
             nodeSeekAuthenticated,
             nodeSeekUserAgent: nodeSeekPlan?.state === 'ready' ? dependencies.nodeSeekUserAgent() : undefined,
@@ -871,7 +882,7 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
         reportAccountFailure(planSource, reason, handoff);
       }
       if (!readIsCurrent()) throw new RequestCanceledError();
-      if (readingRequest && dependencies.reading && linuxDoAuthenticated) {
+      if (readingRequest && dependencies.reading && linuxDoAuthenticated && !context?.deferReadingObservation) {
         if (activeSignal?.aborted) throw new RequestCanceledError();
         const expectedReadingScope = discourseAuth?.readingScope;
         const record = result && typeof result === 'object' ? (result as Record<string, unknown>) : {};
@@ -1404,8 +1415,8 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
         source,
         'getLevelProfile',
         'level',
-        ({ discourseAuth, fetcher }) => {
-          if (discourseAuth?.authenticated !== true) {
+        ({ discourseAuth, fetcher, levelOwnership, signal }) => {
+          if (discourseAuth?.authenticated !== true || !levelOwnership?.expectedUsername) {
             throw Object.assign(new Error('请先完成 linux.do 登录 / 验证。'), {
               source: 'linuxdo' as const,
               loginRequired: true
@@ -1413,8 +1424,10 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
           }
           return getLocalLinuxDoLevelProfile({
             ...options,
+            ...levelOwnership,
             userAgent: discourseAuth.userAgent,
-            fetcher
+            fetcher,
+            signal
           });
         },
         context,

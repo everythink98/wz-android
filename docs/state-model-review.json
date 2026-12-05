@@ -1819,7 +1819,7 @@
       "consumer": "ExpoImageViewWrapper.kt#onSizeChanged / maybeRerenderOnResize / onDetachedFromWindow",
       "cannotDerive": "generation区分同URL/尺寸不同生命周期；当前props相等不能识别旧runnable。",
       "tests": [
-        "patches/expo-image+57.0.4.patch",
+        "patches/expo-image+58.0.19.patch",
         "tests/tooling/patch-artifacts.test.ts",
         "node_modules/expo-image/android/src/test/java/expo/modules/image/ExpoImageViewWrapperTest.kt",
         "tests/ui/topic/topic-image-loading.test.tsx"
@@ -1922,7 +1922,7 @@
       "consumer": "expo-file-system DownloadTask.start/pause/resume/cancel 公开桥接；src/platform/update/appUpdateDownload.ts#createAppUpdateDownload",
       "cannotDerive": "StopRequest 已是 NONE/PAUSE/CANCEL 明确意图；原子结算许可与持久文件长度是独立事实，取消意图不能证明 Promise 已结算。",
       "tests": [
-        "patches/expo-file-system+57.0.6.patch",
+        "patches/expo-file-system+58.0.16.patch",
         "tests/tooling/patch-artifacts.test.ts",
         "node_modules/expo-file-system/android/src/test/java/expo/modules/filesystem/DownloadResponseTest.kt",
         "tests/ui/more/app-update-runtime.test.tsx"
@@ -1939,7 +1939,7 @@
       "consumer": "ReactImageView.kt#RequestBoundImageDownloadListener / maybeUpdateView；React Native Image公开事件合同",
       "cannotDerive": "listener持有已派发身份，当前prop不能恢复旧controller来源；notify是独立订阅输入。",
       "tests": [
-        "patches/react-native+0.86.3.patch",
+        "patches/react-native+0.88.1.patch",
         "tests/tooling/patch-artifacts.test.ts",
         "node_modules/react-native/ReactAndroid/src/test/java/com/facebook/react/views/image/ReactImageViewEventTest.kt"
       ],
@@ -1955,7 +1955,7 @@
       "consumer": "ReactSwipeRefreshLayout.kt#dispatchTouchEvent / finishGesture / reset；Feed刷新组件",
       "cannotDerive": "finishGesture已集中结束；nativeGestureStarted与isRefreshing是手势和业务两个事实。",
       "tests": [
-        "patches/react-native+0.86.3.patch",
+        "patches/react-native+0.88.1.patch",
         "tests/tooling/patch-artifacts.test.ts",
         "node_modules/react-native/ReactAndroid/src/test/java/com/facebook/react/views/swiperefresh/ReactSwipeRefreshLayoutTest.kt"
       ],
@@ -1971,7 +1971,7 @@
       "consumer": "ReactEditText.kt#setUnderlineColor / getBackground；Composer TextInput routes",
       "cannotDerive": "hiddenUnderlineBackground是借用原资源，当前tint/composite不能重建原对象。",
       "tests": [
-        "patches/react-native+0.86.3.patch",
+        "patches/react-native+0.88.1.patch",
         "tests/tooling/patch-artifacts.test.ts",
         "node_modules/react-native/ReactAndroid/src/test/java/com/facebook/react/views/textinput/ReactTextInputUnderlineBackgroundTest.kt"
       ],
@@ -1987,7 +1987,7 @@
       "consumer": "MaintainVisibleScrollPositionHelper.kt#updateScrollPosition / resetAnchor；ReactScrollView layout observer",
       "cannotDerive": "firstVisibleViewRef、旧frame与correction是历史几何，当前layout不包含用户原位置。",
       "tests": [
-        "patches/react-native+0.86.3.patch",
+        "patches/react-native+0.88.1.patch",
         "tests/tooling/patch-artifacts.test.ts",
         "node_modules/react-native/ReactAndroid/src/test/java/com/facebook/react/views/scroll/MaintainVisibleScrollPositionHelperTest.kt"
       ],

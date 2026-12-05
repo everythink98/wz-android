@@ -1,3 +1,5 @@
+import { isForumHost } from './topicLinkIdentity.cjs';
+
 export type TopicActionCapability =
   'reply' | 'like' | 'boost' | 'bookmark' | 'edit' | 'delete' | 'vote' | 'manage-poll' | 'upload' | 'pay';
 
@@ -69,6 +71,15 @@ export type NotificationSource = {
 export const sourceValues = (Object.keys(sourceCatalog) as Source[]).sort(
   (left, right) => sourceCatalog[left].sortOrder - sourceCatalog[right].sortOrder
 );
+
+const forumHosts = sourceValues.map((source) => ({
+  source,
+  rootHost: new URL(sourceCatalog[source].baseUrl).hostname.replace(/^www\./, '')
+}));
+
+export function sourceForForumHost(hostname: string): Source | null {
+  return forumHosts.find(({ rootHost }) => isForumHost(hostname, rootHost))?.source ?? null;
+}
 
 export const sessionSources = sourceValues.filter(
   (source): source is SessionSource => sourceCatalog[source].managedSession

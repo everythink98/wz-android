@@ -6,7 +6,7 @@ import React from 'react';
 import { createNavigationContainerRef, NavigationContainer, StackActions } from '@react-navigation/native';
 import { defaultScheduler, focusManager, notifyManager } from '@tanstack/react-query';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
-import { Alert, Linking, Text } from 'react-native';
+import { Alert, Linking, Text, type AlertButton } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
   useNotificationsRuntime,
@@ -492,6 +492,168 @@ async function renderNotificationSettings(openSystemSettings?: NotificationRoute
   return { view, navigation, followLink };
 }
 describe('notification routes', () => {
+  it.each([true, false])('only marks empty chat history read for a remote notification (%s)', async (single) => {
+    const item: ForumNotification = {
+      source: 'linuxdo',
+      id: single ? '551' : 'chat-channel:71',
+      ...(single ? { remoteReadId: '551' } : {}),
+      kind: 'chat',
+      actor: { name: 'Bob' },
+      title: 'Bob',
+      createdAt: null,
+      unread: true,
+      target: { type: 'chat-channel', channelId: '71', channelType: 'direct' }
+    };
+    const loadDetail = jest.fn(async () => ({
+      notification: item,
+      title: 'Bob',
+      messages: [],
+      messageHistory: { olderCursor: null }
+    }));
+    const markRead = jest.fn(async () => ({ confirmed: true }));
+    const runtime = {
+      ...routeRuntime({ loadDetail, markRead } as unknown as NotificationRouteRuntimeValue['gateway']),
+      activeSources: ['linuxdo' as const],
+      identityKeys: { linuxdo: 'linuxdo:7' }
+    };
+    const navigation = createNavigationContainerRef<FocusTestStackParamList>();
+    const view = await render(linuxDoDetailTree(runtime, item, navigation), { wrapper: QueryTestWrapper });
+    expect(await view.findByText('暂无聊天消息')).toBeTruthy();
+    if (single) await waitFor(() => expect(markRead).toHaveBeenCalledTimes(1));
+    else expect(markRead).not.toHaveBeenCalled();
+  });
+
+  it.each(['chat', 'system'] as const)(
+    'renders %s chat bubbles, loads history, and keeps a rejected reply draft',
+    async (kind) => {
+      const item: ForumNotification = {
+        source: 'linuxdo',
+        id: kind === 'system' ? '551' : 'chat-channel:71',
+        ...(kind === 'system' ? { remoteReadId: '551' } : {}),
+        kind,
+        actor: { name: 'Bob' },
+        title: 'Bob',
+        createdAt: null,
+        unread: true,
+        target: { type: 'chat-channel', channelType: 'direct', channelId: '71' }
+      };
+      let sent = false;
+      const loadDetail = jest.fn(async () => ({
+        notification: item,
+        title: 'Bob',
+        messages: [
+          { id: '15', author: 'Bob', contentText: '当前聊天消息', createdAt: null, mine: false },
+          ...(sent
+            ? [{ id: '16', author: 'Alice', contentText: '这个回复是一条草稿', createdAt: null, mine: true }]
+            : [])
+        ],
+        messageHistory: { olderCursor: '15' },
+        reply: { format: 'plain-text' as const }
+      }));
+      const loadEarlierMessages = jest.fn<NotificationRouteRuntimeValue['gateway']['loadEarlierMessages']>(
+        async () => ({
+          messages: [{ id: '12', author: 'Bob', contentText: '更早的聊天消息', createdAt: null, mine: false }],
+          olderCursor: null
+        })
+      );
+      const markRead = jest.fn(async () => ({ confirmed: true }));
+      const replyToConversation = jest
+        .fn<NotificationRouteRuntimeValue['gateway']['replyToConversation']>()
+        .mockRejectedValueOnce(Object.assign(new Error('回复校验未通过'), { serverRejected: true }))
+        .mockImplementationOnce(async () => {
+          sent = true;
+          return { confirmed: true };
+        });
+      const runtime = {
+        ...routeRuntime({
+          loadDetail,
+          loadEarlierMessages,
+          markRead,
+          replyToConversation
+        } as unknown as NotificationRouteRuntimeValue['gateway']),
+        activeSources: ['linuxdo' as const],
+        identityKeys: { linuxdo: 'linuxdo:7' }
+      };
+      const publish = React.createRef<((value: NotificationRouteRuntimeValue) => void) | null>();
+      const navigation = createNavigationContainerRef<FocusTestStackParamList>();
+      const view = await render(
+        <MutableNotificationRuntime
+          initial={runtime}
+          publish={publish}
+          tree={(value) => linuxDoDetailTree(value, item, navigation)}
+        />,
+        { wrapper: QueryTestWrapper }
+      );
+      expect(await view.findByText('当前聊天消息')).toBeTruthy();
+      expect(view.getByTestId('notification-message-15')).toBeTruthy();
+      expect(view.queryByText('系统通知由原站提供为只读。')).toBeNull();
+      expect(view.queryByTestId('linuxdo-chat-webview')).toBeNull();
+      await waitFor(() => expect(markRead).toHaveBeenCalledTimes(1));
+      await fireEvent.press(view.getByLabelText('加载更早消息'));
+      expect(await view.findByText('更早的聊天消息')).toBeTruthy();
+      expect(loadEarlierMessages).toHaveBeenCalledWith(item, '15', 'linuxdo:7', expect.anything());
+
+      await fireEvent.press(view.getByLabelText('回复聊天'));
+      await fireEvent.changeText(view.getByLabelText('私信回复内容'), '这个回复是一条草稿');
+      await fireEvent.press(view.getByLabelText('测试发送私信'));
+      expect(await view.findByText('回复校验未通过')).toBeTruthy();
+      expect(view.getByLabelText('私信回复内容').props.value).toBe('这个回复是一条草稿');
+      await fireEvent.press(view.getByLabelText('测试发送私信'));
+      expect(await view.findByTestId('notification-message-16')).toBeTruthy();
+      expect(replyToConversation).toHaveBeenCalledTimes(2);
+      expect(replyToConversation).toHaveBeenLastCalledWith(
+        item,
+        '这个回复是一条草稿',
+        'linuxdo:7',
+        expect.anything(),
+        expect.anything()
+      );
+      await act(async () => publish.current?.({ ...runtime, identityKeys: { linuxdo: 'linuxdo:8' } }));
+      expect(view.queryByText('当前聊天消息')).toBeNull();
+      expect(view.queryByLabelText('回复聊天')).toBeNull();
+    }
+  );
+
+  it('shows chat thread summaries without issuing a read receipt or offering to reply, page or retry marking', async () => {
+    const fetcher = jest.fn<Fetcher>(async (url) => {
+      expect(new URL(url).pathname).toBe('/notifications');
+      return Response.json({
+        notifications: [
+          {
+            id: 551,
+            notification_type: 40,
+            title: '讨论串通知',
+            read: false,
+            data: { chat_channel_id: 71, chat_thread_id: 82, chat_message_id: 102, excerpt: '讨论串摘要' }
+          }
+        ]
+      });
+    });
+    const access = { identityKey: 'linuxdo:7', userId: 'alice', fetcher };
+    const page = await notificationAdapters.linuxdo.listPage(access);
+    const item = page.items[0]!;
+    const loadDetail = jest.fn(() => notificationAdapters.linuxdo.loadDetail(item, access));
+    const markRead = jest.fn(async () => ({ confirmed: false }));
+    const runtime: NotificationRouteRuntimeValue = {
+      ...routeRuntime({ loadDetail, markRead } as unknown as NotificationRouteRuntimeValue['gateway']),
+      activeSources: ['linuxdo'],
+      identityKeys: { linuxdo: access.identityKey },
+      identitySignature: access.identityKey
+    };
+    const navigation = createNavigationContainerRef<FocusTestStackParamList>();
+    const view = await render(linuxDoDetailTree(runtime, item, navigation), { wrapper: QueryTestWrapper });
+
+    await view.findByText('讨论串摘要');
+    expect(view.getByText('发来讨论串消息')).toBeTruthy();
+    expect(view.getByText('此通知仅显示摘要。请前往原站查看讨论串或回复。')).toBeTruthy();
+    expect(view.queryByTestId('notification-reply-dock')).toBeNull();
+    expect(view.queryByLabelText('加载更早消息')).toBeNull();
+    expect(view.queryByLabelText('加载更新消息')).toBeNull();
+    expect(mockDetailNavigationProps.onRetryMark).toBeUndefined();
+    expect(markRead).not.toHaveBeenCalled();
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
   it('claims a settings operation before two switch events can start the same change', async () => {
     const runtime = routeRuntime({} as NotificationRouteRuntimeValue['gateway']);
     runtime.state = { ...defaultNotificationState(), hasOptedIn: true };
@@ -3672,7 +3834,7 @@ describe('notification routes', () => {
         activeSources: [source],
         identityKeys: { [source]: `${source}:42` },
         identitySignature: `${source}:42`,
-        reconcileAccountStatus: jest.fn(async () => ({
+        reconcileAccountStatus: jest.fn<NotificationRouteRuntimeValue['reconcileAccountStatus']>(async () => ({
           status: 'anonymous' as const,
           session: createSiteSessionStates()[source]
         }))
@@ -3931,7 +4093,7 @@ describe('notification routes', () => {
         hasMore: false
       }));
       const gateway = { listAllPage, listPage: jest.fn() } as unknown as NotificationRouteRuntimeValue['gateway'];
-      const openAccountSurface = jest.fn(async () => undefined);
+      const openAccountSurface = jest.fn<NotificationRouteRuntimeValue['openAccountSurface']>(async () => undefined);
       const runtime = {
         ...routeRuntime(gateway),
         activeSources: ['nodeseek', 'linuxdo'],
@@ -4129,7 +4291,12 @@ describe('notification routes', () => {
     appQueryClient.clear();
     const pending = Promise.withResolvers<{ id: string; label: string }[]>();
     const getCategories = jest.fn(() => pending.promise);
-    const listPage = jest.fn(async () => ({ quality: 'complete' as const, items: [], cursor: null, hasMore: false }));
+    const listPage = jest.fn<NotificationRouteRuntimeValue['gateway']['listPage']>(async () => ({
+      quality: 'complete' as const,
+      items: [],
+      cursor: null,
+      hasMore: false
+    }));
     const gateway = { getCategories, listPage } as unknown as NotificationRouteRuntimeValue['gateway'];
     const runtime = routeRuntime(gateway);
     const view = await render(
@@ -4306,7 +4473,12 @@ describe('notification routes', () => {
             { id: 'replies', label: '回复' }
           ]
     );
-    const listPage = jest.fn(async () => ({ quality: 'complete' as const, items: [], cursor: null, hasMore: false }));
+    const listPage = jest.fn<NotificationRouteRuntimeValue['gateway']['listPage']>(async () => ({
+      quality: 'complete' as const,
+      items: [],
+      cursor: null,
+      hasMore: false
+    }));
     const gateway = {
       getCategories,
       listAllPage: jest.fn(),
@@ -4372,7 +4544,12 @@ describe('notification routes', () => {
       if (!serviceAvailable) throw new Error('分类暂时无法读取');
       return [{ id: 'all', label: '全部消息' }];
     });
-    const listPage = jest.fn(async () => ({ quality: 'complete', items: [], cursor: null, hasMore: false }));
+    const listPage = jest.fn<NotificationRouteRuntimeValue['gateway']['listPage']>(async () => ({
+      quality: 'complete',
+      items: [],
+      cursor: null,
+      hasMore: false
+    }));
     const runtime = routeRuntime({ getCategories, listPage } as unknown as NotificationRouteRuntimeValue['gateway']);
     const view = await renderSourceNotifications(runtime, 'nodeseek');
     try {
@@ -4472,7 +4649,7 @@ describe('notification routes', () => {
       });
       const runtime = routeRuntime(gateway);
       const navigation = createNavigationContainerRef<FocusTestStackParamList>();
-      let confirm: (() => void) | undefined;
+      let confirm: AlertButton['onPress'];
       const alert = jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => {
         confirm = buttons?.find((button) => button.text === '确认')?.onPress;
       });
@@ -5600,7 +5777,7 @@ describe('notification routes', () => {
     'keeps an unknown account distinct from a guest when another site is readable: %s',
     async (readable) => {
       appQueryClient.clear();
-      const listAllPage = jest.fn(async () => ({
+      const listAllPage = jest.fn<NotificationRouteRuntimeValue['gateway']['listAllPage']>(async () => ({
         items: [notification],
         errors: {},
         qualities: {},
@@ -8823,7 +9000,7 @@ describe('notification routes', () => {
       nextCursors: { nodeseek: null, linuxdo: null },
       hasMore: false
     }));
-    const listPage = jest.fn(async () => ({
+    const listPage = jest.fn<NotificationRouteRuntimeValue['gateway']['listPage']>(async () => ({
       quality: 'complete' as const,
       items: [linuxdoNotification],
       cursor: null,
@@ -9036,21 +9213,10 @@ describe('notification routes', () => {
         url: 'https://linux.do/t/topic-reminder/201'
       }
     };
-    const topic = {
-      source: 'linuxdo' as const,
-      id: '201',
-      title: item.title,
-      author: item.actor.name,
-      url: 'https://linux.do/t/topic-reminder/201',
-      createdAt: item.createdAt || ''
-    };
     const gateway = {
-      loadDetail: jest.fn(async () => ({
-        notification: item,
-        title: item.title,
-        contentText: item.preview,
-        topic
-      })),
+      loadDetail: jest.fn(async () =>
+        notificationAdapters.linuxdo.loadDetail(item, { identityKey: 'linuxdo:alice', userId: 'alice' })
+      ),
       markRead: jest.fn(async () => ({ confirmed: true }))
     } as unknown as NotificationRouteRuntimeValue['gateway'];
     const runtime = {
@@ -9080,8 +9246,61 @@ describe('notification routes', () => {
     await fireEvent.press(view.getByText('查看相关主题'));
 
     expect(navigation.navigate).toHaveBeenCalledWith('Topic', {
-      topic: expect.objectContaining({ source: 'linuxdo', id: '201' }),
+      topic: expect.objectContaining({ source: 'linuxdo', id: '201', isSummaryPlaceholder: true }),
       location: undefined
+    });
+  });
+
+  it('opens a linux.do private mention as an unverified topic summary at the notification reply', async () => {
+    appQueryClient.clear();
+    const item: ForumNotification = {
+      ...notification,
+      source: 'linuxdo',
+      kind: 'mention',
+      unread: false,
+      target: { type: 'topic-post', topicId: '201', postId: '777', postNumber: 12, url: 'https://linux.do/t/201/12' }
+    };
+    const gateway = createNotificationGateway({
+      adapters: notificationAdapters,
+      privateAccessAllowed: () => true,
+      sourceAllowed: (source) => source === 'linuxdo',
+      readAccess: () => ({
+        identityKey: 'linuxdo:alice',
+        userId: 'alice',
+        fetcher: async (url) => {
+          expect(url).toBe('https://linux.do/posts/777.json');
+          return Response.json({ cooked: '<p>私信提及正文</p>' });
+        }
+      })
+    });
+    const runtime: NotificationRouteRuntimeValue = {
+      ...routeRuntime(gateway),
+      activeSources: ['linuxdo'],
+      identityKeys: { linuxdo: 'linuxdo:alice' },
+      identitySignature: 'linuxdo:alice'
+    };
+    const navigation = { navigate: jest.fn(), setParams: jest.fn(), isFocused: () => true };
+    const view = await render(
+      <NotificationRouteRuntimeProvider value={runtime}>
+        <NavigationContainer>
+          <NotificationDetailRoute
+            navigation={navigation as never}
+            route={{
+              key: 'notification-detail',
+              name: 'NotificationDetail',
+              params: { notification: item, identityKey: 'linuxdo:alice' }
+            }}
+          />
+        </NavigationContainer>
+      </NotificationRouteRuntimeProvider>,
+      { wrapper: QueryTestWrapper }
+    );
+
+    await view.findByText('私信提及正文');
+    await fireEvent.press(view.getByText('前往主题回复'));
+    expect(navigation.navigate).toHaveBeenCalledWith('Topic', {
+      topic: expect.objectContaining({ source: 'linuxdo', id: '201', isSummaryPlaceholder: true }),
+      location: { kind: 'reply', target: { commentId: 777, floor: 12 } }
     });
   });
 
@@ -9183,7 +9402,7 @@ describe('notification routes', () => {
         })
       ),
       loadLaterMessages: jest.fn(async () => ({
-        messages: [{ id: 'chat:42', author: '系统', contentText: '后来的回复', createdAt: null }],
+        messages: [{ id: 'chat:42', author: '系统', contentText: '后来的回复', createdAt: null, mine: false }],
         newerCursor: null
       })),
       markRead: jest.fn(async () => ({ confirmed: true }))
@@ -9221,8 +9440,8 @@ describe('notification routes', () => {
     expect(view.queryByRole('button', { name: '加载更新消息' })).toBeNull();
     jest.mocked(gateway.loadLaterMessages).mockResolvedValueOnce({
       messages: [
-        { id: 'chat:42', author: '系统', contentText: '后来的回复', createdAt: null },
-        { id: 'chat:43', author: '系统', contentText: '刷新后的消息', createdAt: null }
+        { id: 'chat:42', author: '系统', contentText: '后来的回复', createdAt: null, mine: false },
+        { id: 'chat:43', author: '系统', contentText: '刷新后的消息', createdAt: null, mine: false }
       ],
       newerCursor: null
     });
@@ -10408,7 +10627,9 @@ describe('notification routes', () => {
         unread: false,
         target: { type: 'private-conversation', conversationId: '9' }
       };
-      const uploadReplyImage = jest.fn(async () => ({ markup: '![reply.png](https://img.example/reply.png)' }));
+      const uploadReplyImage = jest.fn<NotificationRouteRuntimeValue['gateway']['uploadReplyImage']>(async () => ({
+        markup: '![reply.png](https://img.example/reply.png)'
+      }));
       const replyToConversation = jest.fn();
       const gateway = {
         getCategories: jest.fn(),

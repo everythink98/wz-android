@@ -102,6 +102,28 @@ function isInvalidIpv4Literal(value: string) {
   return /^\d{1,3}(?:\.\d{1,3}){3}$/.test(value) && value.split('.').some((part) => Number(part) > 255);
 }
 
+function isIpv6Literal(literal: string) {
+  const [left, right, extra] = literal.split('::');
+  if (extra !== undefined) return false;
+  const groups = [...(left ? left.split(':') : []), ...(right ? right.split(':') : [])];
+  const last = groups.at(-1);
+  const ipv4Tail = last?.includes('.') ? last : undefined;
+  if (ipv4Tail) {
+    if (
+      !literal.endsWith(`:${ipv4Tail}`) ||
+      !/^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$/.test(ipv4Tail) ||
+      isInvalidIpv4Literal(ipv4Tail)
+    ) {
+      return false;
+    }
+    groups.pop();
+  }
+  const groupCount = groups.length + (ipv4Tail ? 2 : 0);
+  return (
+    groups.every((group) => /^[\da-f]{1,4}$/i.test(group)) && (right === undefined ? groupCount === 8 : groupCount < 8)
+  );
+}
+
 function cleanProfile(value: unknown): NetworkProxyProfile | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     return null;
@@ -181,11 +203,11 @@ function savedNetworkProxyProfileErrors(profile: Partial<NetworkProxyProfile>) {
 
 function proxyConnectionHost(host: string, native = networkProxyNativeModule()): string | null {
   if (/[\s\\/?#@%]/u.test(host)) return null;
+  if (host.includes(':')) {
+    const literal = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+    return isIpv6Literal(literal) ? host : null;
+  }
   try {
-    if (host.includes(':')) {
-      const literal = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
-      return /^[\da-f:.]+$/i.test(literal) && new URL(`http://[${literal}]/`).hostname.startsWith('[') ? host : null;
-    }
     const parsed = new URL(`http://${host}/`).hostname;
     const ascii = /[^\x20-\x7e]/u.test(parsed) ? native?.normalizeProxyDnsName?.(parsed) : parsed;
     if (!ascii) return null;

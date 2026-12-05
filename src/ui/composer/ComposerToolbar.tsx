@@ -7,7 +7,8 @@ import {
   StyleSheet,
   Text,
   View,
-  useWindowDimensions
+  useWindowDimensions,
+  type ViewInstance
 } from 'react-native';
 import { Portal } from '@gorhom/portal';
 import {
@@ -53,8 +54,8 @@ export type ComposerToolbarProps = {
   intentKind: ComposerIntent['kind'];
   disabled: boolean;
   onAction: (action: ComposerToolbarAction) => void;
-  viewportRef: RefObject<View | null>;
-  hostRef: RefObject<View | null>;
+  viewportRef: RefObject<ViewInstance | null>;
+  hostRef: RefObject<ViewInstance | null>;
   menuHostName: string;
 };
 
@@ -141,7 +142,7 @@ export function ComposerToolbar({
 }: ComposerToolbarProps) {
   const { styles, theme } = useReaderThemeStyles(createStyles);
   const window = useWindowDimensions();
-  const barRef = useRef<View>(null);
+  const barRef = useRef<ViewInstance>(null);
   const requestGeneration = useRef(0);
   const [menu, setMenu] = useState<Menu | null>(null);
   const unavailable = disabled || !state;

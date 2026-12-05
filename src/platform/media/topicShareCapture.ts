@@ -1,5 +1,5 @@
 import { requireOptionalNativeModule } from 'expo';
-import { findNodeHandle, type ScrollView } from 'react-native';
+import { findNodeHandle, type ScrollViewInstance } from 'react-native';
 
 interface NativeTopicShareCapture {
   createCapture(): string;
@@ -8,7 +8,7 @@ interface NativeTopicShareCapture {
   releaseCapture(id: string): void;
 }
 
-export async function captureLongTopicImage(view: ScrollView | null, signal: AbortSignal) {
+export async function captureLongTopicImage(view: ScrollViewInstance | null, signal: AbortSignal) {
   if (signal.aborted) throw new Error('图片生成已取消');
   const native = requireOptionalNativeModule<NativeTopicShareCapture>('TopicShareCapture');
   if (!native) throw new Error('当前安装包不支持生成高清图片，请更新后重试。');

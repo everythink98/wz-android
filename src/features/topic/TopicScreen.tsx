@@ -1,6 +1,6 @@
 import { useStartupPageLayout } from '@/ui/navigation/startupPageLayout';
 import { memo, type RefObject, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { ActivityIndicator, KeyboardAvoidingView, Pressable, Text, View } from 'react-native';
+import { ActivityIndicator, KeyboardAvoidingView, Pressable, Text, View, type ViewInstance } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import Animated from 'react-native-reanimated';
 import { useScrollActionVisibility } from '@/ui/hooks/useScrollActionVisibility';
@@ -91,7 +91,7 @@ export const TopicScreen = memo(function TopicScreen({
     refreshReplies: () => void | Promise<unknown>;
     refreshTopic: () => void | Promise<unknown>;
     share: () => void;
-    toggleFavorite: () => void;
+    toggleFavorite?: () => void;
     verifyLinuxDo: () => void;
     verifyNodeSeek: () => void;
   };
@@ -127,7 +127,7 @@ export const TopicScreen = memo(function TopicScreen({
   const [replyActionHeight, setReplyActionHeight] = useState(0);
   const [jumpAnchor, setJumpAnchor] = useState<{ x: number; top: number; width: number } | null>(null);
   const [viewportFloor, setViewportFloor] = useState<{ topicKey: string; floor: TopicViewportFloor }>();
-  const jumpTrigger = useRef<View>(null);
+  const jumpTrigger = useRef<ViewInstance>(null);
   const jumpRequest = useRef(0);
   const replyLocationRef = useRef<((target: ReplyLocationTarget) => void) | null>(null);
   const [commentSearchFocused, setCommentSearchFocused] = useState(false);
@@ -289,15 +289,17 @@ export const TopicScreen = memo(function TopicScreen({
               color={theme.primary}
             />
           ) : null}
-          <IconButton
-            iconOnly
-            ghost
-            icon={Star}
-            label={chrome.favorite ? '已收藏到本机' : '收藏到本机'}
-            active={chrome.favorite}
-            activeColor={theme.favorite}
-            onPress={chrome.toggleFavorite}
-          />
+          {chrome.toggleFavorite ? (
+            <IconButton
+              iconOnly
+              ghost
+              icon={Star}
+              label={chrome.favorite ? '已收藏到本机' : '收藏到本机'}
+              active={chrome.favorite}
+              activeColor={theme.favorite}
+              onPress={chrome.toggleFavorite}
+            />
+          ) : null}
           <IconButton
             iconOnly
             ghost

@@ -45,7 +45,7 @@ import { readerRadii, type ReaderTheme } from '@/ui/theme/tokens';
 import { useForumContentWidth } from '@/ui/content/ForumContentWidth';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { isLinuxDoPacketCover } from '@/domain/forum/linuxDoPacket';
-import { LinuxDoPacketCover, LinuxDoPacketViewer } from '@/ui/content/LinuxDoPacketCover';
+import { LinuxDoPacketCover, LinuxDoPacketViewer, useLinuxDoPacketRevision } from '@/ui/content/LinuxDoPacketCover';
 import type { HtmlRenderers } from './types';
 import { createHtmlRendererStyles } from './htmlStyles';
 import { useContentBoundarySpacing, useContentImageMaxHeight } from './TopicContentPresentation';
@@ -677,27 +677,35 @@ function PendingPreviewImageBlock({
 }
 
 function PreviewImageBlock(props: PreviewImageBlockProps) {
-  const packet = props.mediaContext.contentSource === 'linuxdo' && isLinuxDoPacketCover(props.src);
+  return props.mediaContext.contentSource === 'linuxdo' && isLinuxDoPacketCover(props.src) ? (
+    <PacketPreviewImageBlock {...props} />
+  ) : (
+    <OrdinaryPreviewImageBlock {...props} />
+  );
+}
+
+function OrdinaryPreviewImageBlock(props: PreviewImageBlockProps) {
+  const bodyMediaLease = useTopicBodyMediaLease({ kind: 'base', requestIdentity: props.imageRequestIdentity });
+  return bodyMediaLease.admitted ? (
+    <AdmittedPreviewImageBlock {...props} bodyMediaLease={bodyMediaLease} />
+  ) : (
+    <PendingPreviewImageBlock {...props} lease={bodyMediaLease} />
+  );
+}
+
+function PacketPreviewImageBlock(props: PreviewImageBlockProps) {
   const viewer = useContext(LinuxDoPacketViewer);
-  const [packetRevision, setPacketRevision] = useState(() => ({ seen: viewer.revision, lease: viewer.revision }));
+  const revision = useLinuxDoPacketRevision(props.src);
+  const [packetRevision, setPacketRevision] = useState(() => ({ seen: revision, lease: revision }));
   const imageIdentity = props.imageRequestIdentity;
-  const requestIdentity = packet
-    ? JSON.stringify([imageIdentity, viewer.scope, viewer.username, packetRevision.lease])
-    : imageIdentity;
-  const bodyMediaLease = useTopicBodyMediaLease({ kind: 'base', requestIdentity, enabled: !packet || viewer.active });
-  if (packet && viewer.revision !== packetRevision.seen) {
+  const requestIdentity = JSON.stringify([imageIdentity, viewer.scope, viewer.username, packetRevision.lease]);
+  const bodyMediaLease = useTopicBodyMediaLease({ kind: 'base', requestIdentity, enabled: viewer.active });
+  if (revision !== packetRevision.seen) {
     // Mounted covers refresh in place. A failed or deferred cover needs a fresh request.
     setPacketRevision({
-      seen: viewer.revision,
-      lease: bodyMediaLease.admitted ? packetRevision.lease : viewer.revision
+      seen: revision,
+      lease: bodyMediaLease.admitted ? packetRevision.lease : revision
     });
-  }
-  if (!packet) {
-    return bodyMediaLease.admitted ? (
-      <AdmittedPreviewImageBlock {...props} bodyMediaLease={bodyMediaLease} />
-    ) : (
-      <PendingPreviewImageBlock {...props} lease={bodyMediaLease} />
-    );
   }
   const contentWidth = Math.max(1, props.contentWidth);
   const cacheKey = imageDisplayCacheIdentity(props.imageSource, imageIdentity);

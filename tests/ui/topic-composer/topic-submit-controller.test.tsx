@@ -2144,11 +2144,14 @@ describe('创建主题发布控制器', () => {
     }
   );
 
-  it('restores a partial edit and sends only remaining body after remount', async () => {
+  it.each([
+    [422, '正文拒绝'],
+    [409, '此帖子已被其他用户编辑，请重新加载后再试。']
+  ])('restores a partial edit after HTTP %s and sends only remaining body after remount', async (status, message) => {
     const test = await setup('linuxdo', true);
     await waitFor(() => expect(test.result.current.editContext).not.toBeNull());
     test.editTransport.respond((path) =>
-      path === '/posts/789.json' ? new Response('{"errors":["正文拒绝"]}', { status: 422 }) : undefined
+      path === '/posts/789.json' ? new Response(JSON.stringify({ errors: [message] }), { status }) : undefined
     );
     await act(() => test.result.current.change((value) => ({ ...value, title: '已保存标题', body: '待保存正文' })));
     await act(async () => {
@@ -2170,6 +2173,7 @@ describe('创建主题发布控制器', () => {
     );
     await waitFor(() => expect(resumed.result.current.context?.source).toBe('linuxdo'));
     expect(resumed.result.current.error).toContain('部分修改已保存');
+    expect(resumed.result.current.error).toContain(message);
     expect(resumed.result.current.draft?.body).toBe('待保存正文');
     await act(async () => {
       await resumed.result.current.submit();

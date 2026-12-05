@@ -411,9 +411,18 @@ export interface SearchTopic extends Topic {
   matchedReplyAuthor?: Pick<Topic, 'author' | 'authorAvatar'>;
 }
 
+export type LinuxDoSearchContinuation = {
+  page: number;
+  offset: number;
+  bufferedPage?: { rawItems: (SearchTopic | null)[]; hasMore: boolean };
+};
+
 export interface SearchResponse {
   items: SearchTopic[];
   errors: SourceErrors;
+  /** The source confirmed zero matches on the first page before local filtering. */
+  noMatches?: true;
   hasMore?: boolean;
   nextPage?: number | null;
+  continuation?: LinuxDoSearchContinuation;
 }

@@ -392,7 +392,7 @@ it('opens the V2EX user from a mention and the exact reply from its compiled inl
 it('reports only visible production content floors after layout and pauses while an editor covers the list', async () => {
   jest.useFakeTimers({ doNotFake: ['performance'] });
   let clock = 0;
-  const send = jest.fn(async () => undefined);
+  const send = jest.fn<Parameters<typeof createDiscourseReadingRuntime>[0]['send']>(async () => undefined);
   const reading = createDiscourseReadingRuntime({
     queryClient: new QueryClient({ defaultOptions: { queries: { gcTime: Infinity } } }),
     scope: () => 'alice',
@@ -460,7 +460,7 @@ it('reports only visible production content floors after layout and pauses while
 it('waits for actual pixels before recording an image-only visible content row', async () => {
   jest.useFakeTimers({ doNotFake: ['performance'] });
   let clock = 0;
-  const send = jest.fn(async () => undefined);
+  const send = jest.fn<Parameters<typeof createDiscourseReadingRuntime>[0]['send']>(async () => undefined);
   const reading = createDiscourseReadingRuntime({
     queryClient: new QueryClient({ defaultOptions: { queries: { gcTime: Infinity } } }),
     scope: () => 'alice',
@@ -520,7 +520,7 @@ it('waits for actual pixels before recording an image-only visible content row',
 it('records the current floor when filtering replaces content at the same visible index', async () => {
   jest.useFakeTimers({ doNotFake: ['performance'] });
   let clock = 0;
-  const send = jest.fn(async () => undefined);
+  const send = jest.fn<Parameters<typeof createDiscourseReadingRuntime>[0]['send']>(async () => undefined);
   const reading = createDiscourseReadingRuntime({
     queryClient: new QueryClient({ defaultOptions: { queries: { gcTime: Infinity } } }),
     scope: () => 'reading-filter',
@@ -953,6 +953,7 @@ describe('topic rich-text selection', () => {
         expect(view.queryByTestId('linuxdo-packet-cover')).toBeNull();
         await view.rerender(surface(true, 1));
         const displayed = view.getByTestId('linuxdo-packet-cover');
+        expect(StyleSheet.flatten(displayed.props.containerStyle)?.opacity ?? 1).toBe(1);
         await fireEvent(displayed, 'message', { nativeEvent: { data: 'displayed' } });
         await view.rerender(surface(true, 2));
         expect(view.getByTestId('linuxdo-packet-cover') === displayed).toBe(true);
@@ -1573,7 +1574,7 @@ describe('topic rich-text selection', () => {
       revokeLabel: '等我再仔细阅读一番'
     };
     const topic = prepareTopicContent({ ...selectionTopic, source: 'linuxdo', url: 'https://linux.do/t/42', policy });
-    const setPolicyAcceptance = jest.fn(async () => {});
+    const setPolicyAcceptance = jest.fn(async (_policy: typeof policy, _accepted: boolean) => {});
     const actions = { decisionFor: () => ({ allowed: true, reason: 'allowed' as const }), setPolicyAcceptance };
     const tree = (submitted: boolean) => (
       <QueryTestWrapper>

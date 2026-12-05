@@ -2,6 +2,7 @@ import { useCallback } from 'react';
 import type { WebViewMessageEvent } from 'react-native-webview';
 import { ACCESS_REQUIREMENT_NOTICE_PATTERN_SOURCE } from '@/domain/forum/accessRequirements';
 import { NODESEEK_BROWSER_GUEST_CONTROLS } from '@/platform/network/nodeSeekGuestControls';
+import { NODESEEK_SEARCH_REJECTION_SELECTOR } from '@/sources/nodeseek/protocol';
 import { NODESEEK_BROWSER_FETCH_TIMEOUT_MS, NODESEEK_BROWSER_POLL_INTERVAL_MS } from './browserFetchQueue';
 
 export const NODESEEK_BROWSER_FETCH_SCRIPT = `
@@ -50,6 +51,7 @@ export const NODESEEK_BROWSER_FETCH_SCRIPT = `
     || /^\\s*[{[]/.test(pageText());
   const hasSearchPageContent = () => isNodeSeekSearchPage()
     && (Boolean(document.querySelector(".post-list-item"))
+      || Boolean(document.querySelector(${JSON.stringify(NODESEEK_SEARCH_REJECTION_SELECTOR)})?.textContent?.trim())
       || /没有找到|没有结果|暂无|未找到|no results|nothing found/i.test(pageText()));
   const hasRuntimeAccountUser = () => {
     const config = window.__config__;

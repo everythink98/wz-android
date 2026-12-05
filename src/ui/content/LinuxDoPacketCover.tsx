@@ -15,10 +15,18 @@ import {
   packetCoverDocument,
   type DisplayedPacketCover
 } from '@/platform/media/linuxDoPacketDocument';
-import { LINUX_DO_PACKET_ORIGIN } from '@/domain/forum/linuxDoPacket';
+import { LINUX_DO_PACKET_ORIGIN, linuxDoPacketActivityPath } from '@/domain/forum/linuxDoPacket';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 
 export const LinuxDoPacketViewer = createContext({ active: true, username: '', revision: 0, scope: '' });
+export const LinuxDoPacketRefreshes = createContext<ReadonlyMap<string, number>>(new Map());
+
+export function useLinuxDoPacketRevision(cover: string) {
+  const { revision } = useContext(LinuxDoPacketViewer);
+  const refreshes = useContext(LinuxDoPacketRefreshes);
+  const activity = linuxDoPacketActivityPath(cover);
+  return revision + (refreshes.get('/') ?? 0) + (activity ? (refreshes.get(activity) ?? 0) : 0);
+}
 
 export function LinuxDoPacketCover({
   cover,
@@ -32,9 +40,10 @@ export function LinuxDoPacketCover({
   settle: (outcome: 'displayed' | 'error') => void;
 }) {
   const viewer = useContext(LinuxDoPacketViewer);
+  const coverRevision = useLinuxDoPacketRevision(cover);
   const source = useMemo(() => packetCoverDocument(cover, viewer.username), [cover, viewer.username]);
   const webview = useRef<WebView>(null);
-  const documentScope = JSON.stringify([cover, viewer.active, viewer.revision, viewer.scope, viewer.username]);
+  const documentScope = JSON.stringify([cover, viewer.active, coverRevision, viewer.scope, viewer.username]);
   const currentScope = useCommittedRef(documentScope);
   const sequence = useRef(0);
   const pending = useRef<{ command: string; finish: (result?: string) => void } | null>(null);
@@ -76,11 +85,11 @@ export function LinuxDoPacketCover({
         })
     };
   }, [cover, currentScope, documentScope]);
-  const revision = useRef(viewer.revision);
+  const revision = useRef(coverRevision);
   useEffect(() => {
-    if (revision.current !== viewer.revision) webview.current?.postMessage('refresh');
-    revision.current = viewer.revision;
-  }, [viewer.revision]);
+    if (revision.current !== coverRevision) webview.current?.postMessage('refresh');
+    revision.current = coverRevision;
+  }, [coverRevision]);
   const failCover = () => {
     pending.current?.finish();
     settle('error');
@@ -95,6 +104,7 @@ export function LinuxDoPacketCover({
           source={source}
           style={styles.cover}
           containerStyle={styles.cover}
+          androidLayerType="hardware"
           originWhitelist={['*']}
           onShouldStartLoadWithRequest={({ url }) =>
             url === source.baseUrl || url === LINUX_DO_PACKET_ORIGIN || url === 'about:blank'

@@ -4,7 +4,7 @@ import type { ReaderCommand } from '@/domain/reader/readerRecordState';
 import { readingResumeAnchor, type DiscourseReadingState } from '@/domain/forum/discourseReading';
 import type { ReadGateway } from '@/sources/readGateway';
 
-import type { TopicEntryVisit } from './model/topicEntryVisit';
+import { readerTopicForEntry, type TopicEntryVisit } from './model/topicEntryVisit';
 
 type EntryChoice =
   | { phase: 'waiting' }
@@ -99,6 +99,7 @@ export function useTopicReadingEntry({
 }) {
   const { reading, getTopicReading } = gateway;
   const ordinaryTopic = topic.source === 'linuxdo' && !topic.isPrivateMessage && !detail?.isPrivateMessage;
+  const readerTopic = readerTopicForEntry(topic, detail);
   const enabled = ordinaryTopic && reading !== undefined;
   const recorded = useRef('');
   const [registration, setRegistration] = useState('');
@@ -122,14 +123,14 @@ export function useTopicReadingEntry({
   const choice = decision.choice.phase === 'ready' ? decision.choice : undefined;
 
   useLayoutEffect(() => {
-    if (!active || !ordinaryTopic || recorded.current === `${topic.source}:${topic.id}`) return;
+    if (!active || !ordinaryTopic || !readerTopic || recorded.current === `${topic.source}:${topic.id}`) return;
     recorded.current = `${topic.source}:${topic.id}`;
     commit({
       type: 'visit',
-      topic,
+      topic: readerTopic,
       at: new Date().toISOString()
     });
-  }, [active, commit, ordinaryTopic, topic]);
+  }, [active, commit, ordinaryTopic, readerTopic, topic.id, topic.source]);
 
   useEffect(() => {
     if (!focused || !enabled || !canRegister) return;

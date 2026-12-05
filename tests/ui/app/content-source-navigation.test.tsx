@@ -1,3 +1,4 @@
+import { nativeHostMocks } from '../nativeHostMocks';
 jest.mock('@/platform/storage/readerDataStore', () => ({
   queryReaderCategories: jest.fn(async () => []),
   queryReaderPage: jest.fn(async () => ({ records: [] }))
@@ -10,7 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals
 import { cleanup } from '@testing-library/react-native';
 import { DefaultTheme } from '@react-navigation/native';
 import React from 'react';
-import { Alert, BackHandler, Linking, Pressable, Text, View } from 'react-native';
+import { Alert, BackHandler, Linking, Pressable, Text } from 'react-native';
 import { AppNavigator } from '@/app/AppNavigator';
 import { useAppDeepLinkNavigation } from '@/app/useAppDeepLinkNavigation';
 import { useContentSourceQueryCleanup } from '@/app/useContentSourceQueryCleanup';
@@ -620,7 +621,7 @@ describe('content-source management navigation', () => {
         return { remove: () => handlers.delete(handler) };
       });
       const measure = jest
-        .spyOn(View.prototype, 'measureInWindow')
+        .spyOn(nativeHostMocks.view, 'measureInWindow')
         .mockImplementation((callback) => callback(40, 200, 180, 36));
       const subscription = Linking.addEventListener('url', () => {});
       const addEventListener = jest.fn<TestLinking['addEventListener']>(() => subscription);
@@ -1102,7 +1103,7 @@ describe('content-source management navigation', () => {
     mockRealListScreen = 'library';
     jest.mocked(queryReaderCategories).mockResolvedValueOnce([{ source: 'v2ex', id: 'qna', name: '问与答' }]);
     const measure = jest
-      .spyOn(View.prototype, 'measureInWindow')
+      .spyOn(nativeHostMocks.view, 'measureInWindow')
       .mockImplementation((callback) => callback(40, 200, 180, 44));
     const subscription = Linking.addEventListener('url', () => {});
     const addEventListener = jest.fn<TestLinking['addEventListener']>(() => subscription);

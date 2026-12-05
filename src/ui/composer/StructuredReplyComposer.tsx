@@ -1,7 +1,7 @@
 import { createComposerWriteOperations } from './composerWriteOperations';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { PortalHost } from '@gorhom/portal';
-import { AppState, Pressable, StyleSheet, Text, View } from 'react-native';
+import { AppState, Pressable, StyleSheet, Text, View, type ViewInstance } from 'react-native';
 import {
   forwardRef,
   useCallback,
@@ -273,8 +273,8 @@ export const StructuredReplyComposer = forwardRef<
           : `${intent.site}:${intent.kind}:${intent.topicId}:${intent.kind === 'edit-reply' ? intent.commentId : ''}`;
     const currentIntentKey = useCommittedRef(intentKey);
     const webViewRef = useRef<WebView>(null);
-    const editorFrameRef = useRef<View>(null);
-    const toolbarHostRef = useRef<View>(null);
+    const editorFrameRef = useRef<ViewInstance>(null);
+    const toolbarHostRef = useRef<ViewInstance>(null);
     const toolbarMenuHost = `composer-tools-${useId()}`;
     const consumedFocusSignalRef = useRef(0);
     const editRecovery = useRef<{

@@ -1,7 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { createLinuxDoWebViewFallbackFetcher } from './browserFallback';
+import type { Fetcher } from '@/platform/network/request';
 import { buildDiscourseLevelProfileFromSummary } from '@/sources/discourse/level';
+import { linuxDoConnectHtml } from '../../../tests/fixtures/linuxDoConnectEvidence';
+import { createLinuxDoWebViewFallbackFetcher } from './browserFallback';
 import { getLinuxDoLevelProfile } from './level';
 
 vi.mock('@react-native-async-storage/async-storage', () => {
@@ -21,52 +23,326 @@ vi.mock('@react-native-async-storage/async-storage', () => {
 });
 
 const asyncStorage = AsyncStorage as typeof AsyncStorage & { __store: Map<string, string> };
+const CONNECT_HOME = 'https://connect.linux.do/';
 
-function connectResponse(markup: string, user = 'alice', url = 'https://connect.linux.do/', siteOwner = '') {
-  const owner = user ? `<link itemprop="sameAs" href="https://linux.do/u/${user}">` : '';
-  const card = markup.replace(
-    '<div class="card">',
-    `<div class="card" itemscope itemtype="https://schema.org/Person">${owner}`
-  );
-  const header = siteOwner ? `<link rel="me" href="https://linux.do/u/${siteOwner}">` : '';
-  const response = new Response(`<html><head>${header}</head><body>${card}</body></html>`, {
-    headers: { 'content-type': 'text/html' }
-  });
+function connectResponse(
+  html = linuxDoConnectHtml,
+  { url = CONNECT_HOME, status = 200, contentType = 'text/html' } = {}
+) {
+  const response = new Response(html, { status, headers: { 'content-type': contentType } });
   Object.defineProperty(response, 'url', { value: url });
   return response;
 }
 
+function forumSummary(trustLevel = 3) {
+  return Response.json({ user_summary: { user: { username: 'alice', trust_level: trustLevel }, days_visited: 119 } });
+}
+
 describe('linux.do level profile', () => {
-  it.each([
-    ['', 'https://connect.linux.do/'],
-    ['other', 'https://connect.linux.do/'],
-    ['alice', 'https://connect.linux.do/login'],
-    ['alice', '']
-  ])('uses the forum estimate if the Connect account or final page is unconfirmed', async (owner, url) => {
-    const card =
-      '<div class="card"><div class="tl3-ring"><div class="tl3-ring-circle" style="--val: 9; --max: 50"></div><div class="tl3-ring-label">访问</div></div></div>';
-    const fetcher = async (input: string) =>
-      input.includes('/my/summary.json')
-        ? Response.json({ user_summary: { user: { username: 'alice', trust_level: 2 }, days_visited: 4 } })
-        : connectResponse(card, owner, url, 'alice');
-    const profile = await getLinuxDoLevelProfile({ fetcher });
-    expect(profile).toMatchObject({ username: 'alice', source: 'summary', estimate: true });
-    expect(JSON.parse(asyncStorage.__store.get('linuxdo-level-snapshot:alice')!).values).not.toHaveProperty(
-      'connect:访问'
+  it('reads the twelve official requirements from the current Connect session alongside verified forum statistics', async () => {
+    const fetcher = vi.fn<Fetcher>(async (url) => (url === CONNECT_HOME ? connectResponse() : forumSummary()));
+    const key = 'linuxdo-level-snapshot:alice';
+    const stored = JSON.stringify({ username: 'alice', values: { 'connect:访问天数': 30 } });
+    asyncStorage.__store.set(key, stored);
+
+    const profile = await getLinuxDoLevelProfile({ fetcher, expectedUsername: 'alice' });
+
+    expect(profile).toMatchObject({
+      username: 'alice',
+      currentLevel: 3,
+      targetLevel: null,
+      source: 'connect',
+      estimate: false,
+      achievedCount: 12,
+      totalCount: 12,
+      activity: { daysVisited: 119 }
+    });
+    expect(profile.requirements.map(({ label, current, required, met }) => [label, current, required, met])).toEqual([
+      ['访问天数', 88, 50, true],
+      ['浏览话题', 3984, 500, true],
+      ['浏览帖子', 29935, 20000, true],
+      ['回复话题', 26, 10, true],
+      ['点赞', 44, 30, true],
+      ['获赞', 24, 20, true],
+      ['获赞天数', 10, 7, true],
+      ['获赞用户', 23, 5, true],
+      ['被举报帖子', 0, 5, true],
+      ['举报用户', 0, 5, true],
+      ['被禁言', 0, 0, true],
+      ['被封禁', 0, 0, true]
+    ]);
+    expect(profile.requirements.every(({ displayChange }) => displayChange === undefined)).toBe(true);
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual(['https://linux.do/my/summary.json', CONNECT_HOME]);
+    expect(fetcher).toHaveBeenLastCalledWith(
+      CONNECT_HOME,
+      expect.objectContaining({ method: 'GET', credentials: 'include', redirect: 'manual' })
+    );
+    expect(AsyncStorage.getItem).not.toHaveBeenCalled();
+    expect(AsyncStorage.setItem).not.toHaveBeenCalled();
+    expect(asyncStorage.__store.get(key)).toBe(stored);
+  });
+
+  it('uses the LV2 site status, visible counts and extra conditions of the identified card', async () => {
+    const html = linuxDoConnectHtml
+      .replace('<div>信任级别 3</div>', '<div>信任级别 2</div>')
+      .replace('<div class="card">', '<div class="card">无关资料</div><div class="card">')
+      .replace('badge-success">已达到', 'badge-warning">未达到')
+      .replace(
+        'tl3-ring-circle met" style="--val: 88; --max: 50"',
+        'tl3-ring-circle unmet" style="--val: 9; --max: 10"'
+      )
+      .replace('>88</span>', '>91</span>')
+      .replace('/ 50</span>', '/ 70</span>')
+      .replace(
+        '<div class="tl3-quota-card met">',
+        '<div class="tl3-quota-card unmet"><span class="tl3-quota-label">额外上限</span><span class="tl3-quota-nums">7 / 7</span></div><div class="tl3-quota-card met">'
+      )
+      .replace('tl3-veto-item met', 'tl3-veto-item unmet')
+      .replace(/tl3-veto-back[^\n]+tl3-veto-value">0/, (match) => match.slice(0, -1) + '1');
+    const fetcher: Fetcher = async (url) => (url === CONNECT_HOME ? connectResponse(html) : forumSummary(2));
+
+    const profile = await getLinuxDoLevelProfile({ fetcher, expectedUsername: 'alice' });
+
+    expect(profile).toMatchObject({
+      currentLevel: 2,
+      targetLevel: 3,
+      source: 'connect',
+      achievedCount: 10,
+      totalCount: 13
+    });
+    expect(profile.requirements).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ label: '访问天数', current: 91, required: 70, met: false }),
+        expect.objectContaining({ label: '额外上限', current: 7, required: 7, met: false, direction: 'maximum' }),
+        expect.objectContaining({ label: '被禁言', current: 1, required: 0, met: false, direction: 'maximum' })
+      ])
     );
   });
 
-  it('ignores an unrelated nested profile when reading Connect progress for the card owner', async () => {
-    const nested =
-      '<div itemscope itemtype="https://schema.org/Person"><link itemprop="sameAs" href="https://linux.do/u/other"><div class="tl3-ring"><div class="tl3-ring-circle" style="--val: 9; --max: 50"></div><div class="tl3-ring-label">嵌套资料的指标</div></div></div>';
-    const fetcher = async (url: string) =>
-      url.includes('/my/summary.json')
-        ? Response.json({ user_summary: { user: { username: 'alice', trust_level: 2 }, days_visited: 4 } })
-        : connectResponse(`<div class="card">${nested}</div>`, 'alice', 'https://connect.linux.do/', 'alice');
-    const profile = await getLinuxDoLevelProfile({ fetcher });
-    expect(profile.source).toBe('summary');
-    expect(profile.requirements.some((row) => row.label === '嵌套资料的指标')).toBe(false);
+  it.each([
+    ['another origin', () => connectResponse(linuxDoConnectHtml, { url: 'https://connect.linux.do.invalid/' })],
+    ['a non-home path', () => connectResponse(linuxDoConnectHtml, { url: CONNECT_HOME + 'login' })],
+    ['no final URL', () => connectResponse(linuxDoConnectHtml, { url: '' })],
+    ['a non-HTML response', () => connectResponse(linuxDoConnectHtml, { contentType: 'application/json' })],
+    ['an expired session redirect', () => connectResponse('', { status: 302 })],
+    ['an expired session HTTP error', () => connectResponse('', { status: 401 })],
+    ['a login page with HTTP 200', () => connectResponse('<main><a href="/login">登录</a></main>')],
+    ['rate limiting', () => connectResponse('', { status: 429 })],
+    ['a Cloudflare challenge', () => connectResponse('<form class="challenge-form"></form>', { status: 403 })],
+    [
+      'a differently leveled Connect account',
+      () => connectResponse(linuxDoConnectHtml.replace('<div>信任级别 3</div>', '<div>信任级别 4</div>'))
+    ],
+    ['a missing current value', () => connectResponse(linuxDoConnectHtml.replace('>88</span>', '></span>'))],
+    ['a missing quota threshold', () => connectResponse(linuxDoConnectHtml.replace('>0 / 5</span>', '>0</span>'))],
+    ['a missing bar section', () => connectResponse(linuxDoConnectHtml.replaceAll('tl3-bar-item', 'unknown-bar-item'))],
+    [
+      'a missing veto value',
+      () => connectResponse(linuxDoConnectHtml.replace('tl3-veto-value">0', 'tl3-veto-value">'))
+    ],
+    [
+      'conflicting site statuses',
+      () => connectResponse(linuxDoConnectHtml.replace('tl3-ring-circle met', 'tl3-ring-circle unmet'))
+    ],
+    [
+      'two indistinguishable cards',
+      () =>
+        connectResponse(
+          linuxDoConnectHtml.replace(
+            '</body>',
+            linuxDoConnectHtml.slice(
+              linuxDoConnectHtml.indexOf('<div class="card">'),
+              linuxDoConnectHtml.indexOf('</body>')
+            ) + '</body>'
+          )
+        )
+    ]
+  ])('keeps verified activity and leaves Connect history untouched after %s', async (_, reply) => {
+    const key = 'linuxdo-level-snapshot:alice';
+    const stored = JSON.stringify({ username: 'alice', values: { 'connect:访问天数': 30 } });
+    asyncStorage.__store.set(key, stored);
+    const fetcher = vi.fn<Fetcher>(async (url) => (url === CONNECT_HOME ? reply() : forumSummary()));
+
+    const profile = await getLinuxDoLevelProfile({ fetcher, expectedUsername: 'alice' });
+
+    expect(profile).toMatchObject({
+      currentLevel: 3,
+      source: 'summary',
+      requirements: [],
+      activity: { daysVisited: 119 },
+      connectError: expect.stringContaining('请重试等级')
+    });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(AsyncStorage.getItem).not.toHaveBeenCalled();
+    expect(AsyncStorage.setItem).not.toHaveBeenCalled();
+    expect(asyncStorage.__store.get(key)).toBe(stored);
   });
+
+  it.each(['alice', 'bob'])(
+    'uses an explicit sameAs proof only if the Connect card names the current forum account (%s)',
+    async (owner) => {
+      const html = linuxDoConnectHtml.replace(
+        '<div class="card">',
+        `<div class="card" itemscope itemtype="https://schema.org/Person"><a itemprop="sameAs" href="https://linux.do/u/${owner}">论坛资料</a>`
+      );
+      const key = 'linuxdo-level-snapshot:alice';
+      const stored = JSON.stringify({ username: 'alice', values: { days_visited: 110, 'connect:访问天数': 80 } });
+      asyncStorage.__store.set(key, stored);
+      const fetcher: Fetcher = async (url) => (url === CONNECT_HOME ? connectResponse(html) : forumSummary());
+
+      const profile = await getLinuxDoLevelProfile({ fetcher, expectedUsername: 'alice' });
+
+      if (owner === 'alice') {
+        expect(profile.requirements[0]).toMatchObject({ current: 88, change: 8, displayChange: '较上次 +8' });
+        expect(JSON.parse(asyncStorage.__store.get(key)!)).toMatchObject({
+          username: 'alice',
+          values: { days_visited: 110, 'connect:访问天数': 88 }
+        });
+      } else {
+        expect(profile).toMatchObject({
+          source: 'summary',
+          connectError: expect.stringContaining('账号资料不一致'),
+          activity: { daysVisited: 119 },
+          requirements: []
+        });
+        expect(AsyncStorage.getItem).not.toHaveBeenCalled();
+        expect(asyncStorage.__store.get(key)).toBe(stored);
+      }
+    }
+  );
+
+  it('uses the existing managed WebView fallback if a Connect GET receives a direct challenge', async () => {
+    const defaultFetcher = vi.fn<Fetcher>(async (url) =>
+      url === CONNECT_HOME
+        ? new Response('', { status: 403, headers: { 'cf-mitigated': 'challenge' } })
+        : forumSummary()
+    );
+    const webViewFetcher = vi.fn<Fetcher>(async () => connectResponse());
+    const fetcher = createLinuxDoWebViewFallbackFetcher({ defaultFetcher, webViewFetcher });
+
+    const profile = await getLinuxDoLevelProfile({ fetcher, expectedUsername: 'alice' });
+
+    expect(profile).toMatchObject({ source: 'connect', totalCount: 12 });
+    expect(defaultFetcher).toHaveBeenCalledTimes(2);
+    expect(webViewFetcher).toHaveBeenCalledExactlyOnceWith(CONNECT_HOME, expect.objectContaining({ method: 'GET' }));
+  });
+
+  it.each(['abort', 'account change'])('drops a Connect response while its body is pending after %s', async (event) => {
+    const controller = new AbortController();
+    const reply = connectResponse();
+    const body = Promise.withResolvers<string>();
+    const text = vi.spyOn(reply, 'text').mockReturnValue(body.promise);
+    let current = true;
+    const fetcher: Fetcher = async (url) => (url === CONNECT_HOME ? reply : forumSummary());
+    const reading = getLinuxDoLevelProfile({ fetcher, signal: controller.signal, isCurrent: () => current });
+    const result = expect(reading).rejects.toThrow('请求已取消');
+    await vi.waitFor(() => expect(text).toHaveBeenCalledTimes(1));
+
+    if (event === 'abort') controller.abort();
+    else current = false;
+    body.resolve(linuxDoConnectHtml);
+
+    await result;
+    expect(AsyncStorage.getItem).not.toHaveBeenCalled();
+    expect(AsyncStorage.setItem).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [0, 1, true],
+    [1, 2, true],
+    [4, null, false]
+  ])('reads level %i with its actual next target and no implicit Connect request', async (level, target, estimate) => {
+    const summary = Response.json({ user_summary: { days_visited: 19, likes_received: 4 } });
+    Object.defineProperty(summary, 'url', { value: 'https://linux.do/u/alice/summary' });
+    const fetcher = vi.fn(async (url: string) => {
+      if (url.endsWith('/my/summary.json')) return summary;
+      if (url.endsWith('/session/current.json'))
+        return Response.json({ current_user: { username: 'Alice', trust_level: level } });
+      throw new Error('Unexpected request');
+    });
+    const stored = JSON.stringify({ username: 'Alice', values: { days_visited: 16, 'connect:访问': 8 } });
+    asyncStorage.__store.set('linuxdo-level-snapshot:Alice', stored);
+
+    const profile = await getLinuxDoLevelProfile({ fetcher, expectedUsername: 'alice' });
+
+    expect(profile).toMatchObject({
+      currentLevel: level,
+      targetLevel: target,
+      estimate,
+      activity: { daysVisited: 19 }
+    });
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
+      'https://linux.do/my/summary.json',
+      'https://linux.do/session/current.json'
+    ]);
+    if (target === null) {
+      expect(AsyncStorage.getItem).not.toHaveBeenCalled();
+      expect(AsyncStorage.setItem).not.toHaveBeenCalled();
+      expect(asyncStorage.__store.get('linuxdo-level-snapshot:Alice')).toBe(stored);
+    }
+  });
+
+  it('rejects a summary redirected to another account before publishing its activity or snapshot', async () => {
+    const summary = Response.json({ user_summary: { days_visited: 19 } });
+    Object.defineProperty(summary, 'url', { value: 'https://linux.do/u/bob/summary' });
+    const fetcher = vi.fn(async (url: string) =>
+      url.endsWith('/my/summary.json')
+        ? summary
+        : Response.json({ current_user: { username: 'alice', trust_level: 1 } })
+    );
+
+    await expect(getLinuxDoLevelProfile({ fetcher, expectedUsername: 'alice' })).rejects.toMatchObject({
+      reason: 'account-recheck-required'
+    });
+    expect(AsyncStorage.setItem).not.toHaveBeenCalled();
+  });
+
+  it('does not attach activity to the expected account just because the session was expected', async () => {
+    const fetcher = vi.fn<Fetcher>(async (url) =>
+      url.endsWith('/my/summary.json')
+        ? Response.json({ user_summary: { trust_level: 3, days_visited: 119 } })
+        : new Response('', { status: 503 })
+    );
+    await expect(getLinuxDoLevelProfile({ fetcher, expectedUsername: 'alice' })).rejects.toThrow(
+      '无法核对当前论坛账号'
+    );
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
+      'https://linux.do/my/summary.json',
+      'https://linux.do/session/current.json'
+    ]);
+    expect(AsyncStorage.getItem).not.toHaveBeenCalled();
+  });
+
+  it('checks the active account before requesting a named fallback summary', async () => {
+    const fetcher = vi.fn(async (url: string) =>
+      url.endsWith('/my/summary.json')
+        ? new Response('', { status: 503 })
+        : Response.json({ current_user: { username: 'bob', trust_level: 1 } })
+    );
+
+    await expect(getLinuxDoLevelProfile({ fetcher, expectedUsername: 'alice' })).rejects.toMatchObject({
+      reason: 'account-recheck-required'
+    });
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
+      'https://linux.do/my/summary.json',
+      'https://linux.do/session/current.json'
+    ]);
+    expect(AsyncStorage.setItem).not.toHaveBeenCalled();
+  });
+
+  it('rejects work that became stale while loading the level snapshot', async () => {
+    let current = true;
+    vi.mocked(AsyncStorage.getItem).mockImplementationOnce(async () => {
+      current = false;
+      return null;
+    });
+    const fetcher = async () =>
+      Response.json({ user_summary: { user: { username: 'alice', trust_level: 1 }, days_visited: 19 } });
+
+    await expect(getLinuxDoLevelProfile({ fetcher, isCurrent: () => current })).rejects.toThrow();
+    expect(AsyncStorage.setItem).not.toHaveBeenCalled();
+  });
+
   it('requires an account recheck when a supplementary current-session read explicitly reports logout', async () => {
     const fetcher = vi.fn(async (url: string) =>
       url.endsWith('/session/current.json')
@@ -79,18 +355,6 @@ describe('linux.do level profile', () => {
   beforeEach(() => {
     asyncStorage.__store.clear();
     vi.clearAllMocks();
-  });
-
-  it('requires a confirmed forum username even if the Connect profile matches the display placeholder', async () => {
-    const card =
-      '<div class="card"><div class="tl3-ring"><div class="tl3-ring-circle" style="--val: 9; --max: 50"></div><div class="tl3-ring-label">访问</div></div></div>';
-    const fetcher = async (url: string) =>
-      url.includes('connect.linux.do')
-        ? connectResponse(card, 'unknown')
-        : Response.json(url.includes('/session/current') ? {} : { user_summary: { trust_level: 2, days_visited: 1 } });
-    const profile = await getLinuxDoLevelProfile({ fetcher });
-    expect(profile.source).toBe('summary');
-    expect(AsyncStorage.setItem).not.toHaveBeenCalled();
   });
 
   it('does not share a snapshot when neither the summary nor the session confirms an account name', async () => {
@@ -196,6 +460,16 @@ describe('linux.do level profile', () => {
     expect(profile.requirements.map((item) => item.key)).toEqual(['topics_entered', 'posts_read_count', 'time_read']);
   });
 
+  it('distinguishes missing forum counters from an observed zero', () => {
+    const profile = buildDiscourseLevelProfileFromSummary({ username: 'alice', trust_level: 1, likes_given: 0 });
+    expect(profile.activity.likesGiven).toBe(0);
+    expect(profile.activity.daysVisited).toBeUndefined();
+    expect(profile.requirements.find(({ key }) => key === 'days_visited')).toMatchObject({
+      displayCurrent: '—',
+      met: false
+    });
+  });
+
   it('infers level 1 only when the official payload omits the trust level', () => {
     const profile = buildDiscourseLevelProfileFromSummary({
       username: 'alice',
@@ -221,7 +495,7 @@ describe('linux.do level profile', () => {
     ]);
   });
 
-  it('keeps level 2 progress as an estimate and uses the broader reference targets', () => {
+  it('keeps level 2 forum activity apart from rolling Connect requirements', () => {
     const profile = buildDiscourseLevelProfileFromSummary({
       username: 'alice',
       trust_level: 2,
@@ -237,393 +511,23 @@ describe('linux.do level profile', () => {
     expect(profile).toMatchObject({
       currentLevel: 2,
       targetLevel: 3,
-      estimate: true,
-      note: expect.stringContaining('参考')
-    });
-    expect(profile.requirements.some((item) => item.key === 'days_visited' && item.required === 50)).toBe(true);
-    expect(profile.requirements.some((item) => item.key === 'topics_entered' && item.required === 500)).toBe(true);
-  });
-
-  it('uses official connect requirements for level 2 and above when available', async () => {
-    asyncStorage.__store.set(
-      'linuxdo-level-snapshot:alice',
-      JSON.stringify({
-        username: 'alice',
-        values: {
-          'connect:被举报帖子': 1,
-          'connect:举报用户': 6
-        }
-      })
-    );
-    const requests: string[] = [];
-    const directFetcher = vi.fn(async (input: string) => {
-      requests.push(input);
-      if (input === 'https://linux.do/my/summary.json') {
-        return new Response(
-          JSON.stringify({
-            user_summary: {
-              user: { username: 'alice', trust_level: 2 },
-              days_visited: 40,
-              likes_given: 10,
-              likes_received: 8,
-              post_count: 5,
-              topics_entered: 300,
-              posts_read_count: 1000,
-              time_read: 12000
-            }
-          }),
-          {
-            headers: { 'content-type': 'application/json' }
-          }
-        );
-      }
-      if (input === 'https://connect.linux.do/') {
-        return connectResponse(
-          `
-          <div class="card">
-            <h2 class="card-title">信任等级 3</h2>
-            <span class="badge badge-warning">未达成</span>
-            <div class="card-subtitle">最近 100 天</div>
-            <div class="tl3-ring">
-              <div class="tl3-ring-circle met" style="--val: 50; --max: 50"></div>
-              <div class="tl3-ring-label">访问天数</div>
-            </div>
-            <div class="tl3-ring">
-              <div class="tl3-ring-circle" style="--val: 500; --max: 500"></div>
-              <div class="tl3-ring-label">浏览话题</div>
-            </div>
-            <div class="tl3-bar-item">
-              <div class="tl3-bar-label">已读帖子</div>
-              <div class="tl3-bar-nums">20,000 / 20,000</div>
-              <div class="tl3-bar-fill" style="--val: 20000; --max: 20000"></div>
-            </div>
-            <div class="tl3-quota-card met">
-              <div class="tl3-quota-label">被举报帖子</div>
-              <div class="tl3-quota-nums">2 / 7</div>
-            </div>
-            <div class="tl3-quota-card unmet">
-              <div class="tl3-quota-label">举报用户</div>
-              <div class="tl3-quota-nums">5 / 5</div>
-            </div>
-            <div class="tl3-quota-card unmet">
-              <div class="tl3-quota-label">缺失上限</div>
-              <div class="tl3-quota-nums">2</div>
-            </div>
-            <div class="tl3-quota-card">
-              <div class="tl3-quota-label">未知配额状态</div>
-              <div class="tl3-quota-nums">0 / 5</div>
-            </div>
-            <div class="tl3-veto-item met">
-              <div class="tl3-veto-front">
-                <div class="tl3-veto-label">被封禁</div>
-                <div class="tl3-veto-value">0</div>
-              </div>
-            </div>
-            <div class="tl3-veto-item">
-              <div class="tl3-veto-front">
-                <div class="tl3-veto-label">未知否决状态</div>
-                <div class="tl3-veto-value">0</div>
-              </div>
-            </div>
-            <div class="tl3-veto-item unmet">
-              <div class="tl3-veto-back">
-                <div class="tl3-veto-label">被禁言</div>
-                <div class="tl3-veto-value">1</div>
-              </div>
-            </div>
-            <div class="status-unmet">还未达到 TL3</div>
-          </div>
-        `
-        );
-      }
-      throw new Error(`unexpected ${input}`);
-    });
-    const webViewFetcher = vi.fn();
-    const fetcher = createLinuxDoWebViewFallbackFetcher({
-      defaultFetcher: directFetcher,
-      webViewFetcher: webViewFetcher as never
-    });
-
-    const profile = await getLinuxDoLevelProfile({
-      fetcher
-    });
-
-    expect(profile).toMatchObject({
-      username: 'alice',
-      currentLevel: 2,
-      targetLevel: 3,
-      source: 'connect',
       estimate: false,
-      note: expect.stringContaining('官方')
+      requirements: [],
+      activity: { daysVisited: 40, topicsEntered: 800 }
     });
-    expect(
-      profile.requirements.map((item) => [
-        item.label,
-        item.current,
-        item.required,
-        item.met,
-        item.direction,
-        item.ratio
-      ])
-    ).toEqual([
-      ['访问天数', 50, 50, true, 'minimum', 1],
-      ['浏览话题', 500, 500, false, 'minimum', 1],
-      ['已读帖子', 20000, 20000, false, 'minimum', 1],
-      ['被举报帖子', 2, 7, true, 'maximum', 2 / 7],
-      ['举报用户', 5, 5, false, 'maximum', 1],
-      ['未知配额状态', 0, 5, false, 'maximum', 0],
-      ['被封禁', 0, 0, true, 'maximum', 0],
-      ['未知否决状态', 0, 0, false, 'maximum', 0],
-      ['被禁言', 1, 0, false, 'maximum', 1]
-    ]);
-    expect(profile.requirements.find((item) => item.label === '被举报帖子')).toMatchObject({
-      direction: 'maximum',
-      change: 1
-    });
-    expect(profile.requirements.find((item) => item.label === '举报用户')).toMatchObject({
-      direction: 'maximum',
-      change: -1
-    });
-    expect(requests).toEqual(['https://linux.do/my/summary.json', 'https://connect.linux.do/']);
-    expect(webViewFetcher).not.toHaveBeenCalled();
   });
 
-  it('recovers an expired Connect session once through the existing hidden WebView', async () => {
-    const directFetcher = vi.fn(async (input: string) => {
-      if (input === 'https://linux.do/my/summary.json') {
-        return new Response(
-          JSON.stringify({
-            user_summary: {
-              user: { username: 'alice', trust_level: 2 },
-              days_visited: 40,
-              topics_entered: 300,
-              posts_read_count: 1000,
-              time_read: 12000
-            }
-          }),
-          {
-            headers: { 'content-type': 'application/json' }
-          }
-        );
-      }
-      if (input === 'https://connect.linux.do/') {
-        return new Response('<html>login required</html>', {
-          headers: { 'content-type': 'text/html' }
-        });
-      }
-      throw new Error(`unexpected ${input}`);
-    });
-    const webViewFetcher = vi.fn(async (input: string) => {
-      expect(input).toBe('https://connect.linux.do/');
-      return connectResponse(
-        `
-          <div class="card">
-            <div class="tl3-ring">
-              <div class="tl3-ring-circle met" style="--val: 50; --max: 50"></div>
-              <div class="tl3-ring-label">访问天数</div>
-            </div>
-          </div>
-        `
-      );
-    });
-    const fetcher = createLinuxDoWebViewFallbackFetcher({
-      defaultFetcher: directFetcher,
-      webViewFetcher
-    });
-
-    const profile = await getLinuxDoLevelProfile({ fetcher });
-
-    expect(profile).toMatchObject({
-      source: 'connect',
-      estimate: false
-    });
-    expect(directFetcher).toHaveBeenCalledTimes(2);
-    expect(webViewFetcher).toHaveBeenCalledTimes(1);
-  });
-
-  it('falls back to the summary estimate when official connect progress is unavailable', async () => {
+  it('retains earlier Connect history when updating a local estimate', async () => {
+    const key = 'linuxdo-level-snapshot:alice';
     asyncStorage.__store.set(
-      'linuxdo-level-snapshot:alice',
-      JSON.stringify({ username: 'alice', values: { 'connect:被举报帖子': 4 } })
+      key,
+      JSON.stringify({ username: 'alice', values: { days_visited: 4, 'connect:访问': 8 } })
     );
-    const requests: string[] = [];
-    const directFetcher = vi.fn(async (input: string) => {
-      requests.push(input);
-      if (input === 'https://linux.do/my/summary.json') {
-        return new Response(
-          JSON.stringify({
-            user_summary: {
-              user: { username: 'alice', trust_level: 2 },
-              days_visited: 40,
-              likes_given: 30,
-              likes_received: 20,
-              post_count: 11,
-              topics_entered: 800,
-              posts_read_count: 2000,
-              time_read: 12000
-            }
-          }),
-          {
-            headers: { 'content-type': 'application/json' }
-          }
-        );
-      }
-      if (input === 'https://connect.linux.do/') {
-        return new Response('<html>login required</html>', {
-          status: 403,
-          headers: { 'content-type': 'text/html' }
-        });
-      }
-      throw new Error(`unexpected ${input}`);
-    });
-    const webViewFetcher = vi.fn(async () => {
-      throw new Error('hidden renderer unavailable');
-    });
-    const fetcher = createLinuxDoWebViewFallbackFetcher({
-      defaultFetcher: directFetcher,
-      webViewFetcher
-    });
-
-    const profile = await getLinuxDoLevelProfile({
-      fetcher
-    });
-
-    expect(profile).toMatchObject({
-      username: 'alice',
-      currentLevel: 2,
-      targetLevel: 3,
-      source: 'summary',
-      estimate: true,
-      note: expect.stringContaining('参考')
-    });
-    expect(profile.requirements.some((item) => item.key === 'days_visited' && item.required === 50)).toBe(true);
-    expect(JSON.parse(asyncStorage.__store.get('linuxdo-level-snapshot:alice')!).values['connect:被举报帖子']).toBe(4);
-    expect(requests).toEqual(['https://linux.do/my/summary.json', 'https://connect.linux.do/']);
-    expect(webViewFetcher).toHaveBeenCalledTimes(1);
-  });
-
-  it.each([0, 1])('does not recover Connect through the WebView for level %i', async (trustLevel) => {
-    const directFetcher = vi.fn(async (input: string) => {
-      expect(input).toBe('https://linux.do/my/summary.json');
-      return new Response(
-        JSON.stringify({
-          user_summary: {
-            user: { username: 'alice', trust_level: trustLevel },
-            topics_entered: 5,
-            posts_read_count: 30,
-            time_read: 600
-          }
-        }),
-        {
-          headers: { 'content-type': 'application/json' }
-        }
-      );
-    });
-    const webViewFetcher = vi.fn();
-    const fetcher = createLinuxDoWebViewFallbackFetcher({
-      defaultFetcher: directFetcher,
-      webViewFetcher: webViewFetcher as never
-    });
-
-    await getLinuxDoLevelProfile({ fetcher });
-
-    expect(directFetcher).toHaveBeenCalledTimes(1);
-    expect(webViewFetcher).not.toHaveBeenCalled();
-  });
-
-  it('does not recover Connect through the WebView after cancellation', async () => {
-    const controller = new AbortController();
-    const directFetcher = vi.fn(async (input: string) => {
-      if (input === 'https://linux.do/my/summary.json') {
-        return new Response(
-          JSON.stringify({
-            user_summary: {
-              user: { username: 'alice', trust_level: 2 },
-              days_visited: 40,
-              topics_entered: 300,
-              posts_read_count: 1000,
-              time_read: 12000
-            }
-          }),
-          {
-            headers: { 'content-type': 'application/json' }
-          }
-        );
-      }
-      controller.abort();
-      return new Response('<html>login required</html>', {
-        headers: { 'content-type': 'text/html' }
-      });
-    });
-    const webViewFetcher = vi.fn();
-    const fetcher = createLinuxDoWebViewFallbackFetcher({
-      defaultFetcher: directFetcher,
-      webViewFetcher: webViewFetcher as never
-    });
-
-    await expect(getLinuxDoLevelProfile({ fetcher, signal: controller.signal })).rejects.toThrow('请求已取消');
-
-    expect(webViewFetcher).not.toHaveBeenCalled();
-  });
-
-  it('does not retry a timed-out direct Connect request before WebView recovery', async () => {
-    vi.useFakeTimers();
-    try {
-      const directFetcher = vi.fn((input: string, init?: RequestInit) => {
-        if (input === 'https://linux.do/my/summary.json') {
-          return Promise.resolve(
-            new Response(
-              JSON.stringify({
-                user_summary: {
-                  user: { username: 'alice', trust_level: 2 },
-                  days_visited: 40,
-                  topics_entered: 300,
-                  posts_read_count: 1000,
-                  time_read: 12000
-                }
-              }),
-              {
-                headers: { 'content-type': 'application/json' }
-              }
-            )
-          );
-        }
-        return new Promise<Response>((_resolve, reject) => {
-          init?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), {
-            once: true
-          });
-        });
-      });
-      const webViewFetcher = vi.fn(async () =>
-        connectResponse(
-          `
-            <div class="card">
-              <div class="tl3-ring">
-                <div class="tl3-ring-circle met" style="--val: 50; --max: 50"></div>
-                <div class="tl3-ring-label">访问天数</div>
-              </div>
-            </div>
-          `
-        )
-      );
-      const recoverReadChannel = vi.fn(async () => ({ generation: 1 }));
-      const fetcher = createLinuxDoWebViewFallbackFetcher({
-        defaultFetcher: directFetcher,
-        recoverReadChannel,
-        webViewFetcher
-      });
-      const profilePromise = getLinuxDoLevelProfile({ fetcher });
-
-      await vi.advanceTimersByTimeAsync(8_000);
-
-      await expect(profilePromise).resolves.toMatchObject({ source: 'connect', estimate: false });
-      expect(directFetcher).toHaveBeenCalledTimes(2);
-      expect(recoverReadChannel).not.toHaveBeenCalled();
-      expect(webViewFetcher).toHaveBeenCalledTimes(1);
-    } finally {
-      vi.clearAllTimers();
-      vi.useRealTimers();
-    }
+    const fetcher = async () =>
+      Response.json({ user_summary: { user: { username: 'alice', trust_level: 1 }, days_visited: 7 } });
+    const profile = await getLinuxDoLevelProfile({ fetcher });
+    expect(profile.requirements.find(({ key }) => key === 'days_visited')?.change).toBe(3);
+    expect(JSON.parse(asyncStorage.__store.get(key)!).values).toMatchObject({ days_visited: 7, 'connect:访问': 8 });
   });
 
   it('reads current account summary and records the previous snapshot delta', async () => {

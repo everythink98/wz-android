@@ -22,7 +22,8 @@ import {
   View,
   useWindowDimensions,
   type NativeScrollEvent,
-  type NativeSyntheticEvent
+  type NativeSyntheticEvent,
+  type ViewInstance
 } from 'react-native';
 import { FlashList, type FlashListRef, type ListRenderItem } from '@shopify/flash-list';
 import { BottomTabBarHeightContext } from '@react-navigation/bottom-tabs';
@@ -144,10 +145,10 @@ export const FeedScreen = memo(function FeedScreen({
   const { styles, theme } = useReaderThemeStyles(createFeedStyles);
   const bottomBarHeight = useContext(BottomTabBarHeightContext) ?? 0;
   const screenActive = active;
-  const [feedBackdrop, setFeedBackdrop] = useState<{ source: FeedSource; view: View } | null>(null);
+  const [feedBackdrop, setFeedBackdrop] = useState<{ source: FeedSource; view: ViewInstance } | null>(null);
   const backdropView = feedBackdrop?.source === feedSource ? feedBackdrop.view : null;
   const setBackdropView = useCallback(
-    (update: SetStateAction<View | null>) => {
+    (update: SetStateAction<ViewInstance | null>) => {
       setFeedBackdrop((current) => {
         const previous = current?.source === feedSource ? current.view : null;
         const view = typeof update === 'function' ? update(previous) : update;

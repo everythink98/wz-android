@@ -2,13 +2,13 @@ import { jest } from '@jest/globals';
 import { act, render } from '@testing-library/react-native';
 import { createRef, type ComponentProps } from 'react';
 import { StyleSheet } from 'react-native';
-import type { WebView } from 'react-native-webview';
+import type { WebView, WebViewProps } from 'react-native-webview';
 import { createAccountSessionSnapshot, createAccountSessionViewModel } from '@/domain/session/siteSessionState';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { createAccountHostStyles } from '@/features/account/accountHostStyles';
 import { resolveReaderStyleSettings, createTheme } from '@/ui/theme/tokens';
 
-let nodeImageWebViewProps: Record<string, unknown> = {};
+let nodeImageWebViewProps: Partial<WebViewProps> = {};
 let nodeImageWebViewMounts = 0;
 let nodeImageModalProps: Record<string, unknown> = {};
 
@@ -16,7 +16,7 @@ jest.mock('react-native-webview', () => {
   const React = require('react');
   const ReactNative = require('react-native');
   return {
-    WebView: React.forwardRef(function MockWebView(props: Record<string, unknown>, _ref: unknown) {
+    WebView: React.forwardRef(function MockWebView(props: WebViewProps, _ref: unknown) {
       React.useEffect(() => {
         nodeImageWebViewMounts += 1;
       }, []);

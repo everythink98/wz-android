@@ -4,6 +4,7 @@ import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { act, cleanup } from '@testing-library/react-native';
 import { Text } from 'react-native';
+import type { AccountCenterCommand } from '@/domain/session/accountCenter';
 import { LinuxDoCreditError } from '@/domain/forum/linuxDoCredit';
 import { createSiteSessionStates, type SessionSite } from '@/domain/session/siteSessionState';
 import { LinuxDoCreditRoute } from '@/features/more/LinuxDoCreditRoute';
@@ -70,7 +71,7 @@ function createRuntime(userId = '42', enabledSessionSources: SessionSite[] = ['l
         )
       },
       center: {
-        command: jest.fn(async () => undefined),
+        command: jest.fn(async (_command: AccountCenterCommand) => undefined),
         linuxDoCredit: {
           open: jest.fn(async () => undefined),
           connectSilently: jest.fn(async () => undefined),

@@ -9,6 +9,7 @@ import * as WebBrowser from 'expo-web-browser';
 import { navigationRef } from '@/app/appNavigation';
 import { LinuxDoPacketPage } from '@/features/topic/components/LinuxDoPacketPage';
 import { useAppDeepLinkNavigation } from '@/app/useAppDeepLinkNavigation';
+import type { LinuxDoPacketAuthorization } from '@/domain/session/sessionContracts';
 import type { Topic, TopicDetail } from '@/domain/forum/models';
 import { createEmptyReaderData, topicKey } from '@/domain/reader/readerData';
 import { TopicRoute } from '@/features/topic/TopicRoute';
@@ -24,6 +25,7 @@ import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { createSiteSessionStates } from '@/domain/session/siteSessionState';
 import { projectTestAccountSessions } from '../../helpers/accountSessions';
 import { forumQueryKeys } from '@/platform/query/serverState';
+import { LinuxDoPacketCover } from '@/ui/content/LinuxDoPacketCover';
 import { ImagePreviewModal } from '@/ui/media/ImagePreviewModal';
 import { saveImageUriToLibrary } from '@/platform/media/imageSave';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
@@ -113,7 +115,8 @@ function setup(topicDetail: TopicDetail | null = null, routeTopic = topic) {
     topicError: null,
     topicFavorite: false,
     topicQueryKey: ['forum', routeTopic.source, 'topic'],
-    topicReplies: []
+    topicReplies: [],
+    wholeTopicRevision: 0
   };
   jest.mocked(useTopicController).mockReturnValue(controller as never);
   jest.mocked(useTopicActionsController).mockReturnValue({} as never);
@@ -310,7 +313,9 @@ describe('Topic Route external links', () => {
   it.each(['分享链接', '复制链接'] as const)(
     'ignores a queued %s after a warm deep link and still works on return',
     async (label) => {
-      const share = jest.spyOn(Share, 'share').mockResolvedValue({ action: Share.dismissedAction });
+      const share = jest
+        .spyOn(Share, 'share')
+        .mockResolvedValue({ action: Share.dismissedAction, activityType: undefined });
       const copy = jest.spyOn(Clipboard, 'setStringAsync').mockResolvedValue(true);
       const { view, onUrl } = await renderWarmTopic(detail, ({ chrome }) => (
         <Pressable accessibilityRole="button" accessibilityLabel="打开分享" onPress={chrome.share}>
@@ -381,6 +386,44 @@ describe('Topic Route external links', () => {
     expect(view.queryByText('正在打开红包页…')).toBeNull();
   });
 
+  it('refreshes only the opened packet and keeps the reader and its other cover mounted', async () => {
+    const routeTopic = { ...detail, source: 'linuxdo' as const, url: 'https://linux.do/t/42' };
+    const { controller, element } = setup(routeTopic, routeTopic);
+    const pages = ['https://hb.lafi.sh/🧧/🍎', 'https://hb.lafi.sh/🧧/🍊'];
+    const covers = pages.map((page) => new URL(`${page}/🖼️.svg?tz=Asia%2FShanghai`).href);
+    mockTopicScreen.mockImplementation(() => (
+      <>
+        <Text>{routeTopic.title}</Text>
+        {covers.map((cover) => (
+          <LinuxDoPacketCover key={cover} cover={cover} dimensions={{ width: 300, height: 400 }} settle={() => {}} />
+        ))}
+      </>
+    ));
+    const view = await render(element());
+    const currentTitle = view.getByText(routeTopic.title);
+    const browsers = view.getAllByTestId('linuxdo-packet-cover').map((browser) => browser.props.postMessageMock);
+    const initialRenders = mockTopicScreen.mock.calls.length;
+    for (const [index, page] of pages.entries()) {
+      const link = latestScreen().html.htmlRenderersProps.a?.onPress;
+      await act(async () =>
+        link?.({ stopPropagation: jest.fn() } as never, `${page}/?from=topic`, {} as never, {} as never)
+      );
+      const session = view.getByTestId('linuxdo-packet-session', { includeHiddenElements: true });
+      await fireEvent(session, 'message', { nativeEvent: { url: session.props.source.baseUrl, data: 'matching' } });
+      await fireEvent.press(view.getByLabelText('关闭'));
+      expect(browsers.map((postMessage) => postMessage.mock.calls)).toEqual(
+        index === 0 ? [[['refresh']], []] : [[['refresh']], [['refresh']]]
+      );
+      expect(view.getAllByTestId('linuxdo-packet-cover').map((browser) => browser.props.postMessageMock)).toEqual(
+        browsers
+      );
+      expect(view.getByText(routeTopic.title)).toBe(currentTitle);
+      expect(mockTopicScreen.mock.calls).toHaveLength(initialRenders);
+    }
+    expect(controller.refreshWholeTopic).not.toHaveBeenCalled();
+    expect(controller.refreshTopicReplies).not.toHaveBeenCalled();
+  });
+
   it('preserves the topic behind account checks and offers a retry when the site refuses the check', async () => {
     const view = await render(
       <LinuxDoPacketPage url="https://hb.lafi.sh/" username="reader" blockMessage="" onClose={jest.fn()} />
@@ -405,7 +448,7 @@ describe('Topic Route external links', () => {
         return () => lifetime.signal.removeEventListener('abort', listener);
       },
       observeMount: jest.fn(),
-      close: jest.fn(async () => {
+      close: jest.fn<LinuxDoPacketAuthorization['close']>(async () => {
         lifetime.abort();
         return true;
       })
@@ -451,7 +494,7 @@ describe('Topic Route external links', () => {
     'checks the packet identity again only after the same forum owner is confirmed (%s)',
     async (sameOwner) => {
       const reconciled = Promise.withResolvers<boolean>();
-      const close = jest.fn(() => reconciled.promise);
+      const close = jest.fn<LinuxDoPacketAuthorization['close']>(() => reconciled.promise);
       const beginAuthorization = jest.fn(() => ({
         ready: Promise.resolve(),
         isActive: () => true,
@@ -490,7 +533,7 @@ describe('Topic Route external links', () => {
     const openBrowserAsync = jest
       .spyOn(WebBrowser, 'openBrowserAsync')
       .mockRejectedValue(new Error('custom tab unavailable'));
-    const openURL = jest.spyOn(Linking, 'openURL').mockResolvedValue(true);
+    const openURL = jest.spyOn(Linking, 'openURL').mockResolvedValue(undefined);
     try {
       const view = await render(element());
       const screen = mockTopicScreen.mock.calls.at(-1)?.[0] as {
@@ -531,6 +574,25 @@ describe('Topic Route external links', () => {
 });
 
 describe('Topic Route local favorites', () => {
+  it.each([true, false])('offers no local favorite for a private message, known on entry: %s', async (known) => {
+    const link = {
+      ...topic,
+      source: 'linuxdo' as const,
+      url: 'https://linux.do/t/42',
+      ...(known ? { isPrivateMessage: true } : { isSummaryPlaceholder: true as const })
+    };
+    const { controller, element, runtime } = setup(null, link);
+    const view = await render(element());
+    expect(latestScreen().chrome.toggleFavorite).toBeUndefined();
+    jest.mocked(useTopicController).mockReturnValue({
+      ...controller,
+      topicDetail: { ...detail, source: 'linuxdo', isPrivateMessage: true }
+    } as never);
+    await view.rerender(element());
+    expect(latestScreen().chrome.toggleFavorite).toBeUndefined();
+    expect(runtime.reader.commit).not.toHaveBeenCalled();
+  });
+
   it.each(['linuxdo', 'nodeseek', 'yaohuo', 'v2ex'] as const)(
     'saves the loaded %s summary after opening a topic stub and keeps the local toggle target',
     async (source) => {
@@ -556,7 +618,7 @@ describe('Topic Route local favorites', () => {
       const { element, runtime } = setup(loaded, stub);
       await render(element());
 
-      await act(() => latestScreen().chrome.toggleFavorite());
+      await act(() => latestScreen().chrome.toggleFavorite?.());
       expect(runtime.reader.commit).toHaveBeenCalledWith({
         type: 'favorite',
         topic: expect.objectContaining({
@@ -583,7 +645,7 @@ describe('Topic Route local favorites', () => {
         ...runtime.reader.dataRef.current,
         favorites: { [topicKey(stub)]: true }
       };
-      await act(() => latestScreen().chrome.toggleFavorite());
+      await act(() => latestScreen().chrome.toggleFavorite?.());
       expect(runtime.reader.commit).toHaveBeenLastCalledWith(expect.objectContaining({ enabled: false }));
     }
   );
@@ -591,14 +653,14 @@ describe('Topic Route local favorites', () => {
   it('keeps the route summary when detail is missing or belongs to another topic or source', async () => {
     const { controller, element, runtime } = setup();
     const view = await render(element());
-    await act(() => latestScreen().chrome.toggleFavorite());
+    await act(() => latestScreen().chrome.toggleFavorite?.());
     for (const staleDetail of [
       { ...detail, id: '43' },
       { ...detail, source: 'yaohuo' as const }
     ]) {
       jest.mocked(useTopicController).mockReturnValue({ ...controller, topicDetail: staleDetail } as never);
       await view.rerender(element());
-      await act(() => latestScreen().chrome.toggleFavorite());
+      await act(() => latestScreen().chrome.toggleFavorite?.());
     }
     expect(runtime.reader.commit).toHaveBeenCalledTimes(3);
     for (const [command] of jest.mocked(runtime.reader.commit).mock.calls) {
@@ -613,7 +675,7 @@ describe('Topic Route local favorites', () => {
 describe('Topic Route sharing', () => {
   it('keeps one Android link chooser until returning to the app and releases its listener on close', async () => {
     const { element } = setup(detail);
-    const share = jest.spyOn(Share, 'share').mockResolvedValue({ action: Share.sharedAction });
+    const share = jest.spyOn(Share, 'share').mockResolvedValue({ action: Share.sharedAction, activityType: undefined });
     const subscribe = jest.spyOn(AppState, 'addEventListener');
     const view = await render(element());
     await act(() => latestScreen().chrome.share());
@@ -663,7 +725,7 @@ describe('Topic Route sharing', () => {
     const share = jest
       .spyOn(Share, 'share')
       .mockReturnValueOnce(pending.promise)
-      .mockResolvedValue({ action: Share.dismissedAction });
+      .mockResolvedValue({ action: Share.dismissedAction, activityType: undefined });
     const copy = jest.spyOn(Clipboard, 'setStringAsync').mockResolvedValue(true);
     const subscribe = jest.spyOn(AppState, 'addEventListener');
     const view = await render(element());
@@ -713,7 +775,9 @@ describe('Topic Route sharing', () => {
   it('opens sharing choices, copies and shares the current link, and returns from or closes the image preview', async () => {
     const { element } = setup(detail);
     const copy = jest.spyOn(Clipboard, 'setStringAsync').mockResolvedValueOnce(false).mockResolvedValue(true);
-    const share = jest.spyOn(Share, 'share').mockResolvedValue({ action: Share.dismissedAction });
+    const share = jest
+      .spyOn(Share, 'share')
+      .mockResolvedValue({ action: Share.dismissedAction, activityType: undefined });
     const view = await render(element());
 
     await act(() => latestScreen().chrome.share());

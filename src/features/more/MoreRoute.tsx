@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ScrollView } from 'react-native';
+import { type ScrollViewInstance } from 'react-native';
 import {
   type NavigationProp,
   type RouteProp,
@@ -29,7 +29,7 @@ export function MoreRoute() {
   const active = useIsFocused();
   const navigation = useNavigation<NavigationProp<MainTabParamList, 'more'>>();
   const route = useRoute<RouteProp<MainTabParamList, 'more'>>();
-  const scrollRef = useRef<ScrollView | null>(null);
+  const scrollRef = useRef<ScrollViewInstance | null>(null);
   const [contentSourcesExpanded, setContentSourcesExpanded] = useState(false);
   const [showSettingsPanel, setShowSettingsPanel] = useState(false);
   useScrollToTop(scrollRef);

@@ -1,3 +1,4 @@
+import { nativeHostMocks } from '../nativeHostMocks';
 import { projectTestAccountSessions } from '../../helpers/accountSessions';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { act, fireEvent, render, waitFor, within } from '../render';
@@ -9,7 +10,7 @@ import * as diagnosticFileStore from '@/platform/diagnostics/diagnosticFileStore
 import * as journal from '@/platform/diagnostics/nativeDiagnosticJournal';
 import React, { type ComponentProps, Profiler, useLayoutEffect, useState } from 'react';
 import { createRoot } from 'test-renderer';
-import { Alert, Linking, StyleSheet, Text, View } from 'react-native';
+import { Alert, Linking, StyleSheet, Text } from 'react-native';
 import * as SecureStore from 'expo-secure-store';
 import * as Clipboard from 'expo-clipboard';
 import { emptyCredentialSummaries } from '@/platform/storage/credentialVault';
@@ -26,6 +27,9 @@ import { createAppQueryClient } from '@/platform/query/serverState';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import type { NodeSeekAccountOverview, NodeSeekAttendanceBoard } from '@/domain/forum/accountData';
 import { LinuxDoCreditError } from '@/domain/forum/linuxDoCredit';
+import { buildDiscourseLevelProfileFromSummary } from '@/sources/discourse/level';
+import { parseLinuxDoConnectProgress } from '@/sources/linuxdo/connectLevel';
+import { linuxDoConnectHtml } from '../../fixtures/linuxDoConnectEvidence';
 import { ReaderStyleProvider } from '@/ui/theme/ReaderStyleProvider';
 import { NavigationBackdropProvider, NavigationGlass } from '@/ui/navigation/NavigationGlass';
 import {
@@ -1257,7 +1261,7 @@ describe('More screen state and actions', () => {
       const font = downloadableReaderFonts.find(({ name }) => name === 'Inter')!;
       const downloaded = Promise.withResolvers<LocalReaderFont>();
       mockInstallFont.mockImplementationOnce(() => downloaded.promise);
-      const measurement = jest.spyOn(View.prototype, 'measureInWindow').mockImplementation((callback) => {
+      const measurement = jest.spyOn(nativeHostMocks.view, 'measureInWindow').mockImplementation((callback) => {
         callback(160, 240, 180, 44);
       });
       const Stack = createNativeStackNavigator<RootStackParamList>();
@@ -1531,7 +1535,7 @@ describe('More screen state and actions', () => {
         port: 8080
       };
       const deleteProfile = jest.fn(async (_id: string) => undefined);
-      const upsertProfile = jest.fn(async () => undefined);
+      const upsertProfile = jest.fn<MoreRouteRuntimeValue['proxy']['upsertProxyProfile']>(async () => undefined);
       const write = mode === 'save' ? upsertProfile : deleteProfile;
       const runtime = createMoreRouteRuntime();
       runtime.proxy.activeProfile = profile;
@@ -1860,6 +1864,67 @@ describe('More screen state and actions', () => {
     }
   );
 
+  it.each([
+    [2, 'LV 2 → LV 3'],
+    [3, 'LV 3 · 保持 3 级'],
+    [4, 'LV 4 · 人工授予']
+  ])('shows the purpose of level %i and its requirements in the native card', async (level, heading) => {
+    const summary = buildDiscourseLevelProfileFromSummary({
+      username: 'alice',
+      trust_level: level,
+      days_visited: 42
+    });
+    const connect =
+      level < 4
+        ? parseLinuxDoConnectProgress(
+            linuxDoConnectHtml.replace('<div>信任级别 3</div>', `<div>信任级别 ${level}</div>`),
+            summary
+          )
+        : null;
+    const profile = connect
+      ? {
+          ...summary,
+          source: 'connect' as const,
+          estimate: false,
+          requirements: connect.requirements,
+          achievedCount: connect.achievedCount,
+          totalCount: connect.requirements.length
+        }
+      : summary;
+    const props = moreProps({
+      account: {
+        enabledSessionSources: ['linuxdo'],
+        read: { sessions: authorizedLinuxDoSessions },
+        center: { linuxDoLevel: { profile } }
+      }
+    });
+    const view = await render(<MoreScreen {...props} />);
+    expect(view.getByText(heading)).toBeTruthy();
+    expect(view.queryByLabelText('查看 Connect 官方进度')).toBeNull();
+    await fireEvent.press(view.getByText('linux.do 等级'));
+    expect(view.getByText(heading)).toBeTruthy();
+    expect(view.queryByLabelText('查看 Connect 官方进度')).toBeNull();
+    expect(view.getByRole('tab', { name: '等级要求', selected: true })).toBeTruthy();
+    if (level < 4) {
+      expect(view.getByText('Connect 当前账号')).toBeTruthy();
+      expect(view.getByText('通过 12 / 12 项')).toBeTruthy();
+      expect(view.getAllByRole('progressbar')).toHaveLength(10);
+      expect(view.getByLabelText('访问天数，当前 88，要求 50，已通过')).toBeTruthy();
+      expect(view.getByLabelText('被举报帖子，风险已用 0 / 5，剩余 5，已通过')).toBeTruthy();
+      expect(view.getByLabelText('被禁言，当前 0，已通过')).toBeTruthy();
+      expect(view.getByLabelText('被封禁，当前 0，已通过')).toBeTruthy();
+    } else {
+      expect(view.getByText('4 级由人工授予。')).toBeTruthy();
+      expect(view.queryByRole('progressbar')).toBeNull();
+    }
+    await fireEvent.press(view.getByLabelText('活跃数据'));
+    expect(view.getByText('42')).toBeTruthy();
+    expect(view.queryByText('88 / 50')).toBeNull();
+    await fireEvent.press(view.getByLabelText('刷新等级'));
+    expect(props.account.center.linuxDoLevel.refresh).toHaveBeenCalledTimes(1);
+    expect(view.getByRole('tab', { name: '活跃数据', selected: true })).toBeTruthy();
+  });
+
   it('refreshes level details through the unified account action only after the user expands them', async () => {
     const refreshLevel = jest.fn();
     const props = moreProps({
@@ -1921,6 +1986,29 @@ describe('More screen state and actions', () => {
     await fireEvent.press(view.getByText('linux.do 等级'));
     expect(view.getByLabelText('重试等级')).toBeTruthy();
     expect(refreshLevel).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the original retry and verified activity when Connect progress is unavailable', async () => {
+    const error = 'Connect 当前登录会话不可用，请重试等级。';
+    const profile = buildDiscourseLevelProfileFromSummary({ username: 'alice', trust_level: 3, days_visited: 42 });
+    const refresh = jest.fn();
+    const props = moreProps({
+      account: {
+        enabledSessionSources: ['linuxdo'],
+        read: { sessions: authorizedLinuxDoSessions },
+        center: { linuxDoLevel: { error, profile, refresh } }
+      }
+    });
+    const view = await render(<MoreScreen {...props} />);
+    await fireEvent.press(view.getByText('linux.do 等级'));
+    expect(view.getByText(error)).toBeTruthy();
+    expect(view.queryByRole('progressbar')).toBeNull();
+    expect(view.queryByText(/通过 .* 项/)).toBeNull();
+    await fireEvent.press(view.getByRole('tab', { name: '活跃数据' }));
+    expect(view.getByText('42')).toBeTruthy();
+    expect(view.getAllByText('—').length).toBeGreaterThan(0);
+    await fireEvent.press(view.getByLabelText('重试等级'));
+    expect(refresh).toHaveBeenCalledTimes(1);
   });
 
   it('reuses cached metric controls and resets low-frequency details across sources and user identities', async () => {
@@ -3633,7 +3721,7 @@ describe('More screen state and actions', () => {
 
   it('updates the read-channel threshold from Account Center', async () => {
     const measure = jest
-      .spyOn(View.prototype, 'measureInWindow')
+      .spyOn(nativeHostMocks.view, 'measureInWindow')
       .mockImplementation((callback) => callback(40, 200, 180, 240));
     try {
       const updateSettings = jest.fn();

@@ -1,26 +1,30 @@
 diff --git a/node_modules/expo-image/android/build.gradle b/node_modules/expo-image/android/build.gradle
+index d0e4b90..8d68b88 100644
 --- a/node_modules/expo-image/android/build.gradle
 +++ b/node_modules/expo-image/android/build.gradle
-@@ -68,3 +68,4 @@ dependencies {
+@@ -62,4 +62,5 @@ dependencies {
+ 
    testImplementation 'junit:junit:4.13.2'
    testImplementation 'org.robolectric:robolectric:4.16'
 +  testImplementation 'org.mockito:mockito-inline:3.12.4'
  }
 diff --git a/node_modules/expo-image/android/src/main/java/expo/modules/image/CustomOptions.kt b/node_modules/expo-image/android/src/main/java/expo/modules/image/CustomOptions.kt
-index dacba94..6fae9de 100644
+index 6f76d8e..0ab3531 100644
 --- a/node_modules/expo-image/android/src/main/java/expo/modules/image/CustomOptions.kt
 +++ b/node_modules/expo-image/android/src/main/java/expo/modules/image/CustomOptions.kt
-@@ -5,4 +5,5 @@ import com.bumptech.glide.load.Option
+@@ -5,6 +5,7 @@ import com.bumptech.glide.load.Option
  object CustomOptions {
    // To pass the tint color to the SVG decoder, we need to wrap it in a custom Glide option.
    val tintColor = Option.memory<Int>("ExpoTintColor")
 +  val rasterizeSvg = Option.memory("ExpoRasterizeSvg", false)
- }
+ 
+   // Values for the CSS custom properties an SVG source refers to with `var()`.
+   // Memory-only, like the tint color: the disk cache keeps the original document under a key that
 diff --git a/node_modules/expo-image/android/src/main/java/expo/modules/image/ExpoImageModule.kt b/node_modules/expo-image/android/src/main/java/expo/modules/image/ExpoImageModule.kt
-index 2adb8be..0a58b8a 100644
+index e097d5b..09c107a 100644
 --- a/node_modules/expo-image/android/src/main/java/expo/modules/image/ExpoImageModule.kt
 +++ b/node_modules/expo-image/android/src/main/java/expo/modules/image/ExpoImageModule.kt
-@@ -392,6 +392,10 @@ class ExpoImageModule : Module() {
+@@ -398,6 +398,10 @@ class ExpoImageModule : Module() {
          view.allowDownscaling = allowDownscaling != false
        }
  
@@ -32,36 +36,36 @@ index 2adb8be..0a58b8a 100644
          view.autoplay = autoplay != false
        }
 diff --git a/node_modules/expo-image/android/src/main/java/expo/modules/image/ExpoImageView.kt b/node_modules/expo-image/android/src/main/java/expo/modules/image/ExpoImageView.kt
-index 3cdf437..c6a6436 100644
+index 423e3b7..f8f31e3 100644
 --- a/node_modules/expo-image/android/src/main/java/expo/modules/image/ExpoImageView.kt
 +++ b/node_modules/expo-image/android/src/main/java/expo/modules/image/ExpoImageView.kt
-@@ -8,12 +8,17 @@ import android.graphics.RectF
- import android.graphics.drawable.BitmapDrawable
+@@ -9,6 +9,7 @@ import android.graphics.drawable.BitmapDrawable
  import android.graphics.drawable.Drawable
+ import android.os.Build
  import android.util.Log
 +import android.view.View
+ import android.view.ViewConfiguration
  import androidx.appcompat.widget.AppCompatImageView
  import androidx.core.graphics.transform
- import androidx.core.view.isVisible
- import com.facebook.react.common.annotations.UnstableReactNativeAPI
- import expo.modules.image.enums.ContentFit
+@@ -18,6 +19,9 @@ import expo.modules.image.enums.ContentFit
  import expo.modules.image.records.ContentPosition
-+import expo.modules.image.svg.SVGPictureDrawable
-+
+ import expo.modules.image.svg.SVGPictureDrawable
+ 
 +internal fun View.supportsSvgHardwareLayer(): Boolean =
 +  isHardwareAccelerated && width in 1..4096 && height in 1..4096 && width.toLong() * height <= 4_194_304
- 
++
  @OptIn(UnstableReactNativeAPI::class)
  @SuppressLint("ViewConstructor")
-@@ -25,6 +30,7 @@ class ExpoImageView(
- 
-   fun recycleView(): ImageViewWrapperTarget? {
+ class ExpoImageView(
+@@ -62,6 +66,7 @@ class ExpoImageView(
+     animate().setListener(null)
+     alpha = 1f
      setImageDrawable(null)
 +    updateSvgHardwareLayer(false)
  
-     val target = currentTarget?.apply {
-       isUsed = false
-@@ -37,6 +43,15 @@ class ExpoImageView(
+     isVisible = false
+     isPlaceholder = false
+@@ -69,6 +74,15 @@ class ExpoImageView(
      return target
    }
  
@@ -78,10 +82,10 @@ index 3cdf437..c6a6436 100644
  
    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
 diff --git a/node_modules/expo-image/android/src/main/java/expo/modules/image/ExpoImageViewWrapper.kt b/node_modules/expo-image/android/src/main/java/expo/modules/image/ExpoImageViewWrapper.kt
-index 7abe582..a8685a2 100644
+index e0689c9..6f1d5f0 100644
 --- a/node_modules/expo-image/android/src/main/java/expo/modules/image/ExpoImageViewWrapper.kt
 +++ b/node_modules/expo-image/android/src/main/java/expo/modules/image/ExpoImageViewWrapper.kt
-@@ -32,7 +32,7 @@ import expo.modules.image.records.ImageLoadEvent
+@@ -35,7 +35,7 @@ import expo.modules.image.records.ImageLoadEvent
  import expo.modules.image.records.ImageProgressEvent
  import expo.modules.image.records.ImageTransition
  import expo.modules.image.records.Source
@@ -90,7 +94,7 @@ index 7abe582..a8685a2 100644
  import expo.modules.kotlin.AppContext
  import expo.modules.kotlin.tracing.beginAsyncTraceBlock
  import expo.modules.kotlin.tracing.trace
-@@ -52,26 +52,25 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
+@@ -54,27 +54,26 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
    private val progressListener = OkHttpProgressListener(WeakReference(this))
  
    private val firstView = ExpoImageView(activity)
@@ -117,6 +121,7 @@ index 7abe582..a8685a2 100644
  
    private var firstTarget = ImageViewWrapperTarget(WeakReference(this))
    private var secondTarget = ImageViewWrapperTarget(WeakReference(this))
+   private var foregroundTarget: ImageViewWrapperTarget? = null
  
    internal val onLoadStart by EventDispatcher<Unit>()
 -  internal val onProgress by EventDispatcher<ImageProgressEvent>()
@@ -124,7 +129,7 @@ index 7abe582..a8685a2 100644
    internal val onError by EventDispatcher<ImageErrorEvent>()
    internal val onLoad by EventDispatcher<ImageLoadEvent>()
    internal val onDisplay by EventDispatcher<Unit>()
-@@ -119,7 +118,7 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
+@@ -122,7 +121,7 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
      set(value) {
        field = value
        // To apply the tint color to the SVG, we need to recreate the drawable.
@@ -133,7 +138,7 @@ index 7abe582..a8685a2 100644
          shouldRerender = true
        } else {
          activeView.setTintColor(value)
-@@ -146,6 +145,7 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
+@@ -161,6 +160,7 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
  
    var recyclingKey: String? = null
      set(value) {
@@ -141,7 +146,7 @@ index 7abe582..a8685a2 100644
        clearViewBeforeChangingSource = field != null && value != null && value != field
        field = value
      }
-@@ -156,6 +156,14 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
+@@ -171,6 +171,14 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
        shouldRerender = true
      }
  
@@ -156,7 +161,7 @@ index 7abe582..a8685a2 100644
    internal var decodeFormat: DecodeFormat = DecodeFormat.ARGB_8888
      set(value) {
        field = value
-@@ -208,6 +216,12 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
+@@ -222,6 +230,12 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
     * Currently loaded source
     */
    private var loadedSource: GlideModelProvider? = null
@@ -169,7 +174,7 @@ index 7abe582..a8685a2 100644
  
    /**
     * Currently loaded placeholder
-@@ -264,7 +278,8 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
+@@ -278,7 +292,8 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
      target: ImageViewWrapperTarget,
      resource: Drawable,
      isPlaceholder: Boolean = false
@@ -179,7 +184,7 @@ index 7abe582..a8685a2 100644
      // The "onResourceReady" function will be triggered when the new resource is available by the Glide.
      // According to the Glide documentation (https://bumptech.github.io/glide/doc/debugging.html#you-cant-start-or-clear-loads-in-requestlistener-or-target-callbacks),
      // it's not advisable to clear the Glide target within the stack frame.
-@@ -282,12 +297,12 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
+@@ -294,10 +309,10 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
            val (newView, previousView) = if (firstView.drawable == null) {
              firstView to secondView
            } else {
@@ -187,43 +192,93 @@ index 7abe582..a8685a2 100644
 +            getOrCreateSecondView() to firstView
            }
  
-           val clearPreviousView = {
-             previousView
--              .recycleView()
-+              ?.recycleView()
-               ?.apply {
-                 // When the placeholder is loaded, one target is displayed in both views.
-                 // So we just have to move the reference to a new view instead of clearing the target.
-@@ -310,18 +325,20 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
+-          val isInitialDisplay = previousView.drawable == null || previousView.isPlaceholder
++          val isInitialDisplay = previousView?.drawable == null || previousView.isPlaceholder
+           val transitionDuration = transition
+             ?.takeIf { it.shouldPlay(target.cacheType, isInitialDisplay) }
+             ?.duration
+@@ -322,45 +337,47 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
+           }
+ 
+           if (transitionDuration <= 0) {
+-            clearRecycledTarget(previousView.recycleView())
++            clearRecycledTarget(previousView?.recycleView())
+             newView.alpha = 1f
              newView.bringToFront()
            } else {
              newView.bringToFront()
 -            previousView.alpha = 1f
 +            previousView?.alpha = 1f
              newView.alpha = 0f
-             // A newer source can reuse this view as its `newView` before the fade-out ends. That
-             // cancels this animation, and the end action runs on cancel too, so without this guard
-             // it would recycle the view now holding the new image. See issue #46703.
+-            // A newer source can reuse this view as its `newView` before the fade-out ends, so the
+-            // cleanup is guarded on the view still holding the exact binding it was scheduled for.
+-            // The same target object can be recycled for a newer source, so target identity alone
+-            // is not sufficient.
+-            // See issue #46703.
 -            val previousTarget = previousView.currentTarget
+-            val previousTargetBindingId = previousView.targetBindingId
 -            previousView.animate().apply {
 -              duration = transitionDuration
 -              alpha(0f)
--              withEndAction {
--                if (previousView.currentTarget === previousTarget) {
--                  clearPreviousView()
-+            previousView?.let {
-+              val previousTarget = it.currentTarget
-+              it.animate().apply {
+-              // Deliberately not `withEndAction`: `ViewPropertyAnimator` drops the end action when
+-              // the animation is cancelled, and starting a new animation on the same view cancels
+-              // this one. In a recycling list that happens constantly, so the target would never be
+-              // returned to the pool and the view would stay blank.
+-              setListener(object : AnimatorListenerAdapter() {
+-                private var handled = false
+-
+-                override fun onAnimationCancel(animation: Animator) = onAnimationEnd(animation)
+-
+-                override fun onAnimationEnd(animation: Animator) {
+-                  if (handled) {
+-                    return
+-                  }
+-                  handled = true
+-                  clearRecycledTarget(
+-                    previousView.recycleViewIfBindingMatches(
+-                      previousTarget,
+-                      previousTargetBindingId
++            previousView?.let { outgoing ->
++              // A newer source can reuse this view as its `newView` before the fade-out ends, so the
++              // cleanup is guarded on the view still holding the exact binding it was scheduled for.
++              // The same target object can be recycled for a newer source, so target identity alone
++              // is not sufficient.
++              // See issue #46703.
++              val previousTarget = outgoing.currentTarget
++              val previousTargetBindingId = outgoing.targetBindingId
++              outgoing.animate().apply {
 +                duration = transitionDuration
 +                alpha(0f)
-+                withEndAction {
-+                  if (it.currentTarget === previousTarget) {
-+                    clearPreviousView()
++                // Deliberately not `withEndAction`: `ViewPropertyAnimator` drops the end action when
++                // the animation is cancelled, and starting a new animation on the same view cancels
++                // this one. In a recycling list that happens constantly, so the target would never be
++                // returned to the pool and the view would stay blank.
++                setListener(object : AnimatorListenerAdapter() {
++                  private var handled = false
++
++                  override fun onAnimationCancel(animation: Animator) = onAnimationEnd(animation)
++
++                  override fun onAnimationEnd(animation: Animator) {
++                    if (handled) {
++                      return
++                    }
++                    handled = true
++                    clearRecycledTarget(
++                      outgoing.recycleViewIfBindingMatches(
++                        previousTarget,
++                        previousTargetBindingId
++                      )
+                     )
+-                  )
+-                }
+-              })
 +                  }
-                 }
-               }
++                })
++              }
              }
-@@ -333,7 +350,7 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
+             newView.animate().apply {
+               duration = transitionDuration
+@@ -370,7 +387,7 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
          } else {
            // We don't want to show the placeholder if something is currently displayed.
            // There is one exception - when we're displaying a different placeholder.
@@ -232,7 +287,7 @@ index 7abe582..a8685a2 100644
              return@trace
            }
  
-@@ -350,7 +367,7 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
+@@ -388,7 +405,7 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
            if (transitionDuration > 0) {
              firstView.bringToFront()
              firstView.alpha = 0f
@@ -241,7 +296,7 @@ index 7abe582..a8685a2 100644
              firstView.animate().apply {
                duration = transitionDuration
                alpha(1f)
-@@ -364,8 +381,13 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
+@@ -402,8 +419,13 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
          if (resource is Animatable && !isPlaceholder && !autoplay) {
            resource.stop()
          }
@@ -255,7 +310,7 @@ index 7abe582..a8685a2 100644
  
    private fun configureView(
      view: ExpoImageView,
-@@ -388,6 +410,7 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
+@@ -426,6 +448,7 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
        // Therefore, we have to set the correct size manually.
        it.layout(0, 0, width, height)
  
@@ -263,7 +318,7 @@ index 7abe582..a8685a2 100644
        it.applyTransformationMatrix()
      }
      target.isUsed = true
-@@ -427,16 +450,38 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
+@@ -466,16 +489,38 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
  
    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
      super.onSizeChanged(w, h, oldw, oldh)
@@ -307,7 +362,7 @@ index 7abe582..a8685a2 100644
        .customize(`when` = cachePolicy != CachePolicy.MEMORY_AND_DISK && cachePolicy != CachePolicy.MEMORY) {
          skipMemoryCache(true)
        }
-@@ -449,8 +494,13 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
+@@ -488,8 +533,13 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
    }
  
    fun onViewDestroys() {
@@ -322,7 +377,18 @@ index 7abe582..a8685a2 100644
  
      requestManager.clear(firstTarget)
      requestManager.clear(secondTarget)
-@@ -464,13 +514,14 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
+@@ -504,9 +554,7 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
+     if (firstView.currentTarget === target) {
+       firstView.recycleView()
+     }
+-    if (secondView.currentTarget === target) {
+-      secondView.recycleView()
+-    }
++    secondView?.takeIf { it.currentTarget === target }?.recycleView()
+   }
+ 
+   private fun cleanIfNeeded(
+@@ -517,13 +565,14 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
      // We only clean the image when the source is set to null and we don't have a placeholder or the view is empty.
      if (width == 0 || height == 0 || (newBestSource == null || newBestSourceModel == null) && newBestPlaceholderModel == null) {
        firstView.recycleView()
@@ -338,7 +404,7 @@ index 7abe582..a8685a2 100644
        loadedPlaceholder = null
        transformationMatrixChanged = false
        clearViewBeforeChangingSource = false
-@@ -503,7 +554,7 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
+@@ -556,7 +605,7 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
        }
  
        activeView
@@ -347,7 +413,7 @@ index 7abe582..a8685a2 100644
          ?.apply {
            clear(requestManager)
          }
-@@ -520,13 +571,15 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
+@@ -573,13 +622,15 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
  
        val sourceToLoad = bestSource?.createGlideModelProvider(context)
        val placeholder = bestPlaceholder?.createGlideModelProvider(context)
@@ -364,18 +430,19 @@ index 7abe582..a8685a2 100644
        if (!shouldRerender && !shouldRerenderBecauseOfResize) {
          // In the case where the source didn't change, but the transformation matrix has to be
          // recalculated, we can apply the new transformation right away.
-@@ -562,7 +615,10 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
-       } else {
-         secondTarget
+@@ -619,8 +670,11 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
+           secondTarget
+         }
        }
 +      newTarget.sourceWidth = -1
 +      newTarget.sourceHeight = -1
        newTarget.hasSource = sourceToLoad != null
+       newTarget.cacheType = ImageCacheType.NONE
 +      sourcePresentation = if (newTarget.hasSource) SourcePresentation(newTarget, wantsRasterizedSvg()) else null
  
        val downsampleStrategy = createDownsampleStrategy(newTarget)
  
-@@ -602,29 +658,32 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
+@@ -663,29 +717,32 @@ class ExpoImageViewWrapper(context: Context, appContext: AppContext) : ExpoView(
        clearViewBeforeChangingSource = false
      }
  
@@ -431,16 +498,10 @@ index 617dbf9..ba0d6ec 100644
    override fun getGlideModel() = GlideUrlWrapper(glideUrl)
  }
 diff --git a/node_modules/expo-image/android/src/main/java/expo/modules/image/events/GlideRequestListener.kt b/node_modules/expo-image/android/src/main/java/expo/modules/image/events/GlideRequestListener.kt
-index f453e4a..4f4a349 100644
+index a469ff2..44af479 100644
 --- a/node_modules/expo-image/android/src/main/java/expo/modules/image/events/GlideRequestListener.kt
 +++ b/node_modules/expo-image/android/src/main/java/expo/modules/image/events/GlideRequestListener.kt
-@@ -9,16 +9,28 @@ import com.bumptech.glide.request.RequestListener
- import com.bumptech.glide.request.target.Target
- import expo.modules.image.ExpoImageModule
- import expo.modules.image.ExpoImageViewWrapper
-+import expo.modules.image.ImageViewWrapperTarget
- import expo.modules.image.decodedsource.DecodedModel
- import expo.modules.image.enums.ImageCacheType
+@@ -17,11 +17,22 @@ import expo.modules.image.enums.ImageCacheType
  import expo.modules.image.records.ImageErrorEvent
  import expo.modules.image.records.ImageLoadEvent
  import expo.modules.image.records.ImageSource
@@ -464,7 +525,7 @@ index f453e4a..4f4a349 100644
  class GlideRequestListener(
    private val expoImageViewWrapper: WeakReference<ExpoImageViewWrapper>
  ) : RequestListener<Drawable> {
-@@ -52,10 +64,16 @@ class GlideRequestListener(
+@@ -66,10 +77,16 @@ class GlideRequestListener(
      dataSource: DataSource,
      isFirstResource: Boolean
    ): Boolean {
@@ -483,9 +544,9 @@ index f453e4a..4f4a349 100644
 +      decodedHeight = intrinsicHeight
 +    )
  
-     val imageWrapper = expoImageViewWrapper.get() ?: return false
-     val appContext = imageWrapper.appContext
-@@ -65,9 +83,9 @@ class GlideRequestListener(
+     // Bundled resources are always instantly available, so treat them as memory hits for
+     // `transition.skipOnCacheHit`, matching iOS. The `onLoad` event keeps the real cache tier.
+@@ -88,9 +105,9 @@ class GlideRequestListener(
            cacheType = ImageCacheType.fromNativeValue(dataSource).name.lowercase(Locale.getDefault()),
            source = ImageSource(
              url = model.toString(),
@@ -584,7 +645,7 @@ index aded0c8..99574f0 100644
  
  /**
 diff --git a/node_modules/expo-image/android/src/main/java/expo/modules/image/records/SourceMap.kt b/node_modules/expo-image/android/src/main/java/expo/modules/image/records/SourceMap.kt
-index 0071b4f..67b1fa4 100644
+index 0071b4f..bbf6a1e 100644
 --- a/node_modules/expo-image/android/src/main/java/expo/modules/image/records/SourceMap.kt
 +++ b/node_modules/expo-image/android/src/main/java/expo/modules/image/records/SourceMap.kt
 @@ -4,7 +4,6 @@ import android.content.Context
@@ -621,7 +682,8 @@ index 0071b4f..67b1fa4 100644
    }
  
    override fun createGlideOptions(context: Context): RequestOptions {
-@@ -167,7 +169,11 @@ data class SourceMap(
+@@ -166,8 +168,12 @@ data class SourceMap(
+     return LazyHeaders
        .Builder()
        .apply {
 +        if (headers.keys.any { it.equals("X-WZ-Forum-Media-Source", ignoreCase = true) }) {
@@ -1151,10 +1213,10 @@ index 0000000..de520b8
 +  }
 +}
 diff --git a/node_modules/expo-image/build/Image.types.d.ts b/node_modules/expo-image/build/Image.types.d.ts
-index 28a57e3..ef3d9fb 100644
+index e91d777..5af2354 100644
 --- a/node_modules/expo-image/build/Image.types.d.ts
 +++ b/node_modules/expo-image/build/Image.types.d.ts
-@@ -350,6 +350,8 @@ export interface ImageProps extends Omit<ViewProps, 'style' | 'children'> {
+@@ -398,6 +398,8 @@ export interface ImageProps extends Omit<ViewProps, 'style' | 'children'> {
       * @default true
       */
      allowDownscaling?: boolean;
@@ -1163,18 +1225,11 @@ index 28a57e3..ef3d9fb 100644
      /**
       * The format in which the image data should be decoded.
       * It's not guaranteed that the platform will use the specified format.
-@@ -732,4 +734,4 @@ declare module 'expo-observe' {
-     }
- }
- export {};
--//# sourceMappingURL=Image.types.d.ts.map
-\ No newline at end of file
-+//# sourceMappingURL=Image.types.d.ts.map
 diff --git a/node_modules/expo-image/src/Image.types.ts b/node_modules/expo-image/src/Image.types.ts
-index 80a1e9d..95565b8 100644
+index 8245446..743becb 100644
 --- a/node_modules/expo-image/src/Image.types.ts
 +++ b/node_modules/expo-image/src/Image.types.ts
-@@ -418,6 +418,9 @@ export interface ImageProps extends Omit<ViewProps, 'style' | 'children'> {
+@@ -468,6 +468,9 @@ export interface ImageProps extends Omit<ViewProps, 'style' | 'children'> {
     */
    allowDownscaling?: boolean;
  

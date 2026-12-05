@@ -222,9 +222,14 @@ describe('release environment boundary', () => {
   });
 
   it('fails when a required build or verification input is not tracked', () => {
-    expect(() => assertTrackedReleaseInputs(RELEASE_REQUIRED_TRACKED_INPUTS.join('\n'))).not.toThrow();
     expect(() =>
-      assertTrackedReleaseInputs(RELEASE_REQUIRED_TRACKED_INPUTS.filter((file) => file !== '.env').join('\n'))
+      assertTrackedReleaseInputs(RELEASE_REQUIRED_TRACKED_INPUTS.join('\0'), RELEASE_REQUIRED_TRACKED_INPUTS)
+    ).not.toThrow();
+    expect(() =>
+      assertTrackedReleaseInputs(
+        RELEASE_REQUIRED_TRACKED_INPUTS.filter((file) => file !== '.env').join('\0'),
+        RELEASE_REQUIRED_TRACKED_INPUTS
+      )
     ).toThrow('.env');
   });
 

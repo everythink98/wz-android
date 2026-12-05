@@ -1257,7 +1257,7 @@ export function NotificationsRoute({
     };
     Alert.alert(
       '全部标记为已读',
-      `将 ${sourceCatalog[source].label} 现有消息全部标记为已读？`,
+      `将 ${sourceCatalog[source].label} ${source === 'linuxdo' ? '现有通知' : '现有消息'}全部标记为已读？`,
       [
         {
           text: '取消',
@@ -1496,6 +1496,8 @@ function EnabledNotificationDetailRoute({
 }: NotificationDetailRouteProps & { runtime: NotificationRouteRuntimeValue }) {
   const queryClient = useQueryClient();
   const item = route.params.notification;
+  const chatConversation = item.target.type === 'chat-channel';
+  const canMarkRead = item.target.type !== 'chat-thread';
   const identityKey = route.params.identityKey;
   const currentIdentityKey = runtime.identityKeys[item.source];
   const canAccessSource = currentIdentityKey === identityKey && runtime.activeSources.includes(item.source);
@@ -2039,7 +2041,11 @@ function EnabledNotificationDetailRoute({
     [policies]
   );
   const discourseEmojiSource =
-    appFocused && routeFocused && canAccessSource && detailQuery.data?.reply && isDiscourseSource(item.source)
+    appFocused &&
+    routeFocused &&
+    canAccessSource &&
+    detailQuery.data?.reply?.format === 'markdown' &&
+    isDiscourseSource(item.source)
       ? item.source
       : null;
   const discourseEmojiQuery = useQuery({
@@ -2057,13 +2063,26 @@ function EnabledNotificationDetailRoute({
   const discourseEmojiUrls = discourseEmojiSource ? discourseEmojiQuery.data || {} : {};
   useEffect(() => {
     navigation.setOptions?.({
-      title: canAccessSource && privateConversation ? (detailQuery.data?.title ?? '消息详情') : '消息详情',
+      title:
+        canAccessSource && (privateConversation || chatConversation)
+          ? (detailQuery.data?.title ?? (chatConversation ? item.title : '消息详情'))
+          : '消息详情',
       headerTitle:
         actorInHeader && actorUser
           ? () => <NotificationContactTitle user={actorUser} onPress={() => openActor(actorUser)} />
           : undefined
     });
-  }, [actorInHeader, actorUser, canAccessSource, privateConversation, detailQuery.data?.title, navigation, openActor]);
+  }, [
+    actorInHeader,
+    actorUser,
+    canAccessSource,
+    chatConversation,
+    item.title,
+    privateConversation,
+    detailQuery.data?.title,
+    navigation,
+    openActor
+  ]);
   useEffect(
     () => () => {
       cancelReply();
@@ -2109,6 +2128,7 @@ function EnabledNotificationDetailRoute({
   }, [canAccessSource, publishMark, readReceipt, routeFocused]);
   const markRead = useLatestCallback(async (refreshDetail: boolean) => {
     if (
+      !canMarkRead ||
       !routeFocused ||
       !focusManager.isFocused() ||
       !canAccessSource ||
@@ -2181,7 +2201,9 @@ function EnabledNotificationDetailRoute({
     if (
       routeFocused &&
       canAccessSource &&
+      canMarkRead &&
       detailQuery.data &&
+      (!chatConversation || item.remoteReadId || Boolean(detailQuery.data.messages?.length)) &&
       !detailQuery.isFetching &&
       !detailQuery.isError &&
       (!readReceipt.attemptedThisVisit ||
@@ -2191,10 +2213,13 @@ function EnabledNotificationDetailRoute({
     }
   }, [
     canAccessSource,
+    canMarkRead,
+    chatConversation,
     detailQuery.data,
     detailQuery.dataUpdatedAt,
     detailQuery.isError,
     detailQuery.isFetching,
+    item.remoteReadId,
     markPhase,
     markRead,
     nodeSeekConversation,
@@ -2611,7 +2636,7 @@ function EnabledNotificationDetailRoute({
       markMessage={markMessage}
       markBusy={markPhase === 'pending'}
       onRetryMark={
-        canAccessSource && routeFocused && markPhase !== 'confirmed'
+        canAccessSource && canMarkRead && routeFocused && markPhase !== 'confirmed'
           ? () => {
               void markRead(true);
             }

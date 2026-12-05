@@ -1,8 +1,11 @@
-import { useEffect, useRef, useState, type Ref } from 'react';
-import { StyleSheet } from 'react-native';
+import { useEffect, useRef, useState, type ComponentRef, type Ref } from 'react';
+import { StyleSheet, Text, View } from 'react-native';
 import type { Source } from '@/domain/forum/models';
 import type { DiscourseEmojiUrlMap } from '@/sources/discourse/reactions';
 import { YaohuoReplyComposer } from '@/ui/composer/YaohuoReplyComposer';
+import { AppButton } from '@/ui/controls/ButtonControls';
+import { AppTextInput } from '@/ui/controls/InputControls';
+import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { ComposerBottomSheet } from '@/ui/sheets/ComposerBottomSheet';
 import type { ComposerDismissal } from '@/ui/sheets/composerDismissal';
 import { type ComposerCloseRequest, useComposerDismissal } from '@/ui/sheets/useComposerDismissal';
@@ -26,8 +29,83 @@ function createStyles(theme: ReaderTheme, _settings: ReaderStyleSettings) {
       borderTopRightRadius: readerRadii.sheet
     },
     container: { zIndex: 30, elevation: 30 },
-    content: { alignItems: 'stretch', paddingHorizontal: 0, paddingTop: 0 }
+    content: { alignItems: 'stretch', paddingHorizontal: 0, paddingTop: 0 },
+    chatEditor: { padding: 16, gap: 12 },
+    chatInput: { minHeight: 96, textAlignVertical: 'top' },
+    chatActions: { flexDirection: 'row', justifyContent: 'flex-end', gap: 8 },
+    chatError: { color: theme.danger },
+    chatStatus: { color: theme.muted }
   });
+}
+
+function ChatReplyEditor({
+  busy,
+  content,
+  disabledReason,
+  error,
+  focusSignal,
+  status,
+  onChangeContent,
+  onClose,
+  onSubmit
+}: {
+  busy: boolean;
+  content: string;
+  disabledReason?: string;
+  error?: string;
+  focusSignal: number;
+  status?: string;
+  onChangeContent: (value: string) => void;
+  onClose: () => void;
+  onSubmit: () => unknown;
+}) {
+  const { styles } = useReaderThemeStyles(createStyles);
+  const input = useRef<ComponentRef<typeof AppTextInput>>(null);
+  const editable = !busy && !disabledReason;
+  const canSubmit = editable && Boolean(content.trim());
+  const editableRef = useCommittedRef(editable);
+  useEffect(() => {
+    if (focusSignal && editableRef.current) input.current?.focus();
+  }, [editableRef, focusSignal]);
+  return (
+    <View style={styles.chatEditor}>
+      {disabledReason ? (
+        <Text style={styles.chatStatus} accessibilityLiveRegion="polite">
+          {disabledReason}
+        </Text>
+      ) : null}
+      {error ? (
+        <Text style={styles.chatError} accessibilityLiveRegion="polite">
+          {error}
+        </Text>
+      ) : null}
+      {status ? (
+        <Text style={styles.chatStatus} accessibilityLiveRegion="polite">
+          {status}
+        </Text>
+      ) : null}
+      <AppTextInput
+        ref={input}
+        accessibilityLabel="聊天回复内容"
+        editable={editable}
+        inputStyle={styles.chatInput}
+        multiline
+        value={content}
+        onChangeText={editable ? onChangeContent : undefined}
+      />
+      <View style={styles.chatActions}>
+        <AppButton variant="ghost" label="取消" onPress={onClose} />
+        <AppButton
+          label="发送回复"
+          loading={busy}
+          disabled={!canSubmit}
+          onPress={() => {
+            if (canSubmit) onSubmit();
+          }}
+        />
+      </View>
+    </View>
+  );
 }
 
 export function MessageReplyComposerSheet({
@@ -164,6 +242,19 @@ export function MessageReplyComposerSheet({
             onUploadImage={onUploadImage}
             awaitKeyboardSettled={awaitKeyboardSettled}
             onUseLinuxDoTemplate={onUseLinuxDoTemplate}
+          />
+        ) : source === 'linuxdo' && format === 'plain-text' ? (
+          <ChatReplyEditor
+            key={editorEpoch}
+            busy={busy}
+            content={content}
+            disabledReason={disabledReason}
+            error={closeError ?? error}
+            focusSignal={focusSignal}
+            status={status}
+            onChangeContent={onChangeContent}
+            onClose={() => close()}
+            onSubmit={() => onSubmit()}
           />
         ) : source === 'yaohuo' && format === 'plain-text' ? (
           <YaohuoReplyComposer

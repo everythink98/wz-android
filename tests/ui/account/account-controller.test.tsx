@@ -3,6 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals
 import { act, renderHook as renderNativeHook, waitFor } from '@testing-library/react-native';
 import type { ReadGateway } from '@/sources/readGateway';
 import type { LinuxDoLevelProfile } from '@/sources/linuxdo/level';
+import { resolveForumReadPlan } from '@/domain/forum/readPlan';
+import { buildDiscourseLevelProfileFromSummary } from '@/sources/discourse/level';
 import { useAccountController } from '@/features/account/useAccountController';
 import { currentAppRoute, isAccountCenterFocused, navigationRef } from '@/app/appNavigation';
 import type { Screen } from '@/ui/navigation/types';
@@ -37,16 +39,30 @@ function linuxDoCloudflareError(message = 'linux.do 需要完成 Cloudflare 验�
 
 const mockManagedLinuxDoLevelProfile = jest.fn<ReadGateway['getLinuxDoLevelProfile']>();
 const mountedHooks: { unmount: () => void }[] = [];
+const confirmedLevelPlan = resolveForumReadPlan('linuxdo', 'level', true, {
+  source: 'linuxdo',
+  authenticated: true,
+  identityKey: 'linuxdo:alice',
+  identityTrust: 'confirmed',
+  authSurfaceOpen: false,
+  sessionEpoch: 0
+});
+const pendingLevelPlan = resolveForumReadPlan('linuxdo', 'level', true);
 
-async function renderAccountController(overrides: Partial<Parameters<typeof useAccountController>[0]> = {}) {
-  const baseProps: Parameters<typeof useAccountController>[0] = {
+type ControllerProps = Parameters<typeof useAccountController>[0];
+type ControllerOverrides = Partial<Omit<ControllerProps, 'readGateway'>> & {
+  readGateway?: Partial<ControllerProps['readGateway']>;
+};
+
+async function renderAccountController(overrides: ControllerOverrides = {}) {
+  const baseProps: ControllerProps = {
     checkingRequestIdRef: ref(0),
     clearLinuxDoLoginState: jest.fn(async () => true),
     clearNodeSeekLoginState: jest.fn(async () => true),
     clearYaohuoLoginState: jest.fn(async () => true),
     commitNodeSeekWebViewUserAgent: jest.fn(),
     sessionEpochs: initialForumSessionEpochs,
-    linuxDoVerificationActive: false,
+    linuxDoLevelPlan: confirmedLevelPlan,
     nodeSeekLoginPanelRequestRef: ref(7),
     notify: jest.fn(),
     onLoginWebViewFailure: jest.fn(),
@@ -60,7 +76,8 @@ async function renderAccountController(overrides: Partial<Parameters<typeof useA
     setChecking: jest.fn() as never,
     showLinuxDoVerification: jest.fn<(message?: string, recovery?: ReadRecovery) => void>(),
     readGateway: {
-      getLinuxDoLevelProfile: mockManagedLinuxDoLevelProfile
+      getLinuxDoLevelProfile: mockManagedLinuxDoLevelProfile,
+      getReadPlan: () => overrides.linuxDoLevelPlan ?? confirmedLevelPlan
     },
     showLoginPanel: true,
     showYaohuoLoginPanel: true,
@@ -78,7 +95,8 @@ async function renderAccountController(overrides: Partial<Parameters<typeof useA
     () =>
       useAccountController({
         ...baseProps,
-        ...overrides
+        ...overrides,
+        readGateway: { ...baseProps.readGateway, ...overrides.readGateway }
       }),
     { wrapper: QueryTestWrapper }
   );
@@ -132,10 +150,10 @@ describe('account workflows with canonical identity reconciliation', () => {
       expect(hook.result.current.linuxDoLevelProfile).toEqual(profile);
     });
     await expect(refresh).resolves.toBe(true);
-    expect(getLevelProfile).toHaveBeenCalledWith({
-      source: 'linuxdo',
-      signal: expect.any(Object)
-    });
+    expect(getLevelProfile).toHaveBeenCalledWith(
+      { source: 'linuxdo', signal: expect.any(Object) },
+      { plan: confirmedLevelPlan }
+    );
     notify.mockClear();
     await act(async () => {
       refresh = hook.result.current.refreshLinuxDoLevel();
@@ -164,7 +182,7 @@ describe('account workflows with canonical identity reconciliation', () => {
   it('does not start a linux.do Level read while identity is pending', async () => {
     const getLevelProfile = jest.fn(async () => ({ username: 'alice' }) as LinuxDoLevelProfile);
     const { hook } = await renderAccountController({
-      linuxDoIdentityPending: true,
+      linuxDoLevelPlan: pendingLevelPlan,
       readGateway: { getLinuxDoLevelProfile: getLevelProfile }
     });
 
@@ -173,10 +191,34 @@ describe('account workflows with canonical identity reconciliation', () => {
     expect(hook.result.current.linuxDoLevelBusy).toBe(false);
   });
 
+  it('surfaces a Connect failure without announcing a refresh of the retained forum activity', async () => {
+    const profile = buildDiscourseLevelProfileFromSummary({ username: 'alice', trust_level: 3, days_visited: 42 });
+    const connectError = 'Connect 当前登录会话不可用，请重试等级。';
+    const getLevelProfile = jest
+      .fn<ReadGateway['getLinuxDoLevelProfile']>()
+      .mockResolvedValue({ ...profile, connectError });
+    const notify = jest.fn();
+    const { hook } = await renderAccountController({
+      notify,
+      readGateway: { getLinuxDoLevelProfile: getLevelProfile }
+    });
+
+    let refresh!: Promise<boolean>;
+    await act(async () => {
+      refresh = hook.result.current.refreshLinuxDoLevel();
+    });
+
+    await waitFor(() => expect(hook.result.current.linuxDoLevelError).toBe(connectError));
+    await expect(refresh).resolves.toBe(false);
+    expect(hook.result.current.linuxDoLevelProfile?.activity.daysVisited).toBe(42);
+    expect(notify).not.toHaveBeenCalled();
+    expect(getLevelProfile).toHaveBeenCalledTimes(1);
+  });
+
   it('settles an old level refresh when the account epoch changes during the request', async () => {
     const pending = Promise.withResolvers<LinuxDoLevelProfile>();
     mockManagedLinuxDoLevelProfile.mockReturnValue(pending.promise);
-    const overrides = { sessionEpochs: { ...initialForumSessionEpochs }, linuxDoIdentityPending: false };
+    const overrides = { sessionEpochs: { ...initialForumSessionEpochs }, linuxDoLevelPlan: confirmedLevelPlan };
     const { hook } = await renderAccountController(overrides);
     const settled = jest.fn();
     await act(async () => {
@@ -184,7 +226,7 @@ describe('account workflows with canonical identity reconciliation', () => {
     });
     await waitFor(() => expect(mockManagedLinuxDoLevelProfile).toHaveBeenCalledTimes(1));
     overrides.sessionEpochs = { ...overrides.sessionEpochs, linuxdo: overrides.sessionEpochs.linuxdo + 1 };
-    overrides.linuxDoIdentityPending = true;
+    overrides.linuxDoLevelPlan = pendingLevelPlan;
     await act(async () => {
       await hook.rerender(undefined);
     });
@@ -198,10 +240,11 @@ describe('account workflows with canonical identity reconciliation', () => {
       .mockRejectedValueOnce(linuxDoCloudflareError())
       .mockResolvedValueOnce(profile);
     const showLinuxDoVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
-    const { hook } = await renderAccountController({
+    const overrides: ControllerOverrides = {
       showLinuxDoVerification,
       readGateway: { getLinuxDoLevelProfile: getLevelProfile }
-    });
+    };
+    const { hook } = await renderAccountController(overrides);
 
     let refresh!: Promise<boolean>;
     await act(async () => {
@@ -213,15 +256,13 @@ describe('account workflows with canonical identity reconciliation', () => {
     await expect(refresh).resolves.toBe(false);
     const recovery = showLinuxDoVerification.mock.calls[0]?.[1] as ReadRecovery;
 
-    expect(
-      appQueryClient
-        .getQueryCache()
-        .find({
-          queryKey: recovery.queryKey,
-          exact: true
-        })
-        ?.isActive()
-    ).toBe(true);
+    expect(recovery.queryKey).toContainEqual({ sessionEpoch: 0, readPlanScope: 'authenticated:0' });
+    overrides.linuxDoLevelPlan = pendingLevelPlan;
+    await hook.rerender({});
+    expect(getLevelProfile).toHaveBeenCalledTimes(1);
+    overrides.linuxDoLevelPlan = confirmedLevelPlan;
+    await hook.rerender({});
+    expect(getLevelProfile).toHaveBeenCalledTimes(1);
     await act(async () => {
       await expect(recovery.resume()).resolves.toBe('completed');
     });
@@ -272,7 +313,7 @@ describe('account workflows with canonical identity reconciliation', () => {
         });
       });
     const showLinuxDoVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
-    const overrides: Partial<Parameters<typeof useAccountController>[0]> = {
+    const overrides: ControllerOverrides = {
       screen: 'more' as Screen,
       showLinuxDoVerification,
       readGateway: { getLinuxDoLevelProfile: getLevelProfile }

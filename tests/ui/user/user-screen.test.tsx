@@ -383,7 +383,7 @@ describe('User screen behavior', () => {
       displayName: 'xy',
       url: 'https://www.nodeseek.com/member?t=xy'
     };
-    const onOpenOriginal = jest.fn<() => void>();
+    const onOpenOriginal = jest.fn<(url: string) => void>();
     const view = await render(
       userScreen({
         busy: true,

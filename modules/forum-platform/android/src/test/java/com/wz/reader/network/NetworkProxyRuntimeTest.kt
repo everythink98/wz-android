@@ -15,6 +15,7 @@ import java.net.SocketTimeoutException
 import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
@@ -2390,6 +2391,40 @@ class NetworkProxyRuntimeTest {
       dispatcher.maxRequests = previousMaxRequests
       dispatcher.maxRequestsPerHost = previousMaxRequestsPerHost
     }
+  }
+
+  @Test
+  fun aRetiringRuntimeKeepsOnlyOnePendingCheckWhileSeveralLeasesFinish() {
+    val executorField = NetworkProxyRuntime::class.java.getDeclaredField("runtimeLifecycleExecutor")
+    executorField.isAccessible = true
+    val executor = executorField.get(NetworkProxyRuntime) as ScheduledThreadPoolExecutor
+    val running = CountDownLatch(1)
+    val proceed = CountDownLatch(1)
+    executor.execute {
+      running.countDown()
+      proceed.await(5, TimeUnit.SECONDS)
+    }
+    val generation = NetworkProxyRuntime.currentReadNetworkGeneration()
+    val leasedClient = ReadNetworkVideoClientRegistry.clientForGeneration(generation.toString())
+    val shortLeases = 8
+    try {
+      assertTrue(running.await(5, TimeUnit.SECONDS))
+      val pendingBefore = executor.queue.size
+      repeat(shortLeases + 1) {
+        assertTrue(NetworkProxyRuntime.retainReadNetworkGeneration(generation).retained)
+      }
+      assertTrue(NetworkProxyRuntime.recoverForumReadChannel("nodeseek", generation).rotated)
+      repeat(shortLeases) { assertTrue(NetworkProxyRuntime.releaseReadNetworkGeneration(generation)) }
+      assertEquals(1, executor.queue.size - pendingBefore)
+      assertSame(leasedClient, ReadNetworkVideoClientRegistry.clientForGeneration(generation.toString()))
+    } finally {
+      repeat(shortLeases + 1) { NetworkProxyRuntime.releaseReadNetworkGeneration(generation) }
+      proceed.countDown()
+    }
+    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+    while (ReadNetworkVideoClientRegistry.clientForGeneration(generation.toString()) != null &&
+      System.nanoTime() < deadline) Thread.sleep(25)
+    assertNull(ReadNetworkVideoClientRegistry.clientForGeneration(generation.toString()))
   }
 
   @Test

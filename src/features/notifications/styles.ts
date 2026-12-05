@@ -290,14 +290,14 @@ export function createNotificationStyles(theme: ReaderTheme, settings: ReaderSty
       paddingHorizontal: 16,
       paddingVertical: 8
     },
-    messageRow: { alignItems: 'flex-start', gap: 4 },
+    messageRow: { alignItems: 'center', gap: 4 },
     messageRowMine: { alignItems: 'flex-end' },
+    messageRowOther: { alignItems: 'flex-start' },
     messageBubble: {
       maxWidth: '86%',
       backgroundColor: theme.surface,
       borderColor: theme.line,
       borderRadius: readerRadii.surface,
-      borderBottomLeftRadius: 4,
       borderWidth: StyleSheet.hairlineWidth,
       paddingHorizontal: 12,
       paddingVertical: 10
@@ -305,9 +305,9 @@ export function createNotificationStyles(theme: ReaderTheme, settings: ReaderSty
     messageBubbleMine: {
       backgroundColor: theme.primarySoft,
       borderColor: alphaColor(theme.primary, 0.22),
-      borderBottomLeftRadius: readerRadii.surface,
       borderBottomRightRadius: 4
     },
+    messageBubbleOther: { borderBottomLeftRadius: 4 },
     messageBubbleAnchor: { borderColor: theme.primary },
     messageMetaRow: {
       maxWidth: '86%',
@@ -319,6 +319,7 @@ export function createNotificationStyles(theme: ReaderTheme, settings: ReaderSty
       marginHorizontal: 4
     },
     messageMetaMine: { justifyContent: 'flex-end' },
+    messageMetaUnknown: { justifyContent: 'center' },
     messageAuthor: {
       flexShrink: 1,
       color: theme.muted,
@@ -326,7 +327,7 @@ export function createNotificationStyles(theme: ReaderTheme, settings: ReaderSty
       ...textSizeStyle(uiFontSize(11), uiFontSize(16)),
       fontWeight: '500'
     },
-    messageTime: {
+    messageMetaText: {
       color: theme.muted,
       fontFamily: uiFontFamily,
       ...textSizeStyle(uiFontSize(11), uiFontSize(16))

@@ -74,7 +74,7 @@ function UpdateDownloadProof() {
     const value: Fixture = await response.json();
     if (fixture && fixture.sha256 !== value.sha256 && (partial.exists || complete.exists))
       throw new Error('Clear the old proof files before changing fixture');
-    metadata.write(JSON.stringify(value));
+    await metadata.write(JSON.stringify(value));
     setFixture(value);
     setMessage(`测试 APK ${value.version} / ${value.size} 字节`);
   }

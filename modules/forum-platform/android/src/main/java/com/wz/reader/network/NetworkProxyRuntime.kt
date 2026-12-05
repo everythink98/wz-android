@@ -1740,10 +1740,11 @@ object NetworkProxyRuntime {
   private val cronetLifecycleExecutor = ScheduledThreadPoolExecutor(1) { runnable ->
     Thread(runnable, "WzMediaCronetLifecycle").apply { isDaemon = true }
   }.apply { removeOnCancelPolicy = true }
-  private val runtimeLifecycleExecutor = Executors.newSingleThreadScheduledExecutor { runnable ->
+  private val runtimeLifecycleExecutor = ScheduledThreadPoolExecutor(1) { runnable ->
     Thread(runnable, "WzReadRuntimeLifecycle").apply { isDaemon = true }
-  }
+  }.apply { removeOnCancelPolicy = true }
   private val retiredGenerations = ConcurrentHashMap<Long, ReadNetworkRuntimeGeneration>()
+  private val scheduledRetirementChecks = mutableSetOf<Long>()
   private val pendingRotationFinishes = mutableMapOf<String, PendingReadRuntimeFinish>()
   private var baseClientTemplate = OkHttpClient()
   private var nextGenerationNumber = 1L
@@ -2198,11 +2199,17 @@ object NetworkProxyRuntime {
     listOf(currentGeneration) + retiredGenerations.values.filter { generation -> generation !== currentGeneration }
 
   private fun scheduleDrain(generation: ReadNetworkRuntimeGeneration) {
-    runtimeLifecycleExecutor.schedule(
-      { drainRetiredGeneration(generation) },
-      100L,
-      TimeUnit.MILLISECONDS
-    )
+    synchronized(lock) {
+      if (retiredGenerations[generation.generation] !== generation ||
+        !scheduledRetirementChecks.add(generation.generation)) return
+      runtimeLifecycleExecutor.schedule({
+        val stillRetiring = synchronized(lock) {
+          scheduledRetirementChecks.remove(generation.generation)
+          retiredGenerations[generation.generation] === generation
+        }
+        if (stillRetiring) drainRetiredGeneration(generation)
+      }, 100L, TimeUnit.MILLISECONDS)
+    }
   }
 
   private fun drainRetiredGeneration(generation: ReadNetworkRuntimeGeneration) {

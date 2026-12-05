@@ -1,4 +1,4 @@
-import { sourceCatalog, sourceValues, type Source } from '@/domain/forum/sourceCatalog';
+import { sourceForForumHost, type Source } from '@/domain/forum/sourceCatalog';
 import type { MediaReferrerContext } from '@/domain/forum/models';
 
 export const FORUM_MEDIA_SOURCE_HEADER = 'X-WZ-Forum-Media-Source';
@@ -28,11 +28,7 @@ export function forumMediaTargetClass(
     return 'data';
   }
   try {
-    const host = new URL(url).hostname.toLowerCase();
-    const targetSource = sourceValues.find((source) => {
-      const sourceHost = new URL(sourceCatalog[source].baseUrl).hostname.toLowerCase();
-      return host === sourceHost || host.endsWith(`.${sourceHost}`);
-    });
+    const targetSource = sourceForForumHost(new URL(url).hostname);
     if (!targetSource) {
       return 'unmanaged';
     }

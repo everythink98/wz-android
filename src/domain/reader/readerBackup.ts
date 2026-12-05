@@ -1,4 +1,4 @@
-import { readReaderBackupContent, sanitizeReaderData } from './readerData';
+import { privateReaderTopicKeys, readReaderBackupContent, sanitizeReaderData } from './readerData';
 import { isRecord } from '@/domain/forum/html';
 import { sourceCatalog } from '@/domain/forum/sourceCatalog';
 
@@ -11,31 +11,40 @@ export function utf8ByteLength(value: string) {
   return new TextEncoder().encode(value).byteLength;
 }
 
-function stripSensitive(value: unknown, depth = 0, path = ''): unknown {
+function stripSensitive(
+  value: unknown,
+  privateKeys = privateReaderTopicKeys(isRecord(value) ? value : {}),
+  depth = 0,
+  path = ''
+): unknown {
   if (depth > MAX_BACKUP_OBJECT_DEPTH) {
     return undefined;
   }
   if (Array.isArray(value)) {
-    return value.map((item) => stripSensitive(item, depth + 1, `${path}[]`)).filter((item) => item !== undefined);
+    return value
+      .map((item) => stripSensitive(item, privateKeys, depth + 1, `${path}[]`))
+      .filter((item) => item !== undefined);
   }
   if (!value || typeof value !== 'object') {
     return value;
   }
-  const next: Record<string, unknown> = {};
+  const next: [string, unknown][] = [];
   const recordMap = /^(?:deletedRecords\.)?(?:favorites|history|followedUsers)$/.test(path);
+  const topicRecords = /^(?:deletedRecords\.)?(?:favorites|history)$/.test(path);
   for (const [key, item] of Object.entries(value)) {
+    if (topicRecords && key !== '__proto__' && privateKeys.has(key)) continue;
     const separator = key.indexOf(':');
     const recordKey =
       recordMap && separator > 0 && separator < key.length - 1 && Object.hasOwn(sourceCatalog, key.slice(0, separator));
     if (!recordKey && SENSITIVE_KEY_PATTERN.test(key)) {
       continue;
     }
-    const clean = stripSensitive(item, depth + 1, path ? `${path}.${key}` : key);
+    const clean = stripSensitive(item, privateKeys, depth + 1, path ? `${path}.${key}` : key);
     if (clean !== undefined) {
-      next[key] = clean;
+      next.push([key, clean]);
     }
   }
-  return next;
+  return Object.fromEntries(next);
 }
 
 export function exportReaderBackupJson(value: unknown) {

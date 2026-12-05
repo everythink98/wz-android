@@ -31,6 +31,7 @@ import type { Topic, TopicDetail, UserReference } from '@/domain/forum/models';
 import { resolveForumReadPlan } from '@/domain/forum/readPlan';
 import { prepareTopicContent } from '@/domain/forum/topicContentSplit';
 import type { ReadGateway } from '@/sources/readGateway';
+import { notificationAdapters } from '@/sources/notificationAdapters';
 import type { ReadRecovery } from '@/platform/query/readRecovery';
 import { resolveReaderStyleSettings, createTheme } from '@/ui/theme/tokens';
 import { QueryTestWrapper } from '../QueryTestWrapper';
@@ -113,7 +114,7 @@ jest.mock('react-native-webview', () => {
         []
       );
       React.useEffect(() => {
-        if (!mockStallHiddenRead && props.source?.uri?.includes('/t/42.json'))
+        if (!mockStallHiddenRead && /\/t\/42(?:\/\d+)?\.json/.test(props.source?.uri ?? ''))
           props.onError?.({ nativeEvent: { description: 'Fixture hidden browser unavailable' } });
       }, []);
       return React.createElement(View, { ...props, testID: 'verification-webview' });
@@ -164,7 +165,8 @@ async function mount(
     gateway: Pick<ReadGateway, 'getTopic' | 'getReadPlan'>;
     verify: TopicRouteRuntimeValue['account']['requestNodeSeekVerification'];
   },
-  readInteraction?: Fetcher
+  readInteraction?: Fetcher,
+  initialEntry?: RootStackParamList['Topic']
 ) {
   const navigationRef = createNavigationContainerRef<RootStackParamList>();
   const readerCommit = jest.fn<void, Parameters<TopicRouteRuntimeValue['reader']['commit']>>();
@@ -178,7 +180,7 @@ async function mount(
     if (url === 'https://linux.do/cdn-cgi/trace') return new Response('ip=192.0.2.17\nhttp=h2\n');
     if (readInteraction && (url === 'https://linux.do/latest' || url === 'https://linux.do/session/csrf'))
       return readInteraction(url, init);
-    if (/\/t\/\d+(?:\.json|\/posts\.json)/.test(url) && readTopic) return readTopic(url, init);
+    if (/\/t\/\d+(?:\/\d+)?(?:\.json|\/posts\.json)/.test(url) && readTopic) return readTopic(url, init);
     if (url.includes('/t/42.json'))
       return challenged
         ? new Response('<title>Just a moment...</title>', {
@@ -257,7 +259,11 @@ async function mount(
           <TopicComposerRouteRuntimeProvider value={composerRuntime}>
             <NavigationContainer ref={navigationRef}>
               <Stack.Navigator screenOptions={{ headerShown: false, animation: 'none' }}>
-                <Stack.Screen name="Topic" component={TopicRoute} initialParams={{ topic: nodeSeek?.topic ?? topic }} />
+                <Stack.Screen
+                  name="Topic"
+                  component={TopicRoute}
+                  initialParams={initialEntry ?? { topic: nodeSeek?.topic ?? topic }}
+                />
                 <Stack.Screen name="User">
                   {({ route }) => <Text>{`用户 ${route.params.user.username}`}</Text>}
                 </Stack.Screen>
@@ -665,19 +671,64 @@ it('keeps a queued favorite tap from a covered topic from changing local data', 
   await act(() => {
     chrome.openReadingSettings();
     expect(navigationRef.getCurrentRoute()?.name).toBe('ReadingSettings');
-    chrome.toggleFavorite();
+    chrome.toggleFavorite?.();
   });
   expect(readerCommit).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'favorite' }));
 
   await act(() => navigationRef.goBack());
-  await act(() => mockTopicScreenProps!.chrome.toggleFavorite());
+  await act(() => mockTopicScreenProps!.chrome.toggleFavorite?.());
   expect(readerCommit).toHaveBeenCalledWith(expect.objectContaining({ type: 'favorite', enabled: true }));
 });
+
+it.each(['private_message', 'regular'])(
+  'only opens local history and favorite after a notification topic is confirmed regular (%s)',
+  async (archetype) => {
+    const response = Promise.withResolvers<Response>();
+    const readTopic = jest.fn<ReturnType<Fetcher>, Parameters<Fetcher>>(() => response.promise);
+    const preview = await notificationAdapters.linuxdo.loadDetail(
+      {
+        source: 'linuxdo',
+        id: 'mention:42',
+        kind: 'mention',
+        actor: { name: 'alice' },
+        title: 'Mention in a topic',
+        unread: false,
+        createdAt: topic.createdAt,
+        target: { type: 'topic-post', topicId: '42', postId: '100', postNumber: 1, url: topic.url }
+      },
+      {
+        identityKey: 'linuxdo:alice',
+        userId: 'alice',
+        fetcher: async () => Response.json({ cooked: '<p>mention</p>' })
+      }
+    );
+    if (!preview.topic) throw new Error('Missing notification topic fixture');
+    const { view, readerCommit } = await mount(readTopic, undefined, undefined, {
+      topic: preview.topic
+    });
+    await waitFor(() => expect(readTopic).toHaveBeenCalled());
+    expect(mockTopicScreenProps?.chrome.toggleFavorite).toBeUndefined();
+    expect(readerCommit).not.toHaveBeenCalled();
+
+    await act(() => response.resolve(Response.json({ ...body, archetype })));
+    await view.findByText('Recovered topic');
+    const favorite = mockTopicScreenProps?.chrome.toggleFavorite;
+    if (archetype === 'private_message') {
+      expect(favorite).toBeUndefined();
+      expect(readerCommit).not.toHaveBeenCalled();
+    } else {
+      expect(favorite).toBeDefined();
+      expect(readerCommit.mock.calls.filter(([command]) => command.type === 'visit')).toHaveLength(1);
+      await act(() => favorite?.());
+      expect(readerCommit).toHaveBeenCalledWith(expect.objectContaining({ type: 'favorite', enabled: true }));
+    }
+  }
+);
 
 it('keeps a covered topic from opening the browser through either of its existing link actions', async () => {
   const { view, navigationRef } = await mount(async () => new Response(JSON.stringify(body)));
   await waitFor(() => expect(view.getByText('Recovered topic')).toBeTruthy());
-  const openOriginal = jest.spyOn(Linking, 'openURL').mockResolvedValue(true);
+  const openOriginal = jest.spyOn(Linking, 'openURL').mockResolvedValue(undefined);
   const openBrowser = jest.spyOn(WebBrowser, 'openBrowserAsync').mockRejectedValue(new Error('test browser'));
   const { chrome, html } = mockTopicScreenProps!;
   const externalUrl = 'https://example.invalid/forum-help';
@@ -724,6 +775,58 @@ it('retains the real route detail transport when the app backgrounds and display
   await view.rerender(<Harness />);
   await waitFor(() => expect(view.getByText('Recovered topic')).toBeTruthy());
   expect(transport).toHaveBeenCalledTimes(1);
+});
+
+it('presents backgrounded route target verification once on return and resumes the exact window', async () => {
+  const firstTarget = Promise.withResolvers<Response>();
+  const targetPath = '/t/42/90.json';
+  const targetPost = {
+    id: 190,
+    post_number: 90,
+    username: 'bob',
+    cooked: '<p>Target reply</p>',
+    created_at: topic.createdAt
+  };
+  const loaded = { ...body, archetype: 'regular', posts_count: 2 };
+  const targets = jest
+    .fn<ReturnType<Fetcher>, Parameters<Fetcher>>()
+    .mockReturnValueOnce(firstTarget.promise)
+    .mockImplementation(async () =>
+      Response.json({
+        ...loaded,
+        post_stream: { stream: [100, 190], posts: [...body.post_stream.posts, targetPost] }
+      })
+    );
+  const { view, Harness, account } = await mount(
+    (url, init) => (new URL(url).pathname === targetPath ? targets(url, init) : Promise.resolve(Response.json(loaded))),
+    undefined,
+    undefined,
+    { topic, location: { kind: 'reply', target: { floor: 90 } } }
+  );
+  const before = jest.mocked(setLinuxDoCookieResponseBarrier).mock.calls.length;
+  await waitFor(() => expect(targets).toHaveBeenCalledTimes(1));
+  await view.rerender(<Harness active={false} />);
+  await act(() =>
+    firstTarget.resolve(new Response('challenge', { status: 403, headers: { 'cf-mitigated': 'challenge' } }))
+  );
+  await waitFor(() => expect(mockTopicScreenProps?.read.loadingMoreReplies).toBe(false));
+  expect(account().hosts.linuxDoVerificationVisible).toBe(false);
+  expect(targets).toHaveBeenCalledTimes(1);
+
+  await view.rerender(<Harness />);
+  await waitFor(() => expect(account().hosts.linuxDoVerificationVisible).toBe(true));
+  expect(targets).toHaveBeenCalledTimes(1);
+  expect(
+    jest
+      .mocked(setLinuxDoCookieResponseBarrier)
+      .mock.calls.slice(before)
+      .filter(([blocked, reason]) => blocked && reason === 'surface-open')
+  ).toHaveLength(1);
+  const initialize = await returnToForum(view);
+  await fireEvent.press(view.getByText('检测并继续'));
+  await initialize();
+  await waitFor(() => expect(mockTopicScreenProps?.read.topicReplies.map((reply) => reply.floor)).toContain(90));
+  expect(targets).toHaveBeenCalledTimes(2);
 });
 
 it('settles a backgrounded route at the original direct and hidden-browser deadlines without restarting on return', async () => {

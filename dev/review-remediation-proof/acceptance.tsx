@@ -33,7 +33,7 @@ import { verifyDeletionBoundaries } from '../reader-storage-proof/deletionBounda
 function receipt(mode: string, token: string, data: object) {
   const file = new File(Paths.cache, `acceptance-${mode}.json`);
   file.create({ overwrite: true });
-  file.write(
+  file.writeSync(
     JSON.stringify({
       ...diagnosticBuildContext(),
       token,
@@ -248,7 +248,7 @@ function RecoveryProof({
       ]) {
         const file = new File(Paths.cache, name);
         file.create({ overwrite: true });
-        file.write(content);
+        file.writeSync(content);
       }
       setMounted(true);
       setStatus('恢复模式验收');

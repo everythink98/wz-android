@@ -38,7 +38,7 @@ function linuxDoLoginRequiredError() {
   return error;
 }
 
-function linuxDoActionError(data: Record<string, unknown> | unknown[], response: Response) {
+function linuxDoActionError(data: Record<string, unknown> | unknown[], response: Response, openingPostEdit = false) {
   const payload = Array.isArray(data) ? { errors: data.filter((value) => typeof value === 'string') } : data;
   const { status } = response;
   const message = discourseActionResponseMessage(payload, `linux.do 请求失败：HTTP ${status}`);
@@ -49,8 +49,15 @@ function linuxDoActionError(data: Record<string, unknown> | unknown[], response:
   const explicitlyRejected = [408, 409].includes(status) && 'success' in payload && payload.success === false;
   const editConflict =
     status === 409 &&
-    typeof payload.error_type === 'string' &&
-    /^(?:post_)?edit(?:ing)?_conflict$/.test(payload.error_type);
+    ((typeof payload.error_type === 'string' && /^(?:post_)?edit(?:ing)?_conflict$/.test(payload.error_type)) ||
+      // PostsController#update returns one localized original_text conflict message in errors.
+      (openingPostEdit &&
+        isRecord(data) &&
+        Object.keys(data).length === 1 &&
+        Array.isArray(data.errors) &&
+        data.errors.length === 1 &&
+        typeof data.errors[0] === 'string' &&
+        Boolean(data.errors[0].trim())));
   Object.assign(error, {
     serverRejected: isDefinitiveHttpRejection(status) || explicitlyRejected || editConflict,
     ...(editConflict ? { editConflict: true } : {})
@@ -64,7 +71,8 @@ function linuxDoActionError(data: Record<string, unknown> | unknown[], response:
 async function readJsonResponse(
   response: Response,
   diagnostics?: { trace: DiagnosticTrace; fields: DiagnosticFields },
-  currentSession = false
+  currentSession = false,
+  postDeletion = false
 ) {
   const text = await response.text();
   if (diagnostics) {
@@ -93,6 +101,7 @@ async function readJsonResponse(
   }
   if (currentSession) assertLinuxDoCurrentSession(response, text, data);
   if (Array.isArray(data) || isRecord(data)) return data;
+  if (postDeletion && !text && (response.status === 200 || response.status === 204)) return { success: 'OK' };
   if (!text || !response.ok) return {};
   throw new Error('linux.do 返回内容格式不正确');
 }
@@ -181,6 +190,7 @@ export async function runLinuxDoAction({
   userAgent,
   csrfToken: suppliedCsrf,
   readingDiagnostics,
+  openingPostEdit = false,
   browserFetchIntent = { owner: 'write', priority: 'write' }
 }: {
   request: DiscourseActionRequest;
@@ -190,6 +200,7 @@ export async function runLinuxDoAction({
   userAgent?: string;
   csrfToken?: string;
   readingDiagnostics?: { trace: DiagnosticTrace; topicId: string };
+  openingPostEdit?: boolean;
   browserFetchIntent?: BrowserFetchIntent;
 }) {
   const csrfToken =
@@ -251,10 +262,15 @@ export async function runLinuxDoAction({
   const data = await readJsonResponse(
     response,
     responseDiagnostics,
-    request.method === 'GET' && request.path === '/session/current.json'
+    request.method === 'GET' && request.path === '/session/current.json',
+    request.method === 'DELETE' && /^\/posts\/\d+\.json$/.test(request.path)
   );
   if (!response.ok) {
-    throw linuxDoActionError(data, response);
+    throw linuxDoActionError(
+      data,
+      response,
+      openingPostEdit && request.method === 'PUT' && /^\/posts\/\d+\.json$/.test(request.path)
+    );
   }
   return data;
 }

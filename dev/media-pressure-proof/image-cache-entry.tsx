@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from 'react';
-import { Linking, PixelRatio, StatusBar, Text, useWindowDimensions, View } from 'react-native';
+import { Linking, PixelRatio, StatusBar, Text, useWindowDimensions, View, type ViewInstance } from 'react-native';
 import RenderHTML from 'react-native-render-html';
 import { QueryClientProvider, useQuery, useQueryClient } from '@tanstack/react-query';
 import { registerRootComponent } from 'expo';
@@ -73,7 +73,7 @@ const DisplayedRows = memo(function DisplayedRows({
   width: number;
   onReady: (geometry: Geometry) => void;
 }) {
-  const refs = useRef<Partial<Record<Media, View | null>>>({});
+  const refs = useRef<Partial<Record<Media, ViewInstance | null>>>({});
   const [layoutRevision, layoutChanged] = useReducer((previous: number) => previous + 1, 0);
   const [idle, setIdle] = useState<Boxes | null>(null);
   const [displayed, setDisplayed] = useState(false);
@@ -205,7 +205,7 @@ function Step({ command, loadsRef }: { command: Command; loadsRef: { current: nu
   const phase =
     topic === 0 ? 'idle' : !query.data ? 'compile' : !catalog ? 'catalog' : !geometry ? 'images' : 'displayed';
   useEffect(() => {
-    new File(Paths.cache, 'topic-image-pressure.json').write(
+    new File(Paths.cache, 'topic-image-pressure.json').writeSync(
       JSON.stringify({
         ...diagnosticBuildContext(),
         installedVersionCode: Number(nativeBuildVersion),
@@ -257,7 +257,7 @@ function App() {
         setCommand((previous) => (previous?.token === next.token && previous.step >= next.step ? previous : next));
     };
     const subscription = Linking.addEventListener('url', ({ url }) => accept(url));
-    void Linking.getInitialURL().then(accept);
+    void Linking.getInitialURL().then((url) => accept(url ?? null));
     void hideAsync().catch(noop);
     return () => subscription.remove();
   }, []);

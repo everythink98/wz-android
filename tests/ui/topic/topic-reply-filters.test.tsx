@@ -1,3 +1,4 @@
+import { nativeHostMocks } from '../nativeHostMocks';
 import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { inactivePostInteractionActions } from '../topicInteractionFixture';
@@ -10,14 +11,15 @@ import {
   PixelRatio,
   Dimensions,
   DeviceEventEmitter,
-  TextInput as NativeTextInput,
   ScrollView,
   StyleSheet,
   Text,
   ToastAndroid,
   View,
   type StyleProp,
-  type ViewStyle
+  type ViewStyle,
+  type ViewInstance,
+  type ScrollViewInstance
 } from 'react-native';
 import * as Clipboard from 'expo-clipboard';
 import type {
@@ -28,6 +30,7 @@ import type {
   Topic,
   TopicDetail,
   TopicPoll,
+  ReplyLocationTarget,
   TopicLocationTarget
 } from '@/domain/forum/models';
 import type { ForumImagePreviewDescriptor } from '@/domain/forum/forumContentMedia';
@@ -94,7 +97,7 @@ const mockScrollToIndex = jest.fn();
 const mockScrollToOffset = jest.fn();
 const mockGetLayout = jest.fn<FlashListRef<TopicListItem>['getLayout']>();
 const mockGetFirstItemOffset = jest.fn<() => number>();
-const mockMeasureTopicViewport = jest.fn<View['measureInWindow']>();
+const mockMeasureTopicViewport = jest.fn<ViewInstance['measureInWindow']>();
 const mockNativeTopicViewport = { measureInWindow: mockMeasureTopicViewport };
 const mockTopicScrollView = { getNativeScrollRef: () => mockNativeTopicViewport };
 const mockCompileForumContent = jest.fn();
@@ -126,7 +129,7 @@ beforeEach(() => {
   mockGetLayout.mockReset();
   mockGetFirstItemOffset.mockReset();
   mockFlashListLayoutReady = true;
-  jest.spyOn(View.prototype, 'measureInWindow').mockImplementation((callback) => callback(220, 200, 80, 36));
+  jest.spyOn(nativeHostMocks.view, 'measureInWindow').mockImplementation((callback) => callback(220, 200, 80, 36));
   mockRecycledReplySlot = false;
   mockRealViewportCells = false;
   mockViewportReplyInputs.clear();
@@ -136,7 +139,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  jest.mocked(View.prototype.measureInWindow).mockRestore();
+  jest.mocked(nativeHostMocks.view.measureInWindow).mockRestore();
 });
 const replyListDragEvent = {
   nativeEvent: {
@@ -1477,7 +1480,7 @@ describe('Topic reply filters', () => {
       }
     ];
     const detail: TopicDetail = { ...topic, source: 'linuxdo', contentHtml: '', replies: [], replyCount: 2 };
-    const onLocateReply = jest.fn(async () => 'completed');
+    const onLocateReply = jest.fn(async (_target: ReplyLocationTarget) => 'completed');
     const tree = (reply: Reply) => (
       <TopicFilterHarness
         onLocateReply={onLocateReply}
@@ -1633,10 +1636,10 @@ describe('Topic reply filters', () => {
     'reveals %s search with no replies after the keyboard viewport settles',
     async (source) => {
       const detail = { ...topic, source, replyCount: 0, replies: [] };
-      const measurements: Parameters<View['measureInWindow']>[0][] = [];
-      jest.mocked(View.prototype.measureInWindow).mockImplementation((callback) => measurements.push(callback));
+      const measurements: Parameters<ViewInstance['measureInWindow']>[0][] = [];
+      jest.mocked(nativeHostMocks.view.measureInWindow).mockImplementation((callback) => measurements.push(callback));
       const measureLayout = jest
-        .spyOn(View.prototype, 'measureLayout')
+        .spyOn(nativeHostMocks.view, 'measureLayout')
         .mockImplementation((_relative, callback) => callback(0, 640, 368, 52));
       mockMeasureTopicViewport.mockImplementation((callback) => callback(0, 80, 400, 420));
       mockScrollToOffset.mockImplementation(() => undefined);
@@ -1756,7 +1759,7 @@ describe('Topic reply filters', () => {
         );
       }
       const view = await render(<Harness />);
-      const blur = jest.spyOn(NativeTextInput.prototype, 'blur').mockImplementation(() => undefined);
+      const blur = jest.spyOn(nativeHostMocks.textInput, 'blur').mockImplementation(() => undefined);
       try {
         expect(lastFlashListProps.keyboardShouldPersistTaps).toBe('handled');
         expect(lastFlashListProps.keyboardDismissMode).toBe('on-drag');
@@ -2693,7 +2696,7 @@ describe('Topic reply filters', () => {
   it('keeps new filters after a missing floor request has finished', async () => {
     const replies = [...sourceReplies, { ...sourceReplies[0], floor: 10, replyTarget: { floor: 181 } }];
     const selected = { ...topic, source: 'nodeseek' as const, replies, replyCount: 250 };
-    const locate = jest.fn(async () => 'failed');
+    const locate = jest.fn(async (_target: ReplyLocationTarget) => 'failed');
     const view = await render(
       <TopicFilterHarness
         selectedTopic={selected}
@@ -5832,7 +5835,7 @@ describe('Topic reply filters', () => {
       source: 'linuxdo'
     };
     mockScrollToIndex.mockClear();
-    const onLocateReply = jest.fn(async () => 'completed');
+    const onLocateReply = jest.fn(async (_target: ReplyLocationTarget) => 'completed');
     const view = await render(
       <TopicFilterHarness
         onLocateReply={onLocateReply}
@@ -6256,9 +6259,9 @@ describe('Topic reply filters', () => {
   });
 
   it('opens the floor picker above its left footer and sends typed floors to the in-page locator', async () => {
-    jest.mocked(View.prototype.measureInWindow).mockImplementation((callback) => callback(16, 650, 112, 56));
+    jest.mocked(nativeHostMocks.view.measureInWindow).mockImplementation((callback) => callback(16, 650, 112, 56));
     const writableTopic: TopicDetail = { ...topic, source: 'linuxdo', url: 'https://linux.do/t/1' };
-    const onLocateReply = jest.fn(async () => 'completed');
+    const onLocateReply = jest.fn(async (_target: ReplyLocationTarget) => 'completed');
     const view = await render(
       <TopicFilterHarness
         canUseLinuxDoActions
@@ -6303,7 +6306,7 @@ describe('Topic reply filters', () => {
     const original = Dimensions.get('window');
     await act(async () => Dimensions.set({ window: { ...original, width: 360, fontScale: 2 } }));
     try {
-      jest.mocked(View.prototype.measureInWindow).mockImplementation((callback) => callback(16, 650, 112, 56));
+      jest.mocked(nativeHostMocks.view.measureInWindow).mockImplementation((callback) => callback(16, 650, 112, 56));
       const largeTopic: TopicDetail = { ...topic, source: 'linuxdo', replyWatermark: 90_000 };
       const view = await render(<TopicFilterHarness selectedTopic={largeTopic} topicDetail={largeTopic} />);
       await fireEvent.press(view.getByLabelText('跳到楼层'));
@@ -6329,7 +6332,7 @@ describe('Topic reply filters', () => {
       url: 'https://linux.do/t/1',
       replyWatermark: 120
     };
-    const onLocateReply = jest.fn(async () => 'completed');
+    const onLocateReply = jest.fn(async (_target: ReplyLocationTarget) => 'completed');
     const screen = (positionReady: boolean) => (
       <TopicFilterHarness
         canUseLinuxDoActions
@@ -6865,8 +6868,8 @@ describe('Topic reply filters', () => {
   it.each(['above', 'below'] as const)(
     'waits for reply order placement %s the trigger and ignores measurements from an inactive route',
     async (side) => {
-      const measurements: Parameters<View['measureInWindow']>[0][] = [];
-      jest.mocked(View.prototype.measureInWindow).mockImplementation((callback) => measurements.push(callback));
+      const measurements: Parameters<ViewInstance['measureInWindow']>[0][] = [];
+      jest.mocked(nativeHostMocks.view.measureInWindow).mockImplementation((callback) => measurements.push(callback));
       const view = await render(<TopicFilterHarness />);
       const { height, width } = Dimensions.get('window');
       const y = side === 'above' ? height - 100 : 200;
@@ -7476,7 +7479,7 @@ describe('Topic reply filters', () => {
         })
       });
     };
-    const scroller = React.createRef<ScrollView>();
+    const scroller = React.createRef<ScrollViewInstance>();
     const nativeView = await render(<ScrollView ref={scroller} />);
     const mountedScroller = scroller.current;
     if (!mountedScroller) throw new Error('Expected the recycler fixture scroll view to mount.');
@@ -7746,7 +7749,7 @@ describe('Topic reply filters', () => {
       for (const metadata of manager.getRenderStack().values())
         expect(data[metadata.index]?.key).toBe(metadata.stableId);
     };
-    const scroller = React.createRef<ScrollView>();
+    const scroller = React.createRef<ScrollViewInstance>();
     const nativeView = await render(<ScrollView ref={scroller} />);
     const mountedScroller = scroller.current;
     if (!mountedScroller) throw new Error('Expected the recycler fixture scroll view to mount.');

@@ -123,6 +123,7 @@ export const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 const REQUEST_TIMEOUT_MESSAGE = '请求超时，请稍后重试';
 export const REQUEST_CANCELED_MESSAGE = '请求已取消';
 const REQUEST_TIMEOUT_CANCEL = Symbol.for('wz.requestTimeoutCancel');
+const REQUEST_BODY_CLEANUP = Symbol.for('wz.requestBodyCleanup');
 
 export class RequestTimeoutError extends Error {
   readonly name = 'RequestTimeoutError';
@@ -140,8 +141,9 @@ export class RequestCanceledError extends Error {
   }
 }
 
-type RequestInitWithTimeoutCancel = RequestInit & {
+type RequestInitWithTimeout = RequestInit & {
   [REQUEST_TIMEOUT_CANCEL]?: () => void;
+  [REQUEST_BODY_CLEANUP]?: (cleanup: () => void) => void;
 };
 
 export interface FetchWithTimeoutOptions {
@@ -156,7 +158,11 @@ function scheduleRequestTimeout(callback: () => void, timeoutMs: number) {
 }
 
 export function cancelRequestTimeoutForFallback(init: RequestInit | undefined) {
-  (init as RequestInitWithTimeoutCancel | undefined)?.[REQUEST_TIMEOUT_CANCEL]?.();
+  (init as RequestInitWithTimeout | undefined)?.[REQUEST_TIMEOUT_CANCEL]?.();
+}
+
+export function requestBodyCleanup(init: RequestInit | undefined) {
+  return (init as RequestInitWithTimeout | undefined)?.[REQUEST_BODY_CLEANUP];
 }
 
 export async function withAbortableTimeout<T>(
@@ -165,12 +171,14 @@ export async function withAbortableTimeout<T>(
     signal,
     timeoutMs = 0,
     canceledError = () => new RequestCanceledError(),
-    timeoutError = () => new RequestTimeoutError()
+    timeoutError = () => new RequestTimeoutError(),
+    deferAbortCleanup
   }: {
     signal?: AbortSignal | null;
     timeoutMs?: number;
     canceledError?: () => Error;
     timeoutError?: () => Error;
+    deferAbortCleanup?: (cleanup: () => void) => void;
   } = {}
 ): Promise<T> {
   const controller = new AbortController();
@@ -179,11 +187,10 @@ export async function withAbortableTimeout<T>(
   const abortFromParent = () => controller.abort();
   if (signal?.aborted) controller.abort();
   else signal?.addEventListener('abort', abortFromParent, { once: true });
-  const abortPromise = new Promise<never>((_resolve, reject) => {
-    const rejectAborted = () => reject(timedOut ? timeoutError() : canceledError());
-    if (controller.signal.aborted) rejectAborted();
-    else controller.signal.addEventListener('abort', rejectAborted, { once: true });
-  });
+  const { promise: abortPromise, reject: rejectAbort } = Promise.withResolvers<never>();
+  const rejectAborted = () => rejectAbort(timedOut ? timeoutError() : canceledError());
+  if (controller.signal.aborted) rejectAborted();
+  else controller.signal.addEventListener('abort', rejectAborted, { once: true });
   const timeoutPromise =
     timeoutMs > 0
       ? new Promise<never>((_resolve, reject) => {
@@ -199,20 +206,40 @@ export async function withAbortableTimeout<T>(
       if (typeof task !== 'function') return task;
       return controller.signal.aborted ? abortPromise : task(controller.signal);
     });
-    return await Promise.race<T>(
+    const result = await Promise.race<T>(
       timeoutPromise ? [operation, abortPromise, timeoutPromise] : [operation, abortPromise]
     );
+    const detachParent = () => signal?.removeEventListener('abort', abortFromParent);
+    if (deferAbortCleanup) deferAbortCleanup(detachParent);
+    else detachParent();
+    return result;
+  } catch (error) {
+    signal?.removeEventListener('abort', abortFromParent);
+    throw error;
   } finally {
     cancelTimeout?.();
-    signal?.removeEventListener('abort', abortFromParent);
+    controller.signal.removeEventListener('abort', rejectAborted);
   }
 }
 
+export function fetchWithTimeout(
+  input: string,
+  init?: RequestInit,
+  options?: FetchWithTimeoutOptions
+): Promise<Response>;
+export function fetchWithTimeout<T>(
+  input: string,
+  init: RequestInit,
+  options: FetchWithTimeoutOptions,
+  consumeResponse: (response: Response) => Promise<T>
+): Promise<T>;
 export async function fetchWithTimeout(
   input: string,
   init: RequestInit = {},
-  { fetcher = fetch, signal, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS }: FetchWithTimeoutOptions = {}
+  { fetcher = fetch, signal, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS }: FetchWithTimeoutOptions = {},
+  consumeResponse?: (response: Response) => Promise<unknown>
 ) {
+  let bodyCleanups: (() => void)[] | undefined = consumeResponse ? [] : undefined;
   const controller = new AbortController();
   let timedOut = false;
   let cancelTimeout: (() => void) | undefined;
@@ -226,14 +253,10 @@ export async function fetchWithTimeout(
     item.addEventListener('abort', abortFromParent, { once: true });
   }
 
-  const abortPromise = new Promise<never>((_resolve, reject) => {
-    const rejectAborted = () => reject(timedOut ? new RequestTimeoutError() : new RequestCanceledError());
-    if (controller.signal.aborted) {
-      rejectAborted();
-      return;
-    }
-    controller.signal.addEventListener('abort', rejectAborted, { once: true });
-  });
+  const { promise: abortPromise, reject: rejectAbort } = Promise.withResolvers<never>();
+  const rejectAborted = () => rejectAbort(timedOut ? new RequestTimeoutError() : new RequestCanceledError());
+  if (controller.signal.aborted) rejectAborted();
+  else controller.signal.addEventListener('abort', rejectAborted, { once: true });
   const timeoutPromise =
     timeoutMs > 0
       ? new Promise<never>((_resolve, reject) => {
@@ -246,18 +269,29 @@ export async function fetchWithTimeout(
       : undefined;
   try {
     const fetchPromise = Promise.resolve()
-      .then(() => {
+      .then(async () => {
         if (controller.signal.aborted) return abortPromise;
-        const requestInit: RequestInitWithTimeoutCancel = {
+        const requestInit: RequestInitWithTimeout = {
           ...init,
           credentials: init.credentials ?? 'include',
           signal: controller.signal,
           [REQUEST_TIMEOUT_CANCEL]: () => {
             cancelTimeout?.();
             cancelTimeout = undefined;
-          }
+          },
+          ...(consumeResponse
+            ? {
+                // A composed transport may retain its abort link until the caller finishes consuming the body.
+                [REQUEST_BODY_CLEANUP]: (cleanup: () => void) => {
+                  if (bodyCleanups) bodyCleanups.push(cleanup);
+                  else cleanup();
+                }
+              }
+            : {})
         };
-        return fetcher(input, requestInit);
+        const response = await fetcher(input, requestInit);
+        if (controller.signal.aborted) return abortPromise;
+        return consumeResponse ? consumeResponse(response) : response;
       })
       .catch((error) => {
         if (isAbortLikeError(error) || controller.signal.aborted) {
@@ -270,6 +304,10 @@ export async function fetchWithTimeout(
     );
   } finally {
     cancelTimeout?.();
+    controller.signal.removeEventListener('abort', rejectAborted);
+    const cleanups = bodyCleanups;
+    bodyCleanups = undefined;
+    for (const cleanup of cleanups ?? []) cleanup();
     for (const item of signals) {
       item.removeEventListener('abort', abortFromParent);
     }

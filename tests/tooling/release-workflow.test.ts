@@ -16,6 +16,7 @@ const revision = 'b'.repeat(40);
 const packageText = '{"name":"release-fixture","scripts":{}}\n';
 const apkBytes = Buffer.from('synthetic release APK');
 const lockBytes = Buffer.from('synthetic package lock');
+const nestedPatch = 'patches/vendor/fixture+1.0.0.patch';
 
 type Command = { command: string; args: string[]; env: Record<string, string> };
 type Artifact = 'release' | 'built-smoke' | 'smoke';
@@ -24,10 +25,12 @@ type Failure =
   | 'node'
   | 'checkout'
   | 'tracked-input'
+  | 'untracked-patch'
   | 'keystore'
   | 'java'
   | 'baseline'
   | 'verify'
+  | 'patch-verify'
   | 'prebuild'
   | 'compile'
   | 'assemble'
@@ -60,6 +63,11 @@ function release(
   );
   put('package.json', packageText);
   put('package-lock.json', lockBytes);
+  for (const file of RELEASE_REQUIRED_TRACKED_INPUTS.filter((name) => name.startsWith('patches/'))) {
+    put(file, 'synthetic dependency patch');
+  }
+  put(nestedPatch, 'synthetic dependency patch');
+  put('patches/vendor/README.md', 'synthetic patch notes');
   put('fixture-release.keystore', 'synthetic keystore');
   put('android/app/debug.keystore', 'synthetic debug keystore');
   put('fixture-sdk/build-tools/36.0.0/lib/apksigner.jar', 'synthetic signer');
@@ -90,6 +98,8 @@ function release(
   const exitListeners = new Set<() => void>();
   let exitCode = 0;
   const stopped = new Error('fixture process exited');
+  const patchDir = path.join(root, 'patches');
+  const children = (name: string) => [...files.keys()].filter((file) => file.startsWith(`${name}${path.sep}`));
   const fs = {
     readFileSync(name: string, encoding?: string) {
       const data = files.get(name);
@@ -100,13 +110,20 @@ function release(
       files.set(name, Buffer.from(value));
       if (name.endsWith('release-manifest.json')) events.push('manifest');
     },
-    existsSync: (name: string) =>
-      files.has(name) || [...files.keys()].some((file) => file.startsWith(`${name}${path.sep}`)),
-    statSync: (name: string) => ({ isFile: () => files.has(name), mtimeMs: Date.now() }),
-    readdirSync: (name: string) =>
-      name === path.join(root, 'tests/native') || name.endsWith('testReleaseUnitTest')
+    existsSync: (name: string) => files.has(name) || children(name).length > 0,
+    statSync: (name: string) => ({
+      isFile: () => files.has(name),
+      isDirectory: () => children(name).length > 0,
+      mtimeMs: Date.now()
+    }),
+    readdirSync: (name: string) => {
+      if (name === patchDir || name.startsWith(`${patchDir}${path.sep}`)) {
+        return [...new Set(children(name).map((file) => path.relative(name, file).split(path.sep)[0]))];
+      }
+      return name === path.join(root, 'tests/native') || name.endsWith('testReleaseUnitTest')
         ? [...files.keys()].filter((file) => path.dirname(file) === name).map((file) => path.basename(file))
-        : [{ name: '36.0.0', isDirectory: () => true }]
+        : [{ name: '36.0.0', isDirectory: () => true }];
+    }
   };
   const spawnSync = (command: string, argv: string[], config: { env: Record<string, string> }) => {
     const args = [...argv];
@@ -117,11 +134,11 @@ function release(
     let stage = '';
     let stdout = '';
     if (command === 'git') {
+      const tracked = options.failure === 'tracked-input' ? [] : [...RELEASE_REQUIRED_TRACKED_INPUTS];
+      if (options.failure !== 'untracked-patch') tracked.push(nestedPatch);
       stdout =
         args[0] === 'ls-files'
-          ? options.failure === 'tracked-input'
-            ? ''
-            : RELEASE_REQUIRED_TRACKED_INPUTS.join('\n')
+          ? tracked.join(args.includes('-z') ? '\0' : '\n')
           : args[0] === 'rev-parse'
             ? revision
             : options.failure === 'checkout'
@@ -135,6 +152,7 @@ function release(
           ? 'Picked up JAVA_TOOL_OPTIONS: fixture'
           : 'Picked up JAVA_TOOL_OPTIONS: fixture\nopenjdk version "17.0.12"';
     else if (args.includes('verify') && command === 'npm') stage = 'verify';
+    else if (command === 'npm' && args.includes('tests/tooling/patch-artifacts.test.ts')) stage = 'patch-verify';
     else if (args.includes('prebuild')) {
       stage = 'prebuild';
       put('package.json', '{"name":"release-fixture","scripts":{"ios":"expo run:ios"}}');
@@ -382,6 +400,11 @@ describe('release entry execution', () => {
     const result = release({ args: ['--skip-verify', '--replay-directory', 'fixture-replays'] });
     expect(result.exitCode).toBe(0);
     expect(result.events).not.toContain('verify');
+    expect(result.events).toContain('patch-verify');
+    expect(result.events.indexOf('patch-verify')).toBeLessThan(result.events.indexOf('prebuild'));
+    const tracked = result.commands.find((command) => command.command === 'git' && command.args[0] === 'ls-files');
+    expect(tracked?.args).toContain(nestedPatch);
+    expect(tracked?.args).not.toContain('patches/vendor/README.md');
     expect(result.events).toContain('baseline');
     expect(result.manifest).toMatchObject({ verificationScope: 'targeted' });
     expect(result.commands.find((command) => command.args.includes('smoke:android'))?.args).toEqual([
@@ -392,6 +415,25 @@ describe('release entry execution', () => {
       '--replay-directory',
       'fixture-replays'
     ]);
+  });
+
+  it.each([{ args: [] }, { args: ['--skip-verify'] }])(
+    'rejects an untracked nested patch with args $args',
+    ({ args }) => {
+      const result = release({ args, failure: 'untracked-patch' });
+      expect(result.exitCode).toBe(1);
+      expect(result.output.join('\n')).toContain(nestedPatch);
+      expect(result.events).not.toContain('prebuild');
+      expect(result.events).not.toContain('assemble');
+    }
+  );
+
+  it('stops before prebuild if the mandatory patch check fails when skipping full verification', () => {
+    const result = release({ args: ['--skip-verify'], failure: 'patch-verify' });
+    expect(result.exitCode).toBe(1);
+    expect(result.events.at(-1)).toBe('patch-verify');
+    expect(result.events).not.toContain('prebuild');
+    expect(result.events).not.toContain('assemble');
   });
 });
 

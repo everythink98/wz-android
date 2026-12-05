@@ -86,8 +86,8 @@ export function V2exNodePicker({
           onPress={() => onSelect(item.id)}
         />
       )}
-      ListEmptyComponent={!loading && !error ? <EmptyText text="没有匹配节点" /> : null}
-      ListFooterComponent={loading ? <LoadingState compact text="加载节点目录中" /> : null}
+      ListEmptyComponent={!loading && !error ? <EmptyText text="没有匹配节点" /> : undefined}
+      ListFooterComponent={loading ? <LoadingState compact text="加载节点目录中" /> : undefined}
     />
   );
 }

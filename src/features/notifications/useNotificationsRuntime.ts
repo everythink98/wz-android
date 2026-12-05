@@ -1018,6 +1018,12 @@ export function useNotificationsRuntime({
                   limit
                 })
             },
+            get chat() {
+              return {
+                reader: notificationAdapters.linuxdo.chatDelivery,
+                remember: notificationWorkerStore.rememberChatDeliveryWork
+              };
+            },
             store: notificationWorkerStore,
             system: notificationWorkerSystem
           }).catch((error) => recordDiagnosticError('app', 'notification-worker', error));

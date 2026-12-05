@@ -51,6 +51,12 @@ export async function runNotificationBackgroundTask(
           listPage: (source, access, _signal, cursor, limit) =>
             notificationAdapters[source].listPage({ ...access, cursor, limit })
         },
+        get chat() {
+          return {
+            reader: notificationAdapters.linuxdo.chatDelivery,
+            remember: notificationWorkerStore.rememberChatDeliveryWork
+          };
+        },
         store: notificationWorkerStore,
         system: notificationWorkerSystem
       });

@@ -117,7 +117,7 @@ import {
   type WritableSessionTicket
 } from '@/domain/session/writableSessionGate';
 import { readNodeSeekPollJournalEntry, saveNodeSeekPollJournalEntry } from '@/platform/persistence/nodeSeekPollJournal';
-import { prepareRequestToSend } from '@/platform/network/request';
+import { prepareRequestToSend, RequestTimeoutError } from '@/platform/network/request';
 import { LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { readManagedCookieHeader } from '@/platform/network/managedCookies';
@@ -137,6 +137,9 @@ const runNodeSeekActionActual = jest.requireActual<typeof import('@/sources/node
 ).runNodeSeekAction;
 const mockFetchNodeSeekVoteInfo = jest.mocked(fetchNodeSeekVoteInfo);
 const mockRunYaohuoAction = jest.mocked(runYaohuoAction);
+const runYaohuoActionActual = jest.requireActual<typeof import('@/sources/yaohuo/actionClient')>(
+  '@/sources/yaohuo/actionClient'
+).runYaohuoAction;
 const mockRunLinuxDoAction = jest.mocked(runLinuxDoAction);
 const runLinuxDoActionActual = jest.requireActual<typeof import('@/sources/linuxdo/actionClient')>(
   '@/sources/linuxdo/actionClient'
@@ -1841,9 +1844,11 @@ describe('topic action query mutations', () => {
 
   it('blocks before optimistic state and transport when identity is unknown', async () => {
     const { detailKey } = seedTopicCache();
-    const ensureWritableSession = jest.fn(async () => {
-      throw new WritableSessionBlockedError('登录状态暂时无法确认，请重试', 'identity_pending');
-    });
+    const ensureWritableSession = jest.fn<Parameters<typeof useTopicActionsController>[0]['ensureWritableSession']>(
+      async () => {
+        throw new WritableSessionBlockedError('登录状态暂时无法确认，请重试', 'identity_pending');
+      }
+    );
     const hook = await renderActions({ ensureWritableSession });
 
     await act(async () => {
@@ -2061,7 +2066,9 @@ describe('topic action query mutations', () => {
   it('marks write caches stale without a competing refetch', async () => {
     mockRunLinuxDoAction.mockResolvedValueOnce(discourseReplyPost);
     const recordedEvents = captureDiagnosticEvents();
-    const refreshTopicReplies = jest.fn(async (_options?: unknown) => 'failed');
+    const refreshTopicReplies = jest.fn<Parameters<typeof useTopicActionsController>[0]['refreshTopicReplies']>(
+      async () => 'failed'
+    );
     const notify = jest.fn();
     const linuxDetail = detailFor('linuxdo', { canCreatePost: true, polls: [] });
     const { detailKey, repliesKey } = seedTopicCache(linuxDetail);
@@ -2095,7 +2102,9 @@ describe('topic action query mutations', () => {
   });
 
   it.each([true, false])('refreshes a confirmed NodeSeek reply without resending it (located: %s)', async (located) => {
-    const refreshTopicReplies = jest.fn(async () => (located ? 'completed' : 'failed'));
+    const refreshTopicReplies = jest.fn<Parameters<typeof useTopicActionsController>[0]['refreshTopicReplies']>(
+      async () => (located ? 'completed' : 'failed')
+    );
     const notify = jest.fn();
     mockRunNodeSeekAction.mockResolvedValueOnce(
       located ? { success: true, redirect: '/post-42-4', redirectHash: '#32' } : { success: true }
@@ -2841,7 +2850,7 @@ describe('topic action query mutations', () => {
       laterPage.resolve(unrelatedCache);
       await unrelatedRequest;
 
-      expect(refreshTopicReplies).toHaveBeenCalledTimes(!matchTopic && !hidden ? 1 : 0);
+      expect(refreshTopicReplies).not.toHaveBeenCalled();
       expect(mockRunLinuxDoAction).toHaveBeenCalledTimes(1);
       if (!hidden) expect(hook.result.current.topicSession.state.replyContent).toBe('new reply started during save');
       expect(unrelatedFetchStatus).toBe('fetching');
@@ -3543,6 +3552,303 @@ describe('topic action query mutations', () => {
     expect(appQueryClient.getQueryState(detailKey)?.isInvalidated).toBe(false);
   });
 
+  it.each([
+    ['linuxdo', '{"success":false,"errors":["编辑被拒绝"]}', 2],
+    ['linuxdo', '{}', 1],
+    ['nodeseek', '{}', 1]
+  ] as const)('keeps the %s reply edit draft after %s', async (source, body, attempts) => {
+    mockRunLinuxDoAction.mockImplementation(runLinuxDoActionActual);
+    mockRunNodeSeekAction.mockImplementation(runNodeSeekActionActual);
+    const topic = detailFor(source, { replies: [editableReply], replyCount: 1 });
+    const { detailKey } = seedTopicCache(topic, [editableReply]);
+    const writes = jest.fn(() => new Response(body));
+    const fetcher: typeof fetch = async (input, init) => {
+      prepareRequestToSend(init);
+      return String(input).endsWith('/session/csrf') ? new Response('{"csrf":"fixture"}') : writes();
+    };
+    const confirmedRetry = jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => {
+      buttons?.find((button) => button.style === 'cancel')?.onPress?.();
+    });
+    const refreshTopicReplies = jest.fn(async () => 'completed' as const);
+    const hook = await renderActions({
+      fetcher,
+      refreshTopicReplies,
+      topicDetail: topic,
+      topicReplies: [editableReply]
+    });
+    await act(async () => {
+      await hook.result.current.actions.editReply(editableReply);
+      hook.result.current.topicSession.commands.composer.changeContent('保留这份编辑草稿');
+    });
+    await act(async () => hook.result.current.actions.submitReply());
+    expect(hook.result.current.topicSession.state.replyComposerIntent.kind).toBe('edit');
+    expect(hook.result.current.topicSession.state.replyContent).toBe('保留这份编辑草稿');
+    await act(async () => hook.result.current.actions.submitReply());
+
+    expect(writes).toHaveBeenCalledTimes(attempts);
+    expect(confirmedRetry).toHaveBeenCalledTimes(attempts === 1 ? 1 : 0);
+    expect(refreshTopicReplies).not.toHaveBeenCalled();
+    expect(appQueryClient.getQueryData<TopicDetail>(detailKey)).toMatchObject({
+      replyCount: 1,
+      replies: [editableReply]
+    });
+  });
+
+  it.each([
+    ['{"success":false}', 2, false],
+    ['{}', 1, false],
+    ['', 1, true]
+  ] as const)('settles LinuxDo reply deletion from its HTTP receipt %j', async (body, attempts, confirmed) => {
+    mockRunLinuxDoAction.mockImplementation(runLinuxDoActionActual);
+    const reply: Reply = { ...editableReply, canDelete: true };
+    const topic = detailFor('linuxdo', { replies: [reply], replyCount: 1 });
+    const { detailKey, repliesKey } = seedTopicCache(topic, [reply]);
+    const writes = jest.fn(() => new Response(body));
+    const fetcher: typeof fetch = async (input, init) => {
+      prepareRequestToSend(init);
+      return String(input).endsWith('/session/csrf') ? new Response('{"csrf":"fixture"}') : writes();
+    };
+    const refreshTopicReplies = jest.fn(async () => 'failed' as const);
+    jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => {
+      const confirm = buttons?.find((button) => button.text === '删除');
+      (confirm ?? buttons?.find((button) => button.style === 'cancel'))?.onPress?.();
+    });
+    const hook = await renderActions({ fetcher, refreshTopicReplies, topicDetail: topic, topicReplies: [reply] });
+    await act(async () => hook.result.current.actions.deleteReply(reply));
+    if (!confirmed) await act(async () => hook.result.current.actions.deleteReply(reply));
+
+    expect(writes).toHaveBeenCalledTimes(attempts);
+    const expected = confirmed ? [] : [reply];
+    expect(appQueryClient.getQueryData<TopicDetail>(detailKey)).toMatchObject({
+      replyCount: expected.length,
+      replies: expected
+    });
+    expect(appQueryClient.getQueryData<{ pages: { items: Reply[] }[] }>(repliesKey)?.pages[0]?.items).toEqual(expected);
+    expect(refreshTopicReplies).toHaveBeenCalledTimes(confirmed ? 1 : 0);
+  });
+
+  it.each([
+    'preflight timeout',
+    'preflight HTTP 503',
+    'missing confirmation',
+    'canceled after preflight',
+    'commit disconnect',
+    'direct commit disconnect',
+    'commit confirmed'
+  ] as const)('tracks delivery only for the Yaohuo delete commit on %s', async (scenario) => {
+    mockRunYaohuoAction.mockImplementation(runYaohuoActionActual);
+    const direct = scenario === 'direct commit disconnect';
+    const confirmed = scenario === 'commit confirmed';
+    const unconfirmed = direct || scenario === 'commit disconnect';
+    let focused = true;
+    const topic = detailFor('yaohuo');
+    const target = `siteid=1000&classid=177&reid=9&id=${topic.id}`;
+    const commitPath = `/bbs/book_re_del.aspx?action=godel&${target}`;
+    const reply: Reply = {
+      ...editableReply,
+      canDelete: true,
+      deletePath: direct ? commitPath : `/bbs/book_re_del.aspx?action=go&${target}`
+    };
+    const topicDetail = { ...topic, replies: [reply], replyCount: 1 };
+    const { repliesKey } = seedTopicCache(topicDetail, [reply]);
+    const requests: (string | null)[] = [];
+    const fetcher: typeof fetch = async (input, init) => {
+      prepareRequestToSend(init);
+      const action = new URL(String(input)).searchParams.get('action');
+      requests.push(action);
+      if (action === 'go') {
+        if (scenario === 'preflight timeout') throw new RequestTimeoutError();
+        if (scenario === 'preflight HTTP 503') return new Response('', { status: 503 });
+        if (scenario === 'missing confirmation') return new Response('<p>删除操作</p>');
+        if (scenario === 'canceled after preflight') focused = false;
+        return new Response(`<a href="${commitPath}">确定删除</a>`);
+      }
+      if (!confirmed) throw new Error('Transport disconnected');
+      return new Response('<div class="tip">删除成功</div>');
+    };
+    const refreshTopicReplies = jest.fn(async () => 'completed');
+    const notify = jest.fn();
+    jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => {
+      buttons?.find((button) => button.text === '删除')?.onPress?.();
+    });
+    const hook = await renderActions({
+      fetcher,
+      refreshTopicReplies,
+      isRouteFocused: () => focused,
+      notify,
+      topicDetail,
+      topicReplies: [reply]
+    });
+    await act(async () => hook.result.current.actions.deleteReply(reply));
+
+    expect(requests).toEqual([...(direct ? [] : ['go']), ...(unconfirmed || confirmed ? ['godel'] : [])]);
+    const receipts = appQueryClient.getQueriesData({ queryKey: forumWriteReceiptKeys.source('yaohuo') });
+    expect(receipts.map(([, receipt]) => receipt)).toEqual(unconfirmed ? ['unconfirmed'] : []);
+    expect(refreshTopicReplies).toHaveBeenCalledTimes(confirmed ? 1 : 0);
+    expect(appQueryClient.getQueryData<{ pages: { items: Reply[] }[] }>(repliesKey)?.pages[0]?.items).toEqual(
+      confirmed ? [] : [reply]
+    );
+  });
+
+  it.each(['pagination', 'query order', 'confirmation link'] as const)(
+    'shares the uncertain Yaohuo delete receipt across refreshed %s for the same reply',
+    async (change) => {
+      mockRunYaohuoAction.mockImplementation(runYaohuoActionActual);
+      const topic = detailFor('yaohuo');
+      const endpoint = '/bbs/book_re_del.aspx';
+      const common = `classid=177&id=${topic.id}&siteid=1000`;
+      const original: Reply = {
+        ...editableReply,
+        canDelete: true,
+        deletePath: `${endpoint}?action=godel&reid=9&page=1&lpage=2&${common}`
+      };
+      const refreshed: Reply = {
+        ...original,
+        deletePath:
+          change === 'query order'
+            ? `${endpoint}?${common}&lpage=2&page=1&reid=9&action=godel`
+            : `${endpoint}?action=${change === 'confirmation link' ? 'go' : 'godel'}&reid=9&page=6&lpage=5&${common}`
+      };
+      const other = { ...original, floor: 10, deletePath: `${endpoint}?action=godel&reid=10&${common}` };
+      const requests: { action: string | null; reid: string | null; page: string | null; lpage: string | null }[] = [];
+      const fetcher: typeof fetch = async (input, init) => {
+        prepareRequestToSend(init);
+        const url = new URL(String(input));
+        expect(url.pathname).toBe(endpoint);
+        const action = url.searchParams.get('action');
+        const reid = url.searchParams.get('reid');
+        requests.push({ action, reid, page: url.searchParams.get('page'), lpage: url.searchParams.get('lpage') });
+        if (requests.length === 1) throw new Error('Transport disconnected after delete dispatch');
+        if (action === 'go') {
+          url.searchParams.set('action', 'godel');
+          return new Response(`<a href="${url.pathname}${url.search}">确定删除</a>`);
+        }
+        return new Response('<div class="tip">删除成功</div>');
+      };
+      const topicDetail = { ...topic, replies: [original, other], replyCount: 2 };
+      seedTopicCache(topicDetail, topicDetail.replies);
+      const refreshTopicReplies = jest.fn(async () => 'completed');
+      const hook = await renderActions({
+        fetcher,
+        refreshTopicReplies,
+        topicDetail,
+        topicReplies: topicDetail.replies
+      });
+      const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+      const press = async (label: string) => {
+        const button = alert.mock.lastCall?.[2]?.find(({ text }) => text === label);
+        if (!button?.onPress) throw new Error(`Missing alert action ${label}`);
+        await act(() => button.onPress?.());
+      };
+      const deleteReply = async (reply: Reply) => {
+        await act(() => hook.result.current.actions.deleteReply(reply));
+        await press('删除');
+      };
+      const receipts = () => appQueryClient.getQueriesData({ queryKey: forumWriteReceiptKeys.source('yaohuo') });
+
+      await deleteReply(original);
+      await waitFor(() => expect(receipts().map(([, receipt]) => receipt)).toEqual(['unconfirmed']));
+      expect(requests).toHaveLength(1);
+
+      const refreshedDetail = { ...topicDetail, replies: [refreshed, other] };
+      const { detailKey } = seedTopicCache(refreshedDetail, refreshedDetail.replies);
+      await hook.rerender({
+        sessionEpochs: initialForumSessionEpochs,
+        topicDetail: refreshedDetail,
+        topicReplies: refreshedDetail.replies
+      });
+      await deleteReply(other);
+      await waitFor(() => expect(refreshTopicReplies).toHaveBeenCalledTimes(1));
+      expect(requests[1]).toMatchObject({ action: 'godel', reid: '10' });
+      expect(receipts().map(([, receipt]) => receipt)).toEqual(['unconfirmed']);
+      expect(appQueryClient.getQueryData<TopicDetail>(detailKey)?.replies).toEqual([refreshed]);
+
+      await deleteReply(refreshed);
+      expect(alert.mock.lastCall?.[0]).toBe('上次回复操作结果未知');
+      expect(requests).toHaveLength(2);
+      await press('核对后重试');
+      await waitFor(() => expect(refreshTopicReplies).toHaveBeenCalledTimes(2));
+      expect(requests.slice(2).map(({ action, reid }) => [action, reid])).toEqual(
+        change === 'confirmation link'
+          ? [
+              ['go', '9'],
+              ['godel', '9']
+            ]
+          : [['godel', '9']]
+      );
+      expect(requests.at(-1)).toMatchObject({
+        page: change === 'query order' ? '1' : '6',
+        lpage: change === 'query order' ? '2' : '5'
+      });
+      expect(receipts()).toEqual([]);
+      expect(appQueryClient.getQueryData<TopicDetail>(detailKey)?.replies).toEqual([]);
+    }
+  );
+
+  it('reports a malformed Yaohuo delete link through the write diagnostic path without sending it', async () => {
+    const events = captureDiagnosticEvents();
+    const topic = detailFor('yaohuo');
+    const reply = {
+      ...editableReply,
+      canDelete: true,
+      deletePath: `/bbs/book_re_del.aspx?action=godel&id=${topic.id}&reid=x&classid=177`
+    };
+    const notify = jest.fn();
+    const fetcher = jest.fn<typeof fetch>();
+    const ensureWritableSession = jest.fn(async () => ({
+      source: 'yaohuo' as const,
+      identityKey: 'yaohuo:7',
+      sessionEpoch: 0
+    }));
+    jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => {
+      buttons?.find(({ text }) => text === '删除')?.onPress?.();
+    });
+    const hook = await renderActions({
+      fetcher,
+      ensureWritableSession,
+      notify,
+      topicDetail: topic,
+      topicReplies: [reply]
+    });
+
+    await act(() => hook.result.current.actions.deleteReply(reply));
+    await waitFor(() =>
+      expect(events).toContainEqual(
+        expect.objectContaining({ operation: 'delete', phase: 'finish', outcome: 'failure' })
+      )
+    );
+    expect(ensureWritableSession).toHaveBeenCalledTimes(1);
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining('回复 id 不正确'));
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(appQueryClient.getQueriesData({ queryKey: forumWriteReceiptKeys.source('yaohuo') })).toEqual([]);
+  });
+
+  it('settles a confirmed LinuxDo edit even if the reply refresh fails', async () => {
+    mockRunLinuxDoAction.mockImplementation(runLinuxDoActionActual);
+    const topic = detailFor('linuxdo', { replies: [editableReply], replyCount: 1 });
+    seedTopicCache(topic, [editableReply]);
+    const fetcher = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      prepareRequestToSend(init);
+      return Response.json(String(input).endsWith('/session/csrf') ? { csrf: 'fixture' } : { success: 'OK' });
+    });
+    const refreshTopicReplies = jest.fn(async () => 'failed' as const);
+    const hook = await renderActions({
+      fetcher,
+      refreshTopicReplies,
+      topicDetail: topic,
+      topicReplies: [editableReply]
+    });
+    await act(async () => {
+      await hook.result.current.actions.editReply(editableReply);
+      hook.result.current.topicSession.commands.composer.changeContent('已成功修改的回复');
+    });
+    await act(async () => hook.result.current.actions.submitReply());
+    expect(hook.result.current.topicSession.state.replyComposerIntent.kind).toBe('closed');
+    expect(hook.result.current.topicSession.state.replyContent).toBe('');
+    expect(fetcher.mock.calls.map(([, init]) => init?.method ?? 'GET')).toEqual(['GET', 'PUT']);
+    expect(refreshTopicReplies).toHaveBeenCalledTimes(1);
+  });
+
   it('removes a reply without a competing refetch', async () => {
     const reply: Reply = {
       author: 'alice',
@@ -3558,7 +3864,9 @@ describe('topic action query mutations', () => {
       pages: [{ items: [reply], currentPage: 2, currentOffset: 30, hasMore: false, nextPage: null }],
       pageParams: [{ kind: 'cursor', page: 2, offset: 30 }]
     });
-    const refreshTopicReplies = jest.fn(async () => 'completed');
+    const refreshTopicReplies = jest.fn<Parameters<typeof useTopicActionsController>[0]['refreshTopicReplies']>(
+      async () => 'completed'
+    );
     const invalidateQueries = jest.spyOn(appQueryClient, 'invalidateQueries');
     const alert = jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => {
       buttons?.find((button) => button.text === '删除')?.onPress?.();

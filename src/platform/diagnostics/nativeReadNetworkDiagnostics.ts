@@ -62,6 +62,68 @@ const protocols = new Set(['http/1.0', 'http/1.1', 'h2_prior_knowledge', 'h2', '
 const proxyTypes = new Set(['direct', 'http', 'socks']);
 const tlsVersions = new Set(['TLSv1.3', 'TLSv1.2', 'TLSv1.1', 'TLSv1', 'SSLv3', 'unknown']);
 const outcomes = new Set(['success', 'failure', 'canceled', 'noop', 'rollback', 'retired']);
+const eventEnums = Object.entries({
+  socketFailure: new Set(['reset', 'aborted', 'closed', 'refused', 'unreachable', 'timeout', 'broken_pipe', 'other']),
+  socketErrno: new Set([
+    'ECONNRESET',
+    'ECONNABORTED',
+    'EBADF',
+    'ENOTCONN',
+    'ECONNREFUSED',
+    'ENETUNREACH',
+    'EHOSTUNREACH',
+    'ETIMEDOUT',
+    'EPIPE',
+    'other'
+  ]),
+  cookieKind: new Set(['login', 'session', 'clearance', 'bot-management', 'connect', 'other']),
+  cfClearanceInfoResult: new Set(['success', 'unsupported', 'failed']),
+  cookieAction: new Set(['set', 'delete', 'unknown']),
+  cookieLifetime: new Set(['session', 'persistent', 'expired', 'unknown']),
+  cookieAccepted: new Set(['accepted', 'rejected', 'not_submitted', 'pending']),
+  cookieEndpoint: new Set(['auth', 'connect', 'site-config', 'categories', 'notifications', 'topic', 'feed', 'other']),
+  cookieTransport: new Set(['okhttp', 'cronet', 'webview']),
+  cookieBarrierReason: new Set([
+    'startup',
+    'source-change',
+    'surface-open',
+    'surface-close',
+    'identity-change',
+    'explicit-clear'
+  ]),
+  cookieResult: new Set([
+    'settled',
+    'persisted',
+    'flush_failed',
+    'redirect_denied',
+    'barrier_blocked',
+    'epoch_changed',
+    'login_superseded',
+    'callback_timeout',
+    'pending_write',
+    'absent',
+    'applied',
+    'source_denied',
+    'stale',
+    'canceled',
+    'baseline_changed',
+    'write_failed'
+  ]),
+  imageConsumer: new Set(['fresco', 'glide', 'svg-probe', 'save-image']),
+  imageFailure: new Set([
+    'executor_rejected',
+    'timeout',
+    'canceled',
+    'http_error',
+    'read_error',
+    'decode_error',
+    'tls_error',
+    'dns_error',
+    'network_error',
+    'unknown'
+  ]),
+  imageContentType: new Set(['image', 'svg', 'html', 'other', 'unknown'])
+});
 const identityKeys = [
   'userAgentHash',
   'callId',
@@ -227,86 +289,7 @@ export function normalizeNativeReadNetworkDiagnosticEvents(value: unknown, maxim
       output.appSessionId = input.imageSessionId;
     if (typeof input.mediaRef === 'string' && /^media-[1-9][0-9]{0,9}$/.test(input.mediaRef))
       output.mediaRef = input.mediaRef;
-    for (const [key, allowed] of Object.entries({
-      socketFailure: new Set([
-        'reset',
-        'aborted',
-        'closed',
-        'refused',
-        'unreachable',
-        'timeout',
-        'broken_pipe',
-        'other'
-      ]),
-      socketErrno: new Set([
-        'ECONNRESET',
-        'ECONNABORTED',
-        'EBADF',
-        'ENOTCONN',
-        'ECONNREFUSED',
-        'ENETUNREACH',
-        'EHOSTUNREACH',
-        'ETIMEDOUT',
-        'EPIPE',
-        'other'
-      ]),
-      cookieKind: new Set(['login', 'session', 'clearance', 'bot-management', 'connect', 'other']),
-      cfClearanceInfoResult: new Set(['success', 'unsupported', 'failed']),
-      cookieAction: new Set(['set', 'delete', 'unknown']),
-      cookieLifetime: new Set(['session', 'persistent', 'expired', 'unknown']),
-      cookieAccepted: new Set(['accepted', 'rejected', 'not_submitted', 'pending']),
-      cookieEndpoint: new Set([
-        'auth',
-        'connect',
-        'site-config',
-        'categories',
-        'notifications',
-        'topic',
-        'feed',
-        'other'
-      ]),
-      cookieTransport: new Set(['okhttp', 'cronet', 'webview']),
-      cookieBarrierReason: new Set([
-        'startup',
-        'source-change',
-        'surface-open',
-        'surface-close',
-        'identity-change',
-        'explicit-clear'
-      ]),
-      cookieResult: new Set([
-        'settled',
-        'persisted',
-        'flush_failed',
-        'redirect_denied',
-        'barrier_blocked',
-        'epoch_changed',
-        'login_superseded',
-        'callback_timeout',
-        'pending_write',
-        'absent',
-        'applied',
-        'source_denied',
-        'stale',
-        'canceled',
-        'baseline_changed',
-        'write_failed'
-      ]),
-      imageConsumer: new Set(['fresco', 'glide', 'svg-probe', 'save-image']),
-      imageFailure: new Set([
-        'executor_rejected',
-        'timeout',
-        'canceled',
-        'http_error',
-        'read_error',
-        'decode_error',
-        'tls_error',
-        'dns_error',
-        'network_error',
-        'unknown'
-      ]),
-      imageContentType: new Set(['image', 'svg', 'html', 'other', 'unknown'])
-    })) {
+    for (const [key, allowed] of eventEnums) {
       const field = closedString(input[key], allowed);
       if (field) output[key] = field;
     }

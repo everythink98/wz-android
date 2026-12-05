@@ -28,6 +28,7 @@ import { accessRequirementFromText } from '@/domain/forum/accessRequirements';
 import {
   NODESEEK_BASE_URL,
   NODESEEK_FLOORS_PER_PAGE,
+  NODESEEK_SEARCH_REJECTION_SELECTOR,
   arrayField,
   assertNodeSeekTopicIdentity,
   throwIfNodeSeekChallenge,
@@ -40,7 +41,8 @@ import {
   optionalInteger,
   parseNodeSeekPageDocument,
   resolvedNodeSeekPostPage,
-  withNodeSeekReplyPagination
+  withNodeSeekReplyPagination,
+  type NodeSeekPageDocument
 } from './protocol';
 import {
   embeddedTopics,
@@ -214,6 +216,13 @@ export async function fetchNodeSeekTextResult(
       ? parseNodeSeekPageDocument(text, response)
       : undefined;
   throwIfNodeSeekChallenge(response, text, `${BASE_URL}${path}`, pageDocument);
+  if (path.startsWith('/search?')) {
+    const message = nodeSeekSearchRejectionMessage(response, text, pageDocument);
+    if (message) {
+      rejectForumReadResponse(response);
+      throw Object.assign(new Error(message), { status: response.status });
+    }
+  }
   if (!response.ok && requestOptions.browserFetchIntent?.owner === 'account') {
     throw new Error(`HTTP ${response.status}`);
   }
@@ -224,6 +233,22 @@ export async function fetchNodeSeekTextResult(
     throw new Error(`HTTP ${response.status}`);
   }
   return { pageDocument, response, responseUrl: response.url, text };
+}
+
+function nodeSeekSearchRejectionMessage(response: Response, text: string, pageDocument?: NodeSeekPageDocument) {
+  if (/^\s*\{/.test(text)) {
+    try {
+      const data: unknown = JSON.parse(text);
+      if (isRecord(data) && data.success === false && typeof data.message === 'string') return data.message.trim();
+    } catch {
+      // Unrecognized content still goes through the HTTP and completeness checks.
+    }
+    return '';
+  }
+  if (response.ok || response.status === 404) {
+    return elementText(pageDocument?.root.querySelector(NODESEEK_SEARCH_REJECTION_SELECTOR));
+  }
+  return '';
 }
 
 export async function fetchNodeSeekJson(
@@ -1209,26 +1234,10 @@ export async function searchNodeSeek(
     });
   }
 
-  if ([...trimmedQuery].length === 1) {
-    throw Object.assign(new Error('搜索词太短，请至少输入两个字符。'), { reason: 'query-too-short' });
-  }
-
   const sourceResult = await fetchNodeSeekTextResult(
     searchPath(trimmedQuery, page, requestOptions.filter),
     requestOptions
   );
-  if (/^\s*\{/.test(sourceResult.text)) {
-    let data: unknown;
-    try {
-      data = JSON.parse(sourceResult.text);
-    } catch {
-      // Unrecognized content still goes through the search completeness check.
-    }
-    if (isRecord(data) && data.success === false && typeof data.message === 'string' && data.message.trim()) {
-      rejectForumReadResponse(sourceResult.response);
-      throw new Error(data.message.trim());
-    }
-  }
   const document = sourceResult.pageDocument ?? parseNodeSeekPageDocument(sourceResult.text);
   const parsedSearch = parseNodeSeekSearchTopics(document);
   const candidateCount = parsedSearch.candidateCount;

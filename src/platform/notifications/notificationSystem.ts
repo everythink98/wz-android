@@ -1,6 +1,14 @@
 import { Linking, NativeModules, Platform } from 'react-native';
 import * as BackgroundTask from 'expo-background-task';
-import * as Notifications from 'expo-notifications';
+import {
+  AndroidImportance,
+  AndroidNotificationVisibility,
+  getPermissionsAsync,
+  requestPermissionsAsync,
+  setNotificationChannelAsync,
+  setNotificationHandler,
+  type NotificationPermissionsStatus
+} from 'expo-notifications';
 import * as TaskManager from 'expo-task-manager';
 import type { NotificationSource } from '@/domain/forum/sourceCatalog';
 import type { NotificationState } from './notificationStore';
@@ -25,7 +33,7 @@ function notificationDigestNativeModule() {
 }
 
 export function installMessageNotificationHandler() {
-  Notifications.setNotificationHandler({
+  setNotificationHandler({
     handleNotification: async () => ({
       shouldShowBanner: true,
       shouldShowList: true,
@@ -37,12 +45,12 @@ export function installMessageNotificationHandler() {
 
 export async function ensureMessageNotificationChannel() {
   if (Platform.OS !== 'android') return;
-  await Notifications.setNotificationChannelAsync(NOTIFICATION_CHANNEL_ID, {
+  await setNotificationChannelAsync(NOTIFICATION_CHANNEL_ID, {
     name: '消息通知',
     description: 'NodeSeek、linux.do 与妖火的新消息摘要',
-    importance: Notifications.AndroidImportance.DEFAULT,
+    importance: AndroidImportance.DEFAULT,
     lightColor: NOTIFICATION_COLOR,
-    lockscreenVisibility: Notifications.AndroidNotificationVisibility.PRIVATE,
+    lockscreenVisibility: AndroidNotificationVisibility.PRIVATE,
     showBadge: true
   });
 }
@@ -52,9 +60,9 @@ let pendingAndroidPermissionRequest: Promise<boolean> | null = null;
 function requestOsNotificationPermissionSingleFlight(): Promise<boolean> {
   if (pendingAndroidPermissionRequest) return pendingAndroidPermissionRequest;
   const trace = beginDiagnosticTrace('app', 'notification-permission', { mode: 'manual' });
-  let osCall: Promise<Notifications.NotificationPermissionsStatus>;
+  let osCall: Promise<NotificationPermissionsStatus>;
   try {
-    osCall = Notifications.requestPermissionsAsync();
+    osCall = requestPermissionsAsync();
   } catch (error) {
     osCall = Promise.reject(error);
   }
@@ -80,7 +88,7 @@ function requestOsNotificationPermissionSingleFlight(): Promise<boolean> {
 export async function notificationPermissionGranted() {
   const trace = beginDiagnosticTrace('app', 'notification-permission', { mode: 'silent' });
   try {
-    const permissions = await Notifications.getPermissionsAsync();
+    const permissions = await getPermissionsAsync();
     finishDiagnosticTrace(trace, permissions.granted ? 'success' : 'blocked', {
       isGranted: permissions.granted,
       ...(!permissions.granted ? { reason: 'permission_denied' } : {})

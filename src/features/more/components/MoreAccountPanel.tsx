@@ -8,6 +8,7 @@ import {
 } from '@/domain/session/siteSessionState';
 import type { ReadGateway } from '@/sources/readGateway';
 import type { LinuxDoLevelProfile } from '@/sources/linuxdo/level';
+import { formatDiscourseLevelHeading } from '@/sources/discourse/level';
 import type { NodeSeekAttendanceBoard, NodeSeekCheckInState, NodeSeekCreditCurrency } from '@/domain/forum/accountData';
 import type { ForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { ExpandableContent, MenuButton } from '@/ui/controls/ExpandableControls';
@@ -189,10 +190,10 @@ export function MoreAccountPanel({
 
   const linuxDoLevelMeta = !linuxDoSession.canWrite
     ? '登录后查看'
-    : linuxDoLevelBusy
-      ? '读取中'
-      : linuxDoLevelProfile
-        ? `LV ${linuxDoLevelProfile.currentLevel}${linuxDoLevelProfile.targetLevel !== null ? ` → LV ${linuxDoLevelProfile.targetLevel}` : ''}`
+    : linuxDoLevelProfile
+      ? formatDiscourseLevelHeading(linuxDoLevelProfile)
+      : linuxDoLevelBusy
+        ? '读取中'
         : linuxDoLevelError || '点击读取';
 
   return (
@@ -269,7 +270,7 @@ export function MoreAccountPanel({
             <ExpandableContent expanded={linuxDoLevelExpanded} style={screenStyles.stack}>
               {linuxDoLevelContentVisited ? (
                 <LinuxDoLevelPanel
-                  key={linuxDoSession.currentUser?.id ?? 'anonymous'}
+                  key={`${linuxDoSession.currentUser?.id ?? 'anonymous'}:${runtime.read.sessionEpochs.linuxdo}`}
                   active={dataActive && linuxDoLevelExpanded}
                   busy={linuxDoLevelBusy}
                   error={linuxDoLevelError}

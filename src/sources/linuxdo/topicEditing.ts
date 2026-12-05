@@ -115,12 +115,21 @@ export async function editLinuxDoTopic(
   if (Object.keys(errors).length) return { status: 'rejected', message: Object.values(errors).join('；') };
   const save: { state: TopicEditSaveState } = { state: { kind: 'preparing', confirmed: {} } };
   let dispatch: RequestDispatchState = { mayHaveSent: false };
-  const request = async (path: string, payload: Record<string, unknown>) => {
+  const request = async ({
+    path,
+    payload,
+    openingPostEdit
+  }: {
+    path: string;
+    payload: Record<string, unknown>;
+    openingPostEdit?: true;
+  }) => {
     dispatch = { mayHaveSent: false };
     const sendWithReceipt = withRequestBeforeSend(options.fetcher, () => undefined, dispatch);
     return runLinuxDoAction({
       ...options,
       fetcher: (url, init) => (init?.method === 'PUT' ? sendWithReceipt : options.fetcher)(url, init),
+      openingPostEdit,
       request: { path, method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }
     });
   };
@@ -148,10 +157,10 @@ export async function editLinuxDoTopic(
         payload.tags = metadata.tags;
         payload.original_tags = draft.edit.original.tags || [];
       }
-      const result = await request(
-        context.permissions.title ? `/t/-/${draft.edit.topicId}.json` : `/t/${draft.edit.topicId}/tags`,
+      const result = await request({
+        path: context.permissions.title ? `/t/-/${draft.edit.topicId}.json` : `/t/${draft.edit.topicId}/tags`,
         payload
-      );
+      });
       const topic = isRecord(result) && isRecord(result.basic_topic) ? result.basic_topic : result;
       if (!isRecord(result) || !isRecord(topic) || String(topic.id) !== draft.edit.topicId)
         return { status: 'unknown', message: 'linux.do 未确认主题属性的保存结果' };
@@ -163,8 +172,10 @@ export async function editLinuxDoTopic(
     }
     if (body !== undefined) {
       save.state = { kind: 'preparing', confirmed: save.state.confirmed };
-      const result = await request(`/posts/${draft.edit.postId}.json`, {
-        post: { raw: body, original_text: draft.edit.original.body }
+      const result = await request({
+        path: `/posts/${draft.edit.postId}.json`,
+        payload: { post: { raw: body, original_text: draft.edit.original.body } },
+        openingPostEdit: true
       });
       if (
         !isRecord(result) ||

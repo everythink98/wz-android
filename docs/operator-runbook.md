@@ -379,7 +379,7 @@ instrumentation 和 `dumpsys vibrator_manager` 可验证隔离场景与系统触
 
 ### 音视频 Native 验证
 
-`patches/expo-video+57.0.3.patch` 内的 `ReaderPlaybackInstrumentedTest` 使用独立的 `expo.modules.video.test` 测试 APK；它不覆盖阅坛包，不读取真实账号，临时 WAV/MP4 在设备本地生成，只访问测试进程内的回环 Range 服务。
+`patches/expo-video+58.0.14.patch` 内的 `ReaderPlaybackInstrumentedTest` 使用独立的 `expo.modules.video.test` 测试 APK；它不覆盖阅坛包，不读取真实账号，临时 WAV/MP4 在设备本地生成，只访问测试进程内的回环 Range 服务。
 
 完成 fresh prebuild 后，先编译测试包与 Release Kotlin，再明确指定 serial 安装测试包：
 
@@ -395,7 +395,7 @@ adb -s <serial> shell am instrument -w -r -e class expo.modules.video.ReaderPlay
 
 `MORE-04` 的原生测试使用真实 OkHttp、本机受控 HTTP 服务与 source patch 中的 `DownloadResponseTest`，不操作设备：
 
-API 以已安装的 57.0.6 源码为准，升级时对照 [Expo DownloadTask 文档](https://docs.expo.dev/versions/latest/sdk/filesystem/#downloadtask) 与 [上游 NetworkTasks 实现](https://github.com/expo/expo/blob/main/packages/expo-file-system/src/NetworkTasks.ts)，重新验证 Android resumeData、暂停结算和响应写入契约。
+API 以已安装的 `expo-file-system@58.0.16` 为准，升级时对照 [Expo DownloadTask 文档](https://docs.expo.dev/versions/latest/sdk/filesystem/#downloadtask) 与 [上游 NetworkTasks 实现](https://github.com/expo/expo/blob/main/packages/expo-file-system/src/NetworkTasks.ts)，重新验证 Android resumeData、暂停结算和响应写入契约。
 
 ```powershell
 cd android
@@ -709,7 +709,7 @@ try {
 }
 ```
 
-当前 Expo 57 的 `export:embed --config` 未把参数传入实际 loader，不能用于这项对照。`EXPO_OVERRIDE_METRO_CONFIG` 必须在启动 CLI 前设置；它是 Expo 内部接口，升级时重新核对。核对两份 source map 的源文件集合及内容 hash 完全一致、四个 bootstrap factory 相同、后台任务的顶层依赖调用确实变化，再用 Android 构建实际选择的 `hermesc` 优化编译两份 bundle。模块延迟、bundle 字节数和编译耗时只属于编译证据；采用候选前仍须执行本节的零外站配对首帧对照，并单列首次非首页访问、通知/深链接与后台任务验收。
+Expo 57 的对照实测中，`export:embed --config` 未把参数传入实际 loader。`EXPO_OVERRIDE_METRO_CONFIG` 必须在启动 CLI 前设置；它是 Expo 内部接口，升级时重新核对。核对两份 source map 的源文件集合及内容 hash 完全一致、四个 bootstrap factory 相同、后台任务的顶层依赖调用确实变化，再用 Android 构建实际选择的 `hermesc` 优化编译两份 bundle。模块延迟、bundle 字节数和编译耗时只属于编译证据；采用候选前仍须执行本节的零外站配对首帧对照，并单列首次非首页访问、通知/深链接与后台任务验收。
 
 ### ReaderData SQLite 升级验收
 
@@ -927,9 +927,9 @@ adb shell am start -W -a android.intent.action.VIEW -d "exp+wz-android://open-to
 
 ### 打包基线
 
-当前打包配置由 `app.json`、plugin 和 source patch 维护：保留 RN source build、release minify 与 resource shrink；启用 `useLegacyPackaging=true`，仅对原生库做 APK ZIP 压缩，并显式设置 `enableBundleCompression=false`，保持 Hermes bundle 为 ZIP stored，避免引入 bundle 冷启动解压。原生库由系统在安装时解压，运行时加载解压后的相同库文件；APK 下载更小，但安装时需要解压且安装占用可能增加。保留 `proguard-android.txt` 的 `-dontoptimize`，不恢复 `withAndroidReleaseOptimization`、`proguard-android-optimize.txt` 或额外的 `android.r8.optimizedResourceShrinking` 开关。候选必须与同源码、同签名、同 ABI 的未压缩包分别比较 APK 大小、安装占用和本节的 Release 性能，并核对 ZIP 条目、签名、对齐及正文复制、刷新手势、公式、媒体和编辑器的真实运行。图标使用包根入口导入，`react-native-render-html` 使用锁定原版，不恢复为缩包添加的 Ramda 导入补丁，也不启用实验性全局 tree shaking。版本递增、签名、覆盖安装和验证门禁沿用下述流程。
+当前打包配置由 `app.json`、plugin 和 source patch 维护：保留 RN source build、release minify 与 resource shrink；启用 `useLegacyPackaging=true`，仅对原生库做 APK ZIP 压缩，并显式设置 `enableBundleCompression=false`，保持 Hermes bundle 为 ZIP stored，避免引入 bundle 冷启动解压。原生库由系统在安装时解压，运行时加载解压后的相同库文件；APK 下载更小，但安装时需要解压且安装占用可能增加。AGP 9 使用 `proguard-android-optimize.txt` 模板。项目通过 `extraProguardRules` 显式设置 `-dontoptimize`，并保留后台加载器的构造函数。候选必须与同源码、同签名、同 ABI 的未压缩包分别比较 APK 大小、安装占用和本节的 Release 性能，并核对 ZIP 条目、签名、对齐及正文复制、刷新手势、公式、媒体和编辑器的真实运行。图标使用包根入口导入，`react-native-render-html` 使用锁定原版，不恢复为缩包添加的 Ramda 导入补丁，也不启用实验性全局 tree shaking。版本递增、签名、覆盖安装和验证门禁沿用下述流程。
 
-fresh prebuild 后核对生成的 `android/gradle.properties` 与 `android/app/build.gradle`：`expo.useLegacyPackaging=true`、`android.enableBundleCompression=false`，默认 ProGuard 文件为 `proguard-android.txt`。未压缩对照构建只用 Gradle 参数 `-Pexpo.useLegacyPackaging=false` 覆盖原生库打包方式；其余源码、配置和签名保持相同。长期配置只从 `app.json`、plugin 和 source patch 生成。`tests/tooling/release-packaging.test.ts` 固定打包配置边界。
+fresh prebuild 后核对生成的 `android/gradle.properties` 与 `android/app/build.gradle`：`expo.useLegacyPackaging=true`、`android.enableBundleCompression=false`，默认 ProGuard 文件为 `proguard-android-optimize.txt`，同时核对生成的应用规则含 `-dontoptimize` 与 `RNHeadlessAppLoader` 的精确保留规则。未压缩对照构建只用 Gradle 参数 `-Pexpo.useLegacyPackaging=false` 覆盖原生库打包方式；其余源码、配置和签名保持相同。长期配置只从 `app.json`、plugin 和 source patch 生成。`tests/tooling/release-packaging.test.ts` 固定打包配置边界。
 
 涉及 Feed/Pager/RefreshControl 的候选，发布前执行本节前面的下拉刷新 Native 测试，并按 `tests/live/agent-live.md` 的 `LIVE-FEED-01` 验收 Tab 点击、双向滑动、回拖取消与刷新交叉操作。`npm run verify` 的 UI mock 和 app native tests 不代替这项 RN source test 或设备证据。正文长按复制按 `TOPIC-01/02/03` 的现有 owner 验收，不能以包体积下降或 App 启动成功替代。
 
@@ -959,6 +959,8 @@ npm run release:android
 脚本会执行 preflight、`npm run verify`、clean Expo prebuild、Release native 测试与编译、正式 arm64 签名构建、签名/版本校验、同代码开发签名 x86_64 Smoke 构建及 manifest 生成。原生测试复用 `scripts/native-test-plan.mjs` 的 App task spec 与 init overlay；签名构建前检查本次生成的 XML，全部指定 class 必须有实际执行的成功结果。缺失、过期、失败或全部跳过报告均阻止打包，Gradle 退出 0 或 `NO-SOURCE` 不能单独放行。签名变量只注入正式 `assembleRelease` 子进程；正式 APK 禁止 debug 签名。
 
 用户当次明确授权特殊发布、并且受影响能力及共享 seam 的定向回归已完成时，可执行 `npm run release:android -- --skip-verify --replay-directory <专项目录>`。`--skip-verify` 跳过脚本内的全量 `npm run verify`；`--replay-directory` 将 Smoke 后的默认设备 Replay 批次替换为指定目录中的 `.ad` 文件，仍先执行覆盖安装、首次安装时间与 APK_SANITY 检查。版本、clean-tree、prebuild、原生测试/编译和签名校验仍执行。只要跳过全量 `verify`，或把设备 Replay 换成专项目录，manifest 的 `verificationScope` 就记为 `targeted`。执行全量 `verify` 且使用默认 `tests/device` 目录时才记为 `full`。单独传 `--skip-verify` 仍执行默认 Replay。专项目录只放本次实际需要的回放文件，并遵守各脚本的设备与偏好前置条件；例如 Feed 手势发布可单独选择 `tests/device/feed-gesture-priority.ad`，不能把含其他专项的整个目录当成最小回归。内部交付记录必须列出实际通过的范围与未验证范围，不能沿用历史全量通过结论。GitHub push 仍按现有 CI 独立运行，不因本机特殊发布关闭 CI。
+
+发布脚本会检查 `patches/` 及其子目录中的 `.patch` 文件是否已由 Git 跟踪。传入 `--skip-verify` 时，脚本仍会在 Expo prebuild 前对已安装依赖运行 `npm run verify` 包含的严格补丁反向检查。
 
 预期产物：
 

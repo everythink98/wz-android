@@ -1,4 +1,5 @@
 import { jsonResponse } from '../../helpers/jsonResponse';
+import { nodeSeekSearchRejectionHtml } from '../../fixtures/nodeSeekSearchEvidence';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getCategories, getFeed } from '@/sources/feedRead';
 import { searchTopics } from '@/sources/searchRead';
@@ -3609,16 +3610,44 @@ describe('Android local sources', () => {
     expect(calls).not.toContain('keyword=GPT');
   });
 
-  it.each([' 一 ', '1', '🧧'])(
-    'reports a one-character site query as too short before sending it (%s)',
-    async (query) => {
-      const fetcher = vi.fn(async () => new Response('<div>搜索词太短😭</div>', { status: 404 }));
-      await expect(searchTopics({ source: 'nodeseek', query, fetcher, nodeSeekAuthenticated: true })).rejects.toThrow(
-        '搜索词太短'
-      );
-      expect(fetcher).not.toHaveBeenCalled();
-    }
-  );
+  it.each([
+    ['3 折', '无合理搜索词字段😭'],
+    [' 一 ', '搜索词太短😭']
+  ])('displays the NodeSeek search rejection page message for %s', async (query, message) => {
+    const fetcher = vi.fn(
+      async (_input: string) => new Response(nodeSeekSearchRejectionHtml(message), { status: 404 })
+    );
+
+    await expect(
+      searchTopics({ source: 'nodeseek', query, fetcher, nodeSeekAuthenticated: true })
+    ).rejects.toMatchObject({ message, status: 404 });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(new URL(fetcher.mock.calls[0]![0]).searchParams.get('q')).toBe(query.trim());
+  });
+
+  it('accepts a single-character query when NodeSeek returns results', async () => {
+    const fetcher = vi.fn(async (_input: string) =>
+      html('<ul class="post-list"><li class="post-list-item"><a href="/post-202-1">匹配的主题</a></li></ul>')
+    );
+
+    const result = await searchTopics({ source: 'nodeseek', query: '🧧', fetcher, nodeSeekAuthenticated: true });
+
+    expect(result.items.map((item) => item.id)).toEqual(['202']);
+    expect(new URL(fetcher.mock.calls[0]![0]).searchParams.get('q')).toBe('🧧');
+  });
+
+  it('keeps HTTP 404 for NodeSeek search when the error page has no recognized notice', async () => {
+    const fetcher = vi.fn(
+      async () =>
+        new Response('<div id="nsk-body"><div id="nsk-body-left"><div><div>Unrelated page</div></div></div></div>', {
+          status: 404
+        })
+    );
+
+    await expect(
+      searchTopics({ source: 'nodeseek', query: 'missing', fetcher, nodeSeekAuthenticated: true })
+    ).rejects.toThrow('HTTP 404');
+  });
 
   it('keeps NodeSeek site search enabled for short AI terms', async () => {
     const fetcher = routeFetcher([
@@ -3759,14 +3788,13 @@ describe('Android local sources', () => {
     });
   });
 
-  it('preserves a NodeSeek search business rejection returned through the browser with status 200', async () => {
-    // The captured search response body is reused even when the bridge has no HTTP error status.
-    const response = forumBrowserResponse('{"success":false,"message":"每隔2秒可以操作一次"}', false);
+  it.each([200, 429])('preserves an explicit NodeSeek search JSON rejection with status %i', async (status) => {
+    const body = '{"success":false,"message":"每隔2秒可以操作一次"}';
+    const response = status === 200 ? forumBrowserResponse(body, false) : new Response(body, { status });
     const fetcher = vi.fn(async (_input: string) => response);
-    expect(response.status).toBe(200);
 
     const request = searchTopics({ source: 'nodeseek', query: 'AI', fetcher, nodeSeekAuthenticated: true });
-    await expect(request).rejects.toThrow(new Error('每隔2秒可以操作一次'));
+    await expect(request).rejects.toMatchObject({ message: '每隔2秒可以操作一次', status });
     await expect(request).rejects.not.toMatchObject({ reason: 'cloudflare' });
     expect(fetcher).toHaveBeenCalledTimes(1);
     expect(fetcher.mock.calls[0]?.[0]).toBe('https://www.nodeseek.com/search?q=AI');

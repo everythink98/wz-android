@@ -232,12 +232,14 @@ async function fetchYaohuoActionHtml({
 export async function runYaohuoAction({
   request,
   fetcher = fetch,
+  deleteReplyCommitFetcher = fetcher,
   signal,
   timeoutMs,
   trace
 }: {
   request: YaohuoActionRequest;
   fetcher?: Fetcher;
+  deleteReplyCommitFetcher?: Fetcher;
   signal?: AbortSignal;
   timeoutMs?: number;
   trace?: DiagnosticTrace;
@@ -245,6 +247,9 @@ export async function runYaohuoAction({
   const requestUrl = new URL(request.path, YAOHUO_BASE_URL);
   const isReply = request.method === 'POST' && YAOHUO_REPLY_PATH_PATTERN.test(requestUrl.pathname);
   const isVote = request.method === 'POST' && YAOHUO_VOTE_PATH_PATTERN.test(requestUrl.pathname);
+  const isReplyDelete = request.method === 'GET' && YAOHUO_REPLY_DELETE_PATH_PATTERN.test(requestUrl.pathname);
+  const directDeleteCommit = isReplyDelete && requestUrl.searchParams.get('action')?.toLowerCase() === 'godel';
+  if (isReplyDelete) request = { ...request, path: normalizeYaohuoReplyDeletePath(request.path) };
   if (isReply) {
     const body = new URLSearchParams(request.body);
     const topicId = body.get('id') || '';
@@ -403,23 +408,23 @@ export async function runYaohuoAction({
   }
   let { html, responseUrl } = await fetchYaohuoActionHtml({
     request,
-    fetcher,
+    fetcher: directDeleteCommit ? deleteReplyCommitFetcher : fetcher,
     path: request.path,
     signal,
     timeoutMs
   });
 
-  if (request.method === 'GET' && YAOHUO_REPLY_DELETE_PATH_PATTERN.test(requestUrl.pathname)) {
+  if (isReplyDelete && !directDeleteCommit) {
     const confirmationPath = deleteConfirmationPath(html, requestUrl, responseUrl);
     if (confirmationPath) {
       ({ html, responseUrl } = await fetchYaohuoActionHtml({
         request,
-        fetcher,
+        fetcher: deleteReplyCommitFetcher,
         path: confirmationPath,
         signal,
         timeoutMs
       }));
-    } else if (requestUrl.searchParams.get('action')?.toLowerCase() !== 'godel') {
+    } else {
       const tip = parseHtml(html).querySelector('.tip');
       if (tip) assertYaohuoActionSuccess(elementText(tip), true);
       return { status: 'unknown', message: YAOHUO_ACTION_UNKNOWN_MESSAGE };
@@ -446,14 +451,5 @@ export async function runYaohuoAction({
     return { status: 'unknown', message: YAOHUO_ACTION_UNKNOWN_MESSAGE };
   }
 
-  return actionMessage(
-    html,
-    isReply
-      ? 'reply'
-      : request.method === 'GET' && YAOHUO_REPLY_DELETE_PATH_PATTERN.test(requestUrl.pathname)
-        ? 'delete'
-        : isVote
-          ? 'vote'
-          : undefined
-  );
+  return actionMessage(html, isReply ? 'reply' : isReplyDelete ? 'delete' : isVote ? 'vote' : undefined);
 }

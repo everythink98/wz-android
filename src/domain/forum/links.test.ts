@@ -32,7 +32,7 @@ describe('forum links', () => {
     'https://www.yaohuo.me/bbs-321.html',
     'https://www.yaohuo.me/bbs/book_re.aspx?id=321&page=3'
   ])('does not create a location from an ordinary topic or page link: %s', (href) => {
-    expect(parseForumTopicDestination(href)?.topic).toBeTruthy();
+    expect(parseForumTopicDestination(href)?.topic).toMatchObject({ isSummaryPlaceholder: true, createdAt: '' });
     expect(parseForumTopicDestination(href)?.location).toBeUndefined();
   });
   it('keeps the exact Yaohuo full-reply floor from the original link', () => {

@@ -1,5 +1,13 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createEmptyReaderData, mergeReaderData, topicKey, userSummary } from './readerData';
+import {
+  createEmptyReaderData,
+  mergeReaderData,
+  readReaderBackupContent,
+  sanitizeReaderData,
+  topicKey,
+  userSummary,
+  validateStoredReaderData
+} from './readerData';
 import {
   MAX_BACKUP_JSON_BYTES,
   assertBackupJsonSize,
@@ -9,6 +17,91 @@ import {
 import type { Topic } from '@/domain/forum/models';
 
 describe('reader JSON backup', () => {
+  it('drops private LinuxDo topics and matching cross-collection tombstones on export, import and migration', () => {
+    const data = createEmptyReaderData();
+    const topic: Topic = {
+      source: 'linuxdo',
+      id: '7',
+      title: 'Private conversation',
+      author: 'alice',
+      createdAt: '',
+      url: 'https://linux.do/t/7',
+      isPrivateMessage: true
+    };
+    const record = { topic, savedAt: '2026-05-20T00:00:00Z' };
+    data.favorites['linuxdo:7'] = record;
+    data.deletedRecords.history['linuxdo:7'] = record.savedAt;
+    data.deletedRecords.history['linuxdo:9'] = record.savedAt;
+    const publicTopic = { ...topic, id: '8', url: 'https://linux.do/t/8', title: 'Public', isPrivateMessage: false };
+    data.history['linuxdo:8'] = { ...record, topic: publicTopic };
+
+    const exported: typeof data = JSON.parse(exportReaderBackupJson(data));
+    for (const result of [
+      exported,
+      parseReaderBackupJson(JSON.stringify(data)),
+      readReaderBackupContent(data),
+      sanitizeReaderData(data),
+      validateStoredReaderData(data)
+    ]) {
+      expect(result.favorites).toEqual({});
+      expect(Object.keys(result.history)).toEqual(['linuxdo:8']);
+      expect(result.deletedRecords.history).toEqual({ 'linuxdo:9': record.savedAt });
+    }
+  });
+
+  it.each(['null', '"2026-05-20T00:00:00Z"'])('rejects a __proto__ tombstone with value %s', (value) => {
+    const json = `{"version":2,"deletedRecords":{"history":{"__proto__":${value}}}}`;
+    expect(() => parseReaderBackupJson(json)).toThrow('备份格式不兼容');
+  });
+
+  it('rejects a valid-date __proto__ tombstone during legacy migration', () => {
+    const raw: unknown = JSON.parse('{"version":2,"deletedRecords":{"history":{"__proto__":"2026-05-20T00:00:00Z"}}}');
+    expect(() => validateStoredReaderData(raw)).toThrow('删除标记');
+  });
+
+  it('rejects a reserved private favorite key with a matching dated tombstone on import', () => {
+    const data = {
+      ...createEmptyReaderData(),
+      favorites: {
+        ['__proto__']: {
+          topic: {
+            source: 'linuxdo',
+            id: '7',
+            title: 'Private conversation',
+            author: 'alice',
+            createdAt: '',
+            url: 'https://linux.do/t/7',
+            isPrivateMessage: true
+          },
+          savedAt: '2026-05-20T00:00:00Z'
+        }
+      },
+      deletedRecords: { history: { ['__proto__']: '2026-05-20T00:00:00Z' } }
+    };
+
+    expect(() => parseReaderBackupJson(JSON.stringify(data))).toThrow('备份格式不兼容');
+    expect(() => validateStoredReaderData(data)).toThrow('本机主题记录');
+    const exported = JSON.parse(exportReaderBackupJson(data));
+    expect(Object.keys(exported.favorites)).toEqual([]);
+    expect(Object.keys(exported.deletedRecords.history)).toEqual([]);
+  });
+
+  it('imports whitespace-only titles from a verified counterpart or a deterministic fallback', () => {
+    const data = createEmptyReaderData();
+    const topic: Topic = { source: 'v2ex', id: '7', title: ' ', author: 'alice', url: '/t/7', createdAt: '' };
+    const record = { topic, savedAt: '2026-05-20T00:00:00Z', visitCount: 4 };
+    data.history['v2ex:7'] = record;
+    data.history['v2ex:8'] = { ...record, topic: { ...topic, id: '8', url: '/t/8' } };
+    data.favorites['v2ex:7'] = { ...record, topic: { ...topic, title: 'Known title' } };
+
+    expect(parseReaderBackupJson(JSON.stringify(data)).history).toMatchObject({
+      'v2ex:7': { topic: { title: 'Known title' }, visitCount: 4 },
+      'v2ex:8': { topic: { title: 'V2EX 主题 #8' }, visitCount: 4 }
+    });
+    data.history['v2ex:9'] = record;
+    expect(() => parseReaderBackupJson(JSON.stringify(data))).toThrow('备份格式不兼容');
+  });
+
   it.each([
     [undefined, undefined],
     [0, 0],

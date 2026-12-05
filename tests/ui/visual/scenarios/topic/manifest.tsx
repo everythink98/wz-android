@@ -2,7 +2,7 @@ import { useMemo, useRef, useState } from 'react';
 import { inactivePostInteractionActions } from '../../../topicInteractionFixture';
 import { createStardustPayments } from '@/features/topic/actions/stardustPayments';
 import { NodeSeekStardustCard } from '@/features/topic/components/NodeSeekStardustCard';
-import { findNodeHandle, Pressable, Text, useWindowDimensions, View } from 'react-native';
+import { findNodeHandle, Pressable, Text, useWindowDimensions, View, type ViewInstance } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import type { FlashListRef } from '@shopify/flash-list';
 
@@ -533,7 +533,7 @@ function findBubbleLayout(node: ProofElement): ProofElement | undefined {
 }
 
 function BoostRecyclingScenario() {
-  const root = useRef<View>(null);
+  const root = useRef<ViewInstance>(null);
   const previous = useRef<{ tag: number; frame: string } | null>(null);
   const [postId, setPostId] = useState(201);
   const [narrow, setNarrow] = useState(false);

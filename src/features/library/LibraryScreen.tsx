@@ -11,7 +11,8 @@ import {
   useWindowDimensions,
   View,
   type GestureResponderEvent,
-  type ViewStyle
+  type ViewStyle,
+  type ViewInstance
 } from 'react-native';
 import { FlashList, type FlashListRef, type ListRenderItem } from '@shopify/flash-list';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -245,8 +246,8 @@ export const LibraryScreen = memo(function LibraryScreen({
   const favoriteListRef = useRef<FlashListRef<FollowedUserRecord | LibraryListItem> | null>(null);
   const historyListRef = useRef<FlashListRef<FollowedUserRecord | LibraryListItem> | null>(null);
   const userListRef = useRef<FlashListRef<FollowedUserRecord | LibraryListItem> | null>(null);
-  const favoriteCategoryMenuTriggerRef = useRef<View>(null);
-  const historyCategoryMenuTriggerRef = useRef<View>(null);
+  const favoriteCategoryMenuTriggerRef = useRef<ViewInstance>(null);
+  const historyCategoryMenuTriggerRef = useRef<ViewInstance>(null);
   const categoryMenuRequestRef = useRef(0);
   const [categoryMenu, setCategoryMenu] = useState<{
     tab: 'favorites' | 'history';

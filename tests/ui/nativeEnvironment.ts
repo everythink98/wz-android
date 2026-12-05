@@ -1,9 +1,10 @@
-import { NativeModules, View } from 'react-native';
+import { nativeHostMocks } from './nativeHostMocks';
+import { NativeModules } from 'react-native';
 import type { NotificationChannelGroupManager, NotificationChannelManager } from 'expo-notifications';
 
 // The RN preset retains every clock read, measured view and animation callback in Jest call history.
 globalThis.performance.now = Date.now;
-View.prototype.measure = () => {};
+nativeHostMocks.view.measure = () => {};
 const animator = NativeModules.NativeAnimatedModule;
 animator.startAnimatingNode = animator.startAnimatingNode.getMockImplementation();
 
@@ -16,7 +17,7 @@ delete proxy.modulesConstants.ExpoGo;
 delete NativeModules.ExpoGo;
 delete globalThis.expo.modules.ExpoGo;
 
-// SDK 57 registers this Android module; the bundled Jest schema has not included it yet.
+// The bundled schema omits these Android notification channels and topic subscriptions.
 const channels: NotificationChannelManager = {
   getNotificationChannelsAsync: jest.fn(async () => []),
   getNotificationChannelAsync: jest.fn(async () => null),
@@ -32,6 +33,10 @@ const channelGroups: NotificationChannelGroupManager = {
 for (const [name, module] of Object.entries({
   ExpoNotificationChannelManager: channels,
   ExpoNotificationChannelGroupManager: channelGroups,
+  // SDK 58 replaces its default foreground handler using the native subscription's remove().
+  ExpoNotificationsHandlerModule: Object.assign(new globalThis.expo.NativeModule(), {
+    handleNotificationAsync: jest.fn(async () => undefined)
+  }),
   ExpoTopicSubscriptionModule: {
     subscribeToTopicAsync: jest.fn(async (_topic: string) => null),
     unsubscribeFromTopicAsync: jest.fn(async (_topic: string) => null)

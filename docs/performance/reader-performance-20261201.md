@@ -379,7 +379,7 @@ Android 15 专机冷启动后，用 Android WebView 124、真实 Gboard 和应�
 - **甩动时出现空白带。** FlashList 2.3.3 修复了列表预测窗口可能遗漏屏内行的问题。上游复现将预渲染距离设为 0，而本项目的详情页设为 720 个布局单位，较窄一侧预留 432。现有实帖记录缺少逐帧的列表偏移、速度和已挂载行边界，也未取得上游描述的空白带。这些证据不足以把重图回滚慢帧归给窗口预测。[FlashList #2510](https://github.com/Shopify/flash-list/pull/2510) · [详情页的列表参数](../../src/ui/list/performance.ts)
 - **模拟器纹理上传。** gfxstream 上有 Windows/NVIDIA 宿主中 Vulkan 上传缓慢的复现和修复。本项目这批 GLES 长帧在绘制命令区间没有对应的上传标记。模拟器的客体 OpenGL 编码本身可以产生大量追踪事件，故另用同一成品切换追踪配置核验。[gfxstream #198](https://github.com/google/gfxstream/issues/198) · [gfxstream #209](https://github.com/google/gfxstream/pull/209) · [Perfetto 对 atrace 观测开销的说明](https://github.com/google/perfetto/blob/main/docs/getting-started/atrace.md)
 
-移植图片改动时，还复现了上游评审提到的生命周期问题。换图回调在主线程排队期间，如果当前 Activity 已经切走，直接移植的写法会在创建备用视图时抛出 `MissingActivity`。本项目改为沿用首个视图的 Android `Context`。同一测试先复现异常，修复后能正常显示第二及第三张图，两张原生视图共用原有主题。[Expo 的评审记录](https://github.com/expo/expo/pull/53171) · [项目补丁与回归测试](../../patches/expo-image+57.0.4.patch)
+移植图片改动时，还复现了上游评审提到的生命周期问题。换图回调在主线程排队期间，如果当前 Activity 已经切走，直接移植的写法会在创建备用视图时抛出 `MissingActivity`。本项目改为沿用首个视图的 Android `Context`。同一测试先复现异常，修复后能正常显示第二及第三张图，两张原生视图共用原有主题。[Expo 的评审记录](https://github.com/expo/expo/pull/53171) · [项目补丁与回归测试](../../patches/expo-image+58.0.19.patch)
 
 ### 本轮集成检查
 

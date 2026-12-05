@@ -97,7 +97,7 @@ export const ComposerKeyboardHost = forwardRef<ComposerKeyboardHostHandle, HostP
           return Promise.resolve();
         }
         const tag = findNodeHandle(nativeRef.current);
-        if (tag === null) return Promise.reject(new Error('键盘容器尚未准备好，请重试'));
+        if (tag == null) return Promise.reject(new Error('键盘容器尚未准备好，请重试'));
         const id = ++sequence.current;
         return new Promise<void>((resolve, reject) => {
           const abort = () => finish('键盘交接已取消，请重新选择', true);

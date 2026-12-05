@@ -13,7 +13,7 @@ import {
   useRef,
   useState
 } from 'react';
-import { type NativeSyntheticEvent, Platform, StyleSheet, View, type ViewProps } from 'react-native';
+import { type NativeSyntheticEvent, Platform, StyleSheet, View, type ViewProps, type ViewInstance } from 'react-native';
 import Animated, { cancelAnimation, type SharedValue, useEvent, useSharedValue } from 'react-native-reanimated';
 import { useTopicSelectionBackReport } from '../useTopicRouteBeforeRemove';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
@@ -49,7 +49,7 @@ type NativeForumSelectionProps = {
   onSelectionError?: (event: NativeSyntheticEvent<{ code: string; revision: string }>) => void;
 };
 
-type NativeForumSelectionRef = View & { cancelSelection?: () => Promise<void> };
+type NativeForumSelectionRef = ViewInstance & { cancelSelection?: () => Promise<void> };
 
 type NativeSelectionComponent = ComponentType<
   NativeForumSelectionProps & { ref?: RefObject<NativeForumSelectionRef | null> }
@@ -352,7 +352,7 @@ export function useTopicSelectionHorizontalTarget(offset: SharedValue<number>, m
 
 export function useTopicSelectionRowRef(rowKey?: string) {
   const { enabled, sessionKey } = useContext(TopicSelectionContext);
-  const ref = useRef<View>(null);
+  const ref = useRef<ViewInstance>(null);
   return {
     active: enabled,
     nativeID: enabled && rowKey ? `topic-selection-${hashRevision([sessionKey, rowKey])}` : undefined,

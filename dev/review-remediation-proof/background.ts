@@ -25,7 +25,7 @@ type Config = { token: string; mode: 'success' | 'deadline'; run: number };
 function write(config: Config, checkpoint: string, evidence: object = {}) {
   const file = receiptFile();
   file.create({ overwrite: true });
-  file.write(
+  file.writeSync(
     JSON.stringify({
       ...diagnosticBuildContext(),
       ...config,
@@ -113,7 +113,7 @@ TaskManager.defineTask(taskName, async () => {
     check(config.mode === 'success' || config.mode === 'deadline', 'Invalid mode');
     check(Number.isSafeInteger(config.run) && config.run > 0, 'Invalid periodic run sequence');
     check(AppState.currentState === 'background', 'Task did not start in the background');
-    configFile().write(JSON.stringify(config));
+    await configFile().write(JSON.stringify(config));
     write(config, 'running', { startedAt, states });
     const before = JSON.stringify(await loadNotificationState());
     const worker = runNotificationBackgroundWorker({
@@ -177,7 +177,7 @@ export async function prepareBackgroundProof(mode: 'success' | 'deadline' | 'cle
   await saveNotificationState(state);
   const config = { token, mode, run: 0 };
   configFile().create({ overwrite: true });
-  configFile().write(JSON.stringify(config));
+  await configFile().write(JSON.stringify(config));
   await BackgroundTask.registerTaskAsync(taskName, { minimumInterval: 15 });
   check(await TaskManager.isTaskRegisteredAsync(taskName), 'Background task registration failed');
   write(config, 'ready');

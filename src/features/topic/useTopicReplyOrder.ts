@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
-import type { View, ViewStyle } from 'react-native';
+import type { ViewInstance, ViewStyle } from 'react-native';
 import type { FlashListRef } from '@shopify/flash-list';
 import type { ReplyOrder, SourceErrorInfo } from '@/domain/forum/models';
 import type { DiagnosticFields } from '@/platform/diagnostics/diagnosticPolicy';
@@ -25,7 +25,7 @@ export function useTopicReplyOrder({
   active: boolean;
   windowHeight: number;
   windowWidth: number;
-  trigger: RefObject<View | null>;
+  trigger: RefObject<ViewInstance | null>;
   order: ReplyOrder;
   changeOrder: (order: ReplyOrder) => void;
   listReady: boolean;

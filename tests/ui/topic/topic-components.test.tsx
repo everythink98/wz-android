@@ -864,7 +864,7 @@ describe('Topic real child components', () => {
     const load = jest.fn(async () => {
       throw new Error('每天最多进行500次星辰记录查询');
     });
-    const pay = jest.fn(async () => 'canceled' as const);
+    const pay = jest.fn<TopicActionsController['payNodeSeekStardust']>(async () => 'canceled');
     const view = await render(<NodeSeekStardustCard actions={stardustActions(load, pay)} receive={receive} />);
 
     expect(view.queryByText('正在读取付款状态…')).toBeNull();

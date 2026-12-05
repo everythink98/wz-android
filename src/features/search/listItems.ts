@@ -1,11 +1,13 @@
 import { nextPagePosition } from '@/domain/forum/pagination';
-import type { SearchTopic, Source, SourceErrorKind } from '@/domain/forum/models';
+import type { LinuxDoSearchContinuation, SearchTopic, Source, SourceErrorKind } from '@/domain/forum/models';
+import { topicKey } from '@/domain/reader/readerData';
 import type { AuthNotice } from '@/domain/session/siteSessionPrompts';
 
 export type SearchGroup = {
   source: Source;
   label: string;
   items: SearchTopic[];
+  noMatches?: true;
   externalSearchUrl?: string;
   error?: string;
   errorKind?: SourceErrorKind | 'invalid-query';
@@ -16,6 +18,7 @@ export type SearchGroup = {
   settled?: boolean;
   hasMore?: boolean;
   nextPage?: number | null;
+  continuation?: LinuxDoSearchContinuation;
 };
 
 type RemoteSearchAction =
@@ -39,7 +42,7 @@ export type SearchListItem =
   | { type: 'groupEmpty'; group: SearchGroup }
   | { type: 'groupLoadMore'; group: SearchGroup; page: number }
   | { type: 'groupPageStatus'; group: SearchGroup; page: number }
-  | { type: 'topic'; topic: SearchTopic; groupSource?: Source };
+  | { type: 'topic'; topic: SearchTopic; groupSource?: Source; key: string };
 
 function shouldRenderAuthNotice(group: SearchGroup) {
   return Boolean(group.authNotice && group.authNotice.tone !== 'neutral');
@@ -128,9 +131,28 @@ export function buildSearchListItems({
       items.push({ type: 'externalSearch', group, url: group.externalSearchUrl });
       continue;
     }
+    const continueBeforeRelated =
+      mode === 'source' &&
+      group.source === 'linuxdo' &&
+      group.hasMore &&
+      group.nextPage &&
+      !group.error &&
+      !group.loading &&
+      hasTopics &&
+      group.items.every((topic) => topic.isAiGenerated);
+    if (continueBeforeRelated) items.push({ type: 'groupEmpty', group });
     const visibleTopics = mode === 'overview' ? group.items.slice(0, 2) : group.items;
+    const occurrences = new Map<string, number>();
     for (const topic of visibleTopics) {
-      items.push({ type: 'topic', topic, groupSource: group.source });
+      const topicIdentity = topicKey(topic);
+      const occurrence = occurrences.get(topicIdentity) ?? 0;
+      occurrences.set(topicIdentity, occurrence + 1);
+      items.push({
+        type: 'topic',
+        topic,
+        groupSource: group.source,
+        key: `topic:${group.source}:${topicIdentity}:${occurrence}`
+      });
     }
     if (group.loading) {
       if (mode === 'source') items.push({ type: 'groupLoading', group });
@@ -143,7 +165,7 @@ export function buildSearchListItems({
       if (showError) items.push({ type: 'groupError', group });
       continue;
     }
-    if (mode === 'source' && hasTopics && group.hasMore && group.nextPage) {
+    if (mode === 'source' && hasTopics && group.hasMore && group.nextPage && !continueBeforeRelated) {
       items.push({ type: 'groupLoadMore', group, page: group.nextPage });
     }
   }

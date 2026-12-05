@@ -17,7 +17,7 @@ import {
   isDiscourseSearchFilter,
   type SourceSearchFilter
 } from '@/domain/forum/searchFilters';
-import type { Category, SearchResponse, SearchTopic, Source } from '@/domain/forum/models';
+import type { Category, LinuxDoSearchContinuation, SearchResponse, SearchTopic, Source } from '@/domain/forum/models';
 import type { Fetcher } from '@/platform/network/request';
 import { copySourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import { dispatchSourceRead } from './readAggregation';
@@ -57,6 +57,7 @@ export async function searchTopics({
   query,
   limit = source === 'yaohuo' ? 30 : 20,
   page = 1,
+  continuation,
   categories = [],
   fetcher,
   nodeSeekAuthenticated,
@@ -71,6 +72,7 @@ export async function searchTopics({
   query: string;
   limit?: number;
   page?: number;
+  continuation?: LinuxDoSearchContinuation;
   categories?: Category[];
   fetcher?: Fetcher;
   nodeSeekAuthenticated?: boolean;
@@ -114,6 +116,7 @@ export async function searchTopics({
           fetcher,
           limit,
           page,
+          continuation,
           signal,
           timeoutMs
         }

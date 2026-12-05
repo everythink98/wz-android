@@ -78,9 +78,9 @@ Topic 内容守恒由共享 compiler 的 Vitest 契约拥有：同一 fixture �
 
 依赖补丁的 canonical 安装证据不是源码字符串：已执行 postinstall 的依赖树由 `tests/tooling/patch-artifacts.test.ts` 对全部 `patches/*.patch` 运行 `git apply --reverse --check --unsafe-paths`。补丁发生变化时，还必须先在 `npm ci --ignore-scripts` 的干净依赖上逐个执行 forward `git apply --check --unsafe-paths`，再运行真实 postinstall 与 reverse gate。
 
-`package.json` 的 `expo.install.exclude` 只固定项目自行选择的版本，不构成兼容通过。每次升级下列包时必须按真实 consumer 取证；没有对应设备证据就记 `NOT_VERIFIED`，不能用 `expo-doctor` 通过代替。
+Expo SDK 58 仅将 AsyncStorage 排除在自动版本对齐之外。项目使用 `3.1.1` 读取既有数据，SDK 建议的 `2.2.0` 会降级。下表列出各原生依赖的产品入口及升级验收要求。缺少对应设备证据时记 `NOT_VERIFIED`。
 
-| 排除包 | 产品 owner | 最低升级证据 |
+| 原生依赖 | 产品 owner | 最低升级证据 |
 | --- | --- | --- |
 | `@react-native-async-storage/async-storage` | `DATA-01/02`、`ACCOUNT-01`、`NOTIFY-*` | Store 单测；保留数据覆盖安装后冷启，核对 ReaderData、设置、会话和通知水位。 |
 | `@react-native-community/datetimepicker` | `SEARCH-03` | V2EX/Discourse 日期筛选 UI；匹配 APK 打开、取消和确认，核对筛选值与键盘/弹层几何。 |
@@ -181,6 +181,8 @@ Jest 的 `it.failing`/`test.failing` 与 Vitest 的 `it.fails`/`test.fails` 只�
 ## 六、范围与授权
 
 产品/runtime 改动在开始前从 `docs/product-map.md` 选择受影响 capability ID，并沿共享 seam 展开 sibling 入口。纯测试、文档或治理改动记录 evidence owner，不强行选择产品 capability。
+
+产品 Bug 按 `AGENTS.md` 的顺序核对实际触发条件、根因和受影响范围。回归至少包含修前失败、修后通过的同一断言，以及受影响原有功能的用户可见结果。WebView 局部闪现以故障位置处的设备画面判定，浏览器内部截图用于定位绘制环节。linux.do 红包另外核对登录账号的本人金额、公开封面、进入活动页和返回位置。图集保存的 PNG 导出与系统相册写入分别记录。入口见 [产品地图](product-map.md)，既有对照见 `REG-TOPIC-227`。
 
 测试和验收默认只读，不授权真实发帖、回复、编辑、删除、点赞、投票、收藏切换、清 Cookie、清 App 数据、卸载或模拟器重置。需要真实写入时必须逐项取得用户明确授权，并绑定对象、动作和停止条件。
 

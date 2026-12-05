@@ -12,7 +12,16 @@ import {
   StackActions
 } from '@react-navigation/native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
-import { AppState, DeviceEventEmitter, Keyboard, Platform, ScrollView, StyleSheet, Text } from 'react-native';
+import {
+  AppState,
+  DeviceEventEmitter,
+  Keyboard,
+  Platform,
+  ScrollView,
+  StyleSheet,
+  Text,
+  type ScrollViewInstance
+} from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { recordUserInteraction, userPresent } from '@/platform/network/userPresence';
 import { createEmptyReaderData, type ReaderSettings } from '@/domain/reader/readerData';
@@ -32,7 +41,7 @@ import { SearchRoute } from '@/features/search/SearchRoute';
 import { SearchRouteRuntimeProvider, type SearchRouteRuntimeValue } from '@/features/search/SearchRouteRuntime';
 import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
 import { defaultScheduler, notifyManager } from '@tanstack/react-query';
-import type { ReadGateway } from '@/sources/readGateway';
+import { createReadGateway, type ReadGateway } from '@/sources/readGateway';
 import { ReaderStyleProvider } from '@/ui/theme/ReaderStyleProvider';
 import { resolveReaderStyleSettings, createTheme, readerRadii } from '@/ui/theme/tokens';
 
@@ -627,6 +636,102 @@ describe('Search state', () => {
     expect(props.onSearch).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { pageKind: 'origin page', verify: false },
+    { pageKind: 'numeric page', verify: true },
+    { pageKind: 'origin page', verify: true },
+    { pageKind: 'buffered page', verify: true }
+  ] as const)('continues the LinuxDo preview for $pageKind (verification: $verify)', async ({ pageKind, verify }) => {
+    const enabledSources = ['linuxdo', 'v2ex'] as const;
+    const sessionViewModels = projectTestAccountSessions(
+      createSiteSessionStates({
+        linuxdo: {
+          site: 'linuxdo',
+          status: 'logged-in',
+          isVerifying: false,
+          cookieSummary: [],
+          currentUser: testAccountUser('linuxdo')
+        }
+      })
+    );
+    const tail = { ...linuxTopic, id: '104', title: '下一原站页的主题' };
+    const continuation =
+      pageKind === 'numeric page'
+        ? undefined
+        : pageKind === 'buffered page'
+          ? { page: 2, offset: 15, bufferedPage: { rawItems: [tail], hasMore: false } }
+          : { page: 3, offset: 0 };
+    let needsVerification = verify;
+    const searchTopics = jest.fn<ReadGateway['searchTopics']>(async ({ source, page }) => {
+      if (source === 'v2ex') return { items: [], errors: {}, hasMore: false };
+      if (page === 2 && needsVerification) {
+        needsVerification = false;
+        return {
+          items: [],
+          errors: {
+            linuxdo: { kind: 'verification-required', message: 'linux.do 需要验证', verificationRequired: true }
+          },
+          hasMore: false,
+          nextPage: null
+        };
+      }
+      if (page === 2) return { items: [linuxTopic, tail], errors: {}, hasMore: false, nextPage: null };
+      return { items: [linuxTopic, linuxTopic], errors: {}, hasMore: true, nextPage: 2, continuation };
+    });
+    const runtime = createSearchRouteRuntime({
+      readerData: contentSourceReaderData(enabledSources),
+      sessionViewModels,
+      readGateway: {
+        searchTopics,
+        getReadPlan: (source: Source, operation: ForumReadOperation) =>
+          routeReadPlan(source, operation, enabledSources, sessionViewModels)
+      } as unknown as ReadGateway
+    });
+    const view = await render(
+      <SearchRouteRuntimeProvider value={runtime}>
+        <SearchRoute />
+      </SearchRouteRuntimeProvider>
+    );
+    await fireEvent.changeText(view.getByLabelText('搜索关键词'), 'android');
+    await fireEvent.press(view.getByLabelText('提交搜索'));
+    await fireEvent.press(await view.findByLabelText('查看 linux.do 全部搜索结果'));
+    expect(view.getAllByText(linuxTopic.title)).toHaveLength(2);
+    expect(await view.findByTestId('search-load-more-linuxdo-page-2')).toBeTruthy();
+    const sentinel = visibleLoadMore(
+      {
+        source: 'linuxdo',
+        label: 'linux.do',
+        items: [linuxTopic, linuxTopic],
+        hasMore: true,
+        nextPage: 2
+      },
+      2,
+      2
+    );
+    await fireEvent(view.getByTestId('search-complete'), 'scrollBeginDrag');
+    await fireEvent(view.getByTestId('search-complete'), 'viewableItemsChanged', {
+      viewableItems: [sentinel],
+      changed: [sentinel]
+    });
+    const verification = jest.mocked(runtime.account.showLinuxDoVerification);
+    if (verify) {
+      await waitFor(() => expect(verification).toHaveBeenCalledTimes(1));
+      const recovery = verification.mock.calls[0]?.[1];
+      await act(async () => {
+        await expect(recovery?.resume()).resolves.toBe('completed');
+      });
+    }
+    expect(await view.findByText(tail.title)).toBeTruthy();
+    expect(view.getAllByText(linuxTopic.title)).toHaveLength(2);
+    const requests = searchTopics.mock.calls.map(([input]) => input).filter((input) => input.source === 'linuxdo');
+    expect(requests.map(({ page, continuation }) => [page, continuation])).toEqual([
+      [1, undefined],
+      [2, continuation],
+      ...(verify ? [[2, continuation]] : [])
+    ]);
+    expect(verification).toHaveBeenCalledTimes(verify ? 1 : 0);
+  });
+
   it('pauses the retained AI loading animation on blur without replacing its pending result', async () => {
     appQueryClient.clear();
     const enabledSources = ['linuxdo'] as const;
@@ -695,6 +800,141 @@ describe('Search state', () => {
       mockSearchFocused = true;
       await act(async () => appQueryClient.cancelQueries());
       await view.unmount();
+    }
+  });
+
+  it.each([
+    { query: 'Android', standard: 'matches', related: true },
+    { query: 'wzregzeroq9h2j5', standard: 'empty', related: true },
+    { query: 'Android min_posts:999999', standard: 'empty', related: false },
+    { query: 'filtered window -hidden', standard: 'next-page', related: true },
+    { query: 'failed ordinary search', standard: 'error', related: true }
+  ])('shows the settled linux.do results for $query ($standard)', async ({ query, standard, related }) => {
+    appQueryClient.clear();
+    const enabledSources = ['linuxdo'] as const;
+    const sessionViewModels = projectTestAccountSessions(
+      createSiteSessionStates({
+        linuxdo: {
+          site: 'linuxdo',
+          status: 'logged-in',
+          isVerifying: false,
+          cookieSummary: [],
+          currentUser: testAccountUser('linuxdo')
+        }
+      })
+    );
+    const relatedTitle = '相关主题';
+    const empty = { posts: [], grouped_search_result: { post_ids: [], error: null } };
+    const response = (titles: string[], hasMore = false) => {
+      const topics = titles.map((title, i) => ({
+        id: i + 1,
+        title,
+        created_at: '2026-08-15T00:00:00Z',
+        posts_count: 1
+      }));
+      const posts = topics.map(({ id }) => ({ id: id + 100, topic_id: id, post_number: 1, username: 'reader' }));
+      return Response.json({
+        topics,
+        posts,
+        grouped_search_result: { post_ids: posts.map(({ id }) => id), more_full_page_results: hasMore }
+      });
+    };
+    const ordinaryPages: string[] = [];
+    const fetcher = async (input: string) => {
+      const url = new URL(input);
+      if (url.origin !== 'https://linux.do') throw new Error('意外的搜索来源');
+      if (url.pathname === '/session/csrf.json') return Response.json({ csrf: 'local-fixture' });
+      if (url.pathname === '/discourse-ai/embeddings/semantic-search')
+        return related ? response([relatedTitle]) : Response.json(empty);
+      if (url.pathname !== '/search') throw new Error(`意外的搜索路径 ${url.pathname}`);
+      const page = url.searchParams.get('page') || '';
+      ordinaryPages.push(page);
+      if (standard === 'error') {
+        return Response.json({ ...empty, grouped_search_result: { post_ids: [], error: '原站搜索失败' } });
+      }
+      if (standard === 'empty') return Response.json(empty);
+      if (standard === 'next-page' && page === '1') {
+        return response(
+          Array.from({ length: 50 }, (_, i) => `hidden ${i}`),
+          true
+        );
+      }
+      return response([linuxTopic.title]);
+    };
+    const readGateway = createReadGateway({
+      fetcher,
+      anonymousFetcher: fetcher,
+      getEnabledSources: () => enabledSources,
+      linuxDoUserAgent: () => 'fixture',
+      nodeSeekUserAgent: () => 'fixture',
+      readSessionRuntimeSnapshot: (source) => ({
+        source,
+        authenticated: sessionViewModels[source].isLoggedIn,
+        identityKey: `${source}:tester`,
+        identityTrust: sessionViewModels[source].identityTrust,
+        authSurfaceOpen: false,
+        sessionEpoch: 0
+      })
+    });
+    const runtime = createSearchRouteRuntime({
+      readGateway,
+      readerData: contentSourceReaderData(enabledSources),
+      sessionViewModels
+    });
+    const view = await render(
+      <SearchRouteRuntimeProvider value={runtime}>
+        <SearchRoute />
+      </SearchRouteRuntimeProvider>
+    );
+    await fireEvent.press(view.getByTestId('search-source-linuxdo'));
+    await fireEvent.press(view.getByLabelText('打开搜索筛选，当前默认'));
+    await fireEvent.press(view.getByText('相关'));
+    await fireEvent.press(view.getByText('确认筛选'));
+    await fireEvent.changeText(view.getByLabelText('搜索关键词'), query);
+    await fireEvent.press(view.getByLabelText('提交搜索'));
+    await view.findByText(related ? '1 条 AI 结果' : '未找到 AI 结果');
+
+    const notice = '没有完全匹配的结果，以下是相关结果。';
+    const toggle = () => view.getByLabelText('AI 搜索');
+    if (standard === 'empty' && related) {
+      expect(await view.findByText(notice)).toBeTruthy();
+      expect(view.getByText(relatedTitle)).toBeTruthy();
+      expect(toggle().props.accessibilityState.checked).toBe(true);
+      await fireEvent(toggle(), 'valueChange', false);
+      expect(view.getByText('linux.do 没有匹配结果')).toBeTruthy();
+      expect(view.queryByText(relatedTitle)).toBeNull();
+      expect(view.queryByText(notice)).toBeNull();
+      await fireEvent(toggle(), 'valueChange', true);
+      expect(view.getByText(notice)).toBeTruthy();
+    } else {
+      if (standard === 'matches') expect(await view.findByText(linuxTopic.title)).toBeTruthy();
+      else if (standard === 'error') expect(await view.findByText('原站搜索失败')).toBeTruthy();
+      else if (!related) expect(await view.findByText('找不到结果')).toBeTruthy();
+      else expect(await view.findByText('linux.do 没有匹配结果')).toBeTruthy();
+      expect(toggle().props.accessibilityState.checked).toBe(false);
+      expect(view.queryByText(relatedTitle)).toBeNull();
+      expect(view.queryByText(notice)).toBeNull();
+      if (standard === 'error') {
+        await fireEvent(toggle(), 'valueChange', true);
+        expect(view.getByText('原站搜索失败')).toBeTruthy();
+        expect(view.queryByText(relatedTitle)).toBeNull();
+      }
+      if (standard === 'next-page') {
+        const continueSearch = () => view.getByRole('button', { name: '继续搜索 linux.do' });
+        expect(continueSearch()).toBeTruthy();
+        await fireEvent(toggle(), 'valueChange', true);
+        expect(view.getByText(relatedTitle)).toBeTruthy();
+        expect(view.queryByTestId('search-load-more-linuxdo-page-2')).toBeNull();
+        await fireEvent.press(continueSearch());
+        expect(await view.findByText(linuxTopic.title)).toBeTruthy();
+        expect(ordinaryPages).toEqual(['1', '2']);
+      }
+      if (!related) {
+        expect(view.queryByText('linux.do 没有匹配结果')).toBeNull();
+        await fireEvent.press(view.getByTestId('search-source-all'));
+        expect(await view.findByText('linux.do 没有匹配结果')).toBeTruthy();
+      }
+      expect(view.queryByText('找不到结果')).toBeNull();
     }
   });
 
@@ -1938,14 +2178,14 @@ describe('Search state', () => {
       ],
       onLoadMoreSearchSource
     });
-    const scrollRef = React.createRef<ScrollView>();
+    const scrollRef = React.createRef<ScrollViewInstance>();
     const driver: { controller?: ReturnType<typeof useRecyclerViewController<SearchListItem>> } = {};
     function MeasureList({
       manager,
       scroller
     }: {
       manager: RecyclerViewManager<SearchListItem>;
-      scroller: ScrollView;
+      scroller: ScrollViewInstance;
     }) {
       const controller = useRecyclerViewController(manager, null, { current: scroller }, { current: null });
       React.useLayoutEffect(() => {
@@ -2245,7 +2485,7 @@ describe('Search state', () => {
   });
 
   it('keeps loaded results and retries the failed page', async () => {
-    const onLoadMoreSearchSource = jest.fn<(source: Source, page: number) => void>();
+    const onLoadMoreSearchSource = jest.fn<React.ComponentProps<typeof SearchScreen>['onLoadMoreSearchSource']>();
     const onRetrySearchSource = jest.fn<(source: Source) => void>();
     const view = await renderSearchScreen({
       onLoadMoreSearchSource,

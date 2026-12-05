@@ -626,6 +626,16 @@
 | 当前 owner | `tests/ui/more/backup-status-controller.test.tsx` |
 | 修复与证据 | 备份与诊断共用自己的当前操作和回执状态。恢复展示时交付一次。系统选择器返回不兼容备份、导出成功、取消和卸载分别以受控回放核对。 |
 
+## `REG-DATA-027` 空白主题标题阻断历史分页和备份
+
+| 字段 | 内容 |
+| --- | --- |
+| 状态 | `RESOLVED` |
+| 能力 ID | `DATA-01/02/03`、`LIBRARY-01/03` |
+| 历史症状与根因 | 访问或收藏有 ID 的无标题主题时，SQLite 可以保存该记录，历史计数也包含它。读取和备份使用的记录校验要求有效标题，导致同页其他记录及备份一并读取失败。修前复现见 [代码审查整改计划](code-review-execution-20261203.md)。 |
+| 当前 owner | `src/domain/reader/readerData.test.ts`、`src/platform/storage/readerDataStore.test.ts` |
+| 修复与证据 | 访问、收藏和摘要更新共用标题规则。旧记录按来源与主题 ID 优先采用已知有效标题，必要时使用来源加主题编号。真实 SQLite 夹具核对空白记录所在两页的顺序、收藏关系、访问次数、重开及备份导入导出一致性。此次核对使用本机夹具，用户设备的历史库未单独回放。 |
+
 ## `REG-MORE-018` 离开「我的」后，旧操作打开系统文件选择、分享或安装窗口
 
 | 字段 | 内容 |
@@ -673,7 +683,7 @@
 | 状态 | `RESOLVED` |
 | 能力 ID | `MORE-04` |
 | 历史症状与根因 | Expo 原生异步回调开始时重置了同一次操作已收到的暂停，首次下载和续传都会越过开关。 |
-| 当前 owner | `patches/expo-file-system+57.0.6.patch` 中的 `DownloadResponseTest` |
+| 当前 owner | `patches/expo-file-system+58.0.16.patch` 中的 `DownloadResponseTest` |
 | 修复与证据 | 每笔下载持有独立的暂停状态。真实 Expo task 的宿主测试确认早暂停零 HTTP 请求、不动断点，之后可重试。 |
 
 ## `REG-UPDATE-013` 离线更新包短暂核验失败后无从重试
@@ -805,6 +815,16 @@
 | 历史症状与根因 | 应用现有附件限制只在 Android 选档完整复制后检查，超过限制的文件仍占用本机读写时间与缓存。 |
 | 当前 owner | `tests/native/DocumentPickerThreadingTest.kt` |
 | 修复与证据 | 将原有站点限制传给复制入口，先拒绝明确超量和超大文件，大小不可信时按实读字节截断。合格文件仍可继续进入原流程。 |
+
+## `REG-WRITE-159` 回复操作未获确认便清稿或移除楼层
+
+| 字段 | 内容 |
+| --- | --- |
+| 状态 | `RESOLVED` |
+| 能力 ID | `WRITE-02`、`TOPIC-03` |
+| 历史症状与根因 | linux.do 在 HTTP 200 中明确拒绝编辑或删除时，旧流程仍按成功清稿或移除楼层。NodeSeek 编辑也曾接受空对象。成功判定缺少对响应回执的检查。修前复现见 [代码审查整改计划](code-review-execution-20261203.md)。 |
+| 当前 owner | `tests/ui/topic/topic-actions-controller.test.tsx`、`src/sources/linuxdo/actionClient.test.ts` |
+| 修复与证据 | 从编辑和删除入口经过真实控制器及请求构造，在 HTTP 边界核对明确拒绝、未确认和合法空正文删除回执。仅在确认后清稿或移除回复。确认后刷新失败仍保留确认结果。原站编辑和删除属于独立授权的写入场景，此次文档核对沿用受控响应证据。 |
 
 ## `REG-NOTIFY-092` 同账号重新验证后接收上一代结果
 
@@ -1068,6 +1088,9 @@
 | 2026-11-20 原帖点击 | Android 15 普通包在已登录的阅坛内核对主题 3205240。原站的 420 × 560 SVG 以 300 × 400 展示，点阅坛封面后打开第三方页面，完整落地地址的摘要与作者链接一致。返回后仍在原帖并可继续滚动。封面点击与落地页为 `LIVE_PASS`。本次止于第三方登录入口，未领取红包。 |
 | 个人领取结果 | 主题 3218290 在用户浏览器显示本人金额，旧版阅坛显示「已领完」。带链接的红包站封面改由同源 WebView 核对登录身份并显示。原生 SVG 兼容渲染遵守响应的 `no-store`，临时 PNG 不写入海报缓存。归属 `src/platform/media/linuxDoPacketDocument.test.ts`、`src/platform/media/compatibleImageSources.test.ts` 和 `tests/ui/topic/topic-route-external-links.test.tsx`。 |
 | 长图中的同一封面 | `TOPIC-04` 的长图曾对已在正文显示的 SVG 再次请求原文件，解码失败后，30 秒计时又把错误改报为超时。分享页现复用按请求身份生成的静态 PNG，并等图片实际显示再开放导出。无缓存、重试、迟到显示与同帖不同图片格式的回归见 `tests/ui/topic/topic-share-sheet.test.tsx` 和 `src/features/topic/topicShareContent.test.ts`。 |
+| 2026-12-04 局部闪现与已领取金额 | 主题 3283982 停在特定滚动位置时，封面上部反复变白。Chromium 内部画面完整，暂停动画后仍能复现，定位到 Android 合成。旧修补把开封动画首帧用作静态封面，已领取金额因此无法显示。修复后由独立硬件层绘制原站 SVG。关闭活动页只刷新对应封面，在账号核对结果一致时沿用原站减弱动态效果样式，避免刷新时重播开封。 |
+| 2026-12-04 设备验收 | Android 15 主模拟器使用匹配普通包保留数据验收。同一原帖修前 666 帧有 352 帧上部空白。修后同一滚动区域停留 11 秒，再来回滚动，290 个编码帧均显示封面及金额。关闭红包页后回到同一阅读位置，同一个封面 WebView 完成刷新。手动刷新全文后仍显示本人金额，实际导出的 420 × 560 PNG 含该金额。相关单元测试 135 项、界面测试 355 项通过。实体手机、相册实际写入及再次领取为 `NOT_VERIFIED`。 |
+| 后续证据归属 | `src/platform/media/linuxDoPacketDocument.test.ts` 核对身份变化、减弱动态效果和像素导出。`tests/ui/topic/topic-route-external-links.test.tsx` 核对打开与关闭活动只刷新对应红包。`tests/ui/topic/topic-rich-text-selection.test.tsx` 与 `tests/ui/topic/image-preview.test.tsx` 分别核对正文去向及图集保存。 |
 
 ## `REG-ACCOUNT-078` NodeSeek 站内相对链接未能确认访客
 
@@ -1211,7 +1234,7 @@
 | 状态 | `RESOLVED` |
 | 历史症状与根因 | 外层原生栈在首页进帖时移除 `MainTabs` Fragment，返回时重建其容器并附着首页。11 次详细轨迹均走整像素横移，首页仍完全移出屏幕时已经重录，真机约 17–35 ms，模拟器约 9–16 ms。模拟器另外捕获到中段图集上传及渲染排队。 |
 | 修复 | 仅在可见首页被单层普通 Topic 覆盖时隐藏原 Fragment，降到 `STARTED` 并关闭焦点与无障碍。返回用 `show` 和 `RESUMED` 复用该视图。嵌套帖、其他 Tab 和非标准转场使用原生命周期。 |
-| 当前 owner | `patches/react-native-screens+4.27.0.patch`、`tests/native/screens/RetainedFeedStackTest.java`。旧包在视图附着断言失败，修后两项通过，同一任务原整像素动画的七项通过。 |
+| 当前 owner | `patches/react-native-screens+4.30.1.patch`、`tests/native/screens/RetainedFeedStackTest.java`。旧包在视图附着断言失败，修后两项通过，同一任务原整像素动画的七项通过。 |
 | 正式设备证据 | 普通 Release/Hermes `f91c4679…`，版本 `1.3.167 (171)`。指定 NodeSeek 重图帖三批各 10 次。120 Hz PHK110 的 P95 为 40.23 / 39.18 / 39.77 ms，90 Hz 主 AVD 为 34.31 / 34.03 / 40.39 ms，六批连续超期均为 0 对。两次缺完整尾窗的 AVD 批次补采。 |
 | 同包对照和位置 | 基线 `e94c691a…` 在主 AVD 冷重启前后分别为 84.12 ms / 28 对和 43.56 ms / 0 对。模拟器状态影响慢帧，应用收益单独以视图复用和正式帧结果验证。两台设备各在同一 PID 下完成 50 次进出，稳定后的首页首卡位置一致，点搜索再返回正常。 |
 
@@ -1246,7 +1269,7 @@
 | 状态 | `RESOLVED` |
 | 能力 ID | `NAV-01`、`TOPIC-02`，其他共享 NavigationGlass 入口 |
 | 历史症状与根因 | Dimezis 3.1.0 的 setupWith 销毁旧 controller，但其 destroy 没有移除构造时注册的 pre-draw callback。Expo 重用同一 BlurView 切换目标，旧 callback 因而继续读取旧目标位置并保留资源；这不等于多了可见模糊层。 |
-| 当前 owner | `patches/expo-blur+57.0.3.patch` 中真实 ExpoBlurViewTest，原 target 转场 owner 保留。 |
+| 当前 owner | `patches/expo-blur+58.0.6.patch` 中真实 ExpoBlurViewTest，原 target 转场 owner 保留。 |
 | 修前 oracle | 真实 Expo owner、AAR、ViewTreeObserver 连续切换三目标，旧目标下一次 pre-draw 应读取零次、实际一次；不是源码字符串断言或复制 SDK 算法。 |
 | 修复与证据 | 重配前用现有外层 BlurView 停止旧自动更新，setup 后恢复当前更新与重附着 flag。三十次切换、同目标、clear、detach/reattach、NONE 和真实 hardware draw 控制均通过；连同低 API owner 共 11/11。补丁正反重放与五文件字节一致，Native tooling 77 项通过，seed `151171`。 |
 | 验收边界 | 关闭监听器生命周期缺陷，不据此宣称 RenderThread 晚帧已解决。最终普通包与新 GPU 环境的设备证据归 [本轮执行记录](performance/android-official-skills-execution.md)。 |
@@ -1258,7 +1281,7 @@
 | 状态 | `RESOLVED` |
 | 能力 ID | `NAV-01`、`TOPIC-02` |
 | 历史症状与根因 | setBlurMethod 已按 API 回退，但 configure 在 target 后到时没有相同 SDK guard，SDK31-only 方法仍创建旧版 RenderScript renderer，违背既定半透明回退边界。 |
-| 当前 owner | `patches/expo-blur+57.0.3.patch` 中真实 ExpoBlurViewTest 的低 API 构造边界及通用 legacy 方法控制。 |
+| 当前 owner | `patches/expo-blur+58.0.6.patch` 中真实 ExpoBlurViewTest 的低 API 构造边界及通用 legacy 方法控制。 |
 | 修前 oracle | API28、SDK31-only、两个目标：预期零次 RenderScript renderer 构造，实际两次。仅拦截 Robolectric 缺少驱动的构造边界，选择逻辑来自真实 Expo owner。 |
 | 修复与证据 | 同一 configure owner 在低 API 的 SDK31-only 分支直接保持回退，修后零构造；通用 DIMEZIS 方法仍构造两次。API35 绘制与重附着控制保留，Native 11/11 证据共用上述主要 owner。 |
 | 验收边界 | 未验证物理 API28 的实际视觉或设备耗时，不将零构造称为帧率收益；最终普通包证据归 [本轮执行记录](performance/android-official-skills-execution.md)。 |
@@ -1293,7 +1316,7 @@
 | 状态 | `RESOLVED` |
 | 能力 ID | `TOPIC-02`，共享头像与图片预览 |
 | 历史症状与根因 | 指定重图帖十二次滑动的 Perfetto 中有 3045 次 Native topProgress 发射；Expo wrapper 未启用现有 Fabric unique 合并，JS 每次有效进度都扫描全部媒体 entry 的最近 deadline。同毫秒 deadline 不变与非最早 entry 的进度均产生重复工作。Native 发射数量不等于 JS 消费次数。 |
-| 当前 owner | `patches/expo-image+57.0.4.patch` 中真实 `ExpoImageViewWrapperTest`；`tests/ui/topic/topic-media-coordinator.test.tsx`，以及既有媒体压力 owner。 |
+| 当前 owner | `patches/expo-image+58.0.19.patch` 中真实 `ExpoImageViewWrapperTest`；`tests/ui/topic/topic-media-coordinator.test.tsx`，以及既有媒体压力 owner。 |
 | 修复与证据 | Expo Image onProgress 采用既有 EventDispatcher coalescing；真实 delegate/UIEvent 修前 key=null 失败、修后 Native wrapper/Glide 九项通过。锁定 RN 的原样 enqueue 函数自检确认 target 隔离、最新 payload 与加载生命周期屏障。JS 沿用 timerDeadline，仅可能改变最近截止时扫描，不新增 timer 或状态机。2000 描述符的真实 lease oracle 修前四次重复扫描，修后零次，随后一百次非最早进度也零额外扫描；含 8000 图回收压力的两套 UI owner 53 项通过，seed `151162`。 |
 | 验收边界 | 最终普通包重图正文、预览切换与返回通过；独立 trace 未支持整体 CPU 改善比例，也没有同 identity 重复解码证据。保留画质、缓存、预算和三十秒无进展规则；严格帧率与物理设备性能不由本条关闭。详细身份、条件和未验范围见 [本轮性能记录](performance/android-app-followup.md)。 |
 
@@ -1345,7 +1368,7 @@
 | 状态 | `RESOLVED` |
 | 能力 ID | `TOPIC-03`，共享 FlashList 回复列表滚动 |
 | 历史症状与根因 | useBoundDetection 只在排队前检查当前 command 与 offset projection；底部跟随 RAF 已排队后出现新定位命令、关闭 projection 或用户离开底部时，旧回调仍执行 scrollToEnd。排队时允许不表示执行时仍有资格。 |
-| 当前 owner | `tests/ui/topic/topic-reply-filters.test.tsx#rechecks the queued auto-bottom intent before its native frame`；真实安装的 FlashList dist hook、source 及既有 `patches/@shopify+flash-list+2.3.2.patch`。 |
+| 当前 owner | `tests/ui/topic/topic-reply-filters.test.tsx#rechecks the queued auto-bottom intent before its native frame`；真实安装的 FlashList dist hook、source 及既有 `patches/@shopify+flash-list+2.3.3.patch`。 |
 | 修前 oracle | seed `646061`，受控 RAF 执行真实 dist：command、projection、away 三条应零次 scrollToEnd，实际各一次；correction 控制仍通过。不是正则匹配源码或复制实现测试。 |
 | 修复 | 具体 ready／queued 请求实例拥有底部跟随，回调执行前复核实例、当前命令、projection 和底部资格；旧帧失效，合法后续跟随仍恢复，correction 仍不动画。旧布尔和独立排队写入删除，不吞原生异常。 |
 | 自动与产物证据 | 同 seed 真实 hook 四条修后通过，相关 UI 428 项、单测 40 项按所属阶段保留。最终完整 Vitest 273 文件／4627 项（seed `1794655628410`）、UI 105 suites／3298 项（seed `-1763710769`）及 typecheck／verify 通过；外部驱动后续仅变 `.ad` 和工具测试，63/63（seed `646064`）与 typecheck 补验，编译输入不变。官方完整 FlashList 2.3.2 包校验 integrity 后实际 patch-package 正反重放通过，20 文件与安装树一致。普通 APK `215bee6f…` 与私有 APK `668a7e03…` 各绑定真实 source/map/Hermes；完整身份见 B06 执行记录。 |
@@ -1670,7 +1693,7 @@
 | 状态 | `RESOLVED` |
 | 能力 ID | `NAV-03`、`TOPIC-01`、`USER-01`，共享使用 NavigationBackdropTarget 的 native stack 页面 |
 | 历史症状与根因 | 2026-10-21 返回详情时，顶栏与回复按钮仍在，正文区域先变为空白。ExpoBlurTargetView 将逻辑子 View 的增删与查找代理给内部 BlurTarget，却没有代理 startViewTransition/endViewTransition；Screens 按逻辑子节点遍历，保留操作落在外层，真实父容器没有在 React 移除内容后继续绘制它。基线 APK `5b4d57c22b899efc1910f4b9830877578d4c5b4007a37c2c8a3f88c0a1686061` 的返回片段捕获到 3 个正文区域前景像素为零的编码帧。 |
-| 当前 owner | `patches/expo-blur+57.0.3.patch` 中的 ExpoBlurTargetViewTest 使用真实 Android ViewGroup：先确认子 View 可绘制，再开始转场、移除内容、检查仍在绘制，最后结束转场并检查不再绘制；API 28、35 均执行。`tests/tooling/native-test-plan.test.ts` 维护 JVM 归属，`tests/tooling/release-packaging.test.ts` 约束源码构建，`tests/tooling/patch-artifacts.test.ts` 检查安装补丁。 |
+| 当前 owner | `patches/expo-blur+58.0.6.patch` 中的 ExpoBlurTargetViewTest 使用真实 Android ViewGroup：先确认子 View 可绘制，再开始转场、移除内容、检查仍在绘制，最后结束转场并检查不再绘制；API 28、35 均执行。`tests/tooling/native-test-plan.test.ts` 维护 JVM 归属，`tests/tooling/release-packaging.test.ts` 约束源码构建，`tests/tooling/patch-artifacts.test.ts` 检查安装补丁。 |
 | 修复与证据 | 将转场开始和结束转发给真实父容器，并把 expo-blur 加入 Android buildFromSource。Native 行为断言修前 2 项均在「退出期间继续绘制」失败，修后 2 项通过；干净发布依赖执行 postinstall 后的 3 个文件与工作区一致。相关 tooling 100 项、navigator UI 15 项和类型检查通过。最终普通 APK `d9c228dc1636ba83304e057f2e6d5c4c40c2cee0904a9f84ca5d8bb3aff5e2c2` 已确认包含两处转发，覆盖安装身份不变。主 AVD 的 V2EX 顶栏返回、系统返回、用户主页→帖子→首页、深色阅读设置→帖子→首页共 6 次返回成功；三个片段共复核 751 个原始编码帧，未见正文整块消失。证据在 ignored `.codex-tmp/topic-return-flash-20261021/`。 |
 | 验收边界 | Native owner 证明容器转场契约，录像只覆盖 API 35、1080×2400、420 dpi、100% 字号的上述入口，不证明所有显示时刻或帧率改善。修后首轮 NodeSeek 录像被网页校验打断，不计通过，未完成校验或清除登录态。未验收物理设备、其余来源及全部嵌套组合；结束恢复浅色，保留可见模拟器。 |
 
@@ -1770,7 +1793,7 @@
 | 状态 | `RESOLVED` |
 | 能力 ID | `NAV-01`、`NOTIFY-01` |
 | 历史症状与根因 | 用户报告消息切首页再返回后大量空白。检查发现已提交 RN 补丁把 helper.stop 当成显式关闭，清空 config 与累计 correction；ReactScrollView 临时 detach 调 stop、重接只调 start，不会重发未变化的 MVCP prop。此 Native 缺陷已用真实 helper 复现；它与具体手机空白现场的因果尚未完全闭环。 |
-| 当前 owner | `patches/react-native+0.86.3.patch` 内的 MaintainVisibleScrollPositionHelper、两轴 ScrollView setter 和 MaintainVisibleScrollPositionHelperTest。 |
+| 当前 owner | `patches/react-native+0.88.1.patch` 内的 MaintainVisibleScrollPositionHelper、两轴 ScrollView setter 和 MaintainVisibleScrollPositionHelperTest。 |
 | 修复与红绿证据 | 临时 stop 只停止订阅，保留当前周期；显式 null 在两轴 setter 中清理配置后再 stop/discard。真实 owner 修前 7 项中临时 stop/start 场景失败，期望 scrollY=680、实际600；修后 7/7、零跳过，包含显式禁用清零，39 秒。全 29 个 patch 文件 reverse-check 和隔离副本正反向字节检查通过，其余既有补丁块保持。证据位于 ignored `.codex-tmp/notification-regression-20261019/mvcp-fix01/`。 |
 | 验收边界 | 修前普通包滚动后切首页返回三次未复现大片空白，历史真机空白截图所属 APK 来源未确认。最终匹配修复包同样滚动至 NS 回复列表底部，切首页返回三次仍各有 6 条可见行及完成提示；截图与节点摘要在 ignored `.codex-tmp/message-fixes-20261019/`。真实长评论手势及所有偶发空白仍未闭环，不能由 Native 单测或本次有限切页推断全部消失。 |
 
@@ -2879,7 +2902,7 @@
 | 状态 | `RESOLVED` |
 | 能力 ID | `SEARCH-02`、`NAV-01`，共享 Reanimated 事件分发 |
 | 历史症状与根因 | 2026-10-03 原生取证确认 NodesManager 的 UI 线程事件分支没有检查监听者，每个 topSvgLayout 都触发 draw-pass nonLayout flush。三次新进程 Search 首次挂载各 146 个无监听布局事件，让同一个仍存在的原生视图被同步应用属性 146 次；不是失效 tag 异常，也不是 React 同一图标重复提交。 |
-| 当前 owner | `patches/react-native-reanimated+4.5.5.patch` 在 UI 事件入口跳过无监听事件，C++ handler 查询同时覆盖指定 tag 与无 tag 全局监听，并沿用 registry mutex。DrawPassDetector 的初始化与 decor 迁移保持在过滤前，避免无先前 RAF 时错过首个 draw；实际 NodesManager JVM oracle 对此先红后绿。`tests/tooling/patch-artifacts.test.ts` 承接真实补丁可逆应用，`dev/reanimated-events-proof/index.tsx` 承接实际 Native scroll、动态全局 handler 与 RAF 行为；操作入口在 `docs/operator-runbook.md`。 |
+| 当前 owner | `patches/react-native-reanimated+4.7.1.patch` 在 UI 事件入口跳过无监听事件，C++ handler 查询同时覆盖指定 tag 与无 tag 全局监听，并沿用 registry mutex。DrawPassDetector 的初始化与 decor 迁移保持在过滤前，避免无先前 RAF 时错过首个 draw；实际 NodesManager JVM oracle 对此先红后绿。`tests/tooling/patch-artifacts.test.ts` 承接真实补丁可逆应用，`dev/reanimated-events-proof/index.tsx` 承接实际 Native scroll、动态全局 handler 与 RAF 行为；操作入口在 `docs/operator-runbook.md`。 |
 | 修复与证据 | 修后私有计数包三次新进程仍各收到 146 个 SVG 事件，但 nonLayout、sync batch、registry visit 和 native apply 均为 0。真实 Release/Hermes 专项完成 10 个 Native RAF，tagged scroll 持续响应；全局 SVG hook 注册后计数 0→12、注销再挂载保持 12、再注册增至 24、再次注销后保持 24。诊断计数完全撤回，正式补丁不携带探针。 |
 | 边界 | 仅关闭确定的重复同步工作；取证时仍有原生创建、GPU 与系统调度慢帧，计数包且存在并行工作负载，不能把本条当作 `REG-PERF-029` 的冷首挂载性能通过，也不承诺所有物理设备无卡顿。 |
 
@@ -2955,6 +2978,18 @@
 | 当前 owner | 扩展 `tests/integration/source-read-contracts/nodeseek.test.ts` 的未完成页面 owner，经过真实 searchTopics/reader/parser 验证失败后同页重试，保留正式空列表、empty-state、embedded 空数组和旧页面壳的兼容对照。复审发现 embedded 正则的最小长度还会排除合法短空数组，移除任意长度门槛并保留 JSON/字段验证；script 与 data 属性中的三种最小空数组共六项先红后绿，NS 合同与来源共 340 项通过（seed 31009）。 |
 | 修复与证据 | 无合法结果面或结果数组时抛可重试错误；通用错误提示不能确认空结果或选用旧 embedded 数据。修前 seed 31004 的四个异常响应断言因错误 resolve 转红；修后来源、gateway 与列表相关 229 项通过，随机 seed 1790957500988。2026-10-03 隔离 API 35 Release/Hermes 的真实搜索链路分别注入 HTTP 200 空 body 与独立 alert 错误：实际滑动后保留首屏 10 条、显示重试入口，点击后请求序列 [1,2,2] 并得到 15 条，Query 错误清除。注入只替换 fetcher，经过真实 gateway/reader/parser；不把合成响应当作原站现场证据。错误提示与空 post-list 并存的页面仍遵循既有结果容器优先规则，未证明任意错误 HTML 都能识别；物理设备与原站实际异常仍未验证。 |
 
+## `REG-SEARCH-048` NodeSeek 搜索丢失原站错误提示
+
+| 字段 | 内容 |
+| --- | --- |
+| 状态 | `RESOLVED` |
+| 能力 ID | `SEARCH-02/04` |
+| 历史症状与根因 | 2026-12-04 主模拟器的「3 折」只显示 HTTP 404，「一」直接显示 App 自拟的长度提示。旧 reader 在读取错误页提示之前丢弃非 2xx 响应，单字符校验又让「一」到不了原站。隐藏 WebView 把同一原站错误页当成未加载完成。 |
+| 原站证据 | 已登录的原站搜索框实际提交两个查询。两次 `/search` 文档请求均返回 HTTP 404，「3 折」的内容区中央显示「无合理搜索词字段😭」，「一」显示「搜索词太短😭」。同一会话的「三折」返回 HTTP 200 和结果列表。 |
+| 当前 owner | `tests/integration/source-read-contracts/nodeseek.test.ts` 覆盖原站 HTML、单字符收到结果、普通 404 和明确的 JSON 业务错误。`tests/integration/hidden-browser-scripts.test.ts` 覆盖同一错误页经 WebView 交给 reader、桥接缺少 HTTP 错误状态及 Cloudflare 优先。 |
+| 修复与证据 | 由原站决定词长和词法规则。保留搜索错误页或明确 JSON 业务错误的原文，再交给现有按来源展示。定向用例修前分别复现 5 项失败，修后 8 项通过，seed 261204。来源和桥接共 372 项通过，seed 1796328211543。搜索与账号浏览器接线 205 项通过，seed 1047697001。 |
+| 模拟器验收 | 在主 API 35 模拟器 `WZ_Pixel_API_35` 上同签名覆盖安装普通 Release 1.3.169 / 173，APK SHA-256 `ab412f8f492ce9c4ff48a4db6e29ddee54cca37851591e8c71e1e788e9b54c86`。复核三站登录、UID 和首次安装时间。原生单站搜索依次提交「一」「3 折」「三折」，前两项显示与原站一致的提示，第三项返回结果列表，范围内 `LIVE_PASS`。聚合错误隔离、桥接 200 与 HTTP 429 有受控回归证据。原站自然触发的 Cloudflare 恢复、限流与物理设备为 `NOT_VERIFIED`。 |
+
 ## `REG-TOPIC-183` 视频行在全屏启动期间回收导致原生页面退出
 
 | 字段 | 内容 |
@@ -2963,7 +2998,7 @@
 | 能力 ID | `TOPIC-02`，共享 `TOPIC-01/03`、`NAV-03` 的视频行生命周期 |
 | 历史症状与根因 | 2026-09-23 原生媒体压力测试中，发起全屏后立即回收 inline row，FullscreenPlayerActivity 随后创建时查不到已经从 VideoManager registry 移除的 VideoView，记录 `VideoView ... not found` 并退出。JS 已保留 player/lease，但未覆盖原生 Activity 尚未接管的时间窗口。 |
 | 当前 owner | `dev/media-pressure-proof/index.tsx` 与 `scripts/run-media-pressure-device-proof.mjs` 固定 Native 进入时立即回收、实际全屏控件、保留时间和退出释放；旧 APK 在相同设备行为 oracle 失败。`tests/tooling/media-pressure-device-proof.test.ts` 只承接 driver 判据，`tests/tooling/release-packaging.test.ts` 只承接补丁接线，均不替代设备行为。 |
-| 修复与边界 | `patches/expo-video+57.0.3.patch` 为每次启动保留待接管的原 View/player，Activity 按唯一 token 领取；普通 registry 仍即时注销，player 释放、模块销毁和启动失败取消待接管对象。生命周期失效与 begin/claim 共享锁，拒绝已更换的 player，退出只归还仍有效的原行。API 35 minified Release Hermes 实跑 26 轮、192.37 秒，7 次全屏进入/退出和 HOME 往返通过；全屏期间同一 Native player 每次推进 3.245–3.327 秒，7 对截图均显示时钟及动态图案推进。创建/释放均 85、末尾 live/observer 均 0，未再出现原异常。不据计数或离散截图声称 native heap 零泄漏、逐帧无卡顿、实际出声或物理设备通过。 |
+| 修复与边界 | `patches/expo-video+58.0.14.patch` 为每次启动保留待接管的原 View/player，Activity 按唯一 token 领取；普通 registry 仍即时注销，player 释放、模块销毁和启动失败取消待接管对象。生命周期失效与 begin/claim 共享锁，拒绝已更换的 player，退出只归还仍有效的原行。API 35 minified Release Hermes 实跑 26 轮、192.37 秒，7 次全屏进入/退出和 HOME 往返通过；全屏期间同一 Native player 每次推进 3.245–3.327 秒，7 对截图均显示时钟及动态图案推进。创建/释放均 85、末尾 live/observer 均 0，未再出现原异常。不据计数或离散截图声称 native heap 零泄漏、逐帧无卡顿、实际出声或物理设备通过。 |
 
 ## 文档职责
 
@@ -3503,7 +3538,7 @@
 | 能力 ID | `FEED-02`；共享 RNGH ScrollView 与 `NOTIFY-01`、`TOPIC-01/02/03`、`NAV-03` |
 | 历史症状与根因 | 2026-09-07 用户录屏并明确确认：页面能归位，但继续左右滑切来源仍被挡住。保留数据冷启动后，横纵交接再接 20% 屏宽横移、8% 屏宽纵移的短斜滑重复失败，同速水平滑通过，静止短斜滑也失败。RNGH 依据 Android ScrollView 的纵向 slop 提前激活列表，取消已经横移的 Pager；列表随 Pager 平移，child-local 横向位移会被抵消，不能用它判断手指的真实方向。 |
 | 处置 | 在现有 ScrollViewHook 中使用屏幕坐标判断移动。以横向为主、且祖先能沿该方向横滚时，纵向列表不提前拦截，让父容器继续仲裁；无可滚动祖先、纵向主导及已激活的纵滚保留原生处理。沿用惯性停止、轻点消费和取消收尾，不增加 JS 滚动开关或计时器。 |
-| 当前 owner | `patches/react-native-gesture-handler+3.2.1.patch`；`scripts/check-feed-gestures.mjs` 的 `handoff-diagonal-short-horizontal` 在 80/120 ms、两个方向检查实际换来源与完整页面。独立惯性、取消、刷新及共享入口仍按完整手势回归执行。 |
+| 当前 owner | `patches/react-native-gesture-handler+3.3.0.patch`；`scripts/check-feed-gestures.mjs` 的 `handoff-diagonal-short-horizontal` 在 80/120 ms、两个方向检查实际换来源与完整页面。独立惯性、取消、刷新及共享入口仍按完整手势回归执行。 |
 | 失败 oracle 与边界 | 原 `1.3.139/143` APK `64b2eecd…` 上，80 ms 向右短斜滑保持妖火，canonical 脚本明确失败；相同横移及速度、纵移为 0 时切页。使用 local 坐标的试验仍失败，事件记录显示横向 Pager 已移动后，列表误判方向并发出 CANCEL。屏幕坐标候选 `ee5c6cb2…` 的双向 80/120 ms 用例通过。该专项通过不代表完整矩阵或物理手机验收；最终范围见本次匹配 APK 的交付记录。 |
 | 验证边界 | 同一候选在 API 35 主 AVD 上通过 72 组完整手势矩阵、系统取消/正常松手、独立惯性、下拉取消与再次刷新、12 组来源首尾边界反向切换、4 组交互及通知刷新取消。`npm run verify` 通过。已读为空，实际列表尾部斜滑未验证；刷新在交叉操作前已结束，刷新进行中切来源/底栏未验证；物理手机触感未验证。 |
 
@@ -3539,7 +3574,7 @@
 | 能力 ID | `FEED-02`；共享 RNGH Native ScrollView 与 `NOTIFY-01`、`TOPIC-01/02/03`、`NAV-03` |
 | 历史症状与根因 | 2026-09-07 用户指出半页问题修复后，松手再短滑切来源很难触发，大幅拖动较容易。Android ScrollView 在惯性中的 DOWN 直接返回拦截，RNGH 因而立即激活列表并取消 Pager，未等待新移动方向。原矩阵只断言惯性后页面完整，没有要求实际换来源，漏掉了被完整拦住的横滑。 |
 | 失败 oracle | `880ca07e…` 候选纵甩松手后约 19 ms 继续横滑，68% 屏宽和 20% 屏宽短滑都未切来源；相同完整横滑只把间隔改为 2 秒则六组通过，静止短滑四组通过。`scripts/check-feed-gestures.mjs` 现在要求完整横滑与短快滑切页，覆盖静止、惯性中、横纵交接后，并保留短慢拖及轻点停止惯性行为。 |
-| 处置 | `patches/react-native-gesture-handler+3.2.1.patch` 在既有 ScrollViewHook 内将停止旧惯性与认定新拖动分开：先终止动画，再让原生 ScrollView 根据新移动决定拦截；只停止惯性的轻点仍由列表消费。沿用 Pager 取消桥接与正常 UP 的惯性路径。 |
+| 处置 | `patches/react-native-gesture-handler+3.3.0.patch` 在既有 ScrollViewHook 内将停止旧惯性与认定新拖动分开：先终止动画，再让原生 ScrollView 根据新移动决定拦截；只停止惯性的轻点仍由列表消费。沿用 Pager 取消桥接与正常 UP 的惯性路径。 |
 | 当前 owner | canonical owner 为 `scripts/check-feed-gestures.mjs`、`tests/device/TouchTrace.java`，独立惯性/取消/刷新及共享入口按完整回归执行。同步注入曾把 80 ms 动作延长到约 190–200 ms；已改为至少 16 ms 采样间隔并保存实际事件时间，漂移超过 50 ms 视为无效输入。 |
 | 验证边界 | 候选 `1.3.138/142`、APK SHA-256 `520b36080bb5b6896ce74180d93972a3c31f3ce70a825c7902b157f3d5ba3747` 在主 API 35 AVD 分批通过全部 68 组有效连续手势；独立惯性、双向 CANCEL/UP、首页六项刷新、通知取消后再次刷新及导航 Replay 通过。用户告知同时操作后，分类栏、双指恢复、惯性后点远端来源及底栏返回四项独立重试通过。相关 UI 59 项、安装补丁测试 9 项与 typecheck 通过。完整验收仍有缺口：当前有限已读列表为空，首尾斜滑未取得独立重试结果；刷新进行中两项前置条件未满足，较慢网络重试又遇到 `REG-FEED-026`。物理手机、鼠标输入和其余共享原生入口未验证；未发布。 |
 
@@ -3562,7 +3597,7 @@
 | 能力 ID | `FEED-02`；共享 RNGH root、`NOTIFY-01` 与原生滚动入口 |
 | 历史症状与根因 | 2026-09-06 用户发现首页快速甩动后立即停止。此前为 `REG-FEED-022` 补齐 root 终止事件时，在正常 UP 已由 NativeViewGestureHandler 处理后又向原生子树派发 CANCEL，破坏刚启动的 fling。此前「甩动后能切页」的通过结果未测松手后位移，漏掉了这一回归。 |
 | 处置 | root 仅在真实系统 CANCEL 时补齐子树取消；正常 UP 沿既有 native handler 路径处理，不重复派发终止事件。保留 Pager 系统取消归位和通知取消收尾。 |
-| 当前 owner | `patches/react-native-gesture-handler+3.2.1.patch`；`scripts/check-feed-fling.mjs` 独立核对松手后位移；`scripts/check-feed-pager-cancel.mjs` 同时检查双向 CANCEL 和正常 UP；共享通知使用 `scripts/check-notification-refresh-cancel.mjs`。 |
+| 当前 owner | `patches/react-native-gesture-handler+3.3.0.patch`；`scripts/check-feed-fling.mjs` 独立核对松手后位移；`scripts/check-feed-pager-cancel.mjs` 同时检查双向 CANCEL 和正常 UP；共享通知使用 `scripts/check-notification-refresh-cancel.mjs`。 |
 | 失败 oracle | 同一隔离 API 35 AVD，补丁前旧包松手后列表内容变化约 11%；上一轮问题包 `e68da10b7d84dcfcf25a29b18f7e3d453df71af609007b46e504f4f5bbc3817b` 能拖动但松手后变化为 0，canonical 脚本失败。收窄补丁后该脚本在隔离与主 AVD 均通过，松手后变化约 11%。该比例只用于识别静态列表是否继续移动，不代表滚动距离或性能指标。 |
 | 验证边界 | 候选 `1.3.138/142`、SHA-256 `607ac56d48e2c067aefacd85ae77f8295edef5aa6c31e0f64a8d4e87884ebbdd`；隔离 AVD 的双向 CANCEL/UP 和通知取消后再次刷新通过。主 AVD 保留原首次安装时间并验证惯性恢复；物理手机、所有速度及所有共享手势入口未验证。未发布。 |
 
@@ -3574,7 +3609,7 @@
 | 能力 ID | `FEED-02`；共享 `NOTIFY-01`、`TOPIC-01/02/03`、`NAV-03` |
 | 历史症状与根因 | 用户录屏中首页滚动后横向切来源，松手仍停在两页之间。RNGH 3.2.1 root 拦截触摸后直接返回，原生 Compose Pager 收不到终止事件；上游只在下一次 DOWN 前取消遗留子树，当前拖动因而不能自行结算。原生记录确认 Pager 收到 DOWN 与拖动开始，却没有收到本轮 CANCEL。 |
 | 处置 | RNGH root 补齐真实系统 CANCEL；初版也对正常 UP 补发取消，引入 `REG-FEED-023`，收窄后惯性恢复但自然交接仍复现。进一步确认：短横滑的归位动画被下一次纵滚打断时，RNGH 接管并逐 View 调用 `onTouchEvent(CANCEL)`，Compose 却在 `dispatchTouchEvent` 处理触摸，因此仍等不到收尾。Pager source patch 将直接 CANCEL 桥接到 Compose，桥接期间 PageHost 不重复取消已由 RNGH 仲裁的原生子列表；真实系统 CANCEL 仍正常分发。不增加 Feed 滚动开关、方向锁、计时器或强制选页。 |
-| 当前 owner | `patches/react-native-pager-view+9.0.4.patch` 的 Compose 取消桥接；`patches/react-native-gesture-handler+3.2.1.patch` 的系统取消分发；`scripts/check-feed-gestures.mjs` 与 `tests/device/TouchTrace.java` 覆盖连续交接、快慢/双向/回拖及列表实际位移；`scripts/check-feed-pager-cancel.mjs`、`scripts/check-feed-fling.mjs` 和 `tests/device/feed-gesture-priority.ad` 保留各自终止事件、惯性与导航 owner。 |
+| 当前 owner | `patches/react-native-pager-view+9.0.7.patch` 的 Compose 取消桥接；`patches/react-native-gesture-handler+3.3.0.patch` 的系统取消分发；`scripts/check-feed-gestures.mjs` 与 `tests/device/TouchTrace.java` 覆盖连续交接、快慢/双向/回拖及列表实际位移；`scripts/check-feed-pager-cancel.mjs`、`scripts/check-feed-fling.mjs` 和 `tests/device/feed-gesture-priority.ad` 保留各自终止事件、惯性与导航 owner。 |
 | 失败 oracle | 同一 API 35、1080 px 宽设备上，列表滚动后短横拖并注入 CANCEL，旧 APK 的页面持续 x=87、width=993；修复 APK 双向均恢复 x=0、width=1080。脚本先断言页面确实开始移动，再验证取消后完整归位且来源不变。正常松手可能按原生速度判断切至邻页，不以固定返回原页作为其 oracle。 |
 | 后续逃逸与新 oracle | 恢复惯性的 `607ac56d…` 候选仍被用户在手机与模拟器复现，原先只等纵滚结束再横滑的通过结果不足以关闭事故。主 AVD 保留 x=184 的妖火现场；同一时间线执行 180 ms 向右短横滑、松手后约 19 ms 开始纵滚，连续两次停在 x=155/153、可见宽度=1109/1111（viewport=1264），且记录中只有 Pager DOWN 和 RNGH MOVE 接管，缺少 Pager 终止事件。桥接候选原样回放恢复 x=0/width=1264，独立惯性 oracle 仍通过；最终覆盖范围以本轮匹配 APK 验收记录为准。 |
 | 验证边界 | 候选 `1.3.138/142`、APK SHA-256 `21837abbbd06485e8b1f1c92244a901fa56bc6eaac4099d3a3086d7d8a0b8791` 在 1080 px 与主 AVD 1264 px 均通过双向取消 oracle；主 AVD 的 APK_SANITY、首页手势 Replay、轻拉/长拉/取消后刷新、正文滚动/文字选择/图片预览返回通过。通知列表已确认拉出圆圈后 CANCEL 收起、下一次正常刷新结算；linux.do 通知返回既有需登录状态，不将该站数据读取记为通过。物理设备与其他原生手势组合未验。 |
@@ -3587,7 +3622,7 @@
 | 能力 ID | `NOTIFY-01`；共享 `FEED-01/02/04` |
 | 历史症状与根因 | 2026-09-06 手势专项审核中，通知列表长拉后注入系统 CANCEL，蓝色圆圈持续停留；下一次正常下拉才能恢复。此前仅直接调用刷新控件 onTouchEvent 的测试没有覆盖内部列表持有触摸的分发路径。 |
 | 处置 | 共享 RN source patch 在 CANCEL 分发到子节点之前结束未提交手势；通知 FlashList 关闭不需要的 nestedScrollEnabled。此前这两项仍缺少来自 RNGH root 的本轮终止事件；最终复用 `REG-FEED-022` 的 root 补丁补齐分发，通知沿用 RN RefreshControl，不增加专用计时器或手势 owner。 |
-| 当前 owner | `patches/react-native-gesture-handler+3.2.1.patch` 的共享 root 分发；`patches/react-native+0.86.3.patch` 内 ReactSwipeRefreshLayoutTest；`tests/ui/notifications/notifications-screen.test.tsx` 的刷新装配；`scripts/check-notification-refresh-cancel.mjs` 的实际指示器取消与下一次刷新 oracle。 |
+| 当前 owner | `patches/react-native-gesture-handler+3.3.0.patch` 的共享 root 分发；`patches/react-native+0.88.1.patch` 内 ReactSwipeRefreshLayoutTest；`tests/ui/notifications/notifications-screen.test.tsx` 的刷新装配；`scripts/check-notification-refresh-cancel.mjs` 的实际指示器取消与下一次刷新 oracle。 |
 | 失败 oracle 与证据边界 | 新 dispatch JVM 用例在旧实现的 CANCEL 后仍得到 isRefreshing=true；共享修复后 5 项 JVM 用例通过。仅共享 patch 的 APK 在真实通知列表仍残留，因此不能用 JVM 绿灯代替设备验收；通知列表关闭 nestedScrollEnabled 的装配断言先以 undefined 转红。最终处置须通过匹配发布 APK 的取消与再次刷新验收后才能关闭证据缺口。 |
 | 本次发布验收 | 匹配 1.3.138 APK 的正常通知下拉能够完成，系统注入 CANCEL 后仍残留静态圆圈，下一次正常下拉可恢复；关闭通知列表 nestedScrollEnabled 未消除这个边界。该问题尚未修复，真实 RN 列表与 JVM ScrollView 之间的证据缺口仍待诊断。已明确告知用户，并按其随后要求优先发布正文复制与首页刷新修复，不将此条记为通过。 |
 | 修复对照与边界 | 2026-09-06 补齐同一隔离 API 35 AVD 的旧包负控：先确认已拉出指示器，CANCEL 后无需再触摸，中央探针从基线 0 留下 982 个蓝色像素，脚本按原症状失败。当前候选 `1.3.138/142`、SHA-256 `e68da10b7d84dcfcf25a29b18f7e3d453df71af609007b46e504f4f5bbc3817b` 在相同设备及主登录态 AVD 均从 0 恢复为 0，下一次正常下拉在 60 秒上限内结算。检查限定浅色、聚合列表顶部，保留 pulling/cancelled 截图；主 AVD 的 NodeSeek 消息仍可见，linux.do 仍为需登录终态，不将其数据读取或物理手机记为通过。本条修复状态不代表已发布。 |
@@ -3600,7 +3635,7 @@
 | 能力 ID | `FEED-01/02/04`；共享 `NOTIFY-01` |
 | 历史症状与根因 | 2026-09-06，用户发现很长的下拉仍会卡住、轻拉也出现圆圈。RN 0.85 起，为带 RefreshControl 的 ScrollView 默认开启 nestedScrollEnabled；当前 RN 0.86.3 保留该默认值。首页已经通过 RNGH ScrollView/RefreshControl 管理刷新，Android nested-scroll 路径却又累计拉动距离并独立结算。设备事件记录证明取消时 native gesture 未激活，随后 nested-scroll stop 仍把 refreshing 设为 true；只清理 ACTION_CANCEL 的圆圈会留下白底和延迟提交。 |
 | 处置 | 首页唯一纵向 FlashList 显式关闭 nestedScrollEnabled，保留同库手势装配与受控请求连续性。独立的系统 CANCEL 仍会滞留，故共享 RN source patch 复用原生 stop/reset 完整结束取消：先结算 nested-scroll bookkeeping，再复位指示器与 active pointer，避免迟到的 UP/stop 触发刷新；已经开始的刷新保留。不增加计时器、手势 owner 或自定义阈值。 |
-| 当前 owner | `tests/ui/feed/feed-screen.test.tsx` 验证列表关闭嵌套滚动且刷新/滚动仍有 block 关系；`tests/ui/feed/feed-controller-session.test.tsx` 验证请求连续性；`patches/react-native+0.86.3.patch` 内 ReactSwipeRefreshLayoutTest 验证 direct/nested 取消终态；`tests/device/feed-gesture-priority.ad` 和匹配 APK 的长拉、轻拉只读验收承接真实手势证据。 |
+| 当前 owner | `tests/ui/feed/feed-screen.test.tsx` 验证列表关闭嵌套滚动且刷新/滚动仍有 block 关系；`tests/ui/feed/feed-controller-session.test.tsx` 验证请求连续性；`patches/react-native+0.88.1.patch` 内 ReactSwipeRefreshLayoutTest 验证 direct/nested 取消终态；`tests/device/feed-gesture-priority.ad` 和匹配 APK 的长拉、轻拉只读验收承接真实手势证据。 |
 | 失败 oracle | 未显式配置时装配测试得到 undefined（运行时默认 true），修复后必须为 false；该 UI oracle 仅证明配置传递，卡住是否消失仍须匹配 APK 验证。原生测试必须同时固定取消后 GONE、迟到 UP/stop 不刷新、下一次拖动的可见圆弧及刷新可用、进行中刷新保留。仅关闭 nestedScrollEnabled 的 APK 已证明自然长拉和短拉正常，但系统注入 CANCEL 仍滞留；仅复位圆圈的早期 Native 试验也被 nested-scroll 用例否定。 |
 | 上游证据 | [RN 默认值变更 PR 55189](https://github.com/react/react-native/pull/55189)；[RNGH 同组合卡住案例及关闭 nestedScrollEnabled 的处理](https://github.com/software-mansion/react-native-gesture-handler/issues/4231#issuecomment-4615780766)。 |
 | 修复验收 | 4 项真实 AndroidX JVM 用例与 76 项 Feed UI 测试通过。匹配最终 APK 的 API 35 模拟器验证 50/100 px 轻拉松手收回、2200 px 长拉、拉到 2400 px 后回拉松手、CANCEL 后再次下拉，以及 14 步快慢斜滑/来源切换；NodeSeek 与聚合录屏均只有一个连续刷新圆弧区间。物理设备、通知页真实取消与全部系统中断路径未验。 |
@@ -3635,7 +3670,7 @@
 | 能力 ID | `TOPIC-01/02/03`；共享 `NAV-02/03` |
 | 历史症状与根因 | 2026-09-05，V2EX `t/1229472` 主楼两张混排图片在手机截图中跟在文字后向右越界，默认模拟器正常。同一 API 35 模拟器设为 `1264×2780 / 560dpi` 后复现，宽度改为 `1265px` 则通过；去掉 HTML、图片加载和固定 lineHeight 后，Text 内嵌 View 仍可复现。Fabric 已将子 View 测为段落上限 `1124px`，随后加 `0.01dp` 并向上对齐，生成 `1125px` 占位，首次违反最大约束。另有 DIP/Float 往返误差可将 `3px / density 2.625` 转换为 `4px`。 |
 | 处置 | 共享 `ParagraphShadowNode` 在像素对齐后复用现有 `LayoutConstraints.clamp`；Android 的两条 spannable 构造路径继续共用 DIP helper，在 ceil 前只退一个 Float ULP，保留已对齐整数像素并继续向上取整真实分数。未改变作者图文位置、媒体分类或引入按设备留白。 |
-| 当前 owner | `patches/react-native+0.86.3.patch` 内的 `TextLayoutManagerInlineViewSizeTest`；`dev/inline-layout-proof/index.tsx` 对真实 Fabric 的换行及最终 bounds 自检；生产 wiring 仍由 `tests/ui/topic/topic-image-loading.test.tsx` 承接，执行方法见 operator runbook。 |
+| 当前 owner | `patches/react-native+0.88.1.patch` 内的 `TextLayoutManagerInlineViewSizeTest`；`dev/inline-layout-proof/index.tsx` 对真实 Fabric 的换行及最终 bounds 自检；生产 wiring 仍由 `tests/ui/topic/topic-image-loading.test.tsx` 承接，执行方法见 operator runbook。 |
 | 历史修复证据与边界 | 原生 JVM 新用例修复前失败、修复后 3 项通过。最小 Fabric 页面在 `1264/560dpi/fontScale 0.9、1.0`、`1265/560dpi/0.9`、默认 `1080/420dpi/1.0` 均为 5/5 PASS。匹配最终 Debug APK 的原帖在 `1264/560dpi/0.9` 加载真实图片后，两图相对正文左边缘均为 `1px`，宽度 `1123px`、高度 `718/739px`，右侧不越界；预览返回 bounds 完全相同，连续四次下滚后返回仍保持宽度与比例。此前记录全新依赖 forward apply → 真实 postinstall → reverse check 及完整 verify 通过；这些历史结果不代替后续版本验收。 |
 | 本轮专项验收 | 2026-09-06：重新执行原生负控、5 组真实 Fabric 矩阵（每组 5/5）、V2EX 原帖 `0.9/1.0` 字体、预览返回与列表回收；NodeSeek `post-889473-1` 第 12 楼引用图首次展开及重开、linux.do `t/topic/2556285` 主楼与第 2 楼长图均实际显示。妖火 `bbs-1577052.html` 未取得有效正文，随后来源读取出现 `network_error`，该站原帖 GIF 记 `NOT_VERIFIED`；物理手机及 iOS 未验。本轮按用户要求只做受影响能力及共享路径回归，不声明全量 verify 通过。 |
 
@@ -8488,7 +8523,7 @@
 | 状态 | `RESOLVED` |
 | 能力 ID | `TOPIC-01`、`TOPIC-02`、`TOPIC-03`、`NAV-02`、`NAV-03` |
 | 历史症状与根因 | 真机系统 `font_scale=0.9` 时，妖火 `bbs-1577052.html` 的可测量行内 GIF 保持原 DIP 尺寸，文字布局为它保留的宽度却缩小，导致 #3249 的「你也一天一帖吗」和 #3247 的「我不服……」被图片覆盖；恢复默认字体或其他默认字体设备正常。根因是 React Native 0.81.5 Fabric 的两条 Spannable 构造路径把 inline View 的 DIP 宽高经 `PixelUtil.toPixelFromSP` 转换，系统小字体只缩小占位而不缩小真实子 View。当前 patch 精确回移 React Native `551d12a`：两条路径统一使用 DIP 转换并向上取整；既有 `CustomLineHeightSpan` 修复继续独立负责固定行高不得压缩含 inline View 的高行。未增加妖火、GIF、设备、楼层或字体禁用特判。 |
-| 当前 owner | `patches/react-native+0.86.3.patch` 内的 `TextLayoutManagerInlineViewSizeTest`、`patches/react-native+0.86.3.patch` 中的 `ReactImageViewEventTest`、`tests/ui/topic/topic-image-loading.test.tsx` 与 `tests/live/agent-live.md` 的 `bbs-1577052.html` 小字体/默认字体真机验收 |
+| 当前 owner | `patches/react-native+0.88.1.patch` 内的 `TextLayoutManagerInlineViewSizeTest`、`patches/react-native+0.88.1.patch` 中的 `ReactImageViewEventTest`、`tests/ui/topic/topic-image-loading.test.tsx` 与 `tests/live/agent-live.md` 的 `bbs-1577052.html` 小字体/默认字体真机验收 |
 
 
 ## `REG-TOPIC-142` textual 普通图片迁移丢失块图能力与稳定几何
@@ -8754,7 +8789,7 @@
 | 2026-10-04 独立补验 | 同一主 AVD、相同普通 APK，fresh PID 6769 的 160 次固定正文区域手势，每步均断言仍为已加载主题，无系统栏或图片预览覆盖；两轮反向末尾截图均回到帖子顶部，最终断言已回首页。Feed/采样峰值/回首页 0/30/60 秒 PSS 分别为 258149/415878/342533/316069/312721 KiB；gfxinfo 累计 p95/p99 为 18/21 ms，deadline missed 2.00%，有界日志无 Fatal、ANR、OOM 或 Already released。只证明这一次有效完整负载未复现，不代替三次基线非回退对照或所有媒体预算指标。证据为 ignored `.codex-tmp/known-issues-verify-20261004-2ae8fd38/heavy-verified-gestures`。更早的 heavy-cold-confirmation 上行误入系统栏，已标无效，不用于完整往返、回首页或内存回收结论。 |
 | 能力 ID | `TOPIC-01`、`TOPIC-02`、`TOPIC-03`、`NAV-03` |
 | 历史症状与根因 | NodeSeek `post-863650-1` 的历史 Release 样本曾出现 Feed `+172,595KB`、`Cannot add callbacks to a cancelled EngineJob`、App PID 退出和模拟器失去响应；有效 heapprofd 样本在 5 次滚动中记录约 1.14 GB 总 malloc、仅约 12 MB 净留存，Release mapping 将主链还原为 Glide `DecodeJob`、`BitmapFactory.decodeStream` 与 `SkJpegCodec`，说明主要风险是巨大解码工作集和分配抖动，而非持续 JS 泄漏。Glide 5.0.9 与当前 compileSdk 36 不兼容，Glide 5.0.5/回收池 40 保持固定。恢复版 APK 的本轮同条件冷启基线为 Feed `254,970KB`，同 PID 两轮 40 下/40 上的采样峰值 `487,861KB`，返回 Feed 60 秒 `358,337KB`，gfxinfo p95/p99 `18/21ms`，无 Fatal、ANR、OOM 或 EngineJob。随后已完成 `REG-TOPIC-144` 的代码修复（该条目仍等待完整设备证据关闭），并在现有 expo-image patch owner 中把 resize rerender 投递到下一主线程任务，以 generation、attach 与最终宽高丢弃 stale task；Release Kotlin、expo-image Release unit test 和 x86_64 APK 均已构建通过。候选 APK `c63fdc4d…` 经授权覆盖安装后，等待 Package Manager handler 与磁盘同步，再关闭同一 `WZ_Pixel_API_35` 并以 `-no-snapshot-load -no-snapshot-save` 冷启；后续各次冷启均保持相同 APK SHA、`1.3.134/138`、`firstInstallTime=2026-07-26 16:51:37` 与登录数据。两次完整独立候选流程均在同一 App PID 内完成两轮 40 下/40 上：其 Feed/采样峰值/返回 Feed 60 秒分别为 `254,352/428,885/352,410KB` 与 `254,142/464,721/362,399KB`，gfxinfo p95/p99 分别为 `18/21ms`、`16/19ms`，jank 为 `0.51%`、`0.38%`，均无 Fatal、ANR、OOM、EngineJob 或网络异常；原生树保持约 `61–62` 节点，顶部、5 步、中段和反向截图未见空白、4:3 回退、比例/行高/圆角/间距变化。第三次独立冷启先出现可关闭的既有 linux.do 登录 WebView，按关闭后的 Feed `296,147KB` 归一；第一轮及第二轮下行完成，第二轮反向约第 26–30 步时整个 emulator/qemu 进程退出，宿主 Android Emulator 36.5.11 同分钟生成 `48,356,112` 字节 crash dump，故该轮记 `BLOCKED_BY_ENV`，不能当成 App Fatal，也不能关闭总体容量问题。再次冷启后 APK/数据仍完整，候选 7/7 只读 Replay 全部通过。 |
-| 当前 owner | `tests/ui/topic/topic-image-loading.test.tsx`、`tests/ui/topic/topic-reply-filters.test.tsx`、`patches/expo-image+57.0.4.patch` 中的 `ExpoImageViewWrapperTest` 与 `docs/operator-runbook.md` 的唯一重图 Release 非回退流程 |
+| 当前 owner | `tests/ui/topic/topic-image-loading.test.tsx`、`tests/ui/topic/topic-reply-filters.test.tsx`、`patches/expo-image+58.0.19.patch` 中的 `ExpoImageViewWrapperTest` 与 `docs/operator-runbook.md` 的唯一重图 Release 非回退流程 |
 | 失败 oracle | 只在主登录态 `WZ_Pixel_API_35` 对 `post-863650-1` 执行同条件流程；以基线三轮中位数及最大自然偏差判断 PSS/帧/重复请求非回退，首次同方向超出后补一轮复测。新增或更早出现的空白、比例/行高变化、重复 identity 请求、OOM、ANR、Fatal、PID 退出或模拟器失去响应直接保持 `OPEN`；新旧均触发独立 `system_server`/AVD 故障时记 `BLOCKED_BY_ENV`。历史绝对 MB 数值只作观察，不撤销已通过行为 oracle 且性能中性的正确性修复，也不用其他图片帖稀释或替代该对象。 |
 
 
@@ -8842,7 +8877,7 @@
 | 状态 | `RESOLVED` |
 | 能力 ID | `TOPIC-02`、`TOPIC-03`、`MORE-01`、`ACCOUNT-01` |
 | 历史症状与根因 | 关联 `REG-PROXY-010` 的运行时轮换遗漏：Fresco 初始化后同时持有旧 OkHttp client 与其取消执行器；Glide 已创建的 loader/fetcher 仍可持有旧 client，轮换时重新注册不能更新这些对象。旧 executor drain 后，新图片请求报 `executor rejected`，普通重试继续使用同一个失效入口；SVG 创建 Call 与发送之间也存在退休竞态。真实生产 Glide loader 的修复前测试失败，稳定 factory 接入后同一行为通过。手机日志只证明轮换后图片反复失败且重启恢复，缺少旧会话原生异常栈，未证明该事故根因。 |
-| 当前 owner | 模块内 `NetworkProxyRuntimeTest`；RN 注入 wiring 由 `patches/react-native+0.86.3.patch` 中的 `ReactOkHttpNetworkFetcherTest` 负责，设备链路由本地模块 `modules/forum-platform/android/src/hostTest` 的 `NetworkImageRuntimeInstrumentedTest` 负责。 |
+| 当前 owner | 模块内 `NetworkProxyRuntimeTest`；RN 注入 wiring 由 `patches/react-native+0.88.1.patch` 中的 `ReactOkHttpNetworkFetcherTest` 负责，设备链路由本地模块 `modules/forum-platform/android/src/hostTest` 的 `NetworkImageRuntimeInstrumentedTest` 负责。 |
 | 现场证据边界 | 2026-09-08 的 V2EX 后续现场：实体手机保留原进程时，混排图片仍失败且点按重试未恢复；同期 generation 1 的媒体请求返回 200。该入口走 Fresco，失败后另经 SVG 兼容探测请求；现有记录未关联图片显示失败与具体网络 Call，且安装包未输出该图片的原始异常，故成功请求不能排除旧客户端缺陷，也不能据此认定解码故障。实体手机事故归因仍为 `NOT_VERIFIED`。 |
 
 补充诊断时通过实际 RN Android Image 组件确认：0.86.3 的单对象 source 分支遗漏 header 转发，导致 Fresco 收不到来源及图片关联标记。现有 RN patch 已补齐该分支，`tests/ui/shared/android-image-headers.test.tsx` 保留修复前失败、修复后通过的行为证据；Native owner 同时验证标记在传输前移除、响应读取与 lease 终态。该遗漏是已确认代码缺陷，仍不等同于原手机事故归因。
@@ -8856,7 +8891,7 @@
 | 能力 ID | `TOPIC-02`；共享 Android Text 行高与 `TOPIC-01/03` |
 | 历史症状与根因 | 2026-09-08，V2EX `t/1240431` 第二张图后「倒是没报什么错……改回去就正常」可复制却不显示，原帖没有白色字体。已安装 `1.3.140/144` 的原生代码在隔离 StaticLayout 中复现：大图的 ascent 被带到后续文字行，既有 CustomLineHeightSpan 只保护含图片的行，随后按固定行高压缩继承的 metrics，产生负 descent；77 px 行框的 baseline 落在行底下方 702 px。扩大诊断画布后可见完整黑字，排除数据丢失、白字与图片覆盖。 |
 | 修复范围 | 仅在同段落已有 inline View、当前行不含 ReplacementSpan 时，用当前 TextPaint 和字体样式恢复该行 metrics，再执行原有行高算法。保留图片尺寸、含图行高度、普通紧凑行高和裁切策略。 |
-| 当前 owner | `patches/react-native+0.86.3.patch` 中的 `CustomLineHeightSpanTest`，真实 StaticLayout 行框、baseline 和 Bitmap 像素；原有 `TextLayoutManagerInlineViewSizeTest` 继续独立拥有附件宽度。 |
+| 当前 owner | `patches/react-native+0.88.1.patch` 中的 `CustomLineHeightSpanTest`，真实 StaticLayout 行框、baseline 和 Bitmap 像素；原有 `TextLayoutManagerInlineViewSizeTest` 继续独立拥有附件宽度。 |
 | 失败 oracle | 修复前原生测试失败在后续文字 baseline 不在行框内；修复后大小 attachment、20/28 px 字号以及普通紧凑行高通过。测试不以 REG 命名。 |
 | 参考与取舍 | React Native [#48727](https://github.com/react/react-native/issues/48727) 仍记录固定行高与行内图片冲突；[enriched-markdown PR #2](https://github.com/justmakeapp/enriched-markdown/pull/2) 通过限制图片行高回调作用范围解决相近问题。两者不构成本项目直接可回移的修复；本次不采用全局放大行高或关闭 TextView 裁切。 |
 | 验证边界 | 原生红绿测试及两类 owner 共 5 项、typecheck、9 个安装补丁检查、干净依赖 forward apply、真实 postinstall 和 reverse apply 已通过。可见主 API 35 AVD 在 `1264×2780 / 560dpi / font_scale=0.9` 覆盖安装本机验收包 `1.3.140/144`（APK SHA-256 `0058508a939bd5f7435afc6ece477a3657d2822c4208c3c67c9fba225d0bd95f`），`firstInstallTime=2026-07-26 16:51:37` 未变。原帖缺失整段已完整绘出，图片预览返回及滚到评论区再返回仍正常，目标 PID 无 AndroidRuntime/libc fatal。实体手机、其他 Android 版本与其他站点完整链路未验证。 |
@@ -9041,7 +9076,7 @@
 | 状态 | `RESOLVED` |
 | 能力 ID | `FEED-02` |
 | 历史症状与根因 | V2EX 列表先纵滚，再用 800 ms 横拖约 68% 屏宽，页面实际跟手移动约 66%，正常松手却回到原来源。原包同样失败。Compose 1.7.8 的 `dragDirectionDetector` 未结束 consumed CANCEL，下一次 UP 与前次纵滚的 DOWN 配对；原生日志确认本次 734 px 横移被算成 151 px，并带入上次纵滚的 -636 px。120/350 ms 快滑依赖速度归位，未暴露该错误位移。 |
-| 当前 owner | `patches/react-native-pager-view+9.0.4.patch` 使用本次 MotionEvent 的按下/松手位移，在原生 fling 入口修正 `PagerState.upDownDifference` 后委托 `PagerDefaults.flingBehavior`；保留原生阈值、速度、动画、取消路由与 JS 最终选择协议。兼容代码依赖锁定 Compose internal 字段，升级时重验，并在上游正确处理取消后删除。 |
+| 当前 owner | `patches/react-native-pager-view+9.0.7.patch` 使用本次 MotionEvent 的按下/松手位移，在原生 fling 入口修正 `PagerState.upDownDifference` 后委托 `PagerDefaults.flingBehavior`；保留原生阈值、速度、动画、取消路由与 JS 最终选择协议。兼容代码依赖锁定 Compose internal 字段，升级时重验，并在上游正确处理取消后删除。 |
 | 失败 oracle | 既有 `scripts/check-feed-gestures.mjs` 的 `horizontal`：列表中段、纵滚取消后、双向 120/350/800 ms，断言实际换来源且完整归位。修复前 800 ms 向右失败，修复后双向通过；短慢拖、回拖、连续交接、惯性、系统取消继续由同一矩阵及既有独立 owner 验证。临时位移探针只留本机证据，不进入最终补丁或 APK。 |
 | 验证与边界 | 定向 `LIVE_PASS` 已确认原失败动作双向恢复；补丁在干净依赖上的 forward apply、postinstall 与 reverse check、相关单测/UI/typecheck、匹配 Release APK 覆盖启动均通过。完整手势回归的逐项结果、精确 APK 与设备身份只保存在本机 baseline；模拟器自动注入不代表物理手机的主观手感。 |
 
@@ -9179,7 +9214,7 @@
 | 2026-09-23 真机复发与边界 | 用户再次报告真机选图返回和直接取消都闪动，键盘场景与旧录像一致；前次模拟器终态不能证明真机修复。旧录像里回复弹层整体悬在屏幕上方约 300 px，无键盘画面提示旧 IME 高度参与了布局。代码同时确认主题页把 `appActive` 合入回复弹层的 `routeActive`：打开系统选图器会让已聚焦路由的弹层关闭，返回时再开。现在按路由聚焦保留弹层；共享 IME viewport 在 App 暂退后台或恢复前台且 RN 键盘已隐藏时忽略旧高度，直到下一次原生键盘开始打开。两个行为 oracle 均修前失败、修后通过；此前等待 `keyboardDidHide` 和原生 Insets 补丁仍保留。同源码隔离模拟器在有、无键盘的选图直接返回后，弹层保持打开且底部无旧键盘空缺；录屏实际帧率较低，无法排除单帧闪动。真机仍未验证，真机实际包身份也待确认。 |
 | 2026-09-27 可见模拟器复验 | API 35 / Gboard / WebView 156，Release Hermes 隔离入口使用真实系统选图器、合成 PNG 与 mock 上传响应，未写真实站点。修正 fixture 为生产使用的 markup-only 上传回调，并让 actions 接收真实 AppState、弹层保持路由聚焦。四场景中有/无键盘取消返回本轮未见整层重开；有键盘成功返回的原帧 80–82 仍显示旧高位面板，约 50 ms 后跳到贴底。两条有键盘录像在进入选图前还有 0.38–0.47s 空隙。临时隔离探针确认 RN `keyboardDidHide` 到达时 UI 线程仍为 `CLOSING/336dp`，约 0.7s 后才归零；等待 RN 事件不能证明视口已经归位。保留 `OPEN`，未再据终态截图判定通过；证据在 ignored `.codex-tmp/image-upload-visible-20260927`。真机仍为 `NOT_VERIFIED`。 |
 | 2026-09-27 viewport 交接修复 | 工具栏改由现有 viewport owner 确认原始 IME、面板/页面几何在相邻 UI 帧均归位后才启动选图；缺少 handler、关闭、失焦后台、卸载或超时均拒绝，不用 `keyboardDidHide` 或 deadline 当作成功。修前失败的交接与迟到 UI 回调 oracle 归 `tests/ui/topic/composer-keyboard-viewport.test.tsx`、`tests/ui/topic/structured-reply-composer.test.tsx` 和 `tests/ui/topic-composer/create-topic-screen.test.tsx`。修后隔离录像 `sync-gate-keyboard.mp4` 未再出现返回瞬间面板跳位，但进入选择器前仍出现键盘已收而面板高悬，普通 Back 对照也复现；不能将交接修复等同于全部视觉修复。 |
-| 2026-09-27 共享选图 IO 与导入意图修复 | 另确证 Expo `DocumentPickerModule.OnActivityResult` 在主线程查询 provider 并复制缓存，慢文件会阻塞返回时绘制。持久化 `expo-document-picker+57.0.1.patch` 将元数据/复制移到 IO dispatcher，保留完成后交付、多选顺序、重入保护及取消/销毁单次结算；`buildFromSource` 确保使用补丁源码。`tests/native/DocumentPickerThreadingTest.kt` 的实际模块与阻塞 provider oracle 修前 6 项中 3 项失败，补齐销毁分支后修后 8 项全部通过，原始 XML 位于 ignored `.codex-tmp/image-upload-fix-20260927/picker-native-red2.xml` 与 `picker-native-green2.xml`。随后仅将缓存图片的精确 `image/*` 请求改为 `ACTION_GET_CONTENT`，其余保留 `ACTION_OPEN_DOCUMENT`，保留 Openable、多选及 MIME；5 项真实 Intent oracle 在修前有 2 项图片分流失败，修后同一 native owner 共 13 项全部通过，证据为同目录 `picker-intent-red.xml` 与 `picker-intent-green.xml`。修复共享给新帖/编辑、主题回复、私信及备份导入，不代表四个入口的视觉流程已验收；Activity 返回闪白仍见 `REG-WRITE-122`，本条继续 `OPEN`，真机为 `NOT_VERIFIED`。 |
+| 2026-09-27 共享选图 IO 与导入意图修复 | 另确证 Expo `DocumentPickerModule.OnActivityResult` 在主线程查询 provider 并复制缓存，慢文件会阻塞返回时绘制。持久化 `expo-document-picker+58.0.5.patch` 将元数据/复制移到 IO dispatcher，保留完成后交付、多选顺序、重入保护及取消/销毁单次结算；`buildFromSource` 确保使用补丁源码。`tests/native/DocumentPickerThreadingTest.kt` 的实际模块与阻塞 provider oracle 修前 6 项中 3 项失败，补齐销毁分支后修后 8 项全部通过，原始 XML 位于 ignored `.codex-tmp/image-upload-fix-20260927/picker-native-red2.xml` 与 `picker-native-green2.xml`。随后仅将缓存图片的精确 `image/*` 请求改为 `ACTION_GET_CONTENT`，其余保留 `ACTION_OPEN_DOCUMENT`，保留 Openable、多选及 MIME；5 项真实 Intent oracle 在修前有 2 项图片分流失败，修后同一 native owner 共 13 项全部通过，证据为同目录 `picker-intent-red.xml` 与 `picker-intent-green.xml`。修复共享给新帖/编辑、主题回复、私信及备份导入，不代表四个入口的视觉流程已验收；Activity 返回闪白仍见 `REG-WRITE-122`，本条继续 `OPEN`，真机为 `NOT_VERIFIED`。 |
 | 2026-09-27 组合 APK 复验 | 同时包含 viewport 交接与选图 IO 修复的 `combined-keyboard-success.mp4` 中，有键盘成功返回不再悬空或跳位，DOM trace 822 次采样中占位和图片同时缺失为 0；但进入选择器前仍有 35.056 ms 灰色间距，选择器淡出头两帧仍白 35.489 ms。无键盘成功和有键盘取消本次返程未白，无键盘取消仍有白帧，详见 `REG-WRITE-122`。录像与 trace 保存在 ignored `.codex-tmp/image-upload-fix-20260927`；这些单轮隔离样本不构成全部入口 `DEVICE_REPLAY_PASS` 或真机通过，本条继续 `OPEN`。 |
 | 2026-09-27 返回预热与剩余去程缺口 | WebView 返回预热的原生有效 red/green 见 `REG-WRITE-122`。后续三条具有完整停靠 Gboard 的隔离录像中，Photos 取消/成功和 Browse 成功的返程均未见闪白、空隙或跳位；去程在键盘已不可见后，面板仍有约 83 ms 的灰色间距，不能写成全程通过。该轮证据尚不能区分 UI 响应链与原生绘制队列的滞后。本条保持 `OPEN`，最终无探针八路径和真机仍未完成。 |
 | 2026-09-27 多级几何传播确证与固定面板修复 | 同一 UI runtime 的有界 ring 记录确认：旧 viewport 写 container 后，detents 在下一 RAF 才处理，Body 先读上一轮 position。普通 Back 的 8 个变化高度在 29.073–34.810 ms 后才到 detents；工具栏末次零高度输入到新 Body 样式为 41.731 ms。对应 `ime-ui-pipeline-toolbar.mp4` 去程原帧 #22 / 7.265256s 至 #27 / 7.463600s 有 198.344 ms 灰 gap，不能把全部间隔归给 mapper，原生输入与最终显示仍有独立延迟；`back2.mp4` 未录到操作，不作像素证据。固定内容分支改由 `FixedComposerPanel` 的 drawing style 直接读取原始 IME 帧并一次求几何，保留显式打开/关闭和全屏动画、正文实例与交接等待；动态妖火分支保留原 owner。`tests/ui/topic/composer-keyboard-viewport.test.tsx` 在 reaction/layout 回调未运行时检查新几何，并覆盖订阅/正文/旧关闭回调边界；最终无探针与后续绘制证据见下行。日志、PTS 与原帧范围见 ignored `.codex-tmp/image-upload-fix-20260927/ime-ui-pipeline-pixel-findings.md`，本条仍为 `OPEN`。 |
@@ -9538,7 +9573,7 @@
 | 状态 | `RESOLVED` |
 | 能力 ID | `TOPIC-02` |
 | 历史症状与根因 | ExpoImageViewWrapper 在销毁、更换 recyclingKey 或实际 source/placeholder 改变时未更新 resize generation，排队的旧任务仍执行实际清理。同 key 的真实 A→B 换绑出现 [A,B,B] 三次请求；原补丁字符串断言不能发现关键 guard 缺失。 |
-| 当前 owner | `patches/expo-image+57.0.4.patch` 的 `ExpoImageViewWrapperTest`，关联 `patches/react-native+0.86.3.patch` 的 `ReactImageViewEventTest`；patch 适用性仍归 `tests/tooling/patch-artifacts.test.ts`。 |
+| 当前 owner | `patches/expo-image+58.0.19.patch` 的 `ExpoImageViewWrapperTest`，关联 `patches/react-native+0.88.1.patch` 的 `ReactImageViewEventTest`；patch 适用性仍归 `tests/tooling/patch-artifacts.test.ts`。 |
 | 修复与边界 | 按销毁、recyclingKey 和实际 Glide model 变化同步递增 generation；真实 Activity/View/主队列验证同/不同 key 换绑恰有 A/B 两次请求与事件，旧队列不清理 B，最终 Drawable/source 为 B。同 model 重新包装后的合法 resize 仍执行一次。移除 generation 检查、请求绑定事件或禁合并保护时共 6 个反例失败；source-only 修复另有 1 个真实请求数红灯。恢复后 5 个 Native owner 的 17 项通过。删除两份已被替代的字符串测试；此证据不宣称历史用户设备已经串图，也不代替物理设备显示验收。 |
 
 ## `REG-TOPIC-180` SVG 海报复用后丢失页面 URL 身份
@@ -9980,7 +10015,7 @@
 | 2026-10-04 复核 | 普通 Release 1.3.150/154、主 API 35、Gboard：文字格式→输入正文三轮，204 个实际编码帧。第 31 帧 PTS 3.899756s 工具栏整行不可见，第 32 帧 4.066944s 恢复；第 98/99 帧 10.531900/10.698833s 不可见，第 100 帧 10.854256s 恢复；第 164 帧 17.156567s 不可见，第 165 帧 17.310822s 恢复。均以真实 IME 已出现为前提，没有用自动化 helper IME 的首段录像判断。证据见 ignored `.codex-tmp/known-issues-verify-20261004-2ae8fd38` 的 gboard-three-cycles.mp4、editor-original-frame-review；仅描述实际采集画面及其时间间隔，不推断两帧之间所有显示周期。 |
 | 能力 ID | `WRITE-02/07`，共享 `WRITE-01/04/05` 的结构化编辑器与 IME 绘制边界 |
 | 历史症状与根因 | 2026-09-23 主 AVD 上，旧 D 与最终 E 的有效「文字格式→输入正文」录像均显示新 Gboard 开始上升后，底部单行工具栏先完全不可见，再只露上缘，约 0.477 秒后恢复到键盘上方；分类/标题与正文顶部没有同时消失。E 的 DOM/原生 WebView 尺寸已跟到目标值，但屏幕仍显示两至三张错位编码帧。同 APK 的 Chrome + Perfetto + 视频同钟取证中，遮挡帧对应 App RenderThread `WebViewFunctor::drawGl` 约 `246/248ms`，SurfaceFlinger 仅约 `9/6ms`；一帧内 GL 状态查询累计约 `201ms`，App 出现 `Buffer Stuffing`。该历史样本定位当前模拟器的 WebView 原生 GL 绘制提交瓶颈；后续已有同 AVD 后端及独立原生 GL/Vulkan 对照，见下行和 `REG-WRITE-087`，物理设备仍未验证，不能断言所有设备同样耗时，也不能说 GL 查询是模拟器独有。 |
-| 当前 owner | `src/features/topic-composer/TopicComposerScreen.tsx` 的直接 IME 高度避让、`tests/ui/topic-composer/create-topic-screen.test.tsx` 的当前帧行为 oracle、`tests/ui/topic/composer-keyboard-viewport.test.tsx` 的共享几何，以及 `src/ui/composer/StructuredReplyComposer.tsx` 的嵌入式 WebView。`package.json` 与 `patches/react-native+0.86.3.patch` 拥有全局提交策略，补丁安装归 `tests/tooling/patch-artifacts.test.ts`；该静态 owner 不证明并发行为。匹配 APK 的真实输入法录像、native geometry、Perfetto/FrameTimeline 与逐帧报告共同拥有绘制证据；既有同钟报告在 ignored `.codex-tmp/transition-followup-20260923-021317/toolbar-attribution-analysis.md`，本轮证据见下行。JS mock 不能证明 Android 绘制连续性。 |
+| 当前 owner | `src/features/topic-composer/TopicComposerScreen.tsx` 的直接 IME 高度避让、`tests/ui/topic-composer/create-topic-screen.test.tsx` 的当前帧行为 oracle、`tests/ui/topic/composer-keyboard-viewport.test.tsx` 的共享几何，以及 `src/ui/composer/StructuredReplyComposer.tsx` 的嵌入式 WebView。`package.json` 与 `patches/react-native+0.88.1.patch` 拥有全局提交策略，补丁安装归 `tests/tooling/patch-artifacts.test.ts`；该静态 owner 不证明并发行为。匹配 APK 的真实输入法录像、native geometry、Perfetto/FrameTimeline 与逐帧报告共同拥有绘制证据；既有同钟报告在 ignored `.codex-tmp/transition-followup-20260923-021317/toolbar-attribution-analysis.md`，本轮证据见下行。JS mock 不能证明 Android 绘制连续性。 |
 | 软件 GPU 对照 | 保留数据和相同 E APK，临时以 `-gpu swiftshader` 冷启同一 AVD，SurfaceFlinger 报告 Google SwiftShader。无输入/发布的有效文字格式→输入正文重放，两次 DOM click 分别命中目标；45 个实际编码帧中，Gboard 上升的第 26–33 帧工具栏未完整出现在键盘上方，第 34 帧恢复，首个错位帧到恢复帧的录像 PTS 约 `245ms`。故问题并非只在原 AMD host 后端出现；但该次两次 DOM click 相隔约 `959ms`，与 host 原样本手势不等时，不能把两段遮挡时长当作性能收益比较。追踪模式的另一手势第二次 click 未命中「输入正文」按钮，其 trace 不作为同动作 A/B 归因。实验后恢复原 host GPU，登录和安装身份保持。 |
 | 失败 oracle 与处置 | 真 IME 已可见时，工具栏不得被遮挡或裁切；同一 oracle 保留历史 host、SwiftShader、686 hardware 与临时 Vulkan 负例，本轮成对开关修复后由两次普通默认 GL 冷启动通过。没有放宽图标可见条件，也未以终态或原生矩形代替逐帧图像。保留直接 IME source，不追加标题 pending、重复 Insets、CSS、固定延时或预留空白；WebView 保持 hardware，不以文字失真或临时 renderer 换取通过。设备与输入法覆盖单列，GL 性能不由本条关闭。 |
 | 2026-09-30 回复呈现慢帧与 GPU 后端 A-B-A | 正常 Release/Hermes APK SHA-256 `71d96b01fd3fc4bcbd48ae851af1d60b3e21311a7f4d752908739e359edf9945`、WebView provider 156 与用户数据保持，临时切换同一 API 35 主 AVD 的 GPU 后端后恢复 host。无 trace 的已初始化暖态回复打开最慢帧为 host `478/489ms` → SwiftShader `89ms` → 恢复 host `522ms`；SwiftShader 收起为 `65/70ms`。Perfetto 的 `WebViewFunctor::drawGl` 均值约 `241ms` → `41ms`，实际输入与原始编码帧同钟对齐的录像也从长时间保持原帖后跳到完整面板，变为记录到多个展开、收起中间位置。慢帧在暖态持续复现，A-B-A 支持当前模拟器 GPU 后端显著放大 WebView GL 绘制耗时；不限定某一显卡厂商，也不外推所有真机。host 录像首次打开为冷编辑器，SwiftShader 录像前已开合两轮，首屏初始化时间不作直接对比；编码帧仍有约 `55–79ms` 间隔，不宣称零卡顿或连续 90Hz。`androidLayerType="none"` 单变量候选未消除绘制阻塞，已恢复原 `hardware`。证据在 ignored `.codex-tmp/topic-followthrough-20260930/` 的 `.codex-tmp/topic-followthrough-20260930/backend-comparison.json`、`.codex-tmp/topic-followthrough-20260930/backend-reply-frame-review.md` 与三份 `final-*-unprofiled.json`；本次仅确诊回复呈现的模拟器慢帧，未新增本条真实 IME 遮挡或实体机通过证据，该轮仍保持 `OPEN`。 |

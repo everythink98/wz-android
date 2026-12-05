@@ -72,12 +72,12 @@ describe('experimental startup inline requires', () => {
   it('preserves Expo transform options and keeps the bootstrap files eager', async () => {
     const baseline = await defaults.transformer.getTransformOptions(
       [],
-      { dev: false, hot: true, platform: 'android' },
+      { dev: false, platform: 'android' },
       async () => []
     );
     const proposed = await candidate.transformer.getTransformOptions(
       [],
-      { dev: false, hot: true, platform: 'android' },
+      { dev: false, platform: 'android' },
       async () => []
     );
     expect({ ...proposed, transform: { ...proposed.transform, inlineRequires: false } }).toEqual(baseline);

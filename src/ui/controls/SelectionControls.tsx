@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, type ComponentRef } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 import { TouchableRipple } from 'react-native-paper';
 import { ScrollView } from 'react-native-gesture-handler';
@@ -126,7 +126,7 @@ export function PillRail({
   const { styles } = useReaderThemeStyles(createStyles);
   const isTabs = variant === 'tabs';
   const isSubtabs = variant === 'subtabs';
-  const scrollRef = useRef<ScrollView>(null);
+  const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
   useEffect(() => {
     if (resetScrollKey !== undefined) scrollRef.current?.scrollTo({ x: 0, animated: false });
   }, [resetScrollKey]);

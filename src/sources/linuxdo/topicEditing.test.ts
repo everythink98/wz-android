@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createTopicEditTransport } from '../../../tests/helpers/topicEditingTransport';
 import { draftFromTopicEdit } from '@/domain/forum/topicComposer';
-import { rejectUnauthorizedResponse, withRequestBeforeSend } from '@/platform/network/request';
+import { rejectUnauthorizedResponse, RequestTimeoutError, withRequestBeforeSend } from '@/platform/network/request';
 import { editLinuxDoTopic, loadLinuxDoTopicEditContext } from './topicEditing';
 
 describe('linux.do own opening edits', () => {
@@ -349,6 +349,62 @@ describe('linux.do own opening edits', () => {
     });
     expect(result.status).toBe(status === 409 ? 'conflict' : 'unknown');
     expect(transport.writes()).toHaveLength(1);
+  });
+
+  it.each([false, true])(
+    'recognizes the deployed body conflict receipt with confirmed metadata = %s',
+    async (metadata) => {
+      const transport = createTopicEditTransport('linuxdo');
+      const options = { ...transport, topicId: '123', identityKey: 'linuxdo:42', userAgent: 'test' };
+      const context = await loadLinuxDoTopicEditContext(options);
+      const draft = {
+        ...draftFromTopicEdit(context),
+        ...(metadata ? { title: '新的主帖标题' } : {}),
+        body: '本机正文'
+      };
+      const message = '此帖子已被其他用户编辑，请重新加载后再试。';
+      transport.respond((path) =>
+        path === '/posts/789.json' ? Response.json({ errors: [message] }, { status: 409 }) : undefined
+      );
+      const checkpoint = vi.fn(async (_fields: Partial<typeof context.original>) => {});
+      const result = await editLinuxDoTopic({ ...options, context, draft, checkpoint });
+      expect(result).toMatchObject({
+        status: metadata ? 'partial' : 'conflict',
+        message: expect.stringContaining(message),
+        confirmed: metadata ? { title: draft.title } : {}
+      });
+      expect(transport.writes().map(({ path }) => path)).toEqual([
+        ...(metadata ? ['/t/-/123.json'] : []),
+        '/posts/789.json'
+      ]);
+      expect(checkpoint.mock.calls).toEqual(metadata ? [[{ title: draft.title }]] : []);
+      expect(transport.state.body).toBe(context.original.body);
+    }
+  );
+
+  it.each([
+    ['metadata PUT', '/t/-/123.json', { errors: ['未知冲突'] }],
+    ['body PUT with unrelated error type', '/posts/789.json', { errors: ['未知冲突'], error_type: 'other' }],
+    ['body PUT with malformed errors', '/posts/789.json', { errors: [{ message: '未知冲突' }] }],
+    ['body PUT with blank errors', '/posts/789.json', { errors: [' '] }],
+    ['body PUT with a timeout', '/posts/789.json', null]
+  ])('keeps an unverified result for %s unknown', async (_case, path, payload) => {
+    const transport = createTopicEditTransport('linuxdo');
+    const options = { ...transport, topicId: '123', identityKey: 'linuxdo:42', userAgent: 'test' };
+    const context = await loadLinuxDoTopicEditContext(options);
+    const draft = {
+      ...draftFromTopicEdit(context),
+      ...(path.startsWith('/t/') ? { title: '新的主帖标题' } : { body: '本机正文' })
+    };
+    transport.respond((requestPath) => {
+      if (requestPath !== path) return undefined;
+      if (!payload) throw new RequestTimeoutError();
+      return Response.json(payload, { status: 409 });
+    });
+    expect(await editLinuxDoTopic({ ...options, context, draft, checkpoint: async () => {} })).toMatchObject({
+      status: 'unknown'
+    });
+    expect(transport.writes().map((request) => request.path)).toEqual([path]);
   });
 
   it.each(['csrf', 'body'] as const)(

@@ -541,7 +541,7 @@ export async function verifyReadingEntryProof(
       report.orders.push({
         order,
         firstFloor,
-        nativeHost: findNodeHandle(native().getNativeScrollRef()),
+        nativeHost: findNodeHandle(native().getNativeScrollRef()) ?? null,
         offset: lastNative().offset,
         anchorIndex: scroll.index,
         pixel: visiblePixel(scroll.index),

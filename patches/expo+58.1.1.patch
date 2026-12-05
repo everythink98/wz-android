@@ -1,0 +1,98 @@
+diff --git a/node_modules/expo/build/winter/fetch/FetchResponse.js b/node_modules/expo/build/winter/fetch/FetchResponse.js
+index e4df5c3..26ed237 100644
+--- a/node_modules/expo/build/winter/fetch/FetchResponse.js
++++ b/node_modules/expo/build/winter/fetch/FetchResponse.js
+@@ -241,7 +241,7 @@ class Body {
+                     // runs, so the guard must not go stale if cancelStreaming throws.
+                     this.bodyStreamClosed = true;
+                     body.consumed = true;
+-                    this.cancelStreaming(String(reason));
++                    return this.cancelStreaming(String(reason));
+                 }
+             }, {
+                 // Keep pull lazy. The default highWaterMark of 1 would fire pull at
+diff --git a/node_modules/expo/build/winter/fetch/NativeRequest.d.ts b/node_modules/expo/build/winter/fetch/NativeRequest.d.ts
+index 62d6801..ebba8f2 100644
+--- a/node_modules/expo/build/winter/fetch/NativeRequest.d.ts
++++ b/node_modules/expo/build/winter/fetch/NativeRequest.d.ts
+@@ -2,7 +2,7 @@ import type { SharedObject } from 'expo-modules-core';
+ export type NativeHeadersType = [string, string][];
+ export declare class NativeRequest extends SharedObject {
+     start(url: string, requestInit: NativeRequestInit, requestBody: Uint8Array | null): Promise<NativeResponse>;
+-    cancel(): void;
++    cancel(): Promise<void>;
+ }
+ export interface NativeRequestInit {
+     credentials?: RequestCredentials;
+@@ -24,7 +24,7 @@ export declare class NativeResponse extends SharedObject<NativeResponseEvents> {
+     get url(): string;
+     get redirected(): boolean;
+     startStreaming(): Promise<Uint8Array<ArrayBuffer> | null>;
+-    cancelStreaming(reason: string): void;
++    cancelStreaming(reason: string): Promise<void>;
+     arrayBuffer(): Promise<ArrayBuffer>;
+     text(): Promise<string>;
+ }
+diff --git a/node_modules/expo/build/winter/fetch/fetch.js b/node_modules/expo/build/winter/fetch/fetch.js
+index 03f6028..edbe837 100644
+--- a/node_modules/expo/build/winter/fetch/fetch.js
++++ b/node_modules/expo/build/winter/fetch/fetch.js
+@@ -57,7 +57,7 @@ export async function fetch(input, init) {
+         // Abort the body stream before canceling the native request, so late
+         // native events can't reach an abandoned controller.
+         response.abort(signal?.reason);
+-        request.cancel();
++        void request.cancel().catch(()=>{});
+     });
+     try {
+         await request.start(`${url}`, nativeRequestInit, requestBody);
+diff --git a/node_modules/expo/src/winter/fetch/FetchResponse.ts b/node_modules/expo/src/winter/fetch/FetchResponse.ts
+index 93e2796..8d4be7a 100644
+--- a/node_modules/expo/src/winter/fetch/FetchResponse.ts
++++ b/node_modules/expo/src/winter/fetch/FetchResponse.ts
+@@ -334,7 +334,7 @@ export class FetchResponse extends ConcreteNativeResponse implements Response {
+             // runs, so the guard must not go stale if cancelStreaming throws.
+             this.bodyStreamClosed = true;
+             body.consumed = true;
+-            this.cancelStreaming(String(reason));
++            return this.cancelStreaming(String(reason));
+           },
+         },
+         {
+diff --git a/node_modules/expo/src/winter/fetch/NativeRequest.ts b/node_modules/expo/src/winter/fetch/NativeRequest.ts
+index 8f348d4..9e4eb6a 100644
+--- a/node_modules/expo/src/winter/fetch/NativeRequest.ts
++++ b/node_modules/expo/src/winter/fetch/NativeRequest.ts
+@@ -8,7 +8,7 @@ export declare class NativeRequest extends SharedObject {
+     requestInit: NativeRequestInit,
+     requestBody: Uint8Array | null
+   ): Promise<NativeResponse>;
+-  public cancel(): void;
++  public cancel(): Promise<void>;
+ }
+ 
+ export interface NativeRequestInit {
+@@ -33,7 +33,7 @@ export declare class NativeResponse extends SharedObject<NativeResponseEvents> {
+   get url(): string;
+   get redirected(): boolean;
+   startStreaming(): Promise<Uint8Array<ArrayBuffer> | null>;
+-  cancelStreaming(reason: string): void;
++  cancelStreaming(reason: string): Promise<void>;
+   arrayBuffer(): Promise<ArrayBuffer>;
+   text(): Promise<string>;
+ }
+diff --git a/node_modules/expo/src/winter/fetch/fetch.ts b/node_modules/expo/src/winter/fetch/fetch.ts
+index 277b199..07122d2 100644
+--- a/node_modules/expo/src/winter/fetch/fetch.ts
++++ b/node_modules/expo/src/winter/fetch/fetch.ts
+@@ -87,7 +87,9 @@ export async function fetch(
+     // Abort the body stream before canceling the native request, so late
+     // native events can't reach an abandoned controller.
+     response.abort(signal?.reason);
+-    request.cancel();
++    // The abort reason already owns the fetch/body rejection. Native teardown
++    // is asynchronous and must not create a second, unhandled rejection.
++    void request.cancel().catch(() => {});
+   });
+   try {
+     await request.start(`${url}`, nativeRequestInit, requestBody);

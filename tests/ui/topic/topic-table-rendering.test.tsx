@@ -40,7 +40,7 @@ let mockNextGestureHandlerTag = 0;
 const mockGestureStateManagers = new Map<number, { activate: () => void; fail: () => void }>();
 const mockCancelNativeSelection = jest.fn<() => Promise<void>>(() => Promise.resolve());
 const mockAnimatedScrollTo = jest.fn();
-const mockWithDecay = jest.fn(({ clamp }: { clamp: [number, number] }) => clamp[0]);
+const mockWithDecay = jest.fn(({ clamp }: { clamp: [number, number]; velocity: number }) => clamp[0]);
 
 beforeEach(() => {
   mockPanGestures = [];
@@ -160,7 +160,7 @@ jest.mock('react-native-reanimated', () => {
   };
   const AnimatedScrollView = ReactModule.forwardRef(function AnimatedScrollView(
     props: React.ComponentProps<typeof Native.ScrollView>,
-    ref: React.ForwardedRef<import('react-native').ScrollView>
+    ref: React.ForwardedRef<import('react-native').ScrollViewInstance>
   ) {
     return ReactModule.createElement(Native.ScrollView, { ...props, ref });
   });
@@ -1148,7 +1148,7 @@ describe('native topic structured rendering', () => {
       expect(StyleSheet.flatten(screen.getByText('line-[1] код').props.style)).toMatchObject({ color: '#22c55e' });
       expect(code.copyText).toBe(`${lines.join('\n')}\n`);
       await fireEvent.press(screen.getByRole('button', { name: '复制完整代码' }));
-      expect(Clipboard.setStringAsync).toHaveBeenLastCalledWith(code.copyText);
+      expect(Clipboard.setStringAsync).toHaveBeenLastCalledWith(`${lines.join('\n')}\n`);
 
       await screen.rerender(content('LINE-[1]'));
       expect(StyleSheet.flatten(screen.getByText('line-[1]').props.style)?.backgroundColor).toBeTruthy();

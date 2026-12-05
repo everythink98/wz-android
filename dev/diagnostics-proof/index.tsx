@@ -43,7 +43,7 @@ function DiagnosticProofApp() {
         if (!snapshot || typeof snapshot !== 'object') throw new Error('Invalid diagnostic snapshot');
         const file = new File(Paths.cache, 'diagnostic-proof.json');
         file.create({ overwrite: true });
-        file.write(
+        file.writeSync(
           JSON.stringify({
             ...snapshot,
             ...diagnosticBuildContext(),

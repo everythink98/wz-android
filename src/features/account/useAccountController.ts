@@ -3,7 +3,9 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { type WebView, type WebViewMessageEvent } from 'react-native-webview';
 import { sanitizeWebViewUserAgent } from '@/platform/android/userAgent';
 import { errorMessage } from '@/platform/network/errors';
+import type { ForumReadPlan } from '@/domain/forum/readPlan';
 import { isLinuxDoCloudflareError } from '@/sources/errors';
+import { withoutConnectProgress } from '@/sources/linuxdo/level';
 import type { ReadGateway } from '@/sources/readGateway';
 import type { Screen } from '@/ui/navigation/types';
 import { sourceReadRecoveryOutcome } from '@/sources/sourceErrors';
@@ -24,9 +26,9 @@ type Ref<T> = RefObject<T>;
 export type LoginWebViewDiagnosticState = LoginTransportState;
 type AccountSource = 'nodeseek' | 'yaohuo';
 
-type LinuxDoLevelRequest =
-  | { kind: 'command'; epoch: number; resolve: (completed: boolean) => void }
-  | { kind: 'verification'; epoch: number; recovery: ReadRecovery };
+type LinuxDoLevelRequest = { epoch: number; readPlanScope: string } & (
+  { kind: 'command'; resolve: (completed: boolean) => void } | { kind: 'verification'; recovery: ReadRecovery }
+);
 
 export function useAccountController({
   checkingRequestIdRef,
@@ -39,8 +41,7 @@ export function useAccountController({
   nodeSeekLoginPanelRequestRef,
   notify,
   onLoginWebViewFailure,
-  linuxDoVerificationActive,
-  linuxDoIdentityPending = false,
+  linuxDoLevelPlan,
   resetLinuxDoLevelState,
   resetLinuxDoWebView,
   reconcileAccountStatus,
@@ -64,8 +65,7 @@ export function useAccountController({
   nodeSeekLoginPanelRequestRef: Ref<number>;
   notify: (message: string) => void;
   onLoginWebViewFailure: (site: AccountSource, attempt: number, reason: LoginWebViewFailureReason) => void;
-  linuxDoVerificationActive: boolean;
-  linuxDoIdentityPending?: boolean;
+  linuxDoLevelPlan: ForumReadPlan;
   resetLinuxDoLevelState: () => void;
   resetLinuxDoWebView: () => void;
   reconcileAccountStatus: (
@@ -75,7 +75,7 @@ export function useAccountController({
   setChecking: Dispatch<SetStateAction<boolean>>;
   screen: Screen;
   showLinuxDoVerification: (message?: string, recovery?: ReadRecovery) => void | boolean | Promise<void | boolean>;
-  readGateway: Pick<ReadGateway, 'getLinuxDoLevelProfile'>;
+  readGateway: Pick<ReadGateway, 'getLinuxDoLevelProfile' | 'getReadPlan'>;
   showLoginPanel: boolean;
   showYaohuoLoginPanel: boolean;
   webViewRef: Ref<WebView | null>;
@@ -90,21 +90,28 @@ export function useAccountController({
   const [linuxDoLevelRequest, setLinuxDoLevelRequest] = useState<LinuxDoLevelRequest | null>(null);
   const linuxDoLevelRequestRef = useRef<LinuxDoLevelRequest | null>(null);
   const linuxDoLevelScreenRef = useRef(screen);
-  const linuxDoVerificationWasActiveRef = useRef(linuxDoVerificationActive);
   useCommitRefValue(linuxDoLevelScreenRef, screen);
 
+  const levelAllowed = linuxDoLevelPlan.state === 'ready';
+  const levelBlockReason = linuxDoLevelPlan.state === 'blocked' ? linuxDoLevelPlan.reason : undefined;
   const linuxDoLevelQueryKey = forumQueryKeys.levelProfile({
     sessionEpochs,
-    source: 'linuxdo'
+    source: 'linuxdo',
+    readPlanScope: linuxDoLevelPlan.cacheScope
   });
-  const linuxDoLevelQuery = useQuery({
-    enabled: screen === 'more' && linuxDoLevelRequest?.epoch === sessionEpochs.linuxdo && !linuxDoIdentityPending,
+  const levelQueryOptions = {
     queryKey: linuxDoLevelQueryKey,
-    queryFn: ({ signal }) =>
-      readGateway.getLinuxDoLevelProfile({
-        source: 'linuxdo',
-        signal
-      }),
+    queryFn: ({ signal }: { signal: AbortSignal }) =>
+      readGateway.getLinuxDoLevelProfile({ source: 'linuxdo', signal }, { plan: linuxDoLevelPlan })
+  };
+  const linuxDoLevelQuery = useQuery({
+    ...levelQueryOptions,
+    enabled:
+      levelAllowed &&
+      screen === 'more' &&
+      linuxDoLevelRequest?.kind === 'command' &&
+      linuxDoLevelRequest.epoch === sessionEpochs.linuxdo &&
+      linuxDoLevelRequest.readPlanScope === linuxDoLevelPlan.cacheScope,
     retryOnMount: false
   });
 
@@ -124,31 +131,43 @@ export function useAccountController({
 
   useEffect(() => {
     const request = linuxDoLevelRequestRef.current;
-    if (request && (screen !== 'more' || request.epoch !== sessionEpochs.linuxdo || linuxDoIdentityPending)) {
+    if (
+      request &&
+      (screen !== 'more' ||
+        request.epoch !== sessionEpochs.linuxdo ||
+        (request.readPlanScope !== linuxDoLevelPlan.cacheScope &&
+          !(request.kind === 'verification' && levelBlockReason === 'identity-pending')))
+    ) {
       cancelLinuxDoLevelRequest();
     }
-  }, [cancelLinuxDoLevelRequest, linuxDoIdentityPending, screen, sessionEpochs.linuxdo]);
+  }, [cancelLinuxDoLevelRequest, levelBlockReason, linuxDoLevelPlan.cacheScope, screen, sessionEpochs.linuxdo]);
 
   useEffect(() => {
-    const wasActive = linuxDoVerificationWasActiveRef.current;
-    linuxDoVerificationWasActiveRef.current = linuxDoVerificationActive;
-    if (wasActive && !linuxDoVerificationActive && linuxDoLevelRequestRef.current?.kind === 'verification') {
-      cancelLinuxDoLevelRequest();
-    }
-  }, [cancelLinuxDoLevelRequest, linuxDoVerificationActive]);
+    if (levelAllowed) return;
+    const queryKey = forumQueryKeys.levelProfilePrefix('linuxdo');
+    void queryClient.cancelQueries({ queryKey });
+    queryClient.removeQueries({ queryKey });
+  }, [levelAllowed, queryClient]);
 
   useEffect(() => {
     const command = linuxDoLevelRequestRef.current;
-    if (command?.kind !== 'command' || linuxDoLevelQuery.isFetching || linuxDoLevelQuery.status === 'pending') {
+    if (
+      command?.kind !== 'command' ||
+      command !== linuxDoLevelRequest ||
+      linuxDoLevelQuery.isFetching ||
+      linuxDoLevelQuery.status === 'pending'
+    ) {
       return;
     }
-    if (linuxDoLevelScreenRef.current !== 'more') {
-      command.resolve(false);
+    if (
+      linuxDoLevelScreenRef.current !== 'more' ||
+      readGateway.getReadPlan('linuxdo', 'level').cacheScope !== command.readPlanScope
+    ) {
       cancelLinuxDoLevelRequest();
       return;
     }
     if (!linuxDoLevelQuery.error) {
-      const completed = Boolean(linuxDoLevelQuery.data);
+      const completed = Boolean(linuxDoLevelQuery.data && !linuxDoLevelQuery.data.connectError);
       finishLinuxDoLevelRequest();
       if (completed) {
         notify('linux.do 等级已更新。');
@@ -162,35 +181,57 @@ export function useAccountController({
       return;
     }
 
-    const isCurrent = () =>
-      linuxDoLevelRequestRef.current?.kind === 'verification' &&
-      linuxDoLevelRequestRef.current.recovery === recovery &&
-      linuxDoLevelScreenRef.current === 'more' &&
-      isAccountCenterFocused?.() !== false;
+    const ownsRecovery = () =>
+      linuxDoLevelRequestRef.current?.kind === 'verification' && linuxDoLevelRequestRef.current.recovery === recovery;
+    const isCurrent = () => {
+      const plan = readGateway.getReadPlan('linuxdo', 'level');
+      return (
+        ownsRecovery() &&
+        linuxDoLevelScreenRef.current === 'more' &&
+        isAccountCenterFocused?.() !== false &&
+        (plan.cacheScope === command.readPlanScope || (plan.state === 'blocked' && plan.reason === 'identity-pending'))
+      );
+    };
     const recovery: ReadRecovery = {
       queryKey: linuxDoLevelQueryKey,
+      explicit: true,
       isCurrent,
+      cancel: () => {
+        if (ownsRecovery()) cancelLinuxDoLevelRequest();
+      },
       resume: async (signal): Promise<LinuxDoReadResumeOutcome> => {
-        if (signal?.aborted || !isCurrent()) return 'stale';
-        const result = await linuxDoLevelQuery.refetch({ cancelRefetch: false });
-        if (signal?.aborted || !isCurrent()) return 'stale';
-        if (result.error) {
-          if (isLinuxDoCloudflareError(result.error)) {
-            return 'verification-required';
-          }
+        const scopeIsReady = () =>
+          !signal?.aborted &&
+          isCurrent() &&
+          readGateway.getReadPlan('linuxdo', 'level').cacheScope === command.readPlanScope;
+        if (!scopeIsReady()) return 'stale';
+        const cancelFetch = () => {
+          void queryClient.cancelQueries({ queryKey: linuxDoLevelQueryKey, exact: true });
+        };
+        signal?.addEventListener('abort', cancelFetch, { once: true });
+        try {
+          const profile = await queryClient.fetchQuery({ ...levelQueryOptions, staleTime: 0 });
+          if (!scopeIsReady()) return 'stale';
           finishLinuxDoLevelRequest();
-          return sourceReadRecoveryOutcome('linuxdo', result.error);
-        }
-        const completed = Boolean(result.data);
-        finishLinuxDoLevelRequest();
-        if (completed) {
+          if (profile.connectError) return 'failed';
           notify('linux.do 等级已更新。');
           return 'completed';
+        } catch (error) {
+          if (!scopeIsReady()) return 'stale';
+          if (isLinuxDoCloudflareError(error)) return 'verification-required';
+          finishLinuxDoLevelRequest();
+          return sourceReadRecoveryOutcome('linuxdo', error);
+        } finally {
+          signal?.removeEventListener('abort', cancelFetch);
         }
-        return 'failed';
       }
     };
-    const request: LinuxDoLevelRequest = { kind: 'verification', recovery, epoch: command.epoch };
+    const request: LinuxDoLevelRequest = {
+      kind: 'verification',
+      recovery,
+      epoch: command.epoch,
+      readPlanScope: command.readPlanScope
+    };
     linuxDoLevelRequestRef.current = request;
     setLinuxDoLevelRequest(request);
     let showing: ReturnType<typeof showLinuxDoVerification>;
@@ -216,13 +257,16 @@ export function useAccountController({
     cancelLinuxDoLevelRequest,
     finishLinuxDoLevelRequest,
     isAccountCenterFocused,
+    levelQueryOptions,
     linuxDoLevelQuery.data,
     linuxDoLevelQuery.error,
     linuxDoLevelQuery.isFetching,
-    linuxDoLevelQuery.refetch,
     linuxDoLevelQuery.status,
     linuxDoLevelQueryKey,
+    linuxDoLevelRequest,
     notify,
+    queryClient,
+    readGateway,
     showLinuxDoVerification
   ]);
 
@@ -403,7 +447,8 @@ export function useAccountController({
 
   const refreshLinuxDoLevel = useCallback(() => {
     if (
-      linuxDoIdentityPending ||
+      !levelAllowed ||
+      readGateway.getReadPlan('linuxdo', 'level').cacheScope !== linuxDoLevelPlan.cacheScope ||
       linuxDoLevelScreenRef.current !== 'more' ||
       linuxDoLevelRequestRef.current ||
       isAccountCenterFocused?.() === false
@@ -416,11 +461,36 @@ export function useAccountController({
       refetchType: 'none'
     });
     return new Promise<boolean>((resolve) => {
-      const request: LinuxDoLevelRequest = { kind: 'command', epoch: sessionEpochs.linuxdo, resolve };
+      const request: LinuxDoLevelRequest = {
+        kind: 'command',
+        epoch: sessionEpochs.linuxdo,
+        readPlanScope: linuxDoLevelPlan.cacheScope,
+        resolve
+      };
       linuxDoLevelRequestRef.current = request;
       setLinuxDoLevelRequest(request);
     });
-  }, [isAccountCenterFocused, linuxDoIdentityPending, linuxDoLevelQueryKey, queryClient, sessionEpochs.linuxdo]);
+  }, [
+    isAccountCenterFocused,
+    levelAllowed,
+    linuxDoLevelPlan.cacheScope,
+    linuxDoLevelQueryKey,
+    queryClient,
+    readGateway,
+    sessionEpochs.linuxdo
+  ]);
+
+  const cachedProfile = levelAllowed ? linuxDoLevelQuery.data : undefined;
+  const queryError = levelAllowed ? linuxDoLevelQuery.error : null;
+  const levelError = queryError
+    ? isLinuxDoCloudflareError(queryError)
+      ? 'linux.do 等级读取需要完成 Cloudflare 验证'
+      : errorMessage(queryError)
+    : (cachedProfile?.connectError ?? '');
+  const levelProfile =
+    queryError && cachedProfile?.source === 'connect'
+      ? withoutConnectProgress(cachedProfile, levelError)
+      : (cachedProfile ?? null);
 
   return {
     checkNodeSeekAccount,
@@ -431,13 +501,9 @@ export function useAccountController({
     handleLoginMessage,
     recordNodeSeekLoginWebViewState,
     recordYaohuoLoginWebViewState,
-    linuxDoLevelBusy: linuxDoLevelQuery.isFetching,
-    linuxDoLevelError: linuxDoLevelQuery.error
-      ? isLinuxDoCloudflareError(linuxDoLevelQuery.error)
-        ? 'linux.do 等级读取需要完成 Cloudflare 验证'
-        : errorMessage(linuxDoLevelQuery.error)
-      : '',
-    linuxDoLevelProfile: linuxDoLevelQuery.data ?? null,
+    linuxDoLevelBusy: levelAllowed && linuxDoLevelQuery.isFetching,
+    linuxDoLevelError: levelError,
+    linuxDoLevelProfile: levelProfile,
     refreshLinuxDoLevel
   };
 }

@@ -293,7 +293,7 @@ export function TopicCreationFixture({
             ];
             if (kind === 'files') {
               const file = new File(Paths.cache, `topic-proof-${token}.txt`);
-              file.write('Local file; never uploaded.');
+              await file.write('Local file; never uploaded.');
               draft.attachments = [
                 await persistTopicDraftAttachment({
                   draft,
@@ -320,7 +320,7 @@ export function TopicCreationFixture({
               throw new Error('Other edit draft could not be seeded');
           }
         }
-        seeded.write('seeded');
+        await seeded.write('seeded');
       })();
       job = { token, promise };
       seedJob.current = job;

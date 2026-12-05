@@ -64,6 +64,20 @@ describe('notification presentation', () => {
     expect(notificationTitleText({ ...message, title: '独立的会话主题' })).toBe('独立的会话主题');
   });
 
+  it('retains the title of a chat notification when its target becomes a channel', () => {
+    const chat: ForumNotification = {
+      ...item('551', null),
+      source: 'linuxdo',
+      kind: 'chat',
+      title: '讨论组',
+      target: { type: 'chat-channel', channelId: '71' },
+      remoteReadId: '551'
+    };
+    expect(notificationTitleText(chat)).toBe('讨论组');
+    expect(notificationAccessibilityLabel(chat)).toContain('聊天室，讨论组');
+    expect(notificationTitleText({ ...chat, id: 'chat-channel:71', remoteReadId: undefined })).toBe('');
+  });
+
   it('uses link labels in a NodeSeek private message summary', () => {
     const message: ForumNotification = {
       ...item('message', null),

@@ -10,12 +10,14 @@ import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.os.Looper
+import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.ImageView
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.SimpleBasePlayer
 import expo.modules.kotlin.AppContext
 import expo.modules.kotlin.ModulesProvider
 import expo.modules.kotlin.modules.Module
@@ -47,6 +49,43 @@ import org.robolectric.annotation.LooperMode
 @LooperMode(LooperMode.Mode.PAUSED)
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class FullscreenPlayerActivityEarlyExitTest {
+  @Test
+  fun fullscreenShowsTheNativeBufferingSpinnerOnlyWhileTryingToPlay() {
+    val context = RuntimeEnvironment.getApplication()
+    val screen = LayoutInflater.from(context)
+      .inflate(expo.modules.video.R.layout.fullscreen_player_activity, null)
+    val target = screen.findViewById<ViewGroup>(expo.modules.video.R.id.player_view)
+    val bufferingId = context.resources.getIdentifier("exo_buffering", "id", context.packageName)
+    val spinner = requireNotNull(target.findViewById<View>(bufferingId))
+    val player = object : SimpleBasePlayer(Looper.getMainLooper()) {
+      private var playbackState = Player.STATE_BUFFERING
+      private var playWhenReady = true
+
+      override fun getState(): State = State.Builder()
+        .setPlaylist(listOf(MediaItemData.Builder("sample").build()))
+        .setPlaybackState(playbackState)
+        .setPlayWhenReady(playWhenReady, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
+        .build()
+
+      fun update(state: Int, play: Boolean) {
+        playbackState = state
+        playWhenReady = play
+        invalidateState()
+      }
+    }
+    val setPlayer = target.javaClass.getMethod("setPlayer", Player::class.java)
+    setPlayer.invoke(target, player)
+    try {
+      assertEquals(View.VISIBLE, spinner.visibility)
+      player.update(Player.STATE_BUFFERING, false)
+      assertEquals(View.GONE, spinner.visibility)
+      player.update(Player.STATE_READY, true)
+      assertEquals(View.GONE, spinner.visibility)
+    } finally {
+      setPlayer.invoke(target, null)
+    }
+  }
+
   @Test
   fun fullscreenActivityHandlesThemeFontAndLanguageChangesInTheMergedManifest() {
     val context = RuntimeEnvironment.getApplication()

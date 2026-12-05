@@ -372,6 +372,24 @@ describe('source user read', () => {
     }
   );
 
+  it('ignores a V2EX topic title date when the reply activity says it was minutes ago', async () => {
+    const profile: UserDetails = { source: 'v2ex', id: 'neo', username: 'neo', url: 'https://www.v2ex.com/member/neo' };
+    const read = (title: string) =>
+      getUserReplies({
+        source: 'v2ex',
+        profile,
+        fetcher: async () =>
+          new Response(
+            `<div class="dock_area">2 分钟前回复了 alice 创建的主题 › <a href="/t/123#reply5">${title}</a></div>` +
+              '<div class="reply_content">请留意 7 月 18 日的活动。</div>'
+          )
+      });
+    const reply = (await read('5 月 20 日活动')).replies?.[0];
+    expect(reply).toMatchObject({ displayTimeText: '2 分钟前', excerpt: '请留意 7 月 18 日的活动。' });
+    expect(reply?.createdAt).toBeUndefined();
+    expect((await read('6 月 23 日活动')).replies?.[0]?.id).toBe(reply?.id);
+  });
+
   it('preserves each V2EX activity row without inventing floors from topic reply counts', async () => {
     const profile: UserDetails = {
       source: 'v2ex',
@@ -969,7 +987,7 @@ describe('source user read', () => {
     expect(v2ex.replies?.[0].floor).toBeUndefined();
     expect(yaohuo.replies?.[0]).toMatchObject({
       source: 'yaohuo',
-      id: '66:2:2026-05-20T02:30:00.000Z',
+      id: '66:2',
       topicId: '66',
       topicTitle: '查看原帖',
       topicUrl: 'https://www.yaohuo.me/bbs-66.html',

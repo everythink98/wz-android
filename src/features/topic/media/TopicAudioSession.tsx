@@ -45,6 +45,7 @@ type TopicAudioAdmission = {
 };
 
 type TopicAudioSnapshot = Readonly<{
+  bufferedPosition: number;
   duration: number;
   ended: boolean;
   error: string | null;
@@ -66,6 +67,7 @@ type TopicAudioAttachment = {
 };
 
 const IDLE_AUDIO_SNAPSHOT: TopicAudioSnapshot = Object.freeze({
+  bufferedPosition: 0,
   duration: 0,
   ended: false,
   error: null,
@@ -81,6 +83,7 @@ function safeMediaTime(value: number) {
 
 function sameSnapshot(left: TopicAudioSnapshot, right: TopicAudioSnapshot) {
   return (
+    left.bufferedPosition === right.bufferedPosition &&
     left.duration === right.duration &&
     left.ended === right.ended &&
     left.error === right.error &&
@@ -166,8 +169,14 @@ class TopicAudioSession {
     }
     if (this.sourceState !== owner) return false;
     this.sourceState = { phase: 'idle' };
-    if (run && this.getSnapshot(run.id).status === 'loading') {
-      this.updateSnapshot(run.id, { playing: false, playWhenReady: false, status: 'idle' });
+    if (run) {
+      const status = this.getSnapshot(run.id).status;
+      this.updateSnapshot(run.id, {
+        bufferedPosition: 0,
+        ...(status === 'loading' || status === 'buffering'
+          ? { playing: false, playWhenReady: false, status: 'idle' }
+          : {})
+      });
     }
     return true;
   }
@@ -460,7 +469,7 @@ class TopicAudioSession {
     const id = this.sourceState.run.id;
     const snapshot = this.getSnapshot(id);
     const position = Math.min(snapshot.duration || Number.POSITIVE_INFINITY, safeMediaTime(currentTime));
-    this.updateSnapshot(id, { position });
+    this.updateSnapshot(id, { position, bufferedPosition: safeMediaTime(bufferedPosition) });
     if (Number.isFinite(bufferedPosition) && bufferedPosition >= 0) {
       for (const { admission } of this.attachments.get(id)?.values() || []) admission.progress(bufferedPosition);
     }

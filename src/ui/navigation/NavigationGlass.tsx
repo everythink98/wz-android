@@ -11,13 +11,13 @@ import {
   type ReactNode,
   type SetStateAction
 } from 'react';
-import { findNodeHandle, Platform, StyleSheet, View } from 'react-native';
+import { findNodeHandle, Platform, StyleSheet, View, type ViewInstance } from 'react-native';
 import { NavigationContext } from '@react-navigation/native';
 import { BlurTargetView, BlurView } from 'expo-blur';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { alphaColor, type ReaderTheme } from '@/ui/theme/tokens';
 
-type NavigationBackdrop = { current: View; androidTag: number | null };
+type NavigationBackdrop = { current: ViewInstance; androidTag: number | null };
 const NavigationBackdropContext = createContext<NavigationBackdrop | null>(null);
 const SetNavigationBackdropContext = createContext<Dispatch<SetStateAction<NavigationBackdrop | null>> | null>(null);
 
@@ -39,11 +39,11 @@ export function NavigationBackdropTarget({
 }: {
   active: boolean;
   children: ReactNode;
-  setLocalTarget?: Dispatch<SetStateAction<View | null>>;
+  setLocalTarget?: Dispatch<SetStateAction<ViewInstance | null>>;
   testID?: string;
   topInset?: number;
 }) {
-  const target = useRef<View | null>(null);
+  const target = useRef<ViewInstance | null>(null);
   const navigation = useContext(NavigationContext);
   const setTarget = useContext(SetNavigationBackdropContext);
   const { theme } = useReaderThemeStyles(createStyles);
@@ -51,7 +51,7 @@ export function NavigationBackdropTarget({
   useEffect(() => {
     if (!setTarget && !setLocalTarget) return;
     const view = target.current;
-    const clearIfCurrent = (current: View | null) => (current === view ? null : current);
+    const clearIfCurrent = (current: ViewInstance | null) => (current === view ? null : current);
     return () => {
       setTarget?.((current) => (current?.current === view ? null : current));
       setLocalTarget?.(clearIfCurrent);
@@ -62,7 +62,7 @@ export function NavigationBackdropTarget({
     const view = target.current;
     const activate = () => {
       if (setTarget && view) {
-        const androidTag = Platform.OS === 'android' ? findNodeHandle(view) : null;
+        const androidTag = Platform.OS === 'android' ? (findNodeHandle(view) ?? null) : null;
         setTarget((current) =>
           current?.current === view && current.androidTag === androidTag ? current : { current: view, androidTag }
         );
@@ -103,7 +103,7 @@ export function NavigationGlass({
   variant = 'navigation'
 }: {
   accent?: boolean;
-  backdropView?: View | null;
+  backdropView?: ViewInstance | null;
   cropToViewport?: boolean;
   pauseWhenHidden?: boolean;
   sampleBackdrop?: boolean;

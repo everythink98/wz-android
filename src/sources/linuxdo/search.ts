@@ -1,5 +1,11 @@
 import { withDefaultBrowserFetchIntent } from '@/platform/network/browserFetchIntent';
-import type { DiscourseTagOption, DiscourseUserOption, SearchResponse, SearchTopic } from '@/domain/forum/models';
+import type {
+  DiscourseTagOption,
+  DiscourseUserOption,
+  LinuxDoSearchContinuation,
+  SearchResponse,
+  SearchTopic
+} from '@/domain/forum/models';
 import { isRecord, recordText, textContentFromHtml, textExcerptFromPlainText } from '@/domain/forum/html';
 import {
   annotateSourceDiagnosticSummary,
@@ -13,30 +19,20 @@ import {
   discourseUsersById
 } from '@/sources/discourse/model';
 import { stripDiscourseCalloutMarkersFromExcerpt } from '@/sources/discourse/content';
-import { LINUXDO_BASE_URL as BASE_URL, linuxDoAvatarUrl as avatarUrl } from './protocol';
+import { LINUXDO_BASE_URL as BASE_URL, linuxDoAvatarUrl as avatarUrl, linuxDoRequestError } from './protocol';
 import {
   categoryMapForTopics,
   categoryMapFromData,
   fetchLinuxDoJson,
+  linuxDoErrorText,
   normalizeTopic,
   type LinuxDoOptions
 } from './reader';
 
-const SEARCH_PAGE_SIZE = 50;
-
-type LinuxDoSearchScan =
-  | { kind: 'reading'; page: number; raw: (SearchTopic | null)[]; candidateCount: number; droppedCount: number }
-  | {
-      kind: 'ready';
-      raw: (SearchTopic | null)[];
-      candidateCount: number;
-      droppedCount: number;
-      remoteHasMore: boolean;
-    };
-
 type LinuxDoSearchOptions = LinuxDoOptions & {
   limit?: number;
   page?: number;
+  continuation?: LinuxDoSearchContinuation;
 };
 
 export async function searchLinuxDoTags(
@@ -100,19 +96,38 @@ async function linuxDoCsrfToken(options: LinuxDoOptions) {
   }
 }
 
+function hasSearchError(value: unknown) {
+  if (typeof value === 'string') return Boolean(value.trim());
+  if (Array.isArray(value)) return value.length > 0;
+  if (isRecord(value)) return Object.keys(value).length > 0;
+  return Boolean(value);
+}
+
 async function topicsFromLinuxDoSearchData(
   data: Record<string, unknown>,
   options: LinuxDoOptions
 ): Promise<{ items: SearchTopic[]; rawItems: (SearchTopic | null)[]; hasMore: boolean }> {
-  if (!Array.isArray(data.topics)) throw new Error('linux.do 搜索响应缺少主题列表');
+  const grouped = isRecord(data.grouped_search_result) ? data.grouped_search_result : {};
+  if ([grouped.error, data.error, data.errors, data.error_type].some(hasSearchError) || data.success === false) {
+    const message = linuxDoErrorText(data).trim() || linuxDoErrorText(grouped).trim() || 'linux.do 搜索失败';
+    throw linuxDoRequestError(message, 200, data);
+  }
+  const hasMore = Boolean(grouped.more_full_page_results);
+  const posts = Array.isArray(data.posts) ? data.posts : undefined;
+  const postIds = Array.isArray(grouped.post_ids) ? grouped.post_ids : undefined;
+  const topics = Array.isArray(data.topics) ? data.topics : undefined;
+  const omittedEmptyTopics = !Object.hasOwn(data, 'topics') && posts?.length === 0 && postIds?.length === 0 && !hasMore;
+  if ((!topics && !omittedEmptyTopics) || (topics?.length === 0 && (posts?.length || postIds?.length))) {
+    throw new Error('linux.do 搜索响应缺少主题列表');
+  }
+  const rows = topics ?? [];
   const users = discourseUsersById(data.users);
   const postsByTopicId = new Map<string, Record<string, unknown>>();
-  if (Array.isArray(data.posts)) {
-    data.posts.filter(isRecord).forEach((post) => postsByTopicId.set(String(post.topic_id), post));
+  for (const post of posts ?? []) {
+    if (isRecord(post)) postsByTopicId.set(String(post.topic_id), post);
   }
-  const topics = data.topics;
-  const categoryMap = await categoryMapForTopics(data, topics, categoryMapFromData(data), options);
-  const rawItems = topics.map<SearchTopic | null>((topic) => {
+  const categoryMap = await categoryMapForTopics(data, rows, categoryMapFromData(data), options);
+  const rawItems = rows.map<SearchTopic | null>((topic) => {
     const post = isRecord(topic) ? postsByTopicId.get(String(topic.id)) : undefined;
     const postNumber = Number(post?.post_number);
     const authorData =
@@ -133,18 +148,13 @@ async function topicsFromLinuxDoSearchData(
     };
   });
   const items = rawItems.filter((topic): topic is SearchTopic => topic !== null);
-  const grouped = isRecord(data.grouped_search_result) ? data.grouped_search_result : {};
-  const result = {
-    items,
-    rawItems,
-    hasMore: Boolean(grouped.more_full_page_results)
-  };
+  const result = { items, rawItems, hasMore };
   return annotateSourceDiagnosticSummary(result, {
     parserVariant: 'discourse-search-page',
-    candidateCount: topics.length,
+    candidateCount: rows.length,
     validCount: items.length,
-    droppedCount: Math.max(0, topics.length - items.length),
-    isExpectedEmpty: topics.length === 0
+    droppedCount: Math.max(0, rows.length - items.length),
+    isExpectedEmpty: rows.length === 0
   });
 }
 
@@ -162,56 +172,61 @@ export async function searchLinuxDo(query: string, options: LinuxDoSearchOptions
     });
   }
   const searchReferer = `${BASE_URL}/search?expanded=true&q=${encodeURIComponent(cleanQuery)}`;
-  const csrfToken = await linuxDoCsrfToken(options);
-  const start = Math.max(0, (page - 1) * limit);
-  const firstSearchPage = Math.floor(start / SEARCH_PAGE_SIZE) + 1;
-  const firstOffset = start % SEARCH_PAGE_SIZE;
-  const needed = firstOffset + limit;
-  let scan: LinuxDoSearchScan =
-    0 < needed
-      ? { kind: 'reading', page: firstSearchPage, raw: [], candidateCount: 0, droppedCount: 0 }
-      : { kind: 'ready', raw: [], candidateCount: 0, droppedCount: 0, remoteHasMore: false };
-  while (scan.kind === 'reading') {
-    const data = await fetchLinuxDoJson<Record<string, unknown>>(
-      '/search',
-      {
-        q: cleanQuery,
-        page: scan.page
-      },
-      options,
-      { referer: searchReferer, csrfToken, requireObject: true }
-    );
-    const result = await topicsFromLinuxDoSearchData(data, options);
-    const pageSummary = sourceDiagnosticSummary(result);
-    const candidateCount = scan.candidateCount + (pageSummary?.candidateCount || result.items.length);
-    const droppedCount = scan.droppedCount + (pageSummary?.droppedCount || 0);
-    scan.raw.push(...result.rawItems);
-    if (result.rawItems.length && result.hasMore && scan.raw.length < needed) {
-      scan = { kind: 'reading', page: scan.page + 1, raw: scan.raw, candidateCount, droppedCount };
-    } else {
-      scan = {
-        kind: 'ready',
-        raw: scan.raw,
-        candidateCount,
-        droppedCount,
-        remoteHasMore: result.rawItems.length > 0 && result.hasMore
-      };
+  const start = Math.max(0, Math.floor((page - 1) * limit));
+  const needed = Math.floor(Math.max(0, (page - 1) * limit) + limit) - start;
+  let originPage = options.continuation?.page ?? 1;
+  let skip = options.continuation?.offset ?? start;
+  let bufferedPage = options.continuation?.bufferedPage;
+  let csrfRequest: ReturnType<typeof linuxDoCsrfToken> | undefined;
+  let continuation: LinuxDoSearchContinuation | undefined;
+  let consumed = 0;
+  let noMatches = false;
+  const items: SearchTopic[] = [];
+  while (Number.isFinite(needed) && consumed < needed) {
+    const result =
+      bufferedPage ??
+      (await topicsFromLinuxDoSearchData(
+        await fetchLinuxDoJson<Record<string, unknown>>('/search', { q: cleanQuery, page: originPage }, options, {
+          referer: searchReferer,
+          csrfToken: await (csrfRequest ??= linuxDoCsrfToken(options)),
+          requireObject: true
+        }),
+        options
+      ));
+    bufferedPage = undefined;
+    const { rawItems, hasMore } = result;
+    if (!rawItems.length) {
+      noMatches = page === 1 && originPage === 1 && !hasMore;
+      break;
     }
+    const offset = Math.min(rawItems.length, skip);
+    skip -= offset;
+    const end = Math.min(rawItems.length, offset + needed - consumed);
+    const selected = rawItems.slice(offset, end);
+    consumed += selected.length;
+    items.push(...selected.filter((topic): topic is SearchTopic => topic !== null));
+    if (consumed === needed) {
+      if (end < rawItems.length) continuation = { page: originPage, offset: end, bufferedPage: { rawItems, hasMore } };
+      else if (hasMore) continuation = { page: originPage + 1, offset: 0 };
+      break;
+    }
+    if (!hasMore) break;
+    originPage++;
   }
-  const items = scan.raw.slice(firstOffset, needed).filter((topic): topic is SearchTopic => topic !== null);
-  const hasMore = scan.raw.length > needed || scan.remoteHasMore;
-  const result = {
+  const result: SearchResponse = {
     items,
     errors: {},
-    hasMore,
-    nextPage: hasMore ? page + 1 : null
+    ...(noMatches ? { noMatches: true } : {}),
+    hasMore: continuation !== undefined,
+    nextPage: continuation ? page + 1 : null,
+    ...(continuation ? { continuation } : {})
   };
   return annotateSourceDiagnosticSummary(result, {
     parserVariant: 'discourse-search',
-    candidateCount: scan.candidateCount,
+    candidateCount: consumed,
     validCount: items.length,
-    droppedCount: scan.droppedCount,
-    isExpectedEmpty: scan.candidateCount === 0,
+    droppedCount: consumed - items.length,
+    isExpectedEmpty: consumed === 0,
     hasRepeatedCursor: result.nextPage === page
   });
 }

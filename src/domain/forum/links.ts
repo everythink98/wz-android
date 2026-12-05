@@ -44,7 +44,7 @@ function internalTopic(source: Source, id: string, title: string, url: string, e
     title,
     author: '',
     url,
-    createdAt: new Date().toISOString(),
+    createdAt: '',
     ...extra
   };
 }

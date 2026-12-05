@@ -11,8 +11,7 @@ import * as WebBrowser from 'expo-web-browser';
 import { openHttpUrl } from '@/ui/navigation/openHttpUrl';
 import { useForumMediaSessionIdentity } from '@/platform/media/mediaSessionEpoch';
 import { isLinuxDoPacketPage } from '@/domain/forum/linuxDoPacket';
-import { LinuxDoPacketViewer } from '@/ui/content/LinuxDoPacketCover';
-import { LinuxDoPacketPage } from './components/LinuxDoPacketPage';
+import { TopicPacketPage, type TopicPacketPageHandle } from './components/LinuxDoPacketPage';
 import { OriginalImageUpgradeBoundary } from '@/platform/media/originalImageLoading';
 
 import { topicKey, topicSummary } from '@/domain/reader/readerData';
@@ -33,6 +32,7 @@ import { TopicShareSheet } from './components/TopicShareSheet';
 import { TopicShareOptions } from './components/TopicShareOptions';
 import type { TopicListItem } from './model/topicListModel';
 import { isTopicAccessNotice } from './model/topicOpeningPresentation';
+import { readerTopicForEntry } from './model/topicEntryVisit';
 import { useStableTopicLayoutDetail } from './useStableTopicLayoutDetail';
 import { useTopicController } from './useTopicController';
 import { useTopicSessionController } from './useTopicSessionController';
@@ -198,26 +198,20 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
   const topicLayoutDetail = useStableTopicLayoutDetail(topicDetail);
   const mediaSessionIdentity = useForumMediaSessionIdentity(topic.source);
   const packetScope = JSON.stringify([topic.source, topic.id, runtime.account.sessionEpochs.linuxdo]);
-  const [packetPage, setPacketPage] = useState<{ scope: string; url: string } | null>(null);
-  const packetUrl = focused && packetPage?.scope === packetScope ? packetPage.url : null;
-  useEffect(() => {
-    if (packetPage && !packetUrl) setPacketPage(null);
-  }, [packetPage, packetUrl]);
-  const [packetRefresh, setPacketRefresh] = useState(0);
+  const packetPage = useRef<TopicPacketPageHandle>(null);
   const packetAccount = runtime.account.sessionViewModels.linuxdo;
   const packetUsername = packetAccount?.isLoggedIn ? packetAccount.currentUser?.username || '' : '';
   const packetViewer = useMemo(
     () => ({
       active: active && !runtime.networkProxyWebViewBlockMessage,
       username: packetUsername,
-      revision: topicController.wholeTopicRevision + packetRefresh,
+      revision: topicController.wholeTopicRevision,
       scope: JSON.stringify([packetScope, mediaSessionIdentity])
     }),
     [
       active,
       mediaSessionIdentity,
       packetScope,
-      packetRefresh,
       packetUsername,
       runtime.networkProxyWebViewBlockMessage,
       topicController.wholeTopicRevision
@@ -227,12 +221,12 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
     (url: string) => {
       if (!navigation.isFocused()) return;
       if (topic.source === 'linuxdo' && isLinuxDoPacketPage(url)) {
-        setPacketPage({ scope: packetScope, url });
+        packetPage.current?.open(url);
         return;
       }
       openHttpUrl(url, runtime.notify, WebBrowser.openBrowserAsync);
     },
-    [navigation, packetScope, runtime.notify, topic.source]
+    [navigation, runtime.notify, topic.source]
   );
   const openOriginalUrl = useCallback(
     (url: string) => {
@@ -277,15 +271,16 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
     shareSelection?.scope === shareScope && (shareSelection.kind === 'options' || canShareImage)
       ? shareSelection
       : null;
+  const canFavoriteLocally = Boolean(readerTopicForEntry(topic, currentDetail));
   const toggleTopicFavorite = useCallback(() => {
-    if (!navigation.isFocused()) return;
+    if (!navigation.isFocused() || !canFavoriteLocally) return;
     runtime.reader.commit({
       type: 'favorite',
       topic: topicSummary(currentDetail || topic),
       enabled: !runtime.reader.dataRef.current.favorites[topicKey(topic)],
       at: new Date().toISOString()
     });
-  }, [currentDetail, navigation, runtime.reader, topic]);
+  }, [canFavoriteLocally, currentDetail, navigation, runtime.reader, topic]);
   const closeTopicShare = useCallback(() => setShareSelection(null), []);
   useEffect(() => {
     setShareSelection((current) =>
@@ -384,7 +379,15 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
     >
       <NavigationBackdropProvider>
         <OriginalImageUpgradeBoundary enabled={active}>
-          <LinuxDoPacketViewer.Provider value={packetViewer}>
+          <TopicPacketPage
+            ref={packetPage}
+            focused={focused}
+            scope={packetScope}
+            username={packetUsername}
+            viewer={packetViewer}
+            beginAuthorization={runtime.account.beginLinuxDoPacketAuthorization}
+            blockMessage={runtime.networkProxyWebViewBlockMessage}
+          >
             {/* Background accessibility props must not change the native parent of media views. */}
             <View
               collapsable={false}
@@ -435,7 +438,7 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
                   refreshReplies: stableRefreshReplies,
                   refreshTopic: stableRefreshWholeTopic,
                   share: openTopicShare,
-                  toggleFavorite: toggleTopicFavorite,
+                  toggleFavorite: canFavoriteLocally ? toggleTopicFavorite : undefined,
                   verifyLinuxDo,
                   verifyNodeSeek
                 }}
@@ -459,19 +462,6 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
                 onVisibleImageChange={setDisplayedPreview}
                 onInteraction={interactWithPreview}
               />
-              {packetUrl ? (
-                <LinuxDoPacketPage
-                  key={JSON.stringify([packetUrl, packetUsername, packetScope])}
-                  url={packetUrl}
-                  username={packetUsername}
-                  beginAuthorization={runtime.account.beginLinuxDoPacketAuthorization}
-                  blockMessage={runtime.networkProxyWebViewBlockMessage}
-                  onClose={() => {
-                    setPacketPage(null);
-                    setPacketRefresh((value) => value + 1);
-                  }}
-                />
-              ) : null}
               {sharingTopic?.kind === 'options' ? (
                 <TopicShareOptions
                   topic={sharingTopic.topic}
@@ -496,7 +486,7 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
                 />
               ) : null}
             </View>
-          </LinuxDoPacketViewer.Provider>
+          </TopicPacketPage>
         </OriginalImageUpgradeBoundary>
       </NavigationBackdropProvider>
     </TopicRouteBackBoundary>

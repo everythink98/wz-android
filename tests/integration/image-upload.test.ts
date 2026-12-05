@@ -7,6 +7,7 @@ const nativeImage = vi.hoisted(() => ({
   bytes: new Uint8Array([0xff, 0xd8, 0xff]),
   size: 1024,
   outputSize: 512,
+  readBytesSync: vi.fn<(length: number) => Uint8Array>(),
   delete: vi.fn(),
   close: vi.fn(),
   releaseContext: vi.fn(),
@@ -22,7 +23,7 @@ vi.mock('expo-file-system', () => ({
       return this.uri.endsWith('converted.webp') ? nativeImage.outputSize : nativeImage.size;
     }
     open() {
-      return { readBytes: () => nativeImage.bytes, close: nativeImage.close };
+      return { readBytesSync: nativeImage.readBytesSync, close: nativeImage.close };
     }
     delete() {
       nativeImage.delete(this.uri);
@@ -37,6 +38,7 @@ vi.mock('expo-image-manipulator', () => ({
 beforeEach(() => {
   vi.clearAllMocks();
   nativeImage.bytes = new Uint8Array([0xff, 0xd8, 0xff]);
+  nativeImage.readBytesSync.mockImplementation((length) => nativeImage.bytes.subarray(0, length));
   nativeImage.size = 1024;
   nativeImage.outputSize = 512;
   nativeImage.save.mockResolvedValue({ uri: 'file:///cache/converted.webp', width: 400, height: 600 });
@@ -87,9 +89,22 @@ describe('reply image upload helpers', () => {
       expect(fetcher).toHaveBeenCalledTimes(1);
       expect(nativeImage.render).not.toHaveBeenCalled();
       expect(nativeImage.delete).not.toHaveBeenCalled();
+      expect(nativeImage.readBytesSync).toHaveBeenCalledExactlyOnceWith(12);
       expect(nativeImage.close).toHaveBeenCalledTimes(1);
     }
   );
+
+  it('closes an unreadable original without converting or deleting it', async () => {
+    nativeImage.readBytesSync.mockImplementationOnce(() => {
+      throw new Error('File header unreadable');
+    });
+    await expect(prepareUploadImage(localImage, 20 * 1024 * 1024)).rejects.toMatchObject({
+      reason: 'image_conversion_failed'
+    });
+    expect(nativeImage.close).toHaveBeenCalledOnce();
+    expect(nativeImage.render).not.toHaveBeenCalled();
+    expect(nativeImage.delete).not.toHaveBeenCalled();
+  });
 
   it.each(['input-limit', 'output-limit', 'empty-output', 'decode-failure', 'save-failure'])(
     'rejects %s before any network upload and releases owned resources',

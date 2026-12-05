@@ -6,6 +6,7 @@ export type LinuxDoAiSearchState = {
   status: LinuxDoAiSearchStatus;
   enabled: boolean;
   count: number;
+  noExactMatches?: true;
   message?: string;
 };
 

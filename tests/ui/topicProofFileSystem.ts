@@ -11,7 +11,7 @@ class File {
     return writtenProofFiles.has(this.uri);
   }
 
-  write() {
+  async write() {
     writtenProofFiles.add(this.uri);
   }
 }

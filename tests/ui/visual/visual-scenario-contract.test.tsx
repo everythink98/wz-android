@@ -5,7 +5,7 @@ import { fireEvent, render, waitFor, within } from '@testing-library/react-nativ
 import { StyleSheet } from 'react-native';
 import type { TestInstance } from 'test-renderer';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
-import { getAnimatedStyle } from 'react-native-reanimated';
+import { getNativeAnimatedStyle } from '../nativeHostMocks';
 import { SafeAreaFrameContext, SafeAreaInsetsContext } from 'react-native-safe-area-context';
 
 jest.mock('@shopify/flash-list', () => {
@@ -155,7 +155,7 @@ describe('visual scenario catalog', () => {
           nativeEvent: { layout: { x: 0, y: 0, width: 390, height: 320 } }
         });
       }
-      await waitFor(() => expect(getAnimatedStyle(panel).opacity).toBe(1));
+      await waitFor(() => expect(getNativeAnimatedStyle(panel).opacity).toBe(1));
       const editor = id.includes('.yaohuo.') ? 'yaohuo-reply-composer-toolbar' : 'structured-composer-webview';
       expect(within(panel).getByTestId(editor)).toBeOnTheScreen();
     } else {

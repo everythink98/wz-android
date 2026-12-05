@@ -3,10 +3,16 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { sanitizeLinuxDoContentHtml } from './parser';
 import { requirePreparedForumContent } from '@/domain/forum/topicContentSplit';
-import { RequestTimeoutError, type Fetcher } from '@/platform/network/request';
+import {
+  RequestCanceledError,
+  RequestTimeoutError,
+  withAbortableTimeout,
+  type Fetcher
+} from '@/platform/network/request';
 import { createLinuxDoWebViewFallbackFetcher } from './browserFallback';
 import {
   categoryMapForTopics,
+  fetchLinuxDoJson,
   getLinuxDoCategories,
   getLinuxDoFeed,
   getLinuxDoReplies,
@@ -941,6 +947,7 @@ describe('linux.do reader', () => {
       ['4', false],
       ['5', false]
     ]);
+    expect(authenticated.items.map((item) => item.isPrivateMessage)).toEqual([false, false, false, false, true]);
 
     const anonymous = await getLinuxDoFeed({ fetcher, limit: 10 });
     expect(anonymous.items.every((item) => !isExplicitlyUnseenLinuxDoTopic(item))).toBe(true);
@@ -2117,6 +2124,108 @@ describe('linux.do catalog ownership', () => {
     } finally {
       pending.resolve(jsonResponse(catalog('cleanup')));
     }
+  });
+});
+
+describe('linux.do response body lifecycle', () => {
+  it.each([
+    { transport: 'direct', contentType: 'application/json', stop: 'timeout' },
+    { transport: 'fallback wrapper', contentType: 'application/json', stop: 'parent' },
+    { transport: 'fallback wrapper', contentType: 'text/html', stop: 'scan budget' },
+    { transport: 'webview', contentType: 'application/json', stop: 'scan budget' }
+  ])('cancels a $contentType body after headers on $transport ($stop)', async ({ transport, contentType, stop }) => {
+    vi.useFakeTimers();
+    const parent = new AbortController();
+    const release = Promise.withResolvers<void>();
+    const abort = vi.fn();
+    let signalUsed: AbortSignal | undefined;
+    const hanging: Fetcher = async (_url, init) => {
+      const signal = init?.signal;
+      if (!signal) throw new Error('Missing fixture request signal');
+      signalUsed = signal;
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          const canceled = () => {
+            abort();
+            controller.error(new DOMException('Aborted', 'AbortError'));
+          };
+          signal.addEventListener('abort', canceled, { once: true });
+          void release.promise.then(() => {
+            signal.removeEventListener('abort', canceled);
+            if (!signal.aborted) controller.close();
+          });
+        }
+      });
+      return new Response(body, { headers: { 'content-type': contentType } });
+    };
+    const fetcher =
+      transport === 'direct'
+        ? hanging
+        : createLinuxDoWebViewFallbackFetcher({
+            defaultFetcher:
+              transport === 'webview'
+                ? async () => new Response('Challenge', { status: 403, headers: { 'cf-mitigated': 'challenge' } })
+                : hanging,
+            webViewFetcher: transport === 'webview' ? hanging : vi.fn<Fetcher>(),
+            allowWebViewFallback: () => transport === 'webview'
+          });
+    const read = (signal: AbortSignal) =>
+      fetchLinuxDoJson('/chat/api/me/channels', undefined, {
+        fetcher,
+        signal,
+        timeoutMs: stop === 'timeout' ? 12_000 : 30_000
+      });
+    const pending =
+      stop === 'scan budget'
+        ? withAbortableTimeout(read, { signal: parent.signal, timeoutMs: 12_000 })
+        : read(parent.signal);
+    const settled = pending.catch((error: unknown) => error);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(signalUsed?.aborted).toBe(false);
+      if (stop === 'parent') parent.abort();
+      else await vi.advanceTimersByTimeAsync(12_000);
+      expect(signalUsed?.aborted).toBe(true);
+      expect(abort).toHaveBeenCalledTimes(1);
+      expect(await settled).toBeInstanceOf(stop === 'parent' ? RequestCanceledError : RequestTimeoutError);
+    } finally {
+      parent.abort();
+      release.resolve();
+      await settled;
+      vi.useRealTimers();
+    }
+  });
+
+  it('detaches abort listeners after successful body consumption through the fallback wrapper', async () => {
+    const parent = new AbortController();
+    const addParent = vi.spyOn(parent.signal, 'addEventListener');
+    const removeParent = vi.spyOn(parent.signal, 'removeEventListener');
+    const fallback = createLinuxDoWebViewFallbackFetcher({
+      defaultFetcher: async () => jsonResponse({ ok: true }),
+      webViewFetcher: vi.fn<Fetcher>()
+    });
+    const fetcher: Fetcher = async (url, init) => {
+      const add = vi.spyOn(init!.signal!, 'addEventListener');
+      const remove = vi.spyOn(init!.signal!, 'removeEventListener');
+      const response = await fallback(url, init);
+      const text = response.text.bind(response);
+      vi.spyOn(response, 'text').mockImplementation(async () => {
+        expect(
+          add.mock.calls.some(([, listener]) => !remove.mock.calls.some(([, removed]) => removed === listener))
+        ).toBe(true);
+        return text();
+      });
+      afterResponse = () => {
+        for (const [event, listener] of add.mock.calls) expect(remove).toHaveBeenCalledWith(event, listener);
+      };
+      return response;
+    };
+    let afterResponse: (() => void) | undefined;
+    await expect(fetchLinuxDoJson('/site.json', undefined, { fetcher, signal: parent.signal })).resolves.toEqual({
+      ok: true
+    });
+    afterResponse?.();
+    for (const [event, listener] of addParent.mock.calls) expect(removeParent).toHaveBeenCalledWith(event, listener);
   });
 });
 

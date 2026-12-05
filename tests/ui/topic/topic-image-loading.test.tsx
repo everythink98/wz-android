@@ -1,10 +1,10 @@
+import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { createRoot } from 'test-renderer';
 import { TopicAudioSessionProvider, useTopicAudioControl } from '@/features/topic/media/TopicAudioSession';
 import { MediaPlaybackSession, MediaPlaybackSessionContext } from '@/platform/media/mediaPlaybackSession';
 import { mockFetchSvgDocument } from '../svgDocumentFixture';
 import { createImageTouch } from '../imageTouchFixture';
-import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { act, fireEvent, render, renderHook, waitFor } from '@testing-library/react-native';
 import React, { useLayoutEffect } from 'react';
 import { Image, NativeModules, StyleSheet, Text, View } from 'react-native';
@@ -204,7 +204,7 @@ type MockExpoImageProps = {
   priority?: 'high' | 'low' | 'normal';
   recyclingKey?: string;
   source?: { cacheKey?: string; headers?: Record<string, string>; uri?: string };
-  style?: unknown;
+  style?: import('expo-image').ImageProps['style'];
   testID?: string;
   transition?: number;
 };
@@ -263,6 +263,7 @@ jest.mock('@shopify/flash-list/dist/recyclerview/RecyclerViewContextProvider', (
 }));
 
 jest.mock('expo', () => ({
+  ...jest.requireActual<typeof import('expo')>('expo'),
   useEvent: jest.fn(
     (player: ReturnType<typeof createMockManualVideoPlayer>, eventName: string, initialValue: unknown) => {
       const ReactModule = require('react') as typeof React;
@@ -3077,6 +3078,71 @@ describe('topic block image loading', () => {
     expect(progress.props.value).toBe(133);
   });
 
+  it('keeps a committed audio drag active while a loading render is suspended', async () => {
+    const onSeek = jest.fn();
+    const noop = jest.fn();
+    const suspended = Promise.withResolvers<void>();
+    const attemptedLoading = jest.fn();
+    let setFixtureStatus: (status: 'loading' | 'ready') => void = () => {};
+
+    function WaitForLoading({ loading }: { loading: boolean }) {
+      if (loading) {
+        attemptedLoading();
+        throw suspended.promise;
+      }
+      return null;
+    }
+
+    function Fixture() {
+      const [status, setStatus] = React.useState<'loading' | 'ready'>('ready');
+      useLayoutEffect(() => {
+        setFixtureStatus = setStatus;
+      }, []);
+      return (
+        <React.Suspense fallback={<Text>等待音频</Text>}>
+          <ForumContentAudio
+            duration={60}
+            error={null}
+            playing={false}
+            position={10}
+            status={status}
+            theme={theme}
+            onPause={noop}
+            onPlay={noop}
+            onRetry={noop}
+            onSeek={onSeek}
+          />
+          <WaitForLoading loading={status === 'loading'} />
+        </React.Suspense>
+      );
+    }
+
+    const screen = await render(<Fixture />);
+    const slider = () => screen.getByTestId('forum-content-audio-progress');
+    try {
+      await fireEvent(slider(), 'slidingStart', 10);
+      await fireEvent(slider(), 'valueChange', 12);
+      await act(async () => {
+        React.startTransition(() => setFixtureStatus('loading'));
+      });
+      expect(attemptedLoading).toHaveBeenCalled();
+      expect(slider()).toHaveProp('disabled', false);
+      expect(slider()).toHaveProp('value', 12);
+      await fireEvent(slider(), 'valueChange', 14);
+      expect(onSeek).not.toHaveBeenCalled();
+      await act(async () => {
+        setFixtureStatus('ready');
+        suspended.resolve();
+        await suspended.promise;
+      });
+      await fireEvent(slider(), 'slidingComplete', 14);
+      expect(onSeek.mock.calls).toEqual([[14]]);
+    } finally {
+      suspended.resolve();
+      await screen.unmount();
+    }
+  });
+
   it('bounds a drag to the current audio duration and discards it when the slider is interrupted', async () => {
     const onSeek = jest.fn();
     const tree = (duration: number, status: 'ready' | 'error', position: number) => (
@@ -3100,9 +3166,13 @@ describe('topic block image loading', () => {
     await screen.rerender(tree(50, 'ready', 8));
     expect(slider().props.value).toBe(50);
     await screen.rerender(tree(50, 'error', 12));
+    // Deliver a native event queued just before the slider was disabled.
+    await act(async () => slider().props.onSlidingStart(42));
     await screen.rerender(tree(50, 'ready', 13));
     expect(slider().props.value).toBe(13);
     expect(onSeek).not.toHaveBeenCalled();
+    await fireEvent(slider(), 'valueChange', 25);
+    expect(onSeek.mock.calls).toEqual([[25]]);
   });
 
   it('keeps pause and seek available while an already loaded audio buffers', async () => {
@@ -3121,13 +3191,19 @@ describe('topic block image loading', () => {
     await waitFor(() => expect(screen.getByLabelText('播放音频')).toBeTruthy());
     await fireEvent.press(screen.getByLabelText('播放音频'));
     const player = mockCreateVideoPlayer.mock.results[0]!.value as ReturnType<typeof createMockManualVideoPlayer>;
+    await act(() => player.emit('timeUpdate', { currentTime: 9, bufferedPosition: 36 }));
+    expect(screen.getByTestId('forum-content-audio-progress')).toHaveProp('secondaryProgressFraction', 0.4);
     await act(() => player.emit('statusChange', { status: 'loading' }));
     await act(() => player.emit('playingChange', { isPlaying: false }));
+    expect(screen.getByText('缓冲中')).toBeTruthy();
     expect(screen.getByTestId('forum-content-audio-progress').props.disabled).toBe(false);
     await fireEvent(screen.getByTestId('forum-content-audio-progress'), 'slidingComplete', 25);
     expect(player.currentTime).toBe(25);
     await fireEvent.press(screen.getByLabelText('暂停音频'));
     expect(player.pause).toHaveBeenCalled();
+    expect(screen.queryByText('缓冲中')).toBeNull();
+    await act(() => player.emit('timeUpdate', { currentTime: 25, bufferedPosition: -1 }));
+    expect(screen.getByTestId('forum-content-audio-progress')).toHaveProp('secondaryProgressFraction', 0);
     const plays = player.play.mock.calls.length;
     await act(() => player.emit('statusChange', { status: 'readyToPlay' }));
     expect(player.play).toHaveBeenCalledTimes(plays);
@@ -4000,7 +4076,7 @@ describe('topic block image loading', () => {
       mediaPlaybackRequiresUserAction?: boolean;
       onMessage?: (event: { nativeEvent: { data: string } }) => void;
       source?: { baseUrl?: string; html?: string };
-      style?: unknown;
+      style?: import('react-native-webview').WebViewProps['style'];
       thirdPartyCookiesEnabled?: boolean;
     };
     expect(firstWebViewProps.mediaPlaybackRequiresUserAction).toBe(false);
@@ -4016,7 +4092,10 @@ describe('topic block image loading', () => {
     );
 
     await act(() => firstWebViewProps.onMessage?.({ nativeEvent: { data: 'wz-video-sticker-ready' } }));
-    const readyWebViewProps = mockWebView.mock.calls.at(-1)?.[0] as { source?: unknown; style?: unknown };
+    const readyWebViewProps = mockWebView.mock.calls.at(-1)?.[0] as {
+      source?: unknown;
+      style?: import('react-native-webview').WebViewProps['style'];
+    };
     expect(readyWebViewProps.source).toBe(firstWebViewProps.source);
     expect(StyleSheet.flatten(readyWebViewProps.style)).toEqual(
       expect.objectContaining({ backgroundColor: 'transparent', opacity: 1 })

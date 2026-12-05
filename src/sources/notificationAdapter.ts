@@ -9,6 +9,7 @@ import type {
   NotificationReplyResult,
   NotificationUnreadSnapshot
 } from '@/domain/notifications/models';
+import type { ChatDeliveryReader } from '@/domain/notifications/chatDelivery';
 import type { Fetcher } from '@/platform/network/request';
 import type { NodeSeekNotificationSearchIncomplete } from '@/domain/forum/replySearchContinuation';
 
@@ -36,6 +37,7 @@ export interface NotificationAdapter {
   getCategories(options: NotificationAdapterAccess): Promise<readonly NotificationCategory[]>;
   listPage(options: NotificationListOptions): Promise<NotificationPage>;
   readUnreadSnapshot(options: NotificationSnapshotOptions): Promise<NotificationUnreadSnapshot>;
+  chatDelivery?: ChatDeliveryReader<NotificationAdapterAccess>;
   loadDetail(item: ForumNotification, options: NotificationAdapterAccess): Promise<NotificationDetail>;
   loadEarlierMessages?(
     item: ForumNotification,

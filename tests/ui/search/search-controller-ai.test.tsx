@@ -2230,6 +2230,101 @@ describe('linux.do AI search controller', () => {
     expect(JSON.stringify(recordedEvents)).not.toContain('快问快答');
   });
 
+  it('awaits both first-page reads on a repeat and restores the default after a manual opt-out', async () => {
+    const ordinaryEmpty = { items: [], errors: {}, hasMore: false, nextPage: null, noMatches: true as const };
+    const nextOrdinary = Promise.withResolvers<SearchResponse>();
+    const searchTopics = jest
+      .fn<ReadGateway['searchTopics']>()
+      .mockResolvedValueOnce(ordinaryEmpty)
+      .mockImplementationOnce(() => nextOrdinary.promise);
+    const nextRelated = { ...aiOnlyTopic, id: 'new-related' };
+    const searchSemanticTopics = jest
+      .fn<ReadGateway['searchSemanticTopics']>()
+      .mockResolvedValueOnce({ items: [aiOnlyTopic], errors: {}, hasMore: false })
+      .mockResolvedValueOnce({ items: [nextRelated], errors: {}, hasMore: false });
+    const hook = await renderSearchController(createGateway({ searchSemanticTopics, searchTopics }));
+    const submit = () => hook.result.current.runSearch({ source: 'linuxdo', filters: LINUXDO_RELEVANCE_FILTERS });
+    await prepareLinuxDoSearch(hook, 'repeat with related results');
+    try {
+      await act(submit);
+      await waitFor(() => expect(hook.result.current.searchGroups[0]?.items).toEqual([aiOnlyTopic]));
+      await act(() => hook.result.current.toggleLinuxDoAiSearch());
+      await act(() => hook.result.current.applySearchFilter('linuxdo', { ...LINUXDO_RELEVANCE_FILTERS.linuxdo }));
+      expect(hook.result.current.searchGroups[0]?.items).toEqual([]);
+      expect(searchSemanticTopics).toHaveBeenCalledTimes(1);
+
+      await act(submit);
+      await waitFor(() => expect(searchSemanticTopics).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(hook.result.current.linuxDoAiState.status).toBe('ready'));
+      expect(hook.result.current.searchGroups[0]?.items).toEqual([]);
+      expect(hook.result.current.linuxDoAiState.enabled).toBe(false);
+    } finally {
+      await act(async () => {
+        nextOrdinary.resolve(ordinaryEmpty);
+        await nextOrdinary.promise;
+      });
+    }
+    await waitFor(() => expect(hook.result.current.searchGroups[0]?.items).toEqual([nextRelated]));
+  });
+
+  it.each(['filters', 'session epoch', 'read plan'] as const)(
+    'keeps the same search text from reusing an old AI result or switch choice after changing %s',
+    async (change) => {
+      let epochs = initialForumSessionEpochs;
+      let authSurfaceOpen = false;
+      const ordinaryEmpty = { items: [], errors: {}, hasMore: false, nextPage: null, noMatches: true as const };
+      const pendingRelated = Promise.withResolvers<SearchResponse>();
+      const nextRelated = { ...aiOnlyTopic, id: 'new-scope-related' };
+      const searchSemanticTopics = jest
+        .fn<ReadGateway['searchSemanticTopics']>()
+        .mockResolvedValueOnce({ items: [aiOnlyTopic], errors: {} })
+        .mockImplementationOnce(() => pendingRelated.promise);
+      const hook = await renderSearchController(
+        createGateway({ searchTopics: async () => ordinaryEmpty, searchSemanticTopics }),
+        undefined,
+        undefined,
+        () => epochs,
+        loggedInSessions,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        (source) => source === 'linuxdo' && authSurfaceOpen
+      );
+      await prepareLinuxDoSearch(hook, 'same semantic request text');
+      try {
+        await act(() => hook.result.current.runSearch({ filters: LINUXDO_RELEVANCE_FILTERS }));
+        await waitFor(() => expect(hook.result.current.searchGroups[0]?.items).toEqual([aiOnlyTopic]));
+        await act(() => hook.result.current.toggleLinuxDoAiSearch());
+        if (change === 'filters') {
+          await act(() =>
+            hook.result.current.applySearchFilter('linuxdo', { ...LINUXDO_RELEVANCE_FILTERS.linuxdo, tagMatch: 'all' })
+          );
+        } else if (change === 'session epoch') {
+          epochs = { ...epochs, linuxdo: epochs.linuxdo + 1 };
+          await hook.rerender(undefined);
+        } else {
+          authSurfaceOpen = true;
+          await hook.rerender(undefined);
+          expect(hook.result.current.linuxDoAiState.status).toBe('idle');
+          authSurfaceOpen = false;
+          await hook.rerender(undefined);
+        }
+        await waitFor(() => expect(searchSemanticTopics).toHaveBeenCalledTimes(2));
+        expect(new Set(searchSemanticTopics.mock.calls.map(([request]) => request.query)).size).toBe(1);
+        expect(hook.result.current.linuxDoAiState.status).toBe('loading');
+        expect(hook.result.current.searchGroups.flatMap((group) => group.items)).toEqual([]);
+      } finally {
+        await act(async () => {
+          pendingRelated.resolve({ items: [nextRelated], errors: {} });
+          await pendingRelated.promise;
+        });
+      }
+      await waitFor(() => expect(hook.result.current.searchGroups[0]?.items).toEqual([nextRelated]));
+    }
+  );
+
   it.each(['same query', 'unrelated session change', 'changed query'] as const)(
     'replaces in-flight pagination after an explicit repeat (%s)',
     async (transition) => {

@@ -20,6 +20,43 @@ import org.junit.Test
 
 class ImageDownloadTest {
   private val pngSignature = byteArrayOf(0x89.toByte(), 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)
+
+  @Test fun oldOwnedFilesAreRemovedWhenTheDirectoryIsUsedAgain() {
+    val cache = Files.createTempDirectory("old-image-test").toFile()
+    try {
+      val captureDirectory = File(cache, "topic-share-captures").apply { mkdir() }
+      val shareDirectory = File(cache, "topic-share").apply { mkdir() }
+      val stale = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(2)
+      fun orphan(directory: File, name: String) = File(directory, name).apply {
+        writeText("previous process")
+        assertTrue(setLastModified(stale))
+      }
+      val part = orphan(captureDirectory, "capture-12.part")
+      val completed = orphan(captureDirectory, "capture-13.png")
+      val foreign = orphan(captureDirectory, "user.png")
+      val shared = orphan(shareDirectory, "capture-13.png")
+      val fresh = File(captureDirectory, "capture-14.png").apply { writeText("recent output") }
+
+      val exported = writeTemporaryImage(captureDirectory, "capture-", {}) { outer ->
+        outer.writeText("active output")
+        val concurrent = writeTemporaryImage(captureDirectory, "capture-", {}) { inner ->
+          assertTrue(outer.exists())
+          inner.writeText("second writer")
+          "png"
+        }
+        assertEquals("second writer", concurrent.readText())
+        "png"
+      }
+      assertFalse(part.exists())
+      assertFalse(completed.exists())
+      assertTrue(foreign.exists())
+      assertTrue(shared.exists())
+      assertTrue(fresh.exists())
+      assertEquals("active output", exported.readText())
+    } finally {
+      cache.deleteRecursively()
+    }
+  }
   @Test fun aCompletedFileWithTheSameNameSurvivesANewWriter() {
     val directory = Files.createTempDirectory("image-name-test").toFile()
     try {

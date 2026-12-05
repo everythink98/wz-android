@@ -1,13 +1,14 @@
 import { ActivityIndicator } from 'react-native-paper';
 import Slider from '@react-native-community/slider';
-import { useRef, useState } from 'react';
-import { Pressable, StyleSheet, Text, View, type StyleProp, type ViewStyle } from 'react-native';
+import { useLayoutEffect, useRef, useState } from 'react';
+import { Platform, Pressable, StyleSheet, Text, View, type StyleProp, type ViewStyle } from 'react-native';
 import { Pause, Play, RotateCcw } from 'lucide-react-native';
 import { readerRadii, type ReaderTheme } from '@/ui/theme/tokens';
 
 type ForumContentAudioStatus = 'error' | 'idle' | 'loading' | 'buffering' | 'ready';
 
 export function ForumContentAudio({
+  bufferedPosition = 0,
   boundarySpacing,
   duration,
   error,
@@ -21,6 +22,7 @@ export function ForumContentAudio({
   onRetry,
   onSeek
 }: {
+  bufferedPosition?: number;
   boundarySpacing?: StyleProp<ViewStyle>;
   duration: number;
   error: string | null;
@@ -44,10 +46,18 @@ export function ForumContentAudio({
   const loading = status === 'loading';
   const failed = status === 'error';
   const sliderDisabled = loading || failed || safeDuration <= 0;
-  if (sliderDisabled && dragPosition !== null) setDragPosition(null);
+  useLayoutEffect(() => {
+    if (sliderDisabled) {
+      touchPosition.current = null;
+      renderDragPosition(null);
+    }
+  }, [sliderDisabled]);
   const clampPosition = (value: number) =>
     Math.min(safeDuration || Number.POSITIVE_INFINITY, Math.max(0, Number.isFinite(value) ? value : 0));
-  const displayedPosition = clampPosition(dragPosition ?? position);
+  const displayedPosition = clampPosition((sliderDisabled ? null : dragPosition) ?? position);
+  const bufferedThrough = safeDuration > 0 ? clampPosition(bufferedPosition) : 0;
+  const buffering = status === 'buffering' && playWhenReady;
+  const timeText = `${formatMediaTime(displayedPosition)} / ${safeDuration > 0 ? formatMediaTime(safeDuration) : '--:--'}`;
   const buttonLabel = failed ? '音频加载失败，点按重试' : playWhenReady ? '暂停音频' : '播放音频';
 
   return (
@@ -86,9 +96,7 @@ export function ForumContentAudio({
         {failed ? (
           <View style={styles.header}>
             <Text style={[styles.title, { color: theme.danger }]}>{error || '音频加载失败'}</Text>
-            <Text style={[styles.time, { color: theme.muted }]}>
-              {formatMediaTime(displayedPosition)} / {safeDuration > 0 ? formatMediaTime(safeDuration) : '--:--'}
-            </Text>
+            <Text style={[styles.time, { color: theme.muted }]}>{timeText}</Text>
           </View>
         ) : null}
         <View style={styles.sliderRow}>
@@ -100,19 +108,28 @@ export function ForumContentAudio({
               max: Math.round(safeDuration),
               min: 0,
               now: Math.round(displayedPosition),
-              text: `${formatMediaTime(displayedPosition)} / ${safeDuration > 0 ? formatMediaTime(safeDuration) : '--:--'}`
+              text:
+                bufferedThrough > displayedPosition
+                  ? `${timeText}，已缓冲到 ${formatMediaTime(bufferedThrough)}`
+                  : timeText
             }}
             disabled={sliderDisabled}
             maximumTrackTintColor={theme.lineStrong}
-            maximumValue={Math.max(1, safeDuration)}
+            maximumValue={safeDuration || 1}
             minimumTrackTintColor={theme.primary}
             minimumValue={0}
+            {...(Platform.OS === 'android' && {
+              secondaryProgressFraction: bufferedThrough / (safeDuration || 1),
+              secondaryTrackTintColor: theme.muted
+            })}
             step={0}
             style={styles.slider}
             testID="forum-content-audio-progress"
             thumbTintColor={sliderDisabled ? theme.muted : theme.primaryStrong}
             value={displayedPosition}
-            onSlidingStart={(value) => setDragPosition(value)}
+            onSlidingStart={(value) => {
+              if (!sliderDisabled) setDragPosition(value);
+            }}
             onValueChange={(value) => {
               if (sliderDisabled) return;
               if (touchPosition.current !== null) setDragPosition(value);
@@ -125,9 +142,15 @@ export function ForumContentAudio({
             }}
           />
           {!failed ? (
-            <Text style={[styles.time, { color: theme.muted }]}>
-              {formatMediaTime(displayedPosition)} / {safeDuration > 0 ? formatMediaTime(safeDuration) : '--:--'}
-            </Text>
+            <View style={styles.timeColumn}>
+              <Text style={[styles.time, { color: theme.muted }]}>{timeText}</Text>
+              {loading || buffering ? (
+                <View style={styles.statusRow} accessibilityLiveRegion="polite">
+                  {buffering ? <ActivityIndicator size={11} color={theme.primary} /> : null}
+                  <Text style={[styles.time, { color: theme.muted }]}>{loading ? '加载中' : '缓冲中'}</Text>
+                </View>
+              ) : null}
+            </View>
           ) : null}
         </View>
       </View>
@@ -198,6 +221,8 @@ const styles = StyleSheet.create({
     fontVariant: ['tabular-nums'],
     lineHeight: 17
   },
+  timeColumn: { alignItems: 'flex-end' },
+  statusRow: { alignItems: 'center', flexDirection: 'row', gap: 4 },
   slider: {
     flex: 1,
     height: 48,

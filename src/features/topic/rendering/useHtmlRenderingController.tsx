@@ -230,30 +230,31 @@ export function useHtmlRenderingController({
         const { InternalRenderer, ...internalRendererProps } = props;
         return <InternalRenderer {...internalRendererProps} />;
       }
-      const nativeProps = getNativePropsForTNode(props);
-      if (isFloorLink) {
-        const floor = Number(props.tnode.attributes?.['data-forum-reply-floor']);
-        const author = props.tnode.attributes?.['data-forum-reply-author'];
-        const target =
-          mediaContext.contentSource === 'v2ex' && Number.isSafeInteger(floor) && floor > 0 && author?.trim()
-            ? { floor, expectedAuthorUsername: author }
-            : undefined;
-        return (
-          <Text
-            {...nativeProps}
-            accessibilityRole="link"
-            accessibilityLabel={target ? `定位回复目标，第 ${floor} 楼` : undefined}
-            onPress={(event) => openHtmlLink(href, event, target)}
-            style={[nativeProps.style, htmlRendererStyles.htmlFloorLink]}
-          />
-        );
-      }
+      const floor = Number(props.tnode.attributes['data-forum-reply-floor']);
+      const author = props.tnode.attributes['data-forum-reply-author'];
+      const target =
+        isFloorLink &&
+        mediaContext.contentSource === 'v2ex' &&
+        Number.isSafeInteger(floor) &&
+        floor > 0 &&
+        author?.trim()
+          ? { floor, expectedAuthorUsername: author }
+          : undefined;
+      const accessibility = {
+        accessibilityRole: 'link' as const,
+        ...(isFloorLink ? { accessibilityLabel: target ? `定位回复目标，第 ${floor} 楼` : undefined } : {})
+      };
+      const linkStyle = isFloorLink ? htmlRendererStyles.htmlFloorLink : htmlRendererStyles.htmlMentionLink;
       return (
-        <Text
-          {...nativeProps}
-          accessibilityRole="link"
-          onPress={(event) => openHtmlLink(href, event)}
-          style={[nativeProps.style, htmlRendererStyles.htmlMentionLink]}
+        <Renderer
+          {...rendererProps}
+          onPress={(event) => openHtmlLink(href, event, target)}
+          textProps={{
+            ...rendererProps.textProps,
+            ...accessibility,
+            style: [rendererProps.textProps.style, linkStyle]
+          }}
+          viewProps={{ ...rendererProps.viewProps, ...accessibility }}
         />
       );
     };

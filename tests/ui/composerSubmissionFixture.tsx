@@ -80,7 +80,7 @@ export function createComposerTransport(
       if (stopped || signal?.aborted) throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
       if (transport.outcome === 'network-error') throw new Error('Mock network offline');
     },
-    async refresh() {
+    async refresh(..._args: Parameters<Parameters<typeof useTopicActionsController>[0]['refreshTopicReplies']>) {
       transport.refreshes++;
       if (transport.outcome === 'refresh-error') return false;
       return true;

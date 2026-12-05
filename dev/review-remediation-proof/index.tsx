@@ -194,7 +194,7 @@ async function execute(token: string, mount: (node: ReactNode) => void, status: 
   const write = (checkpoint: 'running' | 'grant-notifications' | 'passed' | 'failed') => {
     const file = new File(Paths.cache, 'review-remediation-proof.json');
     file.create({ overwrite: true });
-    file.write(
+    file.writeSync(
       JSON.stringify({
         ...diagnosticBuildContext(),
         token,

@@ -67,10 +67,12 @@ async function createControllerHarness(
     setWebViewBlocked: () => undefined
   };
   const readRuntime = jest.fn(() => runtime);
-  const reconcileAccountStatus = jest.fn(async () => ({
-    status: 'same' as const,
-    session: nodeSeekSession()
-  }));
+  const reconcileAccountStatus = jest.fn<Parameters<typeof useNodeImageAuthController>[0]['reconcileAccountStatus']>(
+    async () => ({
+      status: 'same' as const,
+      session: nodeSeekSession()
+    })
+  );
   const hook = await renderHook(() => {
     const [surfaceVisible, setSurfaceVisible] = useState(false);
     const [webViewBlocked, setWebViewBlocked] = useState(options.webViewBlocked ?? false);

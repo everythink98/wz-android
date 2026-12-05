@@ -1,5 +1,13 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { notificationSources, type NotificationSource } from '@/domain/forum/sourceCatalog';
+import {
+  addChatWork,
+  chatDeliveryStateSchema,
+  decideChatDelivery,
+  type ChatDeliveryObservation,
+  type ChatDeliveryState,
+  type ChatWork
+} from '@/domain/notifications/chatDelivery';
 import { recordDiagnosticError } from '@/platform/diagnostics/diagnostics';
 
 export const NOTIFICATION_STORAGE_KEY = 'wz.notifications.v1';
@@ -12,6 +20,7 @@ interface NotificationSourceState {
   identityGeneration?: number;
   deliveryGeneration?: number;
   baselineReady: boolean;
+  chat?: ChatDeliveryState;
   deliveredIds: string[];
   lastSuccessAt?: string;
   unreadCount?: number;
@@ -59,6 +68,11 @@ function normalizeSourceState(source: NotificationSource, value: unknown): Notif
   const unreadCount = Number(data.unreadCount);
   const deliveryGeneration = data.deliveryGeneration;
   const identityGeneration = data.identityGeneration;
+  const baselineReady = data.baselineReady === true;
+  const chat =
+    baselineReady && source === 'linuxdo' && identityKey?.startsWith('linuxdo:')
+      ? chatDeliveryStateSchema.safeParse(data.chat)
+      : undefined;
   return {
     intentEnabled: data.intentEnabled === true,
     ...(identityKey?.startsWith(`${source}:`) ? { identityKey } : {}),
@@ -68,7 +82,8 @@ function normalizeSourceState(source: NotificationSource, value: unknown): Notif
     ...(typeof deliveryGeneration === 'number' && Number.isSafeInteger(deliveryGeneration) && deliveryGeneration > 0
       ? { deliveryGeneration }
       : {}),
-    baselineReady: data.baselineReady === true,
+    baselineReady,
+    ...(chat?.success ? { chat: chat.data } : {}),
     deliveredIds,
     ...(shortString(data.lastSuccessAt) ? { lastSuccessAt: shortString(data.lastSuccessAt) } : {}),
     ...(Number.isInteger(unreadCount) && unreadCount >= 0 ? { unreadCount } : {}),
@@ -147,7 +162,12 @@ function updateNotificationState(update: (state: NotificationState) => Notificat
 }
 
 function restartNotificationDelivery(previous: NotificationSourceState) {
-  return { deliveryGeneration: (previous.deliveryGeneration ?? 0) + 1, baselineReady: false, deliveredIds: [] };
+  return {
+    deliveryGeneration: (previous.deliveryGeneration ?? 0) + 1,
+    baselineReady: false,
+    chat: undefined,
+    deliveredIds: []
+  };
 }
 
 export function setGlobalNotificationIntent(enabled: boolean) {
@@ -254,7 +274,8 @@ export function clearNotificationSourceForContentDisable(
 export function advanceNotificationDelivery(
   previous: NotificationSourceState | undefined,
   identityKey: string,
-  scannedIds: string[]
+  scannedIds: string[],
+  { chat }: Omit<NotificationDeliveryScanFields, 'lastSuccessAt'> = {}
 ) {
   const ids = [...new Set(scannedIds.filter(Boolean))];
   const identityChanged = previous?.identityKey !== identityKey;
@@ -262,18 +283,20 @@ export function advanceNotificationDelivery(
   const legacyNodeSeekMessages =
     identityKey.startsWith('nodeseek:') && previous?.deliveredIds.some((id) => id.startsWith('message:fallback:'));
   const baselineReady = previous?.baselineReady === true && !identityChanged && !legacyNodeSeekMessages;
-  const known = new Set(baselineReady ? previous?.deliveredIds || [] : []);
-  const newIds = baselineReady ? ids.filter((id) => !known.has(id)) : [];
+  const known = new Set(baselineReady ? (previous?.deliveredIds ?? []) : []);
+  const existingChat = baselineReady ? previous?.chat : undefined;
+  const chatDelivery =
+    chat && identityKey.startsWith('linuxdo:') ? decideChatDelivery(existingChat, chat, known) : undefined;
+  const chatRows = chatDelivery?.rows ?? [];
   return {
-    newIds,
+    newIds: [...(baselineReady ? ids.filter((id) => !known.has(id)) : []), ...chatRows.map(({ id }) => id)],
+    chatRows,
     state: {
       ...(previous || emptySourceState()),
       identityKey,
       baselineReady: true,
-      deliveredIds: [...new Set([...ids, ...(baselineReady ? previous?.deliveredIds || [] : [])])].slice(
-        0,
-        MAX_DELIVERED_IDS
-      )
+      chat: chatDelivery?.state ?? existingChat,
+      deliveredIds: [...new Set([...ids, ...(chatDelivery?.settled ?? []), ...known])].slice(0, MAX_DELIVERED_IDS)
     }
   };
 }
@@ -282,6 +305,11 @@ export interface NotificationDeliveryCommit {
   expectedNewIds: readonly string[];
   previousIdentifier: string | undefined;
   notificationIdentifier: string;
+}
+
+export interface NotificationDeliveryScanFields {
+  lastSuccessAt: string;
+  chat?: ChatDeliveryObservation;
 }
 
 export type NotificationDeliveryScope = Readonly<{ identityKey: string; deliveryGeneration: number }>;
@@ -324,20 +352,26 @@ export function notificationDeliveryPlanMatches(
 
 type DeliveryRecording =
   | { phase: 'uncommitted'; newIds: string[] }
-  | { phase: 'committed'; newIds: string[]; previous: Pick<NotificationSourceState, 'baselineReady' | 'deliveredIds'> };
+  | {
+      phase: 'committed';
+      newIds: string[];
+      previous: Pick<NotificationSourceState, 'baselineReady' | 'deliveredIds' | 'chat'>;
+    };
 
 export function recordNotificationDelivery(
   source: NotificationSource,
   scope: NotificationDeliveryScope,
   scannedIds: string[],
-  fields: { lastSuccessAt: string },
-  delivery?: NotificationDeliveryCommit
+  fields: NotificationDeliveryScanFields,
+  delivery?: NotificationDeliveryCommit,
+  assertCurrent?: () => Promise<unknown>
 ) {
   let recording: DeliveryRecording = { phase: 'uncommitted', newIds: [] };
-  const operation = updateNotificationState((current) => {
+  const operation = updateNotificationState(async (current) => {
     const sourceState = current.sources[source];
     if (!notificationDeliveryAllowed(current, source, scope)) return current;
-    const advanced = advanceNotificationDelivery(sourceState, scope.identityKey, scannedIds);
+    if (assertCurrent) await assertCurrent();
+    const advanced = advanceNotificationDelivery(sourceState, scope.identityKey, scannedIds, fields);
     const newIds = advanced.newIds;
     recording = { phase: 'uncommitted', newIds };
     if (!notificationDeliveryPlanMatches(advanced, delivery)) return current;
@@ -346,6 +380,7 @@ export function recordNotificationDelivery(
       newIds,
       previous: {
         baselineReady: sourceState.baselineReady,
+        chat: sourceState.chat,
         deliveredIds: sourceState.deliveredIds
       }
     };
@@ -426,7 +461,7 @@ export function recordNotificationSnapshot(
         [source]: {
           ...current.sources[source],
           ...(current.sources[source].identityKey !== identityKey
-            ? { identityGeneration: (current.sources[source].identityGeneration ?? 0) + 1 }
+            ? { identityGeneration: (current.sources[source].identityGeneration ?? 0) + 1, chat: undefined }
             : {}),
           identityKey,
           unreadCount,
@@ -437,7 +472,25 @@ export function recordNotificationSnapshot(
   });
 }
 
+export function rememberChatDeliveryWork(
+  scope: NotificationDeliveryScope,
+  work: readonly ChatWork[],
+  assertCurrent: () => Promise<unknown>
+) {
+  return updateNotificationState(async (current) => {
+    const source = current.sources.linuxdo;
+    if (!source.chat || !notificationDeliveryAllowed(current, 'linuxdo', scope)) return current;
+    await assertCurrent();
+    const chat = addChatWork(source.chat, work, new Set(source.deliveredIds));
+    return chat === source.chat
+      ? current
+      : { ...current, sources: { ...current.sources, linuxdo: { ...source, chat } } };
+  });
+}
+
 export const notificationWorkerStore = {
+  rememberChatDeliveryWork,
+
   load: loadNotificationState,
   record: recordNotificationDelivery,
   clearForContentDisable: clearNotificationSourceForContentDisable

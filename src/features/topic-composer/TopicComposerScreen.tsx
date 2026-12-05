@@ -15,7 +15,8 @@ import {
   StyleSheet,
   Text,
   TextInput,
-  View
+  View,
+  type TextInputInstance
 } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import Animated, {
@@ -533,7 +534,7 @@ export function TopicComposerScreen({
   const [bodyFocusSignal, setBodyFocusSignal] = useState(0);
   const [insertionError, setInsertionError] = useState('');
   const [descriptionFileUri, setDescriptionFileUri] = useState<string | null>(null);
-  const titleRef = useRef<TextInput>(null);
+  const titleRef = useRef<TextInputInstance>(null);
   const awaitKeyboardSettled = useCallback(async () => {
     await settleKeyboard();
     if (titleEditing) {

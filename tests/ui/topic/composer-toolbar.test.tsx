@@ -1,6 +1,7 @@
+import { nativeHostMocks } from '../nativeHostMocks';
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import { createRef } from 'react';
-import { BackHandler, Keyboard, View } from 'react-native';
+import { BackHandler, Keyboard, View, type ViewInstance } from 'react-native';
 import { PortalHost } from '@gorhom/portal';
 import { ComposerToolbar, type ComposerToolbarProps } from '@/ui/composer/ComposerToolbar';
 import type { ComposerToolbarState } from '@/ui/composer/structuredComposerBridge';
@@ -40,7 +41,7 @@ function props(overrides: Partial<ComposerToolbarProps> = {}): ComposerToolbarPr
 }
 
 function menuFixture(overrides: Partial<ComposerToolbarProps> = {}) {
-  const p = props({ hostRef: createRef<View>(), viewportRef: createRef<View>(), ...overrides });
+  const p = props({ hostRef: createRef<ViewInstance>(), viewportRef: createRef<ViewInstance>(), ...overrides });
   const element = (next: Partial<ComposerToolbarProps> = {}) => (
     <View ref={p.hostRef}>
       <View ref={p.viewportRef} />
@@ -52,10 +53,10 @@ function menuFixture(overrides: Partial<ComposerToolbarProps> = {}) {
 }
 
 function mockMeasurements(height = 120) {
-  const measure = jest.spyOn(View.prototype, 'measure').mockImplementation((callback) => {
+  const measure = jest.spyOn(nativeHostMocks.view, 'measure').mockImplementation((callback) => {
     callback(0, 56, 320, height, 0, 56);
   });
-  const measureLayout = jest.spyOn(View.prototype, 'measureLayout').mockImplementation((_host, callback) => {
+  const measureLayout = jest.spyOn(nativeHostMocks.view, 'measureLayout').mockImplementation((_host, callback) => {
     callback(0, 56 + height, 320, 58);
   });
   return { measure, measureLayout };
@@ -100,7 +101,7 @@ describe('Composer native toolbar', () => {
       ['表格', 'table'],
       ['投票', 'poll'],
       ['Stardust 收款', 'stardust']
-    ]) {
+    ] as const) {
       await fireEvent.press(view.getByRole('button', { name: label }));
       expect(p.onAction).toHaveBeenLastCalledWith(action);
     }
@@ -123,7 +124,7 @@ describe('Composer native toolbar', () => {
       ['下划线', 'underline'],
       ['正文工具', 'private'],
       ['动态模板', 'templates']
-    ]) {
+    ] as const) {
       await fireEvent.press(view.getByRole('button', { name: label }));
       expect(p.onAction).toHaveBeenLastCalledWith(action);
     }
@@ -142,7 +143,7 @@ describe('Composer native toolbar', () => {
       const labels = ['图片', '表情', '文字格式', '输入正文', '更多编辑工具'];
       expect(view.getAllByRole('button').map((button) => button.props.accessibilityLabel)).toEqual(labels);
       expect(view.getByRole('button', { name: '文字格式' })).toBeSelected();
-      for (const [index, action] of ['upload-image', 'emoji', 'format', 'focus-editor', 'more'].entries()) {
+      for (const [index, action] of (['upload-image', 'emoji', 'format', 'focus-editor', 'more'] as const).entries()) {
         await fireEvent.press(view.getByRole('button', { name: labels[index] }));
         expect(p.onAction).toHaveBeenLastCalledWith(action);
       }
@@ -207,7 +208,7 @@ describe('Composer native toolbar', () => {
       ['无序列表', 'list'],
       ['有序列表', 'ordered-list'],
       ['任务列表', 'task-list']
-    ]) {
+    ] as const) {
       await fireEvent.press(view.getByRole('button', { name: '列表选项' }));
       expect(view.getByRole('menuitem', { name: '有序列表' })).toBeSelected();
       expect(view.getByTestId('composer-toolbar-menu')).toHaveStyle({ height: 144 });
@@ -242,7 +243,7 @@ describe('Composer native toolbar', () => {
     ['host', { menuHostName: 'replacement-host' }]
   ])('discards a pending native measurement after %s changes', async (_name, change) => {
     const measurement = mockMeasurements();
-    let finish: Parameters<View['measureLayout']>[1] | undefined;
+    let finish: Parameters<ViewInstance['measureLayout']>[1] | undefined;
     measurement.measureLayout.mockImplementation((_host, callback) => {
       finish = callback;
     });
@@ -272,7 +273,7 @@ describe('Composer native toolbar', () => {
 
   it('ignores an old measurement failure after a newer menu has opened', async () => {
     const measurement = mockMeasurements();
-    let fail: Parameters<View['measureLayout']>[2];
+    let fail: Parameters<ViewInstance['measureLayout']>[2];
     measurement.measureLayout.mockImplementationOnce((_host, _callback, onFail) => {
       fail = onFail;
     });
@@ -304,7 +305,7 @@ describe('Composer native toolbar', () => {
 
   it('ignores viewport measurements that arrive after unmount', async () => {
     const measurement = mockMeasurements();
-    let finish: Parameters<View['measure']>[0] | undefined;
+    let finish: Parameters<ViewInstance['measure']>[0] | undefined;
     measurement.measure.mockImplementation((callback) => {
       finish = callback;
     });

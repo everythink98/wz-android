@@ -32,7 +32,6 @@ import {
 import { FlashList, type FlashListRef, type ListRenderItem, type ViewToken } from '@shopify/flash-list';
 import { ChevronRight, ExternalLink, History, Search, Sparkles, X } from 'lucide-react-native';
 import type { FeedSource, SearchTopic, Source, Topic } from '@/domain/forum/models';
-import { topicKey } from '@/domain/reader/readerData';
 import { sourceLabel } from '@/domain/forum/presentation';
 import {
   buildSearchListItems,
@@ -541,6 +540,7 @@ export const SearchScreen = memo(function SearchScreen({
   useLayoutEffect(() => {
     pageAuthority.current.permission = 'unarmed';
   }, [query]);
+  const linuxDoRelatedEmpty = linuxDoAiState.status === 'empty';
   const renderSearchListItem = useCallback<ListRenderItem<SearchListItem>>(
     ({ index, item }) => {
       if (item.type === 'recentHeader') {
@@ -705,9 +705,16 @@ export const SearchScreen = memo(function SearchScreen({
       }
       if (item.type === 'groupEmpty') {
         const nextPage = item.group.hasMore && !item.group.error ? item.group.nextPage : null;
+        const bothLinuxDoSearchesEmpty =
+          visibleSearchSource === 'linuxdo' &&
+          item.group.source === 'linuxdo' &&
+          item.group.noMatches === true &&
+          !item.group.error &&
+          !item.group.hasMore &&
+          linuxDoRelatedEmpty;
         return (
           <View>
-            <EmptyText text={searchGroupEmptyText(item.group)} />
+            <EmptyText text={bothLinuxDoSearchesEmpty ? '找不到结果' : searchGroupEmptyText(item.group)} />
             {visibleSearchSource !== 'all' && nextPage ? (
               <AppButton
                 label={`继续搜索 ${item.group.label}`}
@@ -763,6 +770,7 @@ export const SearchScreen = memo(function SearchScreen({
       busy,
       changeSearchSource,
       isRouteFocused,
+      linuxDoRelatedEmpty,
       onLoadMoreSearchSource,
       onOpenExternalSearch,
       onRemoveRecentSearch,
@@ -783,7 +791,7 @@ export const SearchScreen = memo(function SearchScreen({
       return `recent:${item.query}`;
     }
     if (item.type === 'topic') {
-      return `topic:${item.groupSource || item.topic.source}:${topicKey(item.topic)}`;
+      return item.key;
     }
     if (item.type === 'groupHeader') {
       return `${item.group.source}:header`;
@@ -845,6 +853,7 @@ export const SearchScreen = memo(function SearchScreen({
               onToggle={onToggleLinuxDoAiSearch}
             />
           ) : null}
+          {linuxDoAiState.noExactMatches ? <EmptyText text="没有完全匹配的结果，以下是相关结果。" /> : null}
         </View>
       </View>
     ),

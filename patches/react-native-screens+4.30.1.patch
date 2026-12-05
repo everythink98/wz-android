@@ -1,157 +1,3 @@
-diff --git a/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreenStack.kt b/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreenStack.kt
-index 9f9f864..723ab91 100644
---- a/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreenStack.kt
-+++ b/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreenStack.kt
-@@ -4,6 +4,7 @@ import android.content.Context
- import android.graphics.Canvas
- import android.os.Build
- import android.view.View
-+import androidx.lifecycle.Lifecycle
- import com.facebook.react.bridge.ReactContext
- import com.facebook.react.uimanager.UIManagerHelper
- import com.swmansion.rnscreens.Screen.StackAnimation
-@@ -215,6 +216,40 @@ class ScreenStack(
-             stackAnimation = topScreenWrapper?.screen?.stackAnimation
-         }
- 
-+        // A normal Topic covers Feed completely. Preserve the existing native view so showing
-+        // it on Back does not rebuild the whole Feed drawing tree at the start of the slide.
-+        val retainedFeed = screenWrappers.firstOrNull()?.takeIf { root ->
-+            screenWrappers.size == 2 && visibleBottom == null &&
-+                newTop?.screen?.screenId?.startsWith("Topic-") == true &&
-+                newTop.screen.stackAnimation == StackAnimation.SLIDE_FROM_RIGHT &&
-+                root.screen.screenId?.startsWith("MainTabs-") == true &&
-+                root.fragment.isAdded && !dismissedWrappers.contains(root) &&
-+                root.screen.activityState !== Screen.ActivityState.INACTIVE &&
-+                ((root === topScreenWrapper && stack.size == 1 && !newTopAlreadyInStack) ||
-+                    (!topScreenWillChange && root.fragment.isHidden)) &&
-+                FeedPopAnimation.hasVisibleFeed(root.screen)
-+        }
-+
-+        if (topScreenWillChange) {
-+            val leaving = topScreenWrapper?.fragment as? ScreenStackFragment
-+            val arriving = newTop?.fragment as? ScreenStackFragment
-+            (arriving?.view as? ScreensCoordinatorLayout)?.restoreLibraryExitContent()
-+            // Replace, multi-pop and nested transitions keep FragmentManager's animations.
-+            val alignedSlide = if (leaving != null && arriving != null && stackAnimation == StackAnimation.SLIDE_FROM_RIGHT) {
-+                val standardPop = newTopAlreadyInStack && !shouldUseOpenAnimation && stack.size == 2 &&
-+                    stack[0] === newTop && stack[1] === topScreenWrapper
-+                val standardPush = !newTopAlreadyInStack && shouldUseOpenAnimation && stack.size == 1 &&
-+                    stack[0] === topScreenWrapper && screenWrappers.size == 2 &&
-+                    screenWrappers[0] === topScreenWrapper && screenWrappers[1] === newTop
-+                val outgoingView = leaving.view as? ScreensCoordinatorLayout
-+                FeedPopAnimation.select(standardPop, leaving.screen.screenId, arriving.screen.screenId, arriving.screen, width)
-+                    ?: FeedPopAnimation.selectLibraryPush(standardPush, leaving.screen.screenId, arriving.screen.screenId, width) {
-+                        outgoingView?.hideOffscreenLibraryExitContent()
-+                    }
-+            } else null
-+            leaving?.feedPopAnimation = alignedSlide
-+            arriving?.feedPopAnimation = alignedSlide
-+        }
-         goingForward = shouldUseOpenAnimation
- 
-         if (shouldUseOpenAnimation &&
-@@ -275,7 +310,27 @@ class ScreenStack(
-                 .asSequence()
-                 .takeWhile { it !== visibleBottom }
-                 .filter { (it !== newTop && !dismissedWrappers.contains(it)) || it.screen.activityState === Screen.ActivityState.INACTIVE }
--                .forEach { wrapper -> transaction.remove(wrapper.fragment) }
-+                .forEach { wrapper ->
-+                    if (wrapper === retainedFeed) {
-+                        if (!wrapper.fragment.isHidden) {
-+                            wrapper.screen.changeAccessibilityMode(IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS)
-+                            changeScreenFocusability(wrapper.screen, false)
-+                            transaction.hide(wrapper.fragment)
-+                            transaction.setMaxLifecycle(wrapper.fragment, Lifecycle.State.STARTED)
-+                        }
-+                    } else {
-+                        // Removal clears isHidden, but Fragment 1.8 retains the previous maximum lifecycle.
-+                        if (wrapper.fragment.isHidden) transaction.setMaxLifecycle(wrapper.fragment, Lifecycle.State.RESUMED)
-+                        transaction.remove(wrapper.fragment)
-+                    }
-+                }
-+
-+            for (wrapper in listOfNotNull(visibleBottom, newTop)) {
-+                if (wrapper.fragment.isHidden) {
-+                    transaction.show(wrapper.fragment)
-+                    transaction.setMaxLifecycle(wrapper.fragment, Lifecycle.State.RESUMED)
-+                }
-+            }
- 
-             // attach screens that just became visible
-             if (visibleBottom != null && !visibleBottom.fragment.isAdded) {
-diff --git a/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreenStackFragment.kt b/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreenStackFragment.kt
-index 10b64cf..a471e53 100644
---- a/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreenStackFragment.kt
-+++ b/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreenStackFragment.kt
-@@ -54,6 +54,7 @@ class KeyboardVisible(
- class ScreenStackFragment :
-     ScreenFragment,
-     ScreenStackFragmentWrapper {
-+    internal var feedPopAnimation: FeedPopAnimation? = null
-     private var appBarLayout: AppBarLayout? = null
-     private var toolbar: Toolbar? = null
-     private var isToolbarShadowHidden = false
-@@ -352,8 +353,10 @@ class ScreenStackFragment :
-         enter: Boolean,
-         nextAnim: Int,
-     ): Animation? {
--        // Ensure onCreateAnimator is called
--        return null
-+        val feedPop = feedPopAnimation
-+        feedPopAnimation = null
-+        // A null result preserves FragmentManager's standard animation or animator.
-+        return feedPop?.load(requireContext(), enter, nextAnim)
-     }
- 
-     override fun onCreateAnimator(
-diff --git a/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/stack/views/ScreensCoordinatorLayout.kt b/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/stack/views/ScreensCoordinatorLayout.kt
-index 40cc8e0..85c5a19 100644
---- a/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/stack/views/ScreensCoordinatorLayout.kt
-+++ b/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/stack/views/ScreensCoordinatorLayout.kt
-@@ -1,6 +1,7 @@
- package com.swmansion.rnscreens.stack.views
- 
- import android.content.Context
-+import android.graphics.Canvas
- import android.view.WindowInsets
- import android.view.animation.Animation
- import android.view.animation.AnimationSet
-@@ -25,6 +26,26 @@ internal class ScreensCoordinatorLayout(
- 
-     internal var blockFrameworkTransitionFinalization = false
-     internal var needsTransitionFinalization = false
-+    private var libraryExitContentHidden = false
-+
-+    internal fun hideOffscreenLibraryExitContent() {
-+        if (fragment.isRemoving && !libraryExitContentHidden) {
-+            libraryExitContentHidden = true
-+            invalidate()
-+        }
-+    }
-+
-+    internal fun restoreLibraryExitContent() {
-+        if (libraryExitContentHidden) {
-+            libraryExitContentHidden = false
-+            invalidate()
-+        }
-+    }
-+
-+    override fun dispatchDraw(canvas: Canvas) {
-+        // Keep ViewGroup's animation and detach callbacks while the off-screen subtree stops drawing.
-+        if (!libraryExitContentHidden || !fragment.isRemoving) super.dispatchDraw(canvas)
-+    }
- 
-     override fun onApplyWindowInsets(insets: WindowInsets?): WindowInsets = super.onApplyWindowInsets(insets)
- 
-@@ -47,6 +68,7 @@ internal class ScreensCoordinatorLayout(
-         }
- 
-     override fun startAnimation(animation: Animation) {
-+        restoreLibraryExitContent()
-         // For some reason View##onAnimationEnd doesn't get called for
-         // exit transitions so we explicitly attach animation listener.
-         // We also have some animations that are an AnimationSet, so we don't wrap them
 diff --git a/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/FeedPopAnimation.java b/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/FeedPopAnimation.java
 new file mode 100644
 index 0000000..0c98bee
@@ -282,3 +128,157 @@ index 0000000..0c98bee
 +        }
 +    }
 +}
+diff --git a/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreenStack.kt b/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreenStack.kt
+index 2372cac..39b7237 100644
+--- a/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreenStack.kt
++++ b/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreenStack.kt
+@@ -4,6 +4,7 @@ import android.content.Context
+ import android.graphics.Canvas
+ import android.os.Build
+ import android.view.View
++import androidx.lifecycle.Lifecycle
+ import com.facebook.react.bridge.ReactContext
+ import com.facebook.react.uimanager.UIManagerHelper
+ import com.swmansion.rnscreens.Screen.StackAnimation
+@@ -215,6 +216,40 @@ class ScreenStack(
+             stackAnimation = topScreenWrapper?.screen?.stackAnimation
+         }
+ 
++        // A normal Topic covers Feed completely. Preserve the existing native view so showing
++        // it on Back does not rebuild the whole Feed drawing tree at the start of the slide.
++        val retainedFeed = screenWrappers.firstOrNull()?.takeIf { root ->
++            screenWrappers.size == 2 && visibleBottom == null &&
++                newTop?.screen?.screenId?.startsWith("Topic-") == true &&
++                newTop.screen.stackAnimation == StackAnimation.SLIDE_FROM_RIGHT &&
++                root.screen.screenId?.startsWith("MainTabs-") == true &&
++                root.fragment.isAdded && !dismissedWrappers.contains(root) &&
++                root.screen.activityState !== Screen.ActivityState.INACTIVE &&
++                ((root === topScreenWrapper && stack.size == 1 && !newTopAlreadyInStack) ||
++                    (!topScreenWillChange && root.fragment.isHidden)) &&
++                FeedPopAnimation.hasVisibleFeed(root.screen)
++        }
++
++        if (topScreenWillChange) {
++            val leaving = topScreenWrapper?.fragment as? ScreenStackFragment
++            val arriving = newTop?.fragment as? ScreenStackFragment
++            (arriving?.view as? ScreensCoordinatorLayout)?.restoreLibraryExitContent()
++            // Replace, multi-pop and nested transitions keep FragmentManager's animations.
++            val alignedSlide = if (leaving != null && arriving != null && stackAnimation == StackAnimation.SLIDE_FROM_RIGHT) {
++                val standardPop = newTopAlreadyInStack && !shouldUseOpenAnimation && stack.size == 2 &&
++                    stack[0] === newTop && stack[1] === topScreenWrapper
++                val standardPush = !newTopAlreadyInStack && shouldUseOpenAnimation && stack.size == 1 &&
++                    stack[0] === topScreenWrapper && screenWrappers.size == 2 &&
++                    screenWrappers[0] === topScreenWrapper && screenWrappers[1] === newTop
++                val outgoingView = leaving.view as? ScreensCoordinatorLayout
++                FeedPopAnimation.select(standardPop, leaving.screen.screenId, arriving.screen.screenId, arriving.screen, width)
++                    ?: FeedPopAnimation.selectLibraryPush(standardPush, leaving.screen.screenId, arriving.screen.screenId, width) {
++                        outgoingView?.hideOffscreenLibraryExitContent()
++                    }
++            } else null
++            leaving?.feedPopAnimation = alignedSlide
++            arriving?.feedPopAnimation = alignedSlide
++        }
+         goingForward = shouldUseOpenAnimation
+ 
+         if (shouldUseOpenAnimation &&
+@@ -275,7 +310,27 @@ class ScreenStack(
+                 .asSequence()
+                 .takeWhile { it !== visibleBottom }
+                 .filter { (it !== newTop && !dismissedWrappers.contains(it)) || it.screen.activityState === Screen.ActivityState.INACTIVE }
+-                .forEach { wrapper -> transaction.remove(wrapper.fragment) }
++                .forEach { wrapper ->
++                    if (wrapper === retainedFeed) {
++                        if (!wrapper.fragment.isHidden) {
++                            wrapper.screen.changeAccessibilityMode(IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS)
++                            changeScreenFocusability(wrapper.screen, false)
++                            transaction.hide(wrapper.fragment)
++                            transaction.setMaxLifecycle(wrapper.fragment, Lifecycle.State.STARTED)
++                        }
++                    } else {
++                        // Removal clears isHidden, but Fragment 1.8 retains the previous maximum lifecycle.
++                        if (wrapper.fragment.isHidden) transaction.setMaxLifecycle(wrapper.fragment, Lifecycle.State.RESUMED)
++                        transaction.remove(wrapper.fragment)
++                    }
++                }
++
++            for (wrapper in listOfNotNull(visibleBottom, newTop)) {
++                if (wrapper.fragment.isHidden) {
++                    transaction.show(wrapper.fragment)
++                    transaction.setMaxLifecycle(wrapper.fragment, Lifecycle.State.RESUMED)
++                }
++            }
+ 
+             // attach screens that just became visible
+             if (visibleBottom != null && !visibleBottom.fragment.isAdded) {
+diff --git a/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreenStackFragment.kt b/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreenStackFragment.kt
+index 10b64cf..a471e53 100644
+--- a/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreenStackFragment.kt
++++ b/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/ScreenStackFragment.kt
+@@ -54,6 +54,7 @@ class KeyboardVisible(
+ class ScreenStackFragment :
+     ScreenFragment,
+     ScreenStackFragmentWrapper {
++    internal var feedPopAnimation: FeedPopAnimation? = null
+     private var appBarLayout: AppBarLayout? = null
+     private var toolbar: Toolbar? = null
+     private var isToolbarShadowHidden = false
+@@ -352,8 +353,10 @@ class ScreenStackFragment :
+         enter: Boolean,
+         nextAnim: Int,
+     ): Animation? {
+-        // Ensure onCreateAnimator is called
+-        return null
++        val feedPop = feedPopAnimation
++        feedPopAnimation = null
++        // A null result preserves FragmentManager's standard animation or animator.
++        return feedPop?.load(requireContext(), enter, nextAnim)
+     }
+ 
+     override fun onCreateAnimator(
+diff --git a/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/stack/views/ScreensCoordinatorLayout.kt b/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/stack/views/ScreensCoordinatorLayout.kt
+index d215687..be2c9cb 100644
+--- a/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/stack/views/ScreensCoordinatorLayout.kt
++++ b/node_modules/react-native-screens/android/src/main/java/com/swmansion/rnscreens/stack/views/ScreensCoordinatorLayout.kt
+@@ -1,6 +1,7 @@
+ package com.swmansion.rnscreens.stack.views
+ 
+ import android.content.Context
++import android.graphics.Canvas
+ import android.view.WindowInsets
+ import android.view.animation.Animation
+ import android.view.animation.AnimationSet
+@@ -25,6 +26,26 @@ internal class ScreensCoordinatorLayout(
+ 
+     internal var blockFrameworkTransitionFinalization = false
+     internal var needsTransitionFinalization = false
++    private var libraryExitContentHidden = false
++
++    internal fun hideOffscreenLibraryExitContent() {
++        if (fragment.isRemoving && !libraryExitContentHidden) {
++            libraryExitContentHidden = true
++            invalidate()
++        }
++    }
++
++    internal fun restoreLibraryExitContent() {
++        if (libraryExitContentHidden) {
++            libraryExitContentHidden = false
++            invalidate()
++        }
++    }
++
++    override fun dispatchDraw(canvas: Canvas) {
++        // Keep ViewGroup's animation and detach callbacks while the off-screen subtree stops drawing.
++        if (!libraryExitContentHidden || !fragment.isRemoving) super.dispatchDraw(canvas)
++    }
+ 
+     override fun onApplyWindowInsets(insets: WindowInsets?): WindowInsets = super.onApplyWindowInsets(insets)
+ 
+@@ -47,6 +68,7 @@ internal class ScreensCoordinatorLayout(
+         }
+ 
+     override fun startAnimation(animation: Animation) {
++        restoreLibraryExitContent()
+         // For some reason View##onAnimationEnd doesn't get called for
+         // exit transitions so we explicitly attach animation listener.
+         // We also have some animations that are an AnimationSet, so we don't wrap them

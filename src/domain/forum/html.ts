@@ -496,12 +496,16 @@ function visitForumText(
 }
 
 // Decode each text leaf once; adjoining elements cannot complete each other's entities.
-export function forumNodeText(node: Node | null | undefined) {
+export function forumNodeText(node: Node | null | undefined, excludedElements?: ReadonlySet<HTMLElement>) {
   if (!node) return '';
   const parts: string[] = [];
-  visitForumText(node, (_node, exit, text) => {
-    if (!exit && text) parts.push(text);
-  });
+  visitForumText(
+    node,
+    (_node, exit, text) => {
+      if (!exit && text) parts.push(text);
+    },
+    excludedElements
+  );
   return parts.join('');
 }
 

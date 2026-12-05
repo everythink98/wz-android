@@ -1,3 +1,4 @@
+import { nativeHostMocks } from '../nativeHostMocks';
 import { projectTestAccountSessions, testAccountUser } from '../../helpers/accountSessions';
 import { beforeEach, afterEach, describe, expect, it, jest } from '@jest/globals';
 import { act, fireEvent, render, waitFor } from '../render';
@@ -636,7 +637,7 @@ describe('Account site panels', () => {
       />
     );
 
-    expect(view.getByText('官方要求')).toBeTruthy();
+    expect(view.getByText('Connect 当前账号')).toBeTruthy();
     expect(view.getByText('通过 3 / 4 项')).toBeTruthy();
     expect(view.getByText('2 / 5')).toBeTruthy();
     expect(view.queryByText('40%')).toBeNull();
@@ -736,7 +737,7 @@ describe('Account site panels', () => {
   });
 
   it('validates and routes the NodeImage key without opening a real login page', async () => {
-    jest.spyOn(View.prototype, 'measureInWindow').mockImplementation((callback) => callback(40, 200, 180, 240));
+    jest.spyOn(nativeHostMocks.view, 'measureInWindow').mockImplementation((callback) => callback(40, 200, 180, 240));
     const backHandlers = new Set<Parameters<typeof BackHandler.addEventListener>[1]>();
     jest.spyOn(BackHandler, 'addEventListener').mockImplementation((_event, handler) => {
       backHandlers.add(handler);
@@ -1014,7 +1015,7 @@ describe('Account site panels', () => {
     await act(() => mockLoginWebViewProps.onLoadStart({ nativeEvent: { url } }));
     expect(props.onForumDocument).toHaveBeenCalledWith(1, 'navigation');
     await act(() => mockLoginWebViewProps.onMessage(page));
-    expect(props.onHandleLinuxDoMessage).toHaveBeenCalledWith(page, 1);
+    expect(jest.mocked(props.onHandleLinuxDoMessage).mock.lastCall).toEqual([page, 1]);
     expect(props.onForumDocument).not.toHaveBeenCalledWith(1, 'challenge-return');
   });
 

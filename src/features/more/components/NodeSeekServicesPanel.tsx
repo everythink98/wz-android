@@ -1,6 +1,6 @@
 import { recordUserInteraction } from '@/platform/network/userPresence';
 import { useEffect, useRef, useState } from 'react';
-import { StyleSheet, Text, type TextInput as RNTextInput, View } from 'react-native';
+import { StyleSheet, Text, type TextInputInstance, View } from 'react-native';
 import { CalendarCheck, Check, ChevronDown, Dices } from 'lucide-react-native';
 import { Divider, List, Menu } from 'react-native-paper';
 import type { NodeSeekAttendanceBoard, NodeSeekCheckInState } from '@/domain/forum/accountData';
@@ -53,7 +53,7 @@ export function NodeSeekServicesPanel({
   const [manualExpansion, setManualExpansion] = useState<DisclosureState>('unopened');
   const [thresholdMenuOpen, setThresholdMenuOpen] = useState(false);
   const [draft, setDraft] = useState({ value: '' });
-  const keyInput = useRef<RNTextInput>(null);
+  const keyInput = useRef<TextInputInstance>(null);
   const { styles: settingStyles } = useReaderThemeStyles(createMoreSiteSettingStyles);
   const expanded = expansion === 'expanded';
   const manualEntry = manualExpansion === 'expanded';

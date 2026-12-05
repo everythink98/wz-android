@@ -618,7 +618,7 @@ export function parseYaohuoTopicHtml(html: string, { id, url }: { id: string; ur
     ? elementText(header)
     : (content?.childNodes ?? [])
         .filter((node) => !(node instanceof HTMLElement) || node.matches('span, br, b, strong, time, a, font'))
-        .map(forumNodeText)
+        .map((node) => forumNodeText(node))
         .join(' ');
   let classId = extractTopicParts(url).classId;
   if (!parsePositiveInteger(classId)) classId = undefined;

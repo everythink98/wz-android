@@ -29,7 +29,6 @@ import {
   isRecord,
   parsePositiveInteger,
   parseHtml,
-  sortTopicsByTime,
   textExcerpt,
   textExcerptFromPlainText,
   textContentFromHtml,
@@ -974,29 +973,8 @@ export async function getV2exFeed(
     ? items.filter((topic) => topic.categoryId === options.category || topic.category === options.category)
     : items;
   const start = (page - 1) * limit;
-  let pageItems = filtered.slice(start, start + limit);
-  let hasMore = filtered.length > start + limit;
-  let partialErrorCount = 0;
-  if (!options.category && page === 1 && pageItems.length < limit) {
-    let htmlResult: Awaited<ReturnType<typeof fetchHtmlWindow>> = null;
-    try {
-      htmlResult = await fetchHtmlWindow({ ...options, page, limit });
-    } catch {
-      partialErrorCount += 1;
-    }
-    if (htmlResult) {
-      const seen = new Set(pageItems.map((topic) => topic.id));
-      const merged = [...pageItems];
-      for (const topic of htmlResult.items) {
-        if (!seen.has(topic.id)) {
-          seen.add(topic.id);
-          merged.push(topic);
-        }
-      }
-      pageItems = sortTopicsByTime(merged).slice(0, limit);
-      hasMore = hasMore || htmlResult.hasMore || merged.length > limit;
-    }
-  }
+  const pageItems = filtered.slice(start, start + limit);
+  const hasMore = filtered.length > start + limit;
   const result = {
     items: pageItems,
     errors: {},
@@ -1008,7 +986,7 @@ export async function getV2exFeed(
     candidateCount: pageItems.length,
     validCount: pageItems.length,
     droppedCount: 0,
-    partialErrorCount,
+    partialErrorCount: 0,
     isExpectedEmpty: pageItems.length === 0 && (page > 1 || Boolean(options.category)),
     isParseEmpty: page === 1 && !options.category && pageItems.length === 0,
     hasRepeatedCursor: result.nextPage === page

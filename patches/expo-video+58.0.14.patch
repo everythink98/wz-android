@@ -1,11 +1,11 @@
 diff --git a/node_modules/expo-video/android/build.gradle b/node_modules/expo-video/android/build.gradle
-index ebbe5c0..4133845 100644
+index dcbcd7a..b75317b 100644
 --- a/node_modules/expo-video/android/build.gradle
 +++ b/node_modules/expo-video/android/build.gradle
 @@ -11,10 +11,15 @@ android {
    defaultConfig {
      versionCode 1
-     versionName '57.0.3'
+     versionName '58.0.14'
 +    testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
    }
 +  packaging { jniLibs.pickFirsts += ['**/libc++_shared.so', '**/libfbjni.so'] }
@@ -30,12 +30,39 @@ index 0000000..b08f05c
 +    <activity android:name="expo.modules.video.ReaderPlaybackTestActivity" android:exported="false" />
 +  </application>
 +</manifest>
+diff --git a/node_modules/expo-video/android/src/androidTest/java/expo/modules/video/FullscreenFixtureReactContext.java b/node_modules/expo-video/android/src/androidTest/java/expo/modules/video/FullscreenFixtureReactContext.java
+new file mode 100644
+index 0000000..5fb27ae
+--- /dev/null
++++ b/node_modules/expo-video/android/src/androidTest/java/expo/modules/video/FullscreenFixtureReactContext.java
+@@ -0,0 +1,21 @@
++package expo.modules.video;
++
++import android.app.Activity;
++import com.facebook.react.bridge.BridgeReactContext;
++import com.facebook.react.bridge.CatalystInstance;
++import com.facebook.react.uimanager.events.BlackHoleEventDispatcher;
++import com.facebook.react.uimanager.events.EventDispatcher;
++import com.facebook.react.uimanager.events.EventDispatcherProvider;
++
++final class FullscreenFixtureReactContext extends BridgeReactContext implements EventDispatcherProvider {
++  private final Activity activity;
++
++  FullscreenFixtureReactContext(Activity activity) {
++    super(activity);
++    this.activity = activity;
++  }
++
++  @Override public Activity getCurrentActivity() { return activity; }
++  @Override public EventDispatcher getEventDispatcher() { return BlackHoleEventDispatcher.INSTANCE; }
++  @Override public CatalystInstance getCatalystInstance() { return null; }
++}
 diff --git a/node_modules/expo-video/android/src/androidTest/java/expo/modules/video/ReaderPlaybackInstrumentedTest.kt b/node_modules/expo-video/android/src/androidTest/java/expo/modules/video/ReaderPlaybackInstrumentedTest.kt
 new file mode 100644
-index 0000000..15c8590
+index 0000000..9e06753
 --- /dev/null
 +++ b/node_modules/expo-video/android/src/androidTest/java/expo/modules/video/ReaderPlaybackInstrumentedTest.kt
-@@ -0,0 +1,1041 @@
+@@ -0,0 +1,1076 @@
 +package expo.modules.video
 +
 +import android.net.Uri
@@ -107,6 +134,7 @@ index 0000000..15c8590
 +  private val ranges = Collections.synchronizedList(mutableListOf<String>())
 +  private var bytes = wav()
 +  private var mime = "audio/wav"
++  @Volatile private var responsePolicyHeader: Pair<String, String>? = null
 +  @Volatile private var throttledBytesPer100Ms = 0L
 +  private val networkBytes = AtomicLong()
 +  private val client = OkHttpClient.Builder().addNetworkInterceptor { chain ->
@@ -141,6 +169,7 @@ index 0000000..15c8590
 +          .setHeader("Accept-Ranges", "bytes")
 +          .setHeader("Content-Range", "bytes $start-$end/${bytes.size}")
 +          .setBody(Buffer().write(bytes, start, end - start + 1))
++        responsePolicyHeader?.let { (name, value) -> response.setHeader(name, value) }
 +        if (throttledBytesPer100Ms > 0) {
 +          response.setHeadersDelay(300, TimeUnit.MILLISECONDS)
 +          response.throttleBody(throttledBytesPer100Ms, 100, TimeUnit.MILLISECONDS)
@@ -268,6 +297,39 @@ index 0000000..15c8590
 +    val key = forumVideoCacheKey(cached, cached.uri.toString())
 +    assertTrue(key.matches(Regex("[0-9a-f]{64}")))
 +    assertFalse(key.contains("epoch"))
++  }
++
++  @Test fun privateResponseDirectivesPreventCachedReadsAndWrites() {
++    for ((header, value) in listOf("Vary" to "*", "Cache-Control" to "no-store")) {
++      val cached = source().apply { uri = Uri.parse(server.url("/policy-$header.wav").toString()) }
++      val key = forumVideoCacheKey(cached, cached.uri.toString())
++      responsePolicyHeader = null
++      read(cached, 0, 4000)
++      assertFalse(VideoManager.cache.instance.getCachedSpans(key).isEmpty())
++      responsePolicyHeader = header to value
++      val before = ranges.size
++      read(cached, 8000, 4000)
++      read(cached, 0, 4000)
++      assertEquals(before + 2, ranges.size)
++      assertTrue(VideoManager.cache.instance.getCachedSpans(key).isEmpty())
++    }
++  }
++
++  @Test fun variantIndexMatchesPrivateHeadersWithoutStoringTheirValues() {
++    val marker = "fixture-private-header-value"
++    val plain = source().apply {
++      headers = mapOf("Cookie" to marker, "X-Variant" to marker)
++    }
++    responsePolicyHeader = "Vary" to "X-Variant"
++    read(plain, 0, 4000)
++    val index = java.io.File(context.cacheDir, "ExpoVideoCacheVariants").listFiles().orEmpty()
++    assertTrue(index.any { it.isFile })
++    assertFalse(index.any { it.readText().contains(marker) })
++    read(plain, 0, 4000)
++    assertEquals(1, ranges.size)
++    plain.headers = plain.headers!! + ("X-Variant" to "other-variant")
++    read(plain, 0, 4000)
++    assertEquals(2, ranges.size)
 +  }
 +
 +  @Test fun evictionRemainsBoundedAndMissingCachedSpansReload() {
@@ -1099,8 +1161,21 @@ index 0000000..b77e1bf
 +    setContentView(playerView)
 +  }
 +}
+diff --git a/node_modules/expo-video/android/src/main/AndroidManifest.xml b/node_modules/expo-video/android/src/main/AndroidManifest.xml
+index bc475ac..91fcd41 100644
+--- a/node_modules/expo-video/android/src/main/AndroidManifest.xml
++++ b/node_modules/expo-video/android/src/main/AndroidManifest.xml
+@@ -4,7 +4,7 @@
+   <application>
+     <activity android:name=".FullscreenPlayerActivity"
+       android:supportsPictureInPicture="true"
+-      android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation|navigation"
++      android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation|navigation|uiMode|fontScale|locale|layoutDirection"
+       android:theme="@style/Fullscreen" />
+   </application>
+ </manifest>
 diff --git a/node_modules/expo-video/android/src/main/java/expo/modules/video/FullscreenPlayerActivity.kt b/node_modules/expo-video/android/src/main/java/expo/modules/video/FullscreenPlayerActivity.kt
-index 45d3d7b..30f1fdb 100644
+index d37251b..379c2c3 100644
 --- a/node_modules/expo-video/android/src/main/java/expo/modules/video/FullscreenPlayerActivity.kt
 +++ b/node_modules/expo-video/android/src/main/java/expo/modules/video/FullscreenPlayerActivity.kt
 @@ -6,14 +6,20 @@ import android.content.res.Configuration
@@ -1233,7 +1308,7 @@ index 45d3d7b..30f1fdb 100644
      hideStatusBar()
      setupFullscreenButton()
      val requiresLinearPlayback = videoPlayer?.requiresLinearPlayback ?: false
-@@ -121,16 +142,22 @@ class FullscreenPlayerActivity : Activity(), VideoManagerListener {
+@@ -122,16 +143,22 @@ class FullscreenPlayerActivity : Activity(), VideoManagerListener {
    }
  
    override fun finish() {
@@ -1258,7 +1333,7 @@ index 45d3d7b..30f1fdb 100644
      // Disable the exit transition
      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
        overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0)
-@@ -141,6 +168,11 @@ class FullscreenPlayerActivity : Activity(), VideoManagerListener {
+@@ -142,6 +169,11 @@ class FullscreenPlayerActivity : Activity(), VideoManagerListener {
    }
  
    override fun onResume() {
@@ -1270,7 +1345,7 @@ index 45d3d7b..30f1fdb 100644
      orientationHelper?.startOrientationEventListener()
      playerView.useController = true
      // Reconfigure subtitles when resuming (handles returning from settings)
-@@ -149,8 +181,13 @@ class FullscreenPlayerActivity : Activity(), VideoManagerListener {
+@@ -150,8 +182,13 @@ class FullscreenPlayerActivity : Activity(), VideoManagerListener {
    }
  
    override fun onPause() {
@@ -1285,7 +1360,7 @@ index 45d3d7b..30f1fdb 100644
        if (wasAutoPaused) {
          playerView.useController = false
          videoPlayer?.player?.pause()
-@@ -171,6 +208,8 @@ class FullscreenPlayerActivity : Activity(), VideoManagerListener {
+@@ -172,6 +209,8 @@ class FullscreenPlayerActivity : Activity(), VideoManagerListener {
    }
  
    override fun onDestroy() {
@@ -1294,7 +1369,7 @@ index 45d3d7b..30f1fdb 100644
      super.onDestroy()
  
      // Clean up captioning change listener
-@@ -181,8 +220,9 @@ class FullscreenPlayerActivity : Activity(), VideoManagerListener {
+@@ -182,8 +221,9 @@ class FullscreenPlayerActivity : Activity(), VideoManagerListener {
      }
  
      if (::videoView.isInitialized) {
@@ -1305,7 +1380,7 @@ index 45d3d7b..30f1fdb 100644
      VideoManager.unregisterListener(this)
      videoViewId?.let { VideoManager.unregisterFullscreenPlayerActivity(it) }
      orientationHelper?.stopOrientationEventListener()
-@@ -200,12 +240,14 @@ class FullscreenPlayerActivity : Activity(), VideoManagerListener {
+@@ -201,12 +241,14 @@ class FullscreenPlayerActivity : Activity(), VideoManagerListener {
  
    private fun setupFullscreenButton() {
      playerView.setFullscreenButtonClickListener { finish() }
@@ -1323,7 +1398,7 @@ index 45d3d7b..30f1fdb 100644
      if (!isInPictureInPictureMode) {
        playerView.useController = videoView.useNativeControls
      } else {
-@@ -256,3 +298,140 @@ class FullscreenPlayerActivity : Activity(), VideoManagerListener {
+@@ -257,3 +299,140 @@ class FullscreenPlayerActivity : Activity(), VideoManagerListener {
      const val INTENT_FULLSCREEN_OPTIONS_KEY = "fullscreen_options"
    }
  }
@@ -1465,7 +1540,7 @@ index 45d3d7b..30f1fdb 100644
 +  }
 +}
 diff --git a/node_modules/expo-video/android/src/main/java/expo/modules/video/PlayerViewExtension.kt b/node_modules/expo-video/android/src/main/java/expo/modules/video/PlayerViewExtension.kt
-index 235844ef..1b1ad32e 100644
+index 235844e..1b1ad32 100644
 --- a/node_modules/expo-video/android/src/main/java/expo/modules/video/PlayerViewExtension.kt
 +++ b/node_modules/expo-video/android/src/main/java/expo/modules/video/PlayerViewExtension.kt
 @@ -1,8 +1,71 @@
@@ -1562,10 +1637,10 @@ index 235844ef..1b1ad32e 100644
  internal fun PlayerView.setSettingsButtonVisibility(visible: Boolean) {
    val settingsButton = findViewById<android.widget.ImageButton>(androidx.media3.ui.R.id.exo_settings)
 diff --git a/node_modules/expo-video/android/src/main/java/expo/modules/video/VideoCache.kt b/node_modules/expo-video/android/src/main/java/expo/modules/video/VideoCache.kt
-index b880e87..0caf646 100644
+index a648bc0..0b94e78 100644
 --- a/node_modules/expo-video/android/src/main/java/expo/modules/video/VideoCache.kt
 +++ b/node_modules/expo-video/android/src/main/java/expo/modules/video/VideoCache.kt
-@@ -18,7 +18,7 @@ private const val SHARED_PREFERENCES_NAME = "ExpoVideoCache"
+@@ -19,7 +19,7 @@ private const val SHARED_PREFERENCES_NAME = "ExpoVideoCache"
  private const val CACHE_SIZE_KEY = "cacheSize"
  private const val VIDEO_CACHE_PARENT_DIR = "ExpoVideoCache"
  private const val VIDEO_CACHE_DIR_KEY = "cacheDir"
@@ -1574,7 +1649,7 @@ index b880e87..0caf646 100644
  
  @UnstableApi
  class VideoCache(context: Context) {
-@@ -35,7 +35,7 @@ class VideoCache(context: Context) {
+@@ -36,7 +36,7 @@ class VideoCache(context: Context) {
  
    // Function that gets the cache size from shared preferences
    private fun getMaxCacheSize(): Long {
@@ -1584,7 +1659,7 @@ index b880e87..0caf646 100644
  
    fun release() {
 diff --git a/node_modules/expo-video/android/src/main/java/expo/modules/video/VideoView.kt b/node_modules/expo-video/android/src/main/java/expo/modules/video/VideoView.kt
-index 58c8b10d..1e17cb22 100644
+index bc00806..cad759f 100644
 --- a/node_modules/expo-video/android/src/main/java/expo/modules/video/VideoView.kt
 +++ b/node_modules/expo-video/android/src/main/java/expo/modules/video/VideoView.kt
 @@ -10,7 +10,6 @@ import android.view.LayoutInflater
@@ -1621,7 +1696,7 @@ index 58c8b10d..1e17cb22 100644
      }
  
    var useNativeControls: Boolean = true
-@@ -185,6 +182,8 @@ open class VideoView(context: Context, appContext: AppContext, useTextureView: B
+@@ -191,6 +188,8 @@ open class VideoView(context: Context, appContext: AppContext, useTextureView: B
    }
  
    init {
@@ -1630,7 +1705,7 @@ index 58c8b10d..1e17cb22 100644
      VideoManager.registerVideoView(this)
      playerView.setFullscreenButtonClickListener { enterFullscreen() }
      // The prop `useNativeControls` prop is sometimes applied after the view is created, and sometimes there is a visible
-@@ -217,17 +216,23 @@ open class VideoView(context: Context, appContext: AppContext, useTextureView: B
+@@ -223,17 +222,23 @@ open class VideoView(context: Context, appContext: AppContext, useTextureView: B
    }
  
    fun enterFullscreen() {
@@ -1659,7 +1734,7 @@ index 58c8b10d..1e17cb22 100644
        @Suppress("DEPRECATION")
        currentActivity.overridePendingTransition(0, 0)
      }
-@@ -239,11 +244,10 @@ open class VideoView(context: Context, appContext: AppContext, useTextureView: B
+@@ -245,11 +250,10 @@ open class VideoView(context: Context, appContext: AppContext, useTextureView: B
      videoPlayer?.changeVideoView(this)
    }
  
@@ -1674,7 +1749,7 @@ index 58c8b10d..1e17cb22 100644
      onFullscreenExit(Unit)
      isInFullscreen = false
      pipParams = pipParams.copy(blocksAppFromEntering = false)
-@@ -294,6 +298,7 @@ open class VideoView(context: Context, appContext: AppContext, useTextureView: B
+@@ -300,6 +304,7 @@ open class VideoView(context: Context, appContext: AppContext, useTextureView: B
      // while the new stream buffers — e.g. switching from a higher-resolution URL to a lower one.
      // See https://github.com/expo/expo/issues/44385
      if (player == videoPlayer && oldSource != null) {
@@ -1682,7 +1757,7 @@ index 58c8b10d..1e17cb22 100644
        shouldHideSurfaceView = true
        applySurfaceViewVisibility()
      }
-@@ -338,6 +343,7 @@ open class VideoView(context: Context, appContext: AppContext, useTextureView: B
+@@ -344,6 +349,7 @@ open class VideoView(context: Context, appContext: AppContext, useTextureView: B
      // Code borrowed from:
      // https://github.com/facebook/react-native/blob/d19afc73f5048f81656d0b4424232ce6d69a6368/ReactAndroid/src/main/java/com/facebook/react/views/toolbar/ReactToolbar.java#L166
      // This fixes some layout issues with the exoplayer which caused the resizeMode to not work properly
@@ -1690,7 +1765,7 @@ index 58c8b10d..1e17cb22 100644
      post(mLayoutRunnable)
    }
  
-@@ -373,6 +379,7 @@ open class VideoView(context: Context, appContext: AppContext, useTextureView: B
+@@ -379,6 +385,7 @@ open class VideoView(context: Context, appContext: AppContext, useTextureView: B
    }
  
    override fun onDetachedFromWindow() {
@@ -1698,6 +1773,32 @@ index 58c8b10d..1e17cb22 100644
      super.onDetachedFromWindow()
  
      // Clean up captioning change listener
+diff --git a/node_modules/expo-video/android/src/main/java/expo/modules/video/cache/CachePolicy.kt b/node_modules/expo-video/android/src/main/java/expo/modules/video/cache/CachePolicy.kt
+index 78550eb..fd0b7bd 100644
+--- a/node_modules/expo-video/android/src/main/java/expo/modules/video/cache/CachePolicy.kt
++++ b/node_modules/expo-video/android/src/main/java/expo/modules/video/cache/CachePolicy.kt
+@@ -14,7 +14,7 @@ data class CachePolicy(
+       val vary = splitRespectingQuotes(headerValue(responseHeaders, "vary"))
+       val cacheControl = directiveNames(splitRespectingQuotes(headerValue(responseHeaders, "cache-control")))
+ 
+-      if (vary.any { it.trim() == "*" }) {
++      if ("no-store" in cacheControl || vary.any { it.trim() == "*" }) {
+         return CachePolicy(emptyList(), isCacheable = false, allowsAuthorizedReuse = false)
+       }
+ 
+diff --git a/node_modules/expo-video/android/src/main/java/expo/modules/video/cache/CacheVariantIndex.kt b/node_modules/expo-video/android/src/main/java/expo/modules/video/cache/CacheVariantIndex.kt
+index 2a1c4e3..ec9de96 100644
+--- a/node_modules/expo-video/android/src/main/java/expo/modules/video/cache/CacheVariantIndex.kt
++++ b/node_modules/expo-video/android/src/main/java/expo/modules/video/cache/CacheVariantIndex.kt
+@@ -225,7 +225,7 @@ internal object CacheVariantIndex {
+   }
+ 
+   private fun normalize(headers: Map<String, String>): Map<String, String> {
+-    return headers.mapKeys { it.key.lowercase() }
++    return headers.entries.associate { it.key.lowercase() to sha256(it.value) }
+   }
+ 
+   private fun load(context: Context, url: String): List<CacheVariant> {
 diff --git a/node_modules/expo-video/android/src/main/java/expo/modules/video/managers/VideoManager.kt b/node_modules/expo-video/android/src/main/java/expo/modules/video/managers/VideoManager.kt
 index 5f9ad2a..5432435 100644
 --- a/node_modules/expo-video/android/src/main/java/expo/modules/video/managers/VideoManager.kt
@@ -1991,10 +2092,10 @@ index 5fcf3e5..b84ef26 100644
      override val name = "volumeChange"
      override val jsEventPayload = VolumeChangedEventPayload(volume, oldVolume)
 diff --git a/node_modules/expo-video/android/src/main/java/expo/modules/video/player/VideoPlayer.kt b/node_modules/expo-video/android/src/main/java/expo/modules/video/player/VideoPlayer.kt
-index 8bae5227..bce2793f 100644
+index 7ccce96..b286bd3 100644
 --- a/node_modules/expo-video/android/src/main/java/expo/modules/video/player/VideoPlayer.kt
 +++ b/node_modules/expo-video/android/src/main/java/expo/modules/video/player/VideoPlayer.kt
-@@ -188,9 +188,6 @@ class VideoPlayer(val context: Context, appContext: AppContext, source: VideoSou
+@@ -202,9 +202,6 @@ class VideoPlayer(val context: Context, appContext: AppContext, source: VideoSou
        if (player.currentMediaItem == null) {
          return -1.0
        }
@@ -2004,7 +2105,7 @@ index 8bae5227..bce2793f 100644
        return player.bufferedPosition / 1000.0
      }
  
-@@ -233,6 +230,14 @@ class VideoPlayer(val context: Context, appContext: AppContext, source: VideoSou
+@@ -265,6 +262,14 @@ class VideoPlayer(val context: Context, appContext: AppContext, source: VideoSou
    var keepScreenOnWhilePlaying by VideoPlayerKeepAwake(this, appContext)
  
    private val playerListener = object : Player.Listener {
@@ -2019,7 +2120,7 @@ index 8bae5227..bce2793f 100644
      override fun onIsPlayingChanged(isPlaying: Boolean) {
        this@VideoPlayer.playing = isPlaying
      }
-@@ -406,7 +411,16 @@ class VideoPlayer(val context: Context, appContext: AppContext, source: VideoSou
+@@ -438,7 +443,16 @@ class VideoPlayer(val context: Context, appContext: AppContext, source: VideoSou
    }
  
    fun changeVideoView(videoView: VideoView?) {
@@ -2037,7 +2138,7 @@ index 8bae5227..bce2793f 100644
      currentVideoView = videoView
    }
  
-@@ -518,7 +532,7 @@ class VideoPlayer(val context: Context, appContext: AppContext, source: VideoSou
+@@ -554,7 +568,7 @@ class VideoPlayer(val context: Context, appContext: AppContext, source: VideoSou
      }
    }
  
@@ -2046,6 +2147,24 @@ index 8bae5227..bce2793f 100644
      val listenersSnapshot = synchronized(listeners) {
        listeners.mapNotNull { it.get() }
      }
+diff --git a/node_modules/expo-video/android/src/main/java/expo/modules/video/player/VideoPlayerLoadControl.kt b/node_modules/expo-video/android/src/main/java/expo/modules/video/player/VideoPlayerLoadControl.kt
+index 4ffe72b..96b76a1 100644
+--- a/node_modules/expo-video/android/src/main/java/expo/modules/video/player/VideoPlayerLoadControl.kt
++++ b/node_modules/expo-video/android/src/main/java/expo/modules/video/player/VideoPlayerLoadControl.kt
+@@ -6,7 +6,12 @@ import androidx.media3.common.util.Util
+ import expo.modules.video.records.BufferOptions
+ 
+ @UnstableApi
+-class VideoPlayerLoadControl : DefaultLoadControl() {
++class VideoPlayerLoadControl(backBufferMs: Long = 10_000) : DefaultLoadControl() {
++  init {
++    // Keep recently played samples available while the disk cache is still being written.
++    backBufferDurationUs = Util.msToUs(backBufferMs)
++  }
++
+   private var targetBufferMs: Long
+     get() = maxBufferUs / 1000
+     set(value) {
 diff --git a/node_modules/expo-video/android/src/main/java/expo/modules/video/records/VideoEventPayloads.kt b/node_modules/expo-video/android/src/main/java/expo/modules/video/records/VideoEventPayloads.kt
 index 2cbc397..a0d80f1 100644
 --- a/node_modules/expo-video/android/src/main/java/expo/modules/video/records/VideoEventPayloads.kt
@@ -2062,49 +2181,135 @@ index 2cbc397..a0d80f1 100644
  class StatusChangedEventPayload(
    @Field val status: PlayerStatus,
 diff --git a/node_modules/expo-video/android/src/main/java/expo/modules/video/utils/DataSourceUtils.kt b/node_modules/expo-video/android/src/main/java/expo/modules/video/utils/DataSourceUtils.kt
-index 460fb7b..a9fe39b 100644
+index 0f1207c..7c563e0 100644
 --- a/node_modules/expo-video/android/src/main/java/expo/modules/video/utils/DataSourceUtils.kt
 +++ b/node_modules/expo-video/android/src/main/java/expo/modules/video/utils/DataSourceUtils.kt
-@@ -13,7 +13,8 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+@@ -5,23 +5,29 @@ import android.content.pm.ApplicationInfo
+ import androidx.annotation.OptIn
+ import androidx.media3.common.util.UnstableApi
+ import androidx.media3.common.util.Util
++import androidx.media3.datasource.DataSink
+ import androidx.media3.datasource.DataSource
++import androidx.media3.datasource.DataSpec
++import androidx.media3.datasource.HttpDataSource
+ import androidx.media3.datasource.DefaultDataSource
++import androidx.media3.datasource.cache.Cache
++import androidx.media3.datasource.cache.CacheDataSink
+ import androidx.media3.datasource.cache.CacheDataSource
+ import androidx.media3.datasource.okhttp.OkHttpDataSource
+ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
  import androidx.media3.exoplayer.source.MediaSource
++import com.facebook.react.modules.network.OkHttpClientProvider
+ import expo.modules.video.cache.CachePolicy
+ import expo.modules.video.cache.CacheVariantIndex
+ import expo.modules.video.cache.ExpoVideoCacheKeyFactory
  import expo.modules.video.records.VideoSource
  import expo.modules.video.managers.VideoManager
+ import okhttp3.Interceptor
 -import okhttp3.OkHttpClient
-+import com.facebook.react.modules.network.OkHttpClientProvider
+ import okhttp3.Response
+ import okhttp3.ResponseBody.Companion.asResponseBody
+ import okio.ForwardingSource
+ import okio.buffer
 +import java.security.MessageDigest
+ import java.util.concurrent.ConcurrentHashMap
  
  @OptIn(UnstableApi::class)
- fun buildBaseDataSourceFactory(context: Context, videoSource: VideoSource): DataSource.Factory {
-@@ -26,7 +27,9 @@ fun buildBaseDataSourceFactory(context: Context, videoSource: VideoSource): Data
- 
- @OptIn(UnstableApi::class)
- fun buildOkHttpDataSourceFactory(context: Context, videoSource: VideoSource): OkHttpDataSource.Factory {
--  val client = OkHttpClient.Builder().build()
-+  val client = ReadNetworkVideoClientRegistry.clientForGeneration(
-+    videoSource.headers?.get(READ_NETWORK_GENERATION_HEADER)
-+  ) ?: OkHttpClientProvider.createClient()
+@@ -43,11 +49,13 @@ fun buildOkHttpDataSourceFactory(
+   videoSource: VideoSource,
+   cacheStorageKey: String? = null
+ ): OkHttpDataSource.Factory {
+-  val clientBuilder = OkHttpClient.Builder()
+-  if (videoSource.useCaching) {
+-    clientBuilder.addNetworkInterceptor(buildCacheVariantRecorder(context, videoSource, cacheStorageKey))
++  val generation = videoSource.readNetworkGeneration()
++  val selectedClient = ReadNetworkVideoClientRegistry.clientForGeneration(generation) ?: OkHttpClientProvider.createClient()
++  val client = if (videoSource.useCaching && generation == null) {
++    selectedClient.newBuilder().addNetworkInterceptor(buildCacheVariantRecorder(context, videoSource, cacheStorageKey)).build()
++  } else {
++    selectedClient
+   }
+-  val client = clientBuilder.build()
  
    // If the application name has ANY non-ASCII characters, we need to strip them out. This is because using non-ASCII characters
    // in the User-Agent header can cause issues with getting the media to play.
-@@ -35,7 +38,7 @@ fun buildOkHttpDataSourceFactory(context: Context, videoSource: VideoSource): Ok
+@@ -56,7 +64,7 @@ fun buildOkHttpDataSourceFactory(
    val defaultUserAgent = Util.getUserAgent(context, applicationName)
  
    return OkHttpDataSource.Factory(client).apply {
 -    val headers = videoSource.headers
-+    val headers = videoSource.headers?.filterKeys { key -> key != READ_NETWORK_GENERATION_HEADER }
++    val headers = videoSource.headers?.filterKeys { !it.equals(READ_NETWORK_GENERATION_HEADER, ignoreCase = true) }
      headers?.takeIf { it.isNotEmpty() }?.let {
        setDefaultRequestProperties(it)
      }
-@@ -48,11 +51,30 @@ fun buildOkHttpDataSourceFactory(context: Context, videoSource: VideoSource): Ok
- fun buildCacheDataSourceFactory(context: Context, videoSource: VideoSource): DataSource.Factory {
-   return CacheDataSource.Factory().apply {
-     setCache(VideoManager.cache.instance)
-+    setCacheKeyFactory { dataSpec -> forumVideoCacheKey(videoSource, dataSpec.uri.toString()) }
-     setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-     setUpstreamDataSourceFactory(buildBaseDataSourceFactory(context, videoSource))
+@@ -70,6 +78,9 @@ fun buildCacheDataSourceFactory(
+   context: Context,
+   videoSource: VideoSource
+ ): DataSource.Factory {
++  if (videoSource.readNetworkGeneration() != null) {
++    return buildForumCacheDataSourceFactory(context, videoSource)
++  }
+   val requestHeaders = videoSource.headers ?: emptyMap()
+   val sourceUrl = videoSource.uri?.toString()
+   val storageKeyResult = sourceUrl?.let { CacheVariantIndex.storageKeyResult(context, it, requestHeaders) }
+@@ -95,6 +106,78 @@ fun buildCacheDataSourceFactory(
    }
  }
  
++private fun VideoSource.readNetworkGeneration(): String? =
++  headers?.entries?.firstOrNull { it.key.equals(READ_NETWORK_GENERATION_HEADER, ignoreCase = true) }?.value
++
++@OptIn(UnstableApi::class)
++private fun buildForumCacheDataSourceFactory(context: Context, videoSource: VideoSource): DataSource.Factory {
++  val upstreamFactory = buildBaseDataSourceFactory(context, videoSource)
++  val cache = VideoManager.cache.instance
++  val sinks = CacheDataSink.Factory().setCache(cache)
++  return DataSource.Factory {
++    val upstream = upstreamFactory.createDataSource()
++    CacheDataSource.Factory()
++      .setCache(cache)
++      .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
++      .setCacheKeyFactory { spec -> forumVideoCacheKey(videoSource, spec.uri.toString()) }
++      .setUpstreamDataSourceFactory { upstream }
++      .setCacheWriteDataSinkFactory {
++        val sink = sinks.createDataSink()
++        if (upstream is HttpDataSource) ForumVideoCacheSink(cache, upstream, sink) else sink
++      }
++      .createDataSource()
++  }
++}
++
++// TeeDataSource opens the upstream before its cache sink, so this sees the final response even
++// when the selected transport handles redirects or fulfills the request in an interceptor.
++@OptIn(UnstableApi::class)
++private class ForumVideoCacheSink(
++  private val cache: Cache,
++  private val upstream: HttpDataSource,
++  private val sink: DataSink
++) : DataSink {
++  private var activeSink: DataSink? = null
++
++  override fun open(dataSpec: DataSpec) {
++    val headers = upstream.responseHeaders.mapValues { (_, values) -> values.joinToString(",") }
++    if (CachePolicy.evaluate(headers, upstream.responseCode).isCacheable) {
++      activeSink = sink
++      sink.open(dataSpec)
++    } else {
++      dataSpec.key?.let(cache::removeResource)
++    }
++  }
++
++  override fun write(buffer: ByteArray, offset: Int, length: Int) {
++    activeSink?.write(buffer, offset, length)
++  }
++
++  override fun close() {
++    val active = activeSink
++    activeSink = null
++    active?.close()
++  }
++}
++
 +// Hash the complete representation identity; transport rotation does not change the resource.
 +fun forumVideoCacheKey(videoSource: VideoSource, resourceUri: String): String {
 +  val digest = MessageDigest.getInstance("SHA-256")
@@ -2123,9 +2328,9 @@ index 460fb7b..a9fe39b 100644
 +  return digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
 +}
 +
- fun buildMediaSourceFactory(context: Context, dataSourceFactory: DataSource.Factory): MediaSource.Factory {
-   return DefaultMediaSourceFactory(context).setDataSourceFactory(dataSourceFactory)
- }
+ @OptIn(UnstableApi::class)
+ private fun buildCacheVariantRecorder(
+   context: Context,
 diff --git a/node_modules/expo-video/android/src/main/java/expo/modules/video/utils/ReadNetworkVideoClientRegistry.kt b/node_modules/expo-video/android/src/main/java/expo/modules/video/utils/ReadNetworkVideoClientRegistry.kt
 new file mode 100644
 index 0000000..6910017
@@ -2179,13 +2384,14 @@ diff --git a/node_modules/expo-video/android/src/main/res/layout/fullscreen_play
 index f0d98a7..0bb3ba7 100644
 --- a/node_modules/expo-video/android/src/main/res/layout/fullscreen_player_activity.xml
 +++ b/node_modules/expo-video/android/src/main/res/layout/fullscreen_player_activity.xml
-@@ -15,6 +15,9 @@
+@@ -15,6 +15,10 @@
      android:layout_height="match_parent"
      android:background="@android:color/black"
      android:keepScreenOn="true"
 +    app:surface_type="texture_view"
 +    app:play_icon="@drawable/wz_media_play"
 +    app:pause_icon="@drawable/wz_media_pause"
++    app:show_buffering="when_playing"
      app:use_controller="true" />
  
  </FrameLayout>
@@ -2223,8 +2429,19 @@ index aea6151..a80f686 100644
      <item name="android:statusBarColor">@android:color/transparent</item>
      <item name="android:windowActionBar">false</item>
      <item name="android:windowTranslucentStatus">true</item>
+diff --git a/node_modules/expo-video/android/src/main/res/values/wz_video_view_ids.xml b/node_modules/expo-video/android/src/main/res/values/wz_video_view_ids.xml
+new file mode 100644
+index 0000000..c22a52f
+--- /dev/null
++++ b/node_modules/expo-video/android/src/main/res/values/wz_video_view_ids.xml
+@@ -0,0 +1,5 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++  <item type="id" name="wz_video_settings_layout" />
++  <item type="id" name="wz_video_handoff_frame" />
++</resources>
 diff --git a/node_modules/expo-video/build/VideoPlayerEvents.types.d.ts b/node_modules/expo-video/build/VideoPlayerEvents.types.d.ts
-index 2de2f7b..8712f22 100644
+index 9c7eaea..82c329b 100644
 --- a/node_modules/expo-video/build/VideoPlayerEvents.types.d.ts
 +++ b/node_modules/expo-video/build/VideoPlayerEvents.types.d.ts
 @@ -3,6 +3,9 @@ import type { PlayerError, SubtitleTrack, VideoPlayerStatus, VideoSource, VideoT
@@ -2237,15 +2454,8 @@ index 2de2f7b..8712f22 100644
      /**
       * Handler for an event emitted when the status of the player changes.
       */
-@@ -275,4 +278,4 @@ export type IsExternalPlaybackActiveChangeEventPayload = {
-     oldIsExternalPlaybackActive?: boolean;
- };
- export {};
--//# sourceMappingURL=VideoPlayerEvents.types.d.ts.map
-\ No newline at end of file
-+//# sourceMappingURL=VideoPlayerEvents.types.d.ts.map
 diff --git a/node_modules/expo-video/src/VideoPlayerEvents.types.ts b/node_modules/expo-video/src/VideoPlayerEvents.types.ts
-index 96bff11..a3f1e76 100644
+index c53b082..c52e4da 100644
 --- a/node_modules/expo-video/src/VideoPlayerEvents.types.ts
 +++ b/node_modules/expo-video/src/VideoPlayerEvents.types.ts
 @@ -11,6 +11,11 @@ import type {
@@ -2260,72 +2470,3 @@ index 96bff11..a3f1e76 100644
    /**
     * Handler for an event emitted when the status of the player changes.
     */
-diff --git a/node_modules/expo-video/android/src/main/res/values/wz_video_view_ids.xml b/node_modules/expo-video/android/src/main/res/values/wz_video_view_ids.xml
-new file mode 100644
-index 00000000..c22a52f5
---- /dev/null
-+++ b/node_modules/expo-video/android/src/main/res/values/wz_video_view_ids.xml
-@@ -0,0 +1,5 @@
-+<?xml version="1.0" encoding="utf-8"?>
-+<resources>
-+  <item type="id" name="wz_video_settings_layout" />
-+  <item type="id" name="wz_video_handoff_frame" />
-+</resources>
-diff --git a/node_modules/expo-video/android/src/main/java/expo/modules/video/player/VideoPlayerLoadControl.kt b/node_modules/expo-video/android/src/main/java/expo/modules/video/player/VideoPlayerLoadControl.kt
-index 4ffe72b..96b76a1 100644
---- a/node_modules/expo-video/android/src/main/java/expo/modules/video/player/VideoPlayerLoadControl.kt
-+++ b/node_modules/expo-video/android/src/main/java/expo/modules/video/player/VideoPlayerLoadControl.kt
-@@ -6,7 +6,12 @@ import androidx.media3.common.util.Util
- import expo.modules.video.records.BufferOptions
- 
- @UnstableApi
--class VideoPlayerLoadControl : DefaultLoadControl() {
-+class VideoPlayerLoadControl(backBufferMs: Long = 10_000) : DefaultLoadControl() {
-+  init {
-+    // Keep recently played samples available while the disk cache is still being written.
-+    backBufferDurationUs = Util.msToUs(backBufferMs)
-+  }
-+
-   private var targetBufferMs: Long
-     get() = maxBufferUs / 1000
-     set(value) {
-diff --git a/node_modules/expo-video/android/src/androidTest/java/expo/modules/video/FullscreenFixtureReactContext.java b/node_modules/expo-video/android/src/androidTest/java/expo/modules/video/FullscreenFixtureReactContext.java
-new file mode 100644
-index 0000000..5fb27ae
---- /dev/null
-+++ b/node_modules/expo-video/android/src/androidTest/java/expo/modules/video/FullscreenFixtureReactContext.java
-@@ -0,0 +1,21 @@
-+package expo.modules.video;
-+
-+import android.app.Activity;
-+import com.facebook.react.bridge.BridgeReactContext;
-+import com.facebook.react.bridge.CatalystInstance;
-+import com.facebook.react.uimanager.events.BlackHoleEventDispatcher;
-+import com.facebook.react.uimanager.events.EventDispatcher;
-+import com.facebook.react.uimanager.events.EventDispatcherProvider;
-+
-+final class FullscreenFixtureReactContext extends BridgeReactContext implements EventDispatcherProvider {
-+  private final Activity activity;
-+
-+  FullscreenFixtureReactContext(Activity activity) {
-+    super(activity);
-+    this.activity = activity;
-+  }
-+
-+  @Override public Activity getCurrentActivity() { return activity; }
-+  @Override public EventDispatcher getEventDispatcher() { return BlackHoleEventDispatcher.INSTANCE; }
-+  @Override public CatalystInstance getCatalystInstance() { return null; }
-+}
-diff --git a/node_modules/expo-video/android/src/main/AndroidManifest.xml b/node_modules/expo-video/android/src/main/AndroidManifest.xml
-index bc475ac..91fcd41 100644
---- a/node_modules/expo-video/android/src/main/AndroidManifest.xml
-+++ b/node_modules/expo-video/android/src/main/AndroidManifest.xml
-@@ -4,7 +4,7 @@
-   <application>
-     <activity android:name=".FullscreenPlayerActivity"
-       android:supportsPictureInPicture="true"
--      android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation|navigation"
-+      android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation|navigation|uiMode|fontScale|locale|layoutDirection"
-       android:theme="@style/Fullscreen" />
-   </application>
- </manifest>

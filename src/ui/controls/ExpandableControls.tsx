@@ -108,7 +108,7 @@ export function ExpandableContent({
   style?: StyleProp<ViewStyle>;
 }) {
   const height = useSharedValue(0);
-  const progress = useDerivedValue(() => withTiming(expanded ? 1 : 0, DISCLOSURE_TIMING), [expanded]);
+  const progress = useDerivedValue(() => withTiming(expanded ? 1 : 0, DISCLOSURE_TIMING));
   const animatedStyle = useAnimatedStyle(() => ({
     height: height.value * progress.value,
     opacity: fade ? progress.value : 1

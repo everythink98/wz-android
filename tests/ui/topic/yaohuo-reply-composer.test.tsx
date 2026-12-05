@@ -1,6 +1,7 @@
+import { nativeHostMocks } from '../nativeHostMocks';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { type ReactNode, useState } from 'react';
-import { DeviceEventEmitter, Keyboard, StyleSheet, TextInput, View } from 'react-native';
+import { DeviceEventEmitter, Keyboard, StyleSheet, View } from 'react-native';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { YaohuoReplyComposer } from '@/ui/composer/YaohuoReplyComposer';
 import { ReaderStyleProvider } from '@/ui/theme/ReaderStyleProvider';
@@ -8,18 +9,18 @@ import { resolveReaderStyleSettings, createTheme } from '@/ui/theme/tokens';
 import { act, fireEvent, render, waitFor } from '../render';
 
 const mockInputHandle = { blur: jest.fn(), focus: jest.fn(), setSelection: jest.fn() };
-const originalSetSelection = TextInput.prototype.setSelection;
-const originalFocus = TextInput.prototype.focus;
-const originalBlur = TextInput.prototype.blur;
+const originalSetSelection = nativeHostMocks.textInput.setSelection;
+const originalFocus = nativeHostMocks.textInput.focus;
+const originalBlur = nativeHostMocks.textInput.blur;
 beforeAll(() => {
-  TextInput.prototype.setSelection = mockInputHandle.setSelection;
-  TextInput.prototype.focus = mockInputHandle.focus;
-  TextInput.prototype.blur = mockInputHandle.blur;
+  nativeHostMocks.textInput.setSelection = mockInputHandle.setSelection;
+  nativeHostMocks.textInput.focus = mockInputHandle.focus;
+  nativeHostMocks.textInput.blur = mockInputHandle.blur;
 });
 afterAll(() => {
-  TextInput.prototype.setSelection = originalSetSelection;
-  TextInput.prototype.focus = originalFocus;
-  TextInput.prototype.blur = originalBlur;
+  nativeHostMocks.textInput.setSelection = originalSetSelection;
+  nativeHostMocks.textInput.focus = originalFocus;
+  nativeHostMocks.textInput.blur = originalBlur;
 });
 
 jest.mock('react-native-gesture-handler', () => ({

@@ -12,7 +12,17 @@ import {
   type Ref
 } from 'react';
 import { BottomTabBarHeightContext } from '@react-navigation/bottom-tabs';
-import { Image, PixelRatio, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
+import {
+  Image,
+  PixelRatio,
+  Pressable,
+  RefreshControl,
+  ScrollView,
+  StyleSheet,
+  Text,
+  View,
+  type ScrollViewInstance
+} from 'react-native';
 import { Image as ExpoImage } from 'expo-image';
 import { FlashList, type FlashListRef } from '@shopify/flash-list';
 import { ChevronDown, FileText, MessageSquare, SquarePen } from 'lucide-react-native';
@@ -175,7 +185,7 @@ const NotificationRow = memo(function NotificationRow({
         <View style={styles.actorRow}>
           <Text style={styles.actorText} numberOfLines={1}>
             <Text style={styles.actorName}>{item.actor.name}</Text>
-            <Text style={styles.actionText}> {notificationActionText(item.kind)}</Text>
+            <Text style={styles.actionText}> {notificationActionText(item.kind, item.target)}</Text>
           </Text>
           {item.unread ? <Text style={styles.unreadLabel}>未读</Text> : null}
         </View>
@@ -344,6 +354,10 @@ export const NotificationsScreen = memo(function NotificationsScreen({
           : ''
       : '';
   const showMarkAll = source !== 'all' && source !== 'yaohuo' && sourceAvailable && categoryId === categories[0]?.id;
+  const chatDirectory =
+    source === 'linuxdo' && categoryId === 'chat'
+      ? categories.find((category) => category.id === 'chat-conversations')
+      : undefined;
   const outcome = loading
     ? undefined
     : noEnabledSources
@@ -547,7 +561,9 @@ export const NotificationsScreen = memo(function NotificationsScreen({
                   ? { label: '重试账号核对', run: onRetryAccountStatus }
                   : sourceAvailable && unreadOnly && !errorSources.length
                     ? { label: '查看全部消息', run: () => onChangeUnreadOnly(false) }
-                    : undefined
+                    : sourceAvailable && !hasMore && chatDirectory && onChangeCategory
+                      ? { label: '查看聊天室', run: () => onChangeCategory(chatDirectory.id) }
+                      : undefined
               }
             />
           )
@@ -1130,7 +1146,7 @@ export function NotificationDetailScreen({
   const onPageLayout = useStartupPageLayout();
   const { styles, theme } = useReaderThemeStyles(createNotificationStyles);
   const insets = useSafeAreaInsets();
-  const scrollRef = useRef<ScrollView>(null);
+  const scrollRef = useRef<ScrollViewInstance>(null);
   const conversationIdentity = detail ? `${detail.notification.source}:${detail.notification.id}` : '';
   const sessionMediaContext = useForumMediaRequestContext(detail?.notification.source);
   const target = detail?.notification.target;
@@ -1181,7 +1197,9 @@ export function NotificationDetailScreen({
   }, [conversationAutoScroll, conversationIdentity]);
   const messages = detail?.messages;
   const messageSource = detail?.notification.source;
-  const systemTimeline = Boolean(messages && detail?.notification.kind === 'system');
+  const systemTimeline = Boolean(
+    messages && detail?.notification.kind === 'system' && detail.notification.target.type !== 'chat-channel'
+  );
   const messageAnchorId = detail?.messageAnchorId;
   const messageAnchorScope = messageAnchorId ? `${previewScope}:${messageAnchorId}` : undefined;
   const messageAnchorLayout = useRef<{ scope: string; y: number } | undefined>(undefined);
@@ -1207,55 +1225,66 @@ export function NotificationDetailScreen({
   const conversationKey = useMemo(() => messages?.map((message) => message.id).join(':') || '', [messages]);
   const messageRows = useMemo(() => {
     if (!messageSource) return undefined;
-    return messages?.map((message) => (
-      <View
-        key={message.id}
-        testID={`notification-message-${message.id}`}
-        onLayout={
-          message.id === messageAnchorId && messageAnchorScope
-            ? ({ nativeEvent: { layout } }) => {
-                messageAnchorLayout.current = { scope: messageAnchorScope, y: layout.y };
-                requestAnimationFrame(positionMessageAnchor);
-              }
-            : undefined
-        }
-        style={[styles.messageRow, message.mine && styles.messageRowMine]}
-      >
-        <View style={[styles.messageMetaRow, message.mine && styles.messageMetaMine]}>
-          <Text style={styles.messageAuthor} numberOfLines={1}>
-            {message.author}
-          </Text>
-          {message.createdAt ? (
-            <Text style={styles.messageTime}>{formatNotificationTime(message.createdAt)}</Text>
-          ) : null}
-        </View>
+    return messages?.map((message) => {
+      const mine = message.mine === true;
+      const other = message.mine === false;
+      const unknown = message.mine === undefined;
+      const attribution = unknown && message.author !== '发送者未知' ? '归属未知' : undefined;
+      const time = message.createdAt ? formatNotificationTime(message.createdAt) : undefined;
+      return (
         <View
-          style={[
-            styles.messageBubble,
-            message.mine && styles.messageBubbleMine,
-            message.id === messageAnchorId && styles.messageBubbleAnchor
-          ]}
+          key={message.id}
+          testID={`notification-message-${message.id}`}
+          onLayout={
+            message.id === messageAnchorId && messageAnchorScope
+              ? ({ nativeEvent: { layout } }) => {
+                  messageAnchorLayout.current = { scope: messageAnchorScope, y: layout.y };
+                  requestAnimationFrame(positionMessageAnchor);
+                }
+              : undefined
+          }
+          style={[styles.messageRow, mine && styles.messageRowMine, other && styles.messageRowOther]}
         >
-          {message.contentHtml ? (
-            <DetailHtml
-              message={!systemTimeline}
-              contentWidth={systemTimeline ? contentWidth - 56 : Math.round(contentWidth * 0.72)}
-              html={message.contentHtml}
-              source={messageSource}
-              mediaContext={mediaContext}
-              onOpenImagePreview={openImagePreview}
-              onOpenExternalUrl={onOpenExternalUrl}
-              onOpenTopic={onOpenTopic}
-            />
-          ) : null}
-          {message.contentText ? (
-            <Text selectable style={styles.messageBody}>
-              {message.contentText}
+          <View
+            accessible={unknown}
+            accessibilityLabel={unknown ? [message.author, attribution, time].filter(Boolean).join('，') : undefined}
+            style={[styles.messageMetaRow, mine && styles.messageMetaMine, unknown && styles.messageMetaUnknown]}
+          >
+            <Text style={styles.messageAuthor} numberOfLines={1}>
+              {message.author}
             </Text>
-          ) : null}
+            {attribution ? <Text style={styles.messageMetaText}>{attribution}</Text> : null}
+            {time ? <Text style={styles.messageMetaText}>{time}</Text> : null}
+          </View>
+          <View
+            style={[
+              styles.messageBubble,
+              mine && styles.messageBubbleMine,
+              other && styles.messageBubbleOther,
+              message.id === messageAnchorId && styles.messageBubbleAnchor
+            ]}
+          >
+            {message.contentHtml ? (
+              <DetailHtml
+                message={!systemTimeline}
+                contentWidth={systemTimeline ? contentWidth - 56 : Math.round(contentWidth * 0.72)}
+                html={message.contentHtml}
+                source={messageSource}
+                mediaContext={mediaContext}
+                onOpenImagePreview={openImagePreview}
+                onOpenExternalUrl={onOpenExternalUrl}
+                onOpenTopic={onOpenTopic}
+              />
+            ) : null}
+            {message.contentText ? (
+              <Text selectable style={styles.messageBody}>
+                {message.contentText}
+              </Text>
+            ) : null}
+          </View>
         </View>
-      </View>
-    ));
+      );
+    });
   }, [
     contentWidth,
     mediaContext,
@@ -1343,11 +1372,16 @@ export function NotificationDetailScreen({
     onOpenTopic
   };
   const conversation = Boolean(detail.messages);
+  const chatConversation = item.target.type === 'chat-channel';
   const anchoredHistory = detail.messageHistory?.newerCursor !== undefined;
   const newerCursor = detail.messageHistory?.newerCursor;
-  const emptyConversation = item.source === 'nodeseek' && detail.messages?.length === 0;
+  const emptyConversation = (item.source === 'nodeseek' || chatConversation) && detail.messages?.length === 0;
   const readOnlyText =
-    item.kind === 'system' ? '系统通知由原站提供为只读。' : '原站没有为这条通知提供可回复的会话或主题。';
+    item.target.type === 'chat-thread'
+      ? '此通知仅显示摘要。请前往原站查看讨论串或回复。'
+      : item.kind === 'system'
+        ? '系统通知由原站提供为只读。'
+        : '原站没有为这条通知提供可回复的会话或主题。';
   const hasDraft = Boolean(replyContent.trim());
   return (
     <View style={styles.screen} onLayout={onPageLayout}>
@@ -1390,7 +1424,8 @@ export function NotificationDetailScreen({
             {conversation ? (
               <View style={styles.conversationContext}>
                 <Text style={styles.conversationContextText}>
-                  {sourceCatalog[item.source].label} · {systemTimeline ? '系统通知' : '私信会话'}
+                  {sourceCatalog[item.source].label} ·{' '}
+                  {chatConversation ? '聊天室' : systemTimeline ? '系统通知' : '私信会话'}
                   {item.createdAt || item.displayTime ? ` · ${notificationTimeText(item)}` : ''}
                 </Text>
                 {canOpenTopic ? (
@@ -1415,7 +1450,8 @@ export function NotificationDetailScreen({
                   <Avatar contentSource={item.source} small name={item.actor.name} uri={item.actor.avatarUrl} />
                   <View style={styles.detailActorBody}>
                     <Text style={styles.detailActorName}>
-                      {item.actor.name} <Text style={styles.actionText}>{notificationActionText(item.kind)}</Text>
+                      {item.actor.name}{' '}
+                      <Text style={styles.actionText}>{notificationActionText(item.kind, item.target)}</Text>
                     </Text>
                     <Text style={styles.detailMeta}>
                       {sourceCatalog[item.source].label} · {notificationTimeText(item)}
@@ -1447,7 +1483,9 @@ export function NotificationDetailScreen({
                 ) : null}
               </View>
             ) : null}
-            {conversation && emptyConversation ? <Text style={styles.conversationNotice}>暂无私信</Text> : null}
+            {conversation && emptyConversation ? (
+              <Text style={styles.conversationNotice}>{chatConversation ? '暂无聊天消息' : '暂无私信'}</Text>
+            ) : null}
             {conversation && detail.historyNotice ? (
               <Text style={styles.conversationNotice}>{detail.historyNotice}</Text>
             ) : null}
@@ -1586,7 +1624,17 @@ export function NotificationDetailScreen({
         <View testID="notification-reply-dock" style={[styles.replyDock, dockSafeAreaStyle]}>
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel={hasDraft ? '继续编辑私信草稿' : emptyConversation ? '发私信' : '回复私信'}
+            accessibilityLabel={
+              chatConversation
+                ? hasDraft
+                  ? '继续编辑聊天草稿'
+                  : '回复聊天'
+                : hasDraft
+                  ? '继续编辑私信草稿'
+                  : emptyConversation
+                    ? '发私信'
+                    : '回复私信'
+            }
             accessibilityState={{ disabled: replyBusy || Boolean(detail.reply.disabledReason) }}
             disabled={replyBusy || Boolean(detail.reply.disabledReason)}
             style={[styles.replyLauncher, (replyBusy || Boolean(detail.reply?.disabledReason)) && styles.disabled]}
@@ -1602,7 +1650,7 @@ export function NotificationDetailScreen({
                   ? '发送中'
                   : hasDraft
                     ? replyContent.replace(/\s+/g, ' ').trim()
-                    : emptyConversation
+                    : emptyConversation && !chatConversation
                       ? `发私信给 ${item.actor.name}`
                       : `回复 ${item.actor.name}`}
               </Text>

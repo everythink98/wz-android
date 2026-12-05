@@ -1,8 +1,9 @@
+import { nativeHostMocks } from '../nativeHostMocks';
 import { projectTestAccountSessions } from '../../helpers/accountSessions';
 import { composerHostMessages } from '../composerHostMessages';
 import { describe, expect, it, jest } from '@jest/globals';
 import React from 'react';
-import { Image, ScrollView, StyleSheet } from 'react-native';
+import { Image, StyleSheet } from 'react-native';
 import { NavigationContext, NavigationRouteContext } from '@react-navigation/native';
 import { StartupPageLayoutProvider } from '@/ui/navigation/startupPageLayout';
 import { createSiteSessionStates } from '@/domain/session/siteSessionState';
@@ -214,7 +215,8 @@ describe('notification screens', () => {
       id: String(index),
       author: 'alice',
       createdAt: null,
-      contentHtml: `<p>消息 ${index}</p>`
+      contentHtml: `<p>消息 ${index}</p>`,
+      mine: false
     }));
     const detail: NotificationDetail = {
       notification: { ...notification, kind: 'private-message' },
@@ -238,6 +240,7 @@ describe('notification screens', () => {
     );
     try {
       const view = await render(scene(false));
+      expect(view.queryAllByText('归属未知')).toHaveLength(0);
       expect({ screen: screenStyles.mock.calls.length, html: htmlStyles.mock.calls.length }).toEqual({
         screen: 1,
         html: 1
@@ -263,7 +266,8 @@ describe('notification screens', () => {
       },
       author: `author-${index}`,
       contentText: `message body ${index}`,
-      createdAt: '2026-08-03T10:00:00Z'
+      createdAt: '2026-08-03T10:00:00Z',
+      mine: false
     }));
     const detail: NotificationDetail = {
       notification: { ...notification, kind: 'private-message' },
@@ -295,7 +299,13 @@ describe('notification screens', () => {
       const changedMessages = messages.map((message, index) =>
         index === 0 ? { ...message, contentText: 'updated body' } : message
       );
-      changedMessages.push({ id: 'new-message', author: 'new author', contentText: 'new body', createdAt: null });
+      changedMessages.push({
+        id: 'new-message',
+        author: 'new author',
+        contentText: 'new body',
+        createdAt: null,
+        mine: false
+      });
       await view.rerender(
         <NotificationDetailScreen {...props} detail={{ ...detail, messages: changedMessages }} replyContent="草稿 7" />
       );
@@ -356,6 +366,7 @@ describe('notification screens', () => {
         id: 'photo',
         author: 'Bob',
         createdAt: null,
+        mine: false,
         contentHtml:
           '<p><img src="https://www.nodeseek.com/photo-thumb.png" data-original="https://www.nodeseek.com/photo-original.png" width="300" height="200" alt="第一张" referrerpolicy="no-referrer"></p>'
       },
@@ -363,6 +374,7 @@ describe('notification screens', () => {
         id: 'sticker',
         author: 'Bob',
         createdAt: null,
+        mine: false,
         contentHtml:
           '<p><img class="sticker" src="https://www.nodeseek.com/static/image/sticker/ac/04.png" alt="ac04" width="64" height="64"></p><p>文字<img class="emoji" src="https://linux.do/images/emoji/twemoji/smile.png" alt=":smile:" width="20" height="20"></p><p><a href="https://example.com/page">外部链接</a><a href="https://linux.do/t/topic/123/4">主题链接</a></p>'
       }
@@ -375,7 +387,10 @@ describe('notification screens', () => {
     let sessionEpochs = initialForumSessionEpochs;
     const detail: NotificationDetail = {
       ...imageDetail,
-      messages: [...imageDetail.messages, { id: 'plain', author: 'Alice', createdAt: null, contentText: 'plain body' }],
+      messages: [
+        ...imageDetail.messages,
+        { id: 'plain', author: 'Alice', createdAt: null, contentText: 'plain body', mine: false }
+      ],
       reply: { format: 'plain-text' }
     };
     const oldOpenExternalUrl = jest.fn();
@@ -445,6 +460,7 @@ describe('notification screens', () => {
           id: 'embedded',
           author: 'Bob',
           createdAt: null,
+          mine: false,
           contentHtml: '<img src="data:image/png;base64,aW1hZ2U=" alt="嵌入图片">'
         }
       ]
@@ -479,6 +495,7 @@ describe('notification screens', () => {
               id: 'dimensions',
               author: 'Bob',
               createdAt: null,
+              mine: false,
               contentHtml:
                 '<img src="https://example.com/small.png" width="48" height="32" alt="小图片"><img src="https://example.com/portrait.png" width="640" height="960" alt="竖图片">'
             }
@@ -507,7 +524,7 @@ describe('notification screens', () => {
       frames.push(callback);
       return frames.length;
     });
-    const scrollToEnd = jest.spyOn(ScrollView.prototype, 'scrollToEnd').mockImplementation(() => undefined);
+    const scrollToEnd = jest.spyOn(nativeHostMocks.scrollView, 'scrollToEnd').mockImplementation(() => undefined);
     const flushFrames = async () => {
       const pending = frames.splice(0);
       await act(() => {
@@ -546,7 +563,7 @@ describe('notification screens', () => {
   it('opens private-message photos and stickers in one native preview gallery without moving the conversation', async () => {
     const onOpenExternalUrl = jest.fn();
     const onOpenTopic = jest.fn();
-    const scrollToEnd = jest.spyOn(ScrollView.prototype, 'scrollToEnd').mockImplementation(() => undefined);
+    const scrollToEnd = jest.spyOn(nativeHostMocks.scrollView, 'scrollToEnd').mockImplementation(() => undefined);
     try {
       const view = await render(
         <NotificationDetailScreen
@@ -734,6 +751,40 @@ describe('notification screens', () => {
     expect(view.queryByRole('button', { name: '继续加载消息' })).toBeNull();
   });
 
+  it('offers the chat directory when linux.do has no chat notifications and renders conversations as such', async () => {
+    const onChangeCategory = jest.fn();
+    const props = {
+      ...listProps(),
+      source: 'linuxdo' as const,
+      categories: [
+        { id: 'all', label: '所有通知' },
+        { id: 'chat', label: '聊天通知' },
+        { id: 'chat-conversations', label: '聊天室' }
+      ],
+      onChangeCategory
+    };
+    const view = await render(<NotificationsScreen {...props} categoryId="chat" items={[]} />);
+    await fireEvent.press(view.getByRole('button', { name: '查看聊天室' }));
+    expect(onChangeCategory).toHaveBeenCalledWith('chat-conversations');
+
+    const chat: ForumNotification = {
+      ...notification,
+      id: 'chat-channel:71',
+      source: 'linuxdo',
+      kind: 'chat',
+      actor: { name: 'Bob' },
+      title: 'Bob',
+      preview: '最近一条消息',
+      unread: false,
+      target: { type: 'chat-channel', channelType: 'direct', channelId: '71' }
+    };
+    await view.rerender(<NotificationsScreen {...props} categoryId="chat-conversations" items={[chat]} />);
+    expect(view.getByText('最近一条消息')).toBeTruthy();
+    await fireEvent.press(view.getByRole('button', { name: 'linux.do，已读，Bob，私聊' }));
+    expect(props.onItemPress).toHaveBeenCalledWith(chat);
+    expect(view.queryByRole('button', { name: /全部标记为已读/ })).toBeNull();
+  });
+
   it('keeps the list mounted while filters reset its position and manual refresh suppresses pagination', async () => {
     const props = listProps();
     const view = await render(<NotificationsScreen {...props} hasMore />);
@@ -755,12 +806,12 @@ describe('notification screens', () => {
   });
 
   it('opens the selected Yaohuo bubble once without scrolling to the end of its conversation', async () => {
-    const scrollTo = jest.spyOn(ScrollView.prototype, 'scrollTo').mockImplementation(() => undefined);
-    const scrollToEnd = jest.spyOn(ScrollView.prototype, 'scrollToEnd').mockImplementation(() => undefined);
+    const scrollTo = jest.spyOn(nativeHostMocks.scrollView, 'scrollTo').mockImplementation(() => undefined);
+    const scrollToEnd = jest.spyOn(nativeHostMocks.scrollView, 'scrollToEnd').mockImplementation(() => undefined);
     const messages = [
-      { id: 'chat:40', author: '我', contentText: '更早的消息', createdAt: null },
-      { id: 'chat:41', author: '张三', contentText: '点中的消息', createdAt: null },
-      { id: 'chat:42', author: '张三', contentText: '更晚的消息', createdAt: null }
+      { id: 'chat:40', author: '我', contentText: '更早的消息', createdAt: null, mine: true },
+      { id: 'chat:41', author: '张三', contentText: '点中的消息', createdAt: null, mine: false },
+      { id: 'chat:42', author: '张三', contentText: '更晚的消息', createdAt: null, mine: false }
     ];
     const detail = {
       notification: { ...notification, source: 'yaohuo' as const, kind: 'private-message' as const },
@@ -787,7 +838,7 @@ describe('notification screens', () => {
       await fireEvent(scroll, 'contentSizeChange', 360, 1450);
       await act(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
       const verticalScrolls = scrollTo.mock.calls.filter(
-        ([position]) => typeof position === 'object' && 'y' in position
+        ([position]) => position !== null && typeof position === 'object' && 'y' in position
       );
       expect(verticalScrolls).toEqual([[{ y: 488, animated: false }]]);
       expect(scrollToEnd).not.toHaveBeenCalled();
@@ -812,8 +863,8 @@ describe('notification screens', () => {
       const pending = frames.splice(0);
       await act(() => pending.forEach((callback) => callback(0)));
     };
-    const scrollToEnd = jest.spyOn(ScrollView.prototype, 'scrollToEnd').mockImplementation(() => undefined);
-    const message = { id: '1', author: '张三', contentText: '历史消息', createdAt: null };
+    const scrollToEnd = jest.spyOn(nativeHostMocks.scrollView, 'scrollToEnd').mockImplementation(() => undefined);
+    const message = { id: '1', author: '张三', contentText: '历史消息', createdAt: null, mine: false };
     const props = {
       contentWidth: 360,
       loading: false,
@@ -922,10 +973,10 @@ describe('notification screens', () => {
   });
 
   it('loads earlier messages explicitly, preserves readable messages on failure and stops following the bottom', async () => {
-    const scrollToEnd = jest.spyOn(ScrollView.prototype, 'scrollToEnd').mockImplementation(() => undefined);
+    const scrollToEnd = jest.spyOn(nativeHostMocks.scrollView, 'scrollToEnd').mockImplementation(() => undefined);
     const onLoadEarlierMessages = jest.fn();
     const onResetMessageHistory = jest.fn();
-    const message = { id: '31', author: '张三', contentText: '已看到的消息', createdAt: null };
+    const message = { id: '31', author: '张三', contentText: '已看到的消息', createdAt: null, mine: false };
     const props = {
       contentWidth: 360,
       loading: false,
@@ -1051,7 +1102,7 @@ describe('notification screens', () => {
         detail={{
           notification,
           title: '会话',
-          messages: [{ id: 'm1', author: '张三', contentText: '已有消息', createdAt: null }],
+          messages: [{ id: 'm1', author: '张三', contentText: '已有消息', createdAt: null, mine: false }],
           reply: { format: 'plain-text' }
         }}
         loading={false}
@@ -1578,8 +1629,157 @@ describe('notification screens', () => {
     mockSafeAreaTop = 0;
   });
 
+  it('accepts chat reply text in a native editor and submits the current draft', async () => {
+    const onReplyContentChange = jest.fn();
+    const onSubmitReply = jest.fn();
+    const detail: NotificationDetail = {
+      notification: {
+        ...notification,
+        source: 'linuxdo',
+        id: 'chat-channel:71',
+        kind: 'chat',
+        target: { type: 'chat-channel', channelType: 'direct', channelId: '71' }
+      },
+      title: 'Bob',
+      messages: [],
+      reply: { format: 'plain-text' }
+    };
+    const props = {
+      contentWidth: 360,
+      detail,
+      loading: false,
+      replyVisible: true,
+      onOpenTopic: jest.fn(),
+      onRetry: jest.fn(),
+      onReplyContentChange,
+      onSubmitReply
+    };
+    const view = await render(<NotificationDetailScreen {...props} replyContent="" />);
+    expect(view.getByLabelText('发送回复')).toBeDisabled();
+    await fireEvent.changeText(view.getByLabelText('聊天回复内容'), '收到 🙂');
+    expect(onReplyContentChange).toHaveBeenCalledWith('收到 🙂');
+    await view.rerender(<NotificationDetailScreen {...props} replyContent="收到 🙂" />);
+    await fireEvent.press(view.getByLabelText('发送回复'));
+    expect(onSubmitReply).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a chat draft read-only while the conversation is being checked', async () => {
+    const pendingReplyTarget = {
+      id: 'chat-channel:71',
+      source: 'linuxdo',
+      format: 'plain-text',
+      disabledReason: '正在核对当前聊天'
+    } as const;
+    const props = {
+      contentWidth: 360,
+      replyContent: '原有草稿',
+      replyVisible: true,
+      onOpenExternalUrl: jest.fn(),
+      onOpenTopic: jest.fn(),
+      onRetry: jest.fn(),
+      onReplyContentChange: jest.fn(),
+      onSubmitReply: jest.fn()
+    };
+    const view = await render(
+      <NotificationDetailScreen
+        {...props}
+        loading
+        pendingReplyTarget={pendingReplyTarget}
+        replyError="上次发送失败"
+        replyStatus="正在确认发送权限"
+        replySessionEpoch={1}
+      />
+    );
+    const input = view.getByLabelText('聊天回复内容');
+    expect(input).toHaveProp('editable', false);
+    expect(input).toHaveDisplayValue('原有草稿');
+    const editor = within(view.getByTestId('composer-bottom-sheet-content'));
+    expect(editor.getByText('正在核对当前聊天')).toHaveProp('accessibilityLiveRegion', 'polite');
+    expect(editor.getByText('上次发送失败')).toHaveProp('accessibilityLiveRegion', 'polite');
+    expect(editor.getByText('正在确认发送权限')).toHaveProp('accessibilityLiveRegion', 'polite');
+    const submit = view.getByLabelText('发送回复');
+    expect(submit).toBeDisabled();
+    await fireEvent.changeText(input, '禁止修改');
+    await fireEvent.press(submit);
+    expect(props.onReplyContentChange).not.toHaveBeenCalled();
+    expect(props.onSubmitReply).not.toHaveBeenCalled();
+
+    await view.rerender(
+      <NotificationDetailScreen
+        {...props}
+        loading={false}
+        detail={{
+          notification: {
+            ...notification,
+            source: 'linuxdo',
+            id: pendingReplyTarget.id,
+            kind: 'chat',
+            target: { type: 'chat-channel', channelId: '71' }
+          },
+          title: 'Bob',
+          messages: [],
+          reply: { format: 'plain-text' }
+        }}
+        replySessionEpoch={2}
+      />
+    );
+    expect(view.getByLabelText('聊天回复内容')).toHaveProp('editable', true);
+    expect(view.getByLabelText('聊天回复内容')).toHaveDisplayValue('原有草稿');
+    await fireEvent.press(view.getByLabelText('发送回复'));
+    expect(props.onSubmitReply).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { author: 'Alice', label: 'Alice，归属未知', showAttribution: true },
+    { author: '发送者未知', label: '发送者未知', showAttribution: false }
+  ])('shows neutral chat attribution for $author', async ({ author, label, showAttribution }) => {
+    const view = await render(
+      <NotificationDetailScreen
+        contentWidth={360}
+        detail={{
+          notification: {
+            ...notification,
+            source: 'linuxdo',
+            kind: 'chat',
+            target: { type: 'chat-channel', channelId: '71' }
+          },
+          title: '聊天室',
+          messages: [
+            { id: 'other', author: 'Bob', contentText: '对方正文', createdAt: null, mine: false },
+            { id: 'unknown', author, contentText: '归属未知的正文', createdAt: null },
+            { id: 'own', author: '我', contentText: '本人正文', createdAt: null, mine: true }
+          ]
+        }}
+        loading={false}
+        onOpenTopic={jest.fn()}
+        onRetry={jest.fn()}
+      />
+    );
+    const unknown = view.getByTestId('notification-message-unknown');
+    const other = view.getByTestId('notification-message-other');
+    const own = view.getByTestId('notification-message-own');
+    const corners = (body: string) => {
+      const style = StyleSheet.flatten(view.getByText(body).parent?.props.style);
+      return [style.borderBottomLeftRadius ?? style.borderRadius, style.borderBottomRightRadius ?? style.borderRadius];
+    };
+
+    expect(unknown).toHaveStyle({ alignItems: 'center' });
+    expect(other).toHaveStyle({ alignItems: 'flex-start' });
+    expect(own).toHaveStyle({ alignItems: 'flex-end' });
+    const [left, right] = corners('归属未知的正文');
+    expect(left).toBeGreaterThan(4);
+    expect(right).toBe(left);
+    expect(corners('对方正文')).toEqual([4, right]);
+    expect(corners('本人正文')).toEqual([left, 4]);
+    expect(within(unknown).getByText(author)).toBeVisible();
+    expect(within(unknown).queryAllByText('归属未知')).toHaveLength(showAttribution ? 1 : 0);
+    expect(within(unknown).getByLabelText(label)).toBeVisible();
+    expect(within(other).queryByLabelText(/归属未知|发送者未知/)).toBeNull();
+    expect(within(own).queryByLabelText(/归属未知|发送者未知/)).toBeNull();
+  });
+
   it('renders ordered conversation bubbles and the site-format reply composer', async () => {
-    const scrollToEnd = jest.spyOn(ScrollView.prototype, 'scrollToEnd').mockImplementation(() => undefined);
+    const scrollToEnd = jest.spyOn(nativeHostMocks.scrollView, 'scrollToEnd').mockImplementation(() => undefined);
     const onOpenReply = jest.fn();
     const onReplyContentChange = jest.fn();
     const onReplyClose = jest.fn();

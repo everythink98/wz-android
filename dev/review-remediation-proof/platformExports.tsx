@@ -33,11 +33,11 @@ export function PlatformExportsProof({ token }: { token: string }) {
   }, []);
   const run = (name: string, action: () => Promise<unknown>) => {
     setStatus(`${name}-pending`);
-    void action().then(
-      (result) => {
+    void action()
+      .then(async (result) => {
         const receipt = new File(Paths.cache, 'platform-export-proof.json');
         receipt.create({ overwrite: true });
-        receipt.write(
+        await receipt.write(
           JSON.stringify({
             ...diagnosticBuildContext(),
             token,
@@ -48,9 +48,8 @@ export function PlatformExportsProof({ token }: { token: string }) {
           })
         );
         setStatus(`${name}-${typeof result === 'string' ? result : 'passed'}`);
-      },
-      (error: unknown) => setStatus(`${name}-error:${String(error)}`)
-    );
+      })
+      .catch((error: unknown) => setStatus(`${name}-error:${String(error)}`));
   };
   return (
     <View>

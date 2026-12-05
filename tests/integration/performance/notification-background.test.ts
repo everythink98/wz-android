@@ -113,6 +113,9 @@ async function seed(enabled: boolean) {
       intentEnabled: true,
       identityKey: `${source}:${id}`,
       baselineReady: true,
+      ...(source === 'linuxdo'
+        ? { chat: { version: 4, window: { kind: 'complete' }, channels: {}, threads: {}, pending: [] } }
+        : {}),
       deliveredIds: [messageId(source, 10)],
       lastSuccessAt: '2026-08-03T00:00:00.000Z'
     };
@@ -131,6 +134,9 @@ function responseBody(url: URL, hasNew: boolean): { identity: boolean; text: str
   const html = (text: string, identity = false) => ({ text, format: 'html' as const, identity });
   if (url.origin === 'https://linux.do') {
     if (url.pathname === '/session/current.json') return json({ current_user: { username: userIds.linuxdo } }, true);
+    if (url.pathname === '/chat/api/me/channels') {
+      return json({ direct_message_channels: [], public_channels: [], tracking: { channel_tracking: {} } });
+    }
     if (url.pathname === '/notifications') {
       return json({
         total_rows_notifications: rows.length,
@@ -318,7 +324,7 @@ describe('registered background task through source transports and digest storag
           unexpected: [],
           aborted: 0,
           identity: allowed ? 3 : 0,
-          inbox: allowed ? 5 : 0
+          inbox: allowed ? 6 : 0
         });
         const ledger: NotificationState = JSON.parse(result.ledger);
         const presentingSources = new Set(result.presentations.map((digest) => digest.source));

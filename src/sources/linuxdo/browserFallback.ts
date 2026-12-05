@@ -5,10 +5,11 @@ import {
   LinuxDoCloudflareError,
   responseRetryAfterMs
 } from '@/platform/network/cloudflareChallenge';
-import { browserFetchIntentFromInit, withBrowserFetchIntent } from '@/platform/network/browserFetchIntent';
+import { browserFetchIntentFromInit } from '@/platform/network/browserFetchIntent';
 import {
   cancelRequestTimeoutForFallback,
   DEFAULT_REQUEST_TIMEOUT_MS,
+  requestBodyCleanup,
   withAbortableTimeout,
   type Fetcher
 } from '@/platform/network/request';
@@ -36,19 +37,15 @@ export type LinuxDoHiddenBrowserFailureReason =
   'content-too-large' | 'unreadable' | 'script-error' | 'network' | 'renderer' | 'canceled' | 'stale';
 
 const LINUXDO_CURRENT_SESSION_URL = `${LINUXDO_BASE_URL}/session/current.json`;
-const LINUXDO_CONNECT_URL = 'https://connect.linux.do/';
 const LINUXDO_DIRECT_FETCH_TIMEOUT_MS = 8_000;
-const LINUXDO_CONNECT_SESSION_RECOVERY_INTENT = Symbol.for('wz.linuxDoConnectSessionRecoveryIntent');
-
-type LinuxDoConnectSessionRecoveryInit = RequestInit & {
-  [LINUXDO_CONNECT_SESSION_RECOVERY_INTENT]?: true;
-};
 
 type LinuxDoEvidenceWindow = Readonly<
   { kind: 'unconfirmed'; epoch: number } | { kind: 'direct-confirmed'; epoch: number; ordinal: number }
 >;
 
-type LinuxDoReadTransport = { channel: 'direct'; response: Response } | { channel: 'webview'; response: Response };
+type LinuxDoReadTransport =
+  | { channel: 'direct'; response: Response; challengeBody?: string; detachAbort?: () => void }
+  | { channel: 'webview'; response: Response };
 
 class LinuxDoDirectFetchTimeoutError extends Error {}
 
@@ -56,13 +53,48 @@ async function fetchLinuxDoDirectly(
   defaultFetcher: Fetcher,
   input: string,
   init: RequestInit | undefined,
-  hasFallback: boolean
-) {
-  return withAbortableTimeout((signal) => defaultFetcher(input, { ...init, signal }), {
-    signal: init?.signal,
-    timeoutMs: hasFallback ? LINUXDO_DIRECT_FETCH_TIMEOUT_MS : DEFAULT_REQUEST_TIMEOUT_MS,
-    ...(hasFallback ? { timeoutError: () => new LinuxDoDirectFetchTimeoutError('linux.do direct fetch timeout') } : {})
-  });
+  get: boolean,
+  allowWebViewFallback: (url: string) => boolean
+): Promise<LinuxDoReadTransport> {
+  const hasFallback = get && allowWebViewFallback(input);
+  const registerBodyCleanup = requestBodyCleanup(init);
+  let detachAbort: (() => void) | undefined;
+  const direct = await withAbortableTimeout(
+    async (signal) => {
+      const response = await defaultFetcher(input, { ...init, signal });
+      const direct = { channel: 'direct', response } as const;
+      if (!get || response.status === 429 || (!response.ok && (responseRetryAfterMs(response.headers) ?? 0) > 0))
+        return direct;
+      if (isCloudflareChallengeResponse(response)) {
+        const challengeBody = allowWebViewFallback(input)
+          ? await response
+              .clone()
+              .text()
+              .catch(() => '')
+          : '';
+        return { ...direct, challengeBody };
+      }
+      if (!canContainCloudflareChallengePage(response.headers)) return direct;
+      const bodyText = await response.clone().text();
+      return isCloudflareChallengeResponse({ status: response.status, headers: response.headers, bodyText })
+        ? { ...direct, challengeBody: bodyText }
+        : direct;
+    },
+    {
+      signal: init?.signal,
+      timeoutMs: hasFallback ? LINUXDO_DIRECT_FETCH_TIMEOUT_MS : DEFAULT_REQUEST_TIMEOUT_MS,
+      deferAbortCleanup:
+        registerBodyCleanup &&
+        ((cleanup) => {
+          detachAbort = cleanup;
+          registerBodyCleanup(cleanup);
+        }),
+      ...(hasFallback
+        ? { timeoutError: () => new LinuxDoDirectFetchTimeoutError('linux.do direct fetch timeout') }
+        : {})
+    }
+  );
+  return { ...direct, detachAbort };
 }
 
 export class LinuxDoHiddenBrowserFailureError extends Error {
@@ -72,23 +104,6 @@ export class LinuxDoHiddenBrowserFailureError extends Error {
   ) {
     super(message);
   }
-}
-
-export function withLinuxDoConnectSessionRecoveryIntent(init: RequestInit): RequestInit {
-  return withBrowserFetchIntent(
-    {
-      ...init,
-      [LINUXDO_CONNECT_SESSION_RECOVERY_INTENT]: true
-    } as RequestInit,
-    {
-      owner: 'account',
-      priority: 'foreground'
-    }
-  );
-}
-
-function hasLinuxDoConnectSessionRecoveryIntent(init: RequestInit | undefined) {
-  return (init as LinuxDoConnectSessionRecoveryInit | undefined)?.[LINUXDO_CONNECT_SESSION_RECOVERY_INTENT] === true;
 }
 
 export function isLinuxDoRequestUrl(input: string) {
@@ -301,28 +316,18 @@ export function createLinuxDoWebViewFallbackFetcher({
     const url = String(input);
     const method = String(init?.method || 'GET').toUpperCase();
     const ordinal = ++requestOrdinal;
-    if (hasLinuxDoConnectSessionRecoveryIntent(init) && url === LINUXDO_CONNECT_URL && method === 'GET') {
-      if (!allowWebViewFallback(url)) {
-        throw new LinuxDoHiddenBrowserFailureError('renderer', 'linux.do 页面读取当前不可用');
-      }
-      return fetchLinuxDoWebViewOnly(webViewFetcher, url, init);
-    }
     const isIdempotentRead = isLinuxDoRequestUrl(url) && (method === 'GET' || method === 'HEAD');
     const requestStartGeneration = readNetworkRuntimeGeneration();
     let transport: LinuxDoReadTransport;
     try {
-      transport = {
-        channel: 'direct',
-        response: isIdempotentRead
-          ? await fetchLinuxDoDirectly(defaultFetcher, url, init, method === 'GET' && allowWebViewFallback(url))
-          : await defaultFetcher(input, init)
-      };
+      transport = isIdempotentRead
+        ? await fetchLinuxDoDirectly(defaultFetcher, url, init, method === 'GET', allowWebViewFallback)
+        : { channel: 'direct', response: await defaultFetcher(input, init) };
     } catch (error) {
       if (
         error instanceof LinuxDoDirectFetchTimeoutError &&
         method === 'GET' &&
         !init?.signal?.aborted &&
-        url !== LINUXDO_CONNECT_URL &&
         allowWebViewFallback(url)
       ) {
         const response = await fetchLinuxDoWebViewOnly(webViewFetcher, url, init, { reason: 'timeout' });
@@ -382,33 +387,10 @@ export function createLinuxDoWebViewFallbackFetcher({
     ) {
       return response;
     }
-    if (isCloudflareChallengeResponse(response)) {
-      return allowWebViewFallback(url)
-        ? fetchLinuxDoThroughWebView(
-            webViewFetcher,
-            url,
-            init,
-            response,
-            await response
-              .clone()
-              .text()
-              .catch(() => '')
-          )
-        : response;
-    }
-    const shouldInspectBody = canContainCloudflareChallengePage(response.headers);
-    const bodyText = shouldInspectBody ? await response.clone().text() : '';
-    if (
-      shouldInspectBody &&
-      isCloudflareChallengeResponse({
-        status: response.status,
-        headers: response.headers,
-        bodyText
-      })
-    ) {
-      return allowWebViewFallback(url)
-        ? fetchLinuxDoThroughWebView(webViewFetcher, url, init, response, bodyText)
-        : response;
+    if (transport.challengeBody !== undefined) {
+      if (!allowWebViewFallback(url)) return response;
+      transport.detachAbort?.();
+      return fetchLinuxDoThroughWebView(webViewFetcher, url, init, response, transport.challengeBody);
     }
     if (response.ok) {
       registerForumReadResponseEvidence(init, response, {

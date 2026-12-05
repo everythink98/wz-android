@@ -183,6 +183,7 @@ describe('Android release packaging guards', () => {
       enableBundleCompression: false,
       useLegacyPackaging: true
     });
+    expect(buildProperties?.[1]?.android?.extraProguardRules.split('\n')).toContain('-dontoptimize');
     expect(app.expo.plugins).not.toContain('./plugins/withAndroidReleaseOptimization');
   });
 
@@ -190,20 +191,7 @@ describe('Android release packaging guards', () => {
     const pkg = JSON.parse(readProjectFile('package.json'));
 
     expect(readProjectFile('.env').trim()).toBe('EXPO_PUBLIC_USE_RN_FETCH=1');
-    expect(pkg.expo.install.exclude).toEqual([
-      '@react-native-async-storage/async-storage',
-      '@react-native-community/datetimepicker',
-      '@react-native-community/slider',
-      '@shopify/flash-list',
-      'react-native-gesture-handler',
-      'react-native-pager-view',
-      'react-native-reanimated',
-      'react-native-safe-area-context',
-      'react-native-screens',
-      'react-native-svg',
-      'react-native-webview',
-      'react-native-worklets'
-    ]);
+    expect(pkg.expo.install.exclude).toEqual(['@react-native-async-storage/async-storage']);
   });
 
   it('packages the patched React Android implementation from source', () => {
@@ -215,14 +203,21 @@ describe('Android release packaging guards', () => {
 
     expect(buildProperties?.[1]?.android?.buildReactNativeFromSource).toBe(true);
     expect(pkg.expo.autolinking.android.buildFromSource).toEqual(
-      expect.arrayContaining(['expo-blur', 'expo-document-picker', 'expo-image', 'expo-video', 'expo-sharing'])
+      expect.arrayContaining([
+        'expo-blur',
+        'expo-document-picker',
+        'expo-file-system',
+        'expo-image',
+        'expo-video',
+        'expo-sharing'
+      ])
     );
   });
 
   it.each([
     ['network', 'NetworkProxy'],
     ['svg', 'SvgRenderer']
-  ])('packages %s with the RN 0.86 lazy package API', (directory, owner) => {
+  ])('packages %s with the React Native lazy package API', (directory, owner) => {
     const plugin = readNativePlugin(directory);
 
     expect(plugin).toContain(`class ${owner}Package : BaseReactPackage()`);

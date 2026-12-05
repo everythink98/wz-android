@@ -138,9 +138,9 @@ function parseV2exMemberReplies(
         .map((part) => part.trim())
         .filter(Boolean);
       const category = elementText(categoryLink) || (parts.length >= 2 ? parts[parts.length - 2] : undefined);
-      const createdAt = v2exMemberActivityDate(text, referenceTimeMs);
-      const topicUrl = safeTopicUrl(topicId, href.split('#')[0]);
       const displayTimeText = v2exMemberActivityDisplayTime(text);
+      const createdAt = v2exMemberActivityDate(displayTimeText, referenceTimeMs);
+      const topicUrl = safeTopicUrl(topicId, href.split('#')[0]);
       const sibling = element.nextElementSibling;
       const content = sibling?.matches('.reply_content')
         ? sibling

@@ -77,8 +77,19 @@ class ComposerKeyboardTest {
   }
 
   private fun start(height: Int) {
+    callback.onPrepare(animation)
     windowHeight = height
     callback.onStart(animation, WindowInsetsAnimationCompat.BoundsCompat(Insets.NONE, Insets.of(0, 0, 0, 336)))
+  }
+
+  data class Frame(val name: String, val height: Int, val duration: Int)
+
+  private fun assertFrames(start: Int, move: Int, end: Int, duration: Int) {
+    assertEquals(listOf(
+      Frame("topKeyboardMoveStart", start, duration),
+      Frame("topKeyboardMove", move, duration),
+      Frame("topKeyboardMoveEnd", end, duration),
+    ), DispatchShadow.frames)
   }
 
   @Test fun publishesTheCurrentFrameBeforeSettlingAtTheActualWindowHeight() {
@@ -86,13 +97,13 @@ class ComposerKeyboardTest {
     assertTrue(DispatchShadow.frames.isEmpty())
     callback.onProgress(insets(140), listOf(animation))
     callback.onEnd(animation)
-    assertEquals(listOf("topKeyboardMoveStart" to 336, "topKeyboardMove" to 140, "topKeyboardMoveEnd" to 336), DispatchShadow.frames)
+    assertFrames(start = 336, move = 140, end = 336, duration = 250)
 
     DispatchShadow.frames.clear()
     start(0)
     callback.onProgress(insets(76), listOf(animation))
     callback.onEnd(animation)
-    assertEquals(listOf("topKeyboardMoveStart" to 0, "topKeyboardMove" to 76, "topKeyboardMoveEnd" to 0), DispatchShadow.frames)
+    assertFrames(start = 0, move = 76, end = 0, duration = 250)
   }
 
   @Test fun ignoresTheSuspendedWindowAndResynchronizesAfterAnInterruptedHide() {
@@ -105,11 +116,11 @@ class ComposerKeyboardTest {
     assertTrue(DispatchShadow.frames.isEmpty())
     callback.suspend(false)
     callback.syncKeyboardPosition()
-    assertEquals(listOf("topKeyboardMove" to 0, "topKeyboardMoveEnd" to 0), DispatchShadow.frames)
+    assertFrames(start = 0, move = 0, end = 0, duration = 0)
     DispatchShadow.frames.clear()
     windowHeight = 280
     callback.syncKeyboardPosition()
-    assertEquals(listOf("topKeyboardMove" to 280, "topKeyboardMoveEnd" to 280), DispatchShadow.frames)
+    assertFrames(start = 280, move = 280, end = 280, duration = 0)
   }
 
   @Implements(Arguments::class)
@@ -124,12 +135,13 @@ class ComposerKeyboardTest {
   @Implements(className = "com.reactnativekeyboardcontroller.extensions.ThemedReactContextKt", isInAndroidSdk = false)
   class DispatchShadow {
     companion object {
-      val frames = mutableListOf<Pair<String, Int>>()
+      val frames = mutableListOf<Frame>()
       @JvmStatic @Implementation fun dispatchEvent(context: ThemedReactContext?, viewId: Int, event: Event<*>) {
         event.dispatch(object : RCTEventEmitter {
           override fun receiveEvent(targetTag: Int, eventName: String, params: WritableMap?) {
-            val height = requireNotNull(params).getDouble("height") * Resources.getSystem().displayMetrics.density
-            frames.add(eventName to Math.round(height).toInt())
+            val payload = requireNotNull(params)
+            val height = payload.getDouble("height") * Resources.getSystem().displayMetrics.density
+            frames.add(Frame(eventName, Math.round(height).toInt(), payload.getInt("duration")))
           }
         })
       }

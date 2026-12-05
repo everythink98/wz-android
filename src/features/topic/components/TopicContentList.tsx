@@ -37,7 +37,8 @@ import {
   Text,
   ToastAndroid,
   useWindowDimensions,
-  View
+  View,
+  type ViewInstance
 } from 'react-native';
 import { Searchbar } from 'react-native-paper';
 import { FlashList, type FlashListRef, type ListRenderItem } from '@shopify/flash-list';
@@ -635,7 +636,7 @@ export const TopicContentList = memo(function TopicContentList({
   const selectedTopic = state.selectedTopic;
   const commentQuery = state.commentQuery;
   const commentSearchRef = useRef<ComponentRef<typeof Searchbar>>(null);
-  const commentSearchContainerRef = useRef<View>(null);
+  const commentSearchContainerRef = useRef<ViewInstance>(null);
   const commentSearchMeasureRequestRef = useRef(0);
   const commentSearchActive = active && commentSearchFocused && state.replyComposerIntent.kind === 'closed';
   const commentSearchScopeRef = useCommittedRef(commentSearchActive);
@@ -683,7 +684,7 @@ export const TopicContentList = memo(function TopicContentList({
     [settings.lineHeight]
   );
   const { fontScale: systemFontScale, height: windowHeight, width: windowWidth } = useWindowDimensions();
-  const replyOrderMenuTriggerRef = useRef<View>(null);
+  const replyOrderMenuTriggerRef = useRef<ViewInstance>(null);
   const item = topicWithAuthorFallback(topic, selectedTopic) || selectedTopic;
   const topicLoading = topicBusy || (!topic && !topicError);
   const canShowReplies = Boolean(topic && !topicLoading);

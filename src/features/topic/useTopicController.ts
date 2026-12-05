@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { NodeSeekReplySearchIncomplete, type NodeSeekReplySearchCursor } from '@/domain/forum/replySearchContinuation';
 import {
   hashKey,
+  isCancelledError,
   useInfiniteQuery,
   useIsFetching,
   useQueries,
@@ -89,17 +90,19 @@ import { resumeExactQuery, resumeInfiniteQueryPage } from '@/platform/query/useF
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { prepareReplyContent } from '@/domain/forum/topicContentSplit';
 import { useTopicReadingEntry } from './useTopicReadingEntry';
-import { createTopicEntryVisit } from './model/topicEntryVisit';
+import { createTopicEntryVisit, readerTopicForEntry } from './model/topicEntryVisit';
 import { createTopicEntryRead, type TopicEntryPrefetch } from './model/topicEntryQuery';
 import { isTopicAccessNotice } from './model/topicOpeningPresentation';
 import {
   useTopicReplyWindow,
+  useTopicReplyWindowPrefetch,
+  type RouteRequest,
   type ReplyWindowRun,
   type ReplyRetryMode,
   type ReplyFailure,
   type ReplyWindowErrorSlot
 } from './useTopicReplyWindow';
-import { findReadingResumeReply } from '@/domain/forum/discourseReading';
+import { findReadingResumeReply, readingResumeAnchor } from '@/domain/forum/discourseReading';
 
 type QuoteQueryProjection = Pick<
   UseQueryResult<Reply>,
@@ -108,6 +111,10 @@ type QuoteQueryProjection = Pick<
 
 type ResumedTopicRead = Readonly<{ isCurrent: () => boolean; signal: AbortSignal | undefined }>;
 type TopicReadRun = ReplyWindowRun | ResumedTopicRead;
+type PrefetchedResumePage = {
+  page: ReplyPage;
+  readingRequest: ReturnType<NonNullable<ReadGateway['reading']>['startRequest']>;
+};
 const PARTIAL_NODESEEK_POLLS: ReplyFailure = {
   error: { kind: 'ordinary', message: '部分投票未能载入，可重试。', retryable: true },
   position: { kind: 'start' },
@@ -118,6 +125,7 @@ type TopicReadIntent = {
   isCurrent?: () => boolean;
   ownsIntent?: () => boolean;
   cancel?: () => void;
+  routeRequest?: RouteRequest;
 };
 
 async function resumeTopicQuery<T>(
@@ -418,6 +426,7 @@ export function useTopicController({
     () => () => {
       activeRepliesQueryIdentityRef.current = '';
       activeNodeSeekIntentKey.current = '';
+      replyWindows.abandonPendingRoute();
       replyWindows.releaseRouteQueries((queryKey) => queryClient.removeQueries({ queryKey }));
     },
     [activeNodeSeekIntentKey, activeRepliesQueryIdentityRef, queryClient, replyWindows]
@@ -530,11 +539,12 @@ export function useTopicController({
   const resolvedLocation = resolveTopicLocation(topicDetail, requestedReadingEntry.location);
   const targetReply = resolvedLocation?.kind === 'reply' ? resolvedLocation.target : undefined;
   const routeTargetKey = targetReply
-    ? `${selectedTopicKey}:${targetSessionEpoch}:${targetReply.commentId ?? ''}:${targetReply.floor ?? ''}:${targetReply.pageHint ?? ''}:${targetReply.expectedAuthorUsername ?? ''}:request:${locationRequestId ?? ''}`
+    ? `${routeKey ?? ''}:${selectedTopicKey}:${targetSessionEpoch}:${targetReply.commentId ?? ''}:${targetReply.floor ?? ''}:${targetReply.pageHint ?? ''}:${targetReply.expectedAuthorUsername ?? ''}:request:${locationRequestId ?? ''}`
     : '';
   const targetBelongsToPreviousWindow = replyWindows.routeQueryChanged(routeTargetKey, replyOrderScope);
   useEffect(() => {
-    if (ordinaryLinuxDoTopic || !topicDetail || unreadBaseline?.key === baselineKey) return;
+    if (ordinaryLinuxDoTopic || !topicDetail || topicDetail.isPrivateMessage || unreadBaseline?.key === baselineKey)
+      return;
     let active = true;
     void readHistoryReplyBaseline(baselineKey).then(
       (baseline) => {
@@ -556,7 +566,8 @@ export function useTopicController({
       position: ReplyPageParam,
       signal: AbortSignal | undefined,
       trace: ReturnType<typeof beginDiagnosticTrace>,
-      topicPage?: ReplyPage
+      topicPage?: ReplyPage,
+      deferReadingObservation = false
     ): Promise<ReplyPage> => {
       if (!canReadReplyWindow() || isTopicAccessNotice(detail)) throw new RequestCanceledError();
       const observePolicy =
@@ -583,7 +594,7 @@ export function useTopicController({
           limit: REPLY_PAGE_SIZE,
           signal
         },
-        { plan: repliesReadPlan, trace }
+        { plan: repliesReadPlan, trace, ...(deferReadingObservation ? { deferReadingObservation } : {}) }
       );
       if (!canReadReplyWindow()) throw new RequestCanceledError();
       if (sourceDiagnosticSummary(loaded)?.isParseEmpty) {
@@ -671,6 +682,78 @@ export function useTopicController({
       repliesReadPlan.cacheScope,
       topicQueryKey
     ]
+  );
+  const reading = readGateway.reading;
+  const readingScope = reading?.scope();
+  const authenticatedEntry =
+    topicReadPlan.state === 'ready' &&
+    topicReadPlan.lane === 'authenticated' &&
+    repliesReadPlan.state === 'ready' &&
+    repliesReadPlan.lane === 'authenticated';
+  const prefetchedResumeFloor = useMemo(() => {
+    if (
+      !ordinaryLinuxDoTopic ||
+      selectedTopic.isPrivateMessage !== false ||
+      location ||
+      !readingScope ||
+      entryVisit.cached ||
+      !authenticatedEntry
+    )
+      return;
+    const floor = readingResumeAnchor(reading?.state()[selectedTopic.id])?.floor;
+    return floor && floor > REPLY_PAGE_SIZE + 1 ? floor : undefined;
+  }, [
+    authenticatedEntry,
+    entryVisit,
+    location,
+    ordinaryLinuxDoTopic,
+    reading,
+    readingScope,
+    selectedTopic.id,
+    selectedTopic.isPrivateMessage
+  ]);
+  const entryResumeQueryKey = useMemo(
+    () => [...targetReplyQueryRoot, 'entry-resume', readingScope, prefetchedResumeFloor] as const,
+    [targetReplyQueryRoot, readingScope, prefetchedResumeFloor]
+  );
+  useTopicReplyWindowPrefetch<PrefetchedResumePage>(
+    queryClient,
+    entryResumeQueryKey,
+    enabled && !selectedReadBlocked,
+    () => {
+      if (!reading || !prefetchedResumeFloor || queryClient.getQueryState(topicQueryKey)?.status !== 'pending') return;
+      const floor = prefetchedResumeFloor;
+      return async ({ signal }) => {
+        const readingRequest = reading.startRequest();
+        const trace = beginDiagnosticTrace('reply', 'load-more', {
+          source: 'linuxdo',
+          positionKind: 'target',
+          replyOrder,
+          topicRef: diagnosticRef('topic', `linuxdo:${selectedTopic.id}`)
+        });
+        try {
+          const page = await loadReplyPage(
+            { ...selectedTopic, contentHtml: '', replies: [] },
+            replyOrder,
+            {
+              kind: 'target',
+              target: { floor, readingResume: true }
+            },
+            signal,
+            trace,
+            undefined,
+            true
+          );
+          finishDiagnosticTrace(trace, 'success', { itemCount: page.items.length });
+          return { page, readingRequest };
+        } catch (error) {
+          finishDiagnosticTrace(trace, signal.aborted ? 'canceled' : 'failure', {
+            reason: normalizeDiagnosticReason(error)
+          });
+          throw error;
+        }
+      };
+    }
   );
   const replyEntry = useRef({ key: repliesQueryIdentity, settled: false });
   if (replyEntry.current.key !== repliesQueryIdentity)
@@ -932,16 +1015,38 @@ export function useTopicController({
     (source: Source, error: unknown, queryKey: ReadRecovery['queryKey'], intent: TopicReadIntent): SourceErrorInfo => {
       const sourceError = sourceErrorFromUnknown(source, error);
       if (source === 'linuxdo' && sourceError.kind === 'verification-required') {
-        const isCurrent = () => interactionActiveRef.current && (intent.isCurrent ?? isReadRecoveryCurrent)();
-        void showLinuxDoVerification(sourceError.message, {
-          queryKey,
-          isCurrent,
-          cancel: intent.cancel,
-          resume: async (signal) => {
-            const ownsRead = () => !signal?.aborted && isCurrent();
-            return ownsRead() ? intent.resume({ isCurrent: ownsRead, signal }) : 'stale';
+        const { routeRequest, cancel } = intent;
+        const isCurrent = () =>
+          interactionActiveRef.current &&
+          (!routeRequest || replyWindows.isPendingRoute(routeRequest)) &&
+          (intent.isCurrent ?? isReadRecoveryCurrent)();
+        const present = () => {
+          if (!isCurrent()) {
+            cancel?.();
+            return;
           }
-        });
+          try {
+            const accepted = showLinuxDoVerification(sourceError.message, {
+              queryKey,
+              isCurrent,
+              cancel,
+              resume: async (signal) => {
+                const ownsRead = () => !signal?.aborted && isCurrent();
+                return ownsRead() ? intent.resume({ isCurrent: ownsRead, signal }) : 'stale';
+              }
+            });
+            void Promise.resolve(accepted).then(
+              (value) => {
+                if (value === false) cancel?.();
+              },
+              () => cancel?.()
+            );
+          } catch {
+            cancel?.();
+          }
+        };
+        if (routeRequest && !interactionActiveRef.current) replyWindows.deferRouteVerification(routeRequest, present);
+        else present();
       } else if (source === 'nodeseek' && sourceError.kind === 'verification-required') {
         requestNodeSeekReadVerification(sourceError.message, queryKey, intent);
       } else if (source === 'yaohuo' && yaohuoErrorRequiresLoginPanel(sourceError)) {
@@ -955,6 +1060,7 @@ export function useTopicController({
       interactionActiveRef,
       isReadRecoveryCurrent,
       notify,
+      replyWindows,
       requestNodeSeekReadVerification,
       showLinuxDoVerification,
       showYaohuoLoginForRead
@@ -979,7 +1085,7 @@ export function useTopicController({
   }, [selectedSource, replyRefreshFailure, showYaohuoLoginForRead]);
 
   useEffect(() => {
-    if (!topicDetail || !detailQuery.dataUpdatedAt) return;
+    if (!topicDetail || !detailQuery.dataUpdatedAt || !readerTopicForEntry(selectedTopic, topicDetail)) return;
     const key = topicKey(topicDetail);
     if (!ordinaryLinuxDoTopic && unreadBaseline?.key !== key) return;
     const updateKey = `${detailQuery.dataUpdatedAt}:${topicDetail.replyCount}:${topicDetail.replyWatermark}`;
@@ -999,6 +1105,7 @@ export function useTopicController({
     detailQuery.dataUpdatedAt,
     entryVisit.started,
     ordinaryLinuxDoTopic,
+    selectedTopic,
     topicDetail,
     unreadBaseline
   ]);
@@ -1202,8 +1309,6 @@ export function useTopicController({
 
   useEffect(() => {
     if (focused) return;
-    // Keep the route's target, but release an interrupted attempt so focus can resume it.
-    replyWindows.abandonPendingRoute();
     for (const order of ['oldest', 'newest'] as const) {
       void queryClient.cancelQueries({
         queryKey: forumQueryKeys.replies(topicQueryKey, order, repliesReadPlan.cacheScope, replyWindowOwner)
@@ -1835,6 +1940,20 @@ export function useTopicController({
     readingEntry.failed();
   }, [readingEntry.failed, routeLocationKey, routeLocationKeyRef]);
 
+  useLayoutEffect(() => {
+    if (!focused || routeLocationConsumed) replyWindows.abandonPendingRoute();
+    else if (selectedSource === 'linuxdo' && replyWindows.retireChangedRoute(routeTargetKey, replyOrderScope))
+      failRouteLocation();
+  }, [
+    failRouteLocation,
+    focused,
+    replyOrderScope,
+    replyWindows,
+    routeLocationConsumed,
+    routeTargetKey,
+    selectedSource
+  ]);
+
   const [replySearchChoice, setReplySearchChoice] = useState<{
     isCurrent: () => boolean;
     choose: (proceed: boolean) => void;
@@ -1870,10 +1989,12 @@ export function useTopicController({
       target: ReplyLocationTarget,
       {
         silent = false,
-        onRecoverySettled
+        onRecoverySettled,
+        routeRequest
       }: {
         silent?: boolean;
         onRecoverySettled?: (outcome: LinuxDoReadResumeOutcome) => void;
+        routeRequest?: RouteRequest;
       } = {}
     ) => {
       replySearchChoiceRef.current?.choose(false);
@@ -1924,6 +2045,10 @@ export function useTopicController({
       const loadTargetWindow = async (resumedRead?: ResumedTopicRead, cursor?: NodeSeekReplySearchCursor) => {
         const ownsWindow = resumedRead?.isCurrent ?? ownsTargetWindow;
         const segmentKey = cursor ? [...targetQueryKey, 'continue', cursor.nextPage] : targetQueryKey;
+        const entryResume =
+          !resumedRead && normalizedTarget.readingResume && floor === prefetchedResumeFloor
+            ? queryClient.getQueryCache().find<PrefetchedResumePage>({ queryKey: entryResumeQueryKey, exact: true })
+            : undefined;
         const queryKey = resumedRead ? [...segmentKey, 'verification'] : segmentKey;
         if (!ownsWindow()) {
           return 'stale' as const;
@@ -1972,15 +2097,33 @@ export function useTopicController({
             queryFn: ({ signal }: QueryFunctionContext) =>
               loadReplyPage(currentDetail, replyOrder, position, signal, trace)
           };
-          const page = resumedRead
-            ? await resumeTopicQuery(queryClient, queryOptions, resumedRead)
-            : await queryClient.query(queryOptions);
+          let prefetched: PrefetchedResumePage | undefined;
+          if (entryResume) {
+            try {
+              if (entryResume.state.status === 'error') throw entryResume.state.error;
+              prefetched = entryResume.state.data ?? (await entryResume.promise);
+            } catch (error) {
+              if (!isCancelledError(error) || !ownsWindow()) throw error;
+            }
+            if (!ownsWindow()) return discardStaleTarget();
+          }
+          const page =
+            prefetched?.page ??
+            (resumedRead
+              ? await resumeTopicQuery<ReplyPage>(queryClient, queryOptions, resumedRead)
+              : await queryClient.query<ReplyPage>(queryOptions));
           if (!ownsWindow()) return discardStaleTarget();
+          if (prefetched?.page.isPrivateMessage) throw new RequestCanceledError();
           const resolvedPage = page.currentPage!;
           const resolvedReply =
             findReplyLocation(page.items, normalizedTarget) ||
             (target.readingResume ? findReadingResumeReply(page.items, floor || 1) : undefined);
           if (!resolvedReply) throw new Error('目标楼层未找到或引用不匹配');
+          if (prefetched && reading && page.reading?.readPostNumbers?.length)
+            reading.observe(
+              [{ topicId: currentDetail.id, readPostNumbers: page.reading.readPostNumbers }],
+              prefetched.readingRequest
+            );
           const resolvedOffset = page.currentOffset ?? null;
           const reusableReadingWindow =
             ordinaryLinuxDoTopic &&
@@ -2001,7 +2144,8 @@ export function useTopicController({
               (page.replyWatermark !== undefined && page.replyWatermark !== currentDetail.replyWatermark);
             activateCenteredReplyWindow(openingMayBeStale);
           }
-          queryClient.removeQueries({ queryKey, exact: true });
+          if (prefetched) queryClient.removeQueries({ queryKey: entryResumeQueryKey, exact: true });
+          else queryClient.removeQueries({ queryKey, exact: true });
           finishDiagnosticTrace(trace, 'success', {
             itemCount: page.items.length,
             hasMore: Boolean(nextReplyPage(page)),
@@ -2057,7 +2201,8 @@ export function useTopicController({
           isCurrent: ownsTargetWindow,
           ownsIntent: windowRun.ownsIntent,
           resume,
-          cancel
+          cancel,
+          routeRequest
         });
         return readOutcome(selectedTopic.source, error);
       }
@@ -2075,6 +2220,9 @@ export function useTopicController({
       notify,
       ordinaryLinuxDoTopic,
       queryClient,
+      entryResumeQueryKey,
+      prefetchedResumeFloor,
+      reading,
       repliesQueryKey,
       replyOrder,
       scopedRepliesQueryKey,
@@ -2095,6 +2243,7 @@ export function useTopicController({
 
   useEffect(() => {
     if (routeLocationConsumed || !active || !targetReply || !topicDetail || !canReadReplyWindow()) return;
+    if (replyWindows.resumeDeferredRouteVerification(routeTargetKey, replyOrderScope)) return;
     if (replyWindows.hasRoute(routeTargetKey)) return;
     const request = replyWindows.beginRoute(routeTargetKey, replyOrderScope);
     const settle = (outcome: LinuxDoReadResumeOutcome) => {
@@ -2106,7 +2255,7 @@ export function useTopicController({
         failRouteLocation();
       }
     };
-    void locateReply(targetReply, { silent: true, onRecoverySettled: settle }).then(settle);
+    void locateReply(targetReply, { silent: true, onRecoverySettled: settle, routeRequest: request }).then(settle);
   }, [
     locateReply,
     canReadReplyWindow,

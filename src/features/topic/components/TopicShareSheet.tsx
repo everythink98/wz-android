@@ -11,7 +11,8 @@ import {
   Text,
   useWindowDimensions,
   View,
-  type ImageURISource
+  type ImageURISource,
+  type ScrollViewInstance
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { NavigationBackdropProvider, NavigationBackdropTarget } from '@/ui/navigation/NavigationGlass';
@@ -379,7 +380,7 @@ export function TopicShareSheet({
     [mediaContext, nodeSeekUserAgent, settings.fontScale]
   );
   const stackActions = windowWidth < 360 || settings.uiFontScale * systemFontScale > 1.3;
-  const scrollRef = useRef<ScrollView>(null);
+  const scrollRef = useRef<ScrollViewInstance>(null);
   const [operation, setOperation] = useState<'share' | 'save' | null>(null);
   const [capture] = useState(() => new TopicShareCaptureSession(setOperation));
   const [saved, setSaved] = useState(false);

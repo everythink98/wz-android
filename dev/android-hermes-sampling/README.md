@@ -27,7 +27,7 @@ node scripts/performance/android-hermes-returns.mjs --target $apk --runner $runn
 
 采集器复核两个已安装 APK 的哈希和同签身份，通过 instrumentation 状态回执导出压缩采样。保存目录内的 `instrumentation.txt` 可再次传给 `--transcript` 独立分析。结果包含每个实际采样时间、目标线程、映射后的源码位置和对应的 Back 动作。只在当前设备保留本地原始记录。
 
-在同轮记录系统 Back 分发与 SurfaceFlinger 呈现时，给采集命令加 `--perfetto`。输出目录包含 `return.pftrace` 和 `report.json`，用现有 trace processor 关联这两份记录。
+在同轮记录系统 Back 分发与 SurfaceFlinger 呈现时，给采集命令加 `--perfetto`。采集会在输出目录生成 return.pftrace 和 report.json。用现有 trace processor 关联两份记录。
 
 需要判断 Back 后 JS 线程是否在 CPU 上运行时，使用 `--perfetto-sched` 采集调度切换、线程唤醒与系统帧。只有确需定位 Skia 或 OpenGL 调用时才加 `--perfetto-gfx`。API 35 模拟器会为大量图形调用写入标记，详细追踪可显著改变帧耗时。记录系统呈现的采集会将实际配置保存为 `perfetto.pbtxt`。比较普通 Release 时使用同一配置，判断日常滚动手感时另做关闭 Perfetto 的同包对照。[Perfetto CPU 调度事件](https://perfetto.dev/docs/data-sources/cpu-scheduling) · [模拟器图形追踪开销](../../docs/performance/android-host-chain.md#重追踪会放大图形提交耗时)
 
@@ -37,7 +37,7 @@ python -B scripts/performance/android_hermes_return_windows.py --report "$captur
 
 ## 对齐和判读
 
-Hermes 的 `samples[].ts` 使用单调时钟微秒。系统 Back 的 `KeyEvent` 使用同一时钟的 uptime 毫秒，采集器保留注入前后及首页确认时刻。输出按输入前 100 ms、输入后 0–50、50–120 和 120–300 ms 分段，同时保留每个样本的实际相对时间。相邻的 monotonic 和 boottime 读数提供与同轮 Perfetto 裁切的偏移范围。比较具体显示帧时应使用同一次采集、同一 PID 和 Back 事件，并考虑毫秒事件时间的量化误差。首页可访问性确认是上界。
+Hermes 采样数组 `samples` 中每项的 `ts` 使用单调时钟微秒。系统 Back 的 `KeyEvent` 使用同一时钟的 uptime 毫秒，采集器保留注入前后及首页确认时刻。输出按输入前 100 ms、输入后 0–50、50–120 和 120–300 ms 分段，同时保留每个样本的实际相对时间。相邻的 monotonic 和 boottime 读数提供与同轮 Perfetto 裁切的偏移范围。比较具体显示帧时应使用同一次采集、同一 PID 和 Back 事件，并考虑毫秒事件时间的量化误差。首页可访问性确认是上界。
 
 分析仅接纳目标 PID 的 `mqt_v_js` 或 `mqt_js` 线程及冻结字节码函数范围内的坐标。原始回执还保留原生 HostFunction 和只有 `[root]` 的样本。HostFunction 的最近 JS 调用位置可由同一栈的上层坐标定位。判断只有根帧的时刻是否 CPU 空闲，需要同窗线程调度证据。Hermes 静态接口可能选中另一个运行时，空窗口、线程缺失与无法映射的帧均保留。没有可映射的返回样本时命令退出码为 2。
 

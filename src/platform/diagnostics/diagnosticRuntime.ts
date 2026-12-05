@@ -25,7 +25,7 @@ const installedTrackers = new WeakSet<
 
 function legacyExceptionManager(): ExceptionManager | undefined {
   try {
-    // RN 0.86's legacy renderer calls this internal entry directly, bypassing ErrorUtils and C++ listeners.
+    // ReactFiberErrorDialog calls this entry directly for renderer errors.
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const module = require('react-native/Libraries/Core/ExceptionsManager') as { default?: ExceptionManager };
     return typeof module.default?.handleException === 'function' ? module.default : undefined;

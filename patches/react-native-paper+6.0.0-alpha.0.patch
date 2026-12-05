@@ -1,5 +1,5 @@
 diff --git a/node_modules/react-native-paper/lib/module/components/ActivityIndicator.js b/node_modules/react-native-paper/lib/module/components/ActivityIndicator.js
-index 9806da3c..8adcda3c 100644
+index 9806da3..8adcda3 100644
 --- a/node_modules/react-native-paper/lib/module/components/ActivityIndicator.js
 +++ b/node_modules/react-native-paper/lib/module/components/ActivityIndicator.js
 @@ -103,7 +103,7 @@ const ActivityIndicator = ({
@@ -12,7 +12,7 @@ index 9806da3c..8adcda3c 100644
      accessibilityState: {
        busy: animating
 diff --git a/node_modules/react-native-paper/lib/module/components/Button/Button.js b/node_modules/react-native-paper/lib/module/components/Button/Button.js
-index fd9076cd..447c83b7 100644
+index fd9076c..447c83b 100644
 --- a/node_modules/react-native-paper/lib/module/components/Button/Button.js
 +++ b/node_modules/react-native-paper/lib/module/components/Button/Button.js
 @@ -42,6 +42,7 @@ const Button = ({
@@ -40,7 +40,7 @@ index fd9076cd..447c83b7 100644
        },
        accessible: accessible,
 diff --git a/node_modules/react-native-paper/lib/module/components/TextInput/TextInput.js b/node_modules/react-native-paper/lib/module/components/TextInput/TextInput.js
-index 92f39712..cd06d578 100644
+index 92f3971..a04e8ca 100644
 --- a/node_modules/react-native-paper/lib/module/components/TextInput/TextInput.js
 +++ b/node_modules/react-native-paper/lib/module/components/TextInput/TextInput.js
 @@ -78,6 +78,7 @@ function TextInput(props) {
@@ -93,7 +93,7 @@ index 92f39712..cd06d578 100644
          })
        }), renderLeadingAccessory ? renderLeadingAccessory({
 diff --git a/node_modules/react-native-paper/lib/module/components/TextInput/constants.js b/node_modules/react-native-paper/lib/module/components/TextInput/constants.js
-index 81df454f..3106c7c9 100644
+index 81df454..287458a 100644
 --- a/node_modules/react-native-paper/lib/module/components/TextInput/constants.js
 +++ b/node_modules/react-native-paper/lib/module/components/TextInput/constants.js
 @@ -5,8 +5,6 @@ import { Easing } from 'react-native-reanimated';
@@ -162,7 +162,7 @@ index 81df454f..3106c7c9 100644
  /** Positive distance; apply sign in animation using `isRTL` from `useLocale`. */
  export const OUTLINED_LABEL_TRANSLATE_DISTANCE_WITH_ACCESSORY = ACCESSORY_SIZE + TEXT_INPUT_INPUT_WRAPPER_PADDING_HORIZONTAL - OUTLINED_LABEL_PADDING_HORIZONTAL;
 diff --git a/node_modules/react-native-paper/lib/module/components/TextInput/hooks.js b/node_modules/react-native-paper/lib/module/components/TextInput/hooks.js
-index 6451e70a..dcce2291 100644
+index 6451e70..21648e8 100644
 --- a/node_modules/react-native-paper/lib/module/components/TextInput/hooks.js
 +++ b/node_modules/react-native-paper/lib/module/components/TextInput/hooks.js
 @@ -1,8 +1,9 @@
@@ -355,7 +355,7 @@ index 6451e70a..dcce2291 100644
      counterText,
      accessibilityProps,
 diff --git a/node_modules/react-native-paper/lib/module/components/TextInput/styles.js b/node_modules/react-native-paper/lib/module/components/TextInput/styles.js
-index 4ba6b550..0a6f7113 100644
+index 4ba6b55..3527f46 100644
 --- a/node_modules/react-native-paper/lib/module/components/TextInput/styles.js
 +++ b/node_modules/react-native-paper/lib/module/components/TextInput/styles.js
 @@ -1,7 +1,7 @@
@@ -379,7 +379,7 @@ index 4ba6b550..0a6f7113 100644
    addendum: {
      flexDirection: 'row'
 diff --git a/node_modules/react-native-paper/lib/module/components/TextInput/utils.js b/node_modules/react-native-paper/lib/module/components/TextInput/utils.js
-index d003754d..cc8ecdde 100644
+index d003754..95a5168 100644
 --- a/node_modules/react-native-paper/lib/module/components/TextInput/utils.js
 +++ b/node_modules/react-native-paper/lib/module/components/TextInput/utils.js
 @@ -1,22 +1,15 @@
@@ -540,8 +540,90 @@ index d003754d..cc8ecdde 100644
    },
    //@ts-expect-error - RN’s defs are narrower than CSS and RNW does not ship TS extensions that fix that
    Platform.OS === 'web' && {
+diff --git a/node_modules/react-native-paper/lib/typescript/src/components/Searchbar.d.ts b/node_modules/react-native-paper/lib/typescript/src/components/Searchbar.d.ts
+index 2a96e8b..5fbfe19 100644
+--- a/node_modules/react-native-paper/lib/typescript/src/components/Searchbar.d.ts
++++ b/node_modules/react-native-paper/lib/typescript/src/components/Searchbar.d.ts
+@@ -1,6 +1,6 @@
+ import * as React from 'react';
+-import { Animated, TextInput } from 'react-native';
+-import type { ColorValue, GestureResponderEvent, StyleProp, TextInputProps, TextStyle, ViewStyle } from 'react-native';
++import { Animated } from 'react-native';
++import type { ColorValue, GestureResponderEvent, StyleProp, TextInputInstance, TextInputProps, TextStyle, ViewStyle } from 'react-native';
+ import type { IconSource } from './Icon';
+ import type { ThemeProp } from '../types';
+ interface Style {
+@@ -112,7 +112,7 @@ export type Props = TextInputProps & {
+     theme?: ThemeProp;
+     ref?: React.Ref<TextInputHandles>;
+ };
+-type TextInputHandles = Pick<TextInput, 'setNativeProps' | 'isFocused' | 'clear' | 'blur' | 'focus' | 'setSelection'>;
++type TextInputHandles = Pick<TextInputInstance, 'setNativeProps' | 'isFocused' | 'clear' | 'blur' | 'focus' | 'setSelection'>;
+ /**
+  * Searchbar is a simple input box where users can type search queries.
+  *
+diff --git a/node_modules/react-native-paper/lib/typescript/src/components/TextInput/TextInput.d.ts b/node_modules/react-native-paper/lib/typescript/src/components/TextInput/TextInput.d.ts
+index 1f3cced..0fc2c7a 100644
+--- a/node_modules/react-native-paper/lib/typescript/src/components/TextInput/TextInput.d.ts
++++ b/node_modules/react-native-paper/lib/typescript/src/components/TextInput/TextInput.d.ts
+@@ -1,6 +1,6 @@
+ import React from 'react';
+ import { TextInput as NativeTextInput } from 'react-native';
+-import type { TextInputProps as NativeTextInputProps } from 'react-native';
++import type { TextInputInstance, TextInputProps as NativeTextInputProps } from 'react-native';
+ import type { AccessibilityProps, BlurEvent, ColorValue, FocusEvent, StyleProp, TextStyle, ViewStyle } from 'react-native';
+ import type { AnimatedStyle } from 'react-native-reanimated';
+ import type { TextInputAccessoryProps } from './TextInputIcon';
+@@ -46,7 +46,7 @@ export type GetAccessibilityDataProps = {
+ };
+ export type TextInputVariant = 'filled' | 'outlined';
+ export type TextInputSharedApi = {
+-    input: React.RefObject<NativeTextInput | null>;
++    input: React.RefObject<TextInputInstance | null>;
+     theme: InternalTheme;
+     isFocused: boolean;
+     isRTL: boolean;
+@@ -69,7 +69,7 @@ export type SharedTextInputStyleData = {
+     trailingAccessoryStyles: StyleProp<ViewStyle>;
+ };
+ export type FilledTextInputHookData = SharedTextInputStyleData & {
+-    input: React.RefObject<NativeTextInput | null>;
++    input: React.RefObject<TextInputInstance | null>;
+     isDisabled: boolean;
+     hasError: boolean;
+     hasSuffix: boolean;
+@@ -82,7 +82,7 @@ export type FilledTextInputHookData = SharedTextInputStyleData & {
+     inputStyles: StyleProp<TextStyle>;
+ };
+ export type OutlinedTextInputHookData = SharedTextInputStyleData & {
+-    input: React.RefObject<NativeTextInput | null>;
++    input: React.RefObject<TextInputInstance | null>;
+     isDisabled: boolean;
+     hasError: boolean;
+     hasSuffix: boolean;
+@@ -96,7 +96,7 @@ export type OutlinedTextInputHookData = SharedTextInputStyleData & {
+ export type TextInputLayoutData = FilledTextInputHookData | OutlinedTextInputHookData;
+ export type TextInputLayoutState = Omit<TextInputLayoutData, 'input' | 'isDisabled' | 'hasError' | 'hasSuffix'>;
+ export type TextInputHookReturn = SharedTextInputStyleData & {
+-    input: React.RefObject<NativeTextInput | null>;
++    input: React.RefObject<TextInputInstance | null>;
+     isDisabled: boolean;
+     isEditable: boolean | undefined;
+     hasPrefix: boolean;
+@@ -125,9 +125,9 @@ export type TextInputHookReturn = SharedTextInputStyleData & {
+     focusInput: () => void;
+ };
+ export type TextInputRenderProps = React.ComponentPropsWithoutRef<typeof NativeTextInput> & {
+-    ref?: React.RefObject<NativeTextInput | null>;
++    ref?: React.RefObject<TextInputInstance | null>;
+ };
+-export type TextInputHandles = Pick<NativeTextInput, 'focus' | 'clear' | 'blur' | 'isFocused' | 'setNativeProps' | 'setSelection'>;
++export type TextInputHandles = Pick<TextInputInstance, 'focus' | 'clear' | 'blur' | 'isFocused' | 'setNativeProps' | 'setSelection'>;
+ export type TextInputProps = NativeTextInputProps & {
+     /**
+      * Imperative handle exposing a subset of native `TextInput` methods
 diff --git a/node_modules/react-native-paper/src/components/ActivityIndicator.tsx b/node_modules/react-native-paper/src/components/ActivityIndicator.tsx
-index 94369792..c4e32c88 100644
+index 9436979..c4e32c8 100644
 --- a/node_modules/react-native-paper/src/components/ActivityIndicator.tsx
 +++ b/node_modules/react-native-paper/src/components/ActivityIndicator.tsx
 @@ -145,7 +145,7 @@ const ActivityIndicator = ({
@@ -554,7 +636,7 @@ index 94369792..c4e32c88 100644
        accessibilityState={{ busy: animating }}
      >
 diff --git a/node_modules/react-native-paper/src/components/Button/Button.tsx b/node_modules/react-native-paper/src/components/Button/Button.tsx
-index b2a1a21f..d1999b0a 100644
+index b2a1a21..d1999b0 100644
 --- a/node_modules/react-native-paper/src/components/Button/Button.tsx
 +++ b/node_modules/react-native-paper/src/components/Button/Button.tsx
 @@ -172,6 +172,7 @@ const Button = ({
@@ -582,11 +664,48 @@ index b2a1a21f..d1999b0a 100644
          accessible={accessible}
          hitSlop={hitSlop}
          disabled={disabled}
+diff --git a/node_modules/react-native-paper/src/components/Searchbar.tsx b/node_modules/react-native-paper/src/components/Searchbar.tsx
+index a081b62..5f1d7e7 100644
+--- a/node_modules/react-native-paper/src/components/Searchbar.tsx
++++ b/node_modules/react-native-paper/src/components/Searchbar.tsx
+@@ -4,6 +4,7 @@ import type {
+   ColorValue,
+   GestureResponderEvent,
+   StyleProp,
++  TextInputInstance,
+   TextInputProps,
+   TextStyle,
+   ViewStyle,
+@@ -133,7 +134,7 @@ export type Props = TextInputProps & {
+ };
+ 
+ type TextInputHandles = Pick<
+-  TextInput,
++  TextInputInstance,
+   'setNativeProps' | 'isFocused' | 'clear' | 'blur' | 'focus' | 'setSelection'
+ >;
+ 
+@@ -190,7 +191,7 @@ const Searchbar = ({
+   const theme = useInternalTheme(themeOverrides);
+   const { direction } = useLocale();
+   const { colors, fonts } = theme as Theme;
+-  const root = React.useRef<TextInput>(null);
++  const root = React.useRef<TextInputInstance>(null);
+ 
+   React.useImperativeHandle(ref, () => ({
+     focus: () => root.current?.focus(),
 diff --git a/node_modules/react-native-paper/src/components/TextInput/TextInput.tsx b/node_modules/react-native-paper/src/components/TextInput/TextInput.tsx
-index 806dd458..c770464c 100644
+index 806dd45..57ecb35 100644
 --- a/node_modules/react-native-paper/src/components/TextInput/TextInput.tsx
 +++ b/node_modules/react-native-paper/src/components/TextInput/TextInput.tsx
-@@ -11,6 +11,7 @@ import type {
+@@ -5,12 +5,13 @@ import {
+   TextInput as NativeTextInput,
+   View,
+ } from 'react-native';
+-import type { TextInputProps as NativeTextInputProps } from 'react-native';
++import type { TextInputInstance, TextInputProps as NativeTextInputProps } from 'react-native';
+ import type {
+   AccessibilityProps,
    BlurEvent,
    ColorValue,
    FocusEvent,
@@ -619,14 +738,16 @@ index 806dd458..c770464c 100644
  };
  
  export type TextInputFlags = {
-@@ -73,6 +76,7 @@ export type GetAccessibilityDataProps = {
+@@ -73,7 +76,8 @@ export type GetAccessibilityDataProps = {
  export type TextInputVariant = 'filled' | 'outlined';
  
  export type TextInputSharedApi = {
+-  input: React.RefObject<NativeTextInput | null>;
 +  metrics: ReturnType<typeof getTextInputMetrics>;
-   input: React.RefObject<NativeTextInput | null>;
++  input: React.RefObject<TextInputInstance | null>;
    theme: InternalTheme;
    isFocused: boolean;
+   isRTL: boolean;
 @@ -82,13 +86,13 @@ export type TextInputSharedApi = {
    hasError: boolean;
    hasSuffix: boolean;
@@ -643,7 +764,34 @@ index 806dd458..c770464c 100644
    supportingTextStyles: StyleProp<TextStyle>;
    counterStyles: StyleProp<TextStyle>;
    prefixStyles: StyleProp<TextStyle>;
-@@ -167,6 +171,8 @@ export type TextInputHookReturn = SharedTextInputStyleData & {
+@@ -98,7 +102,7 @@ export type SharedTextInputStyleData = {
+ };
+ 
+ export type FilledTextInputHookData = SharedTextInputStyleData & {
+-  input: React.RefObject<NativeTextInput | null>;
++  input: React.RefObject<TextInputInstance | null>;
+   isDisabled: boolean;
+   hasError: boolean;
+   hasSuffix: boolean;
+@@ -112,7 +116,7 @@ export type FilledTextInputHookData = SharedTextInputStyleData & {
+ };
+ 
+ export type OutlinedTextInputHookData = SharedTextInputStyleData & {
+-  input: React.RefObject<NativeTextInput | null>;
++  input: React.RefObject<TextInputInstance | null>;
+   isDisabled: boolean;
+   hasError: boolean;
+   hasSuffix: boolean;
+@@ -134,7 +138,7 @@ export type TextInputLayoutState = Omit<
+ >;
+ 
+ export type TextInputHookReturn = SharedTextInputStyleData & {
+-  input: React.RefObject<NativeTextInput | null>;
++  input: React.RefObject<TextInputInstance | null>;
+   isDisabled: boolean;
+   isEditable: boolean | undefined;
+   hasPrefix: boolean;
+@@ -167,16 +171,18 @@ export type TextInputHookReturn = SharedTextInputStyleData & {
    onFocus: (e: FocusEvent) => void;
    onBlur: (e: BlurEvent) => void;
    focusInput: () => void;
@@ -652,6 +800,18 @@ index 806dd458..c770464c 100644
  };
  
  export type TextInputRenderProps = React.ComponentPropsWithoutRef<
+   typeof NativeTextInput
+ > & {
+-  ref?: React.RefObject<NativeTextInput | null>;
++  ref?: React.RefObject<TextInputInstance | null>;
+ };
+ 
+ export type TextInputHandles = Pick<
+-  NativeTextInput,
++  TextInputInstance,
+   'focus' | 'clear' | 'blur' | 'isFocused' | 'setNativeProps' | 'setSelection'
+ >;
+ 
 @@ -315,6 +321,7 @@ function TextInput(props: TextInputProps) {
      input,
      isDisabled,
@@ -709,7 +869,7 @@ index 806dd458..c770464c 100644
          )}
  
 diff --git a/node_modules/react-native-paper/src/components/TextInput/constants.ts b/node_modules/react-native-paper/src/components/TextInput/constants.ts
-index 52459327..53d8bd32 100644
+index 5245932..53d8bd3 100644
 --- a/node_modules/react-native-paper/src/components/TextInput/constants.ts
 +++ b/node_modules/react-native-paper/src/components/TextInput/constants.ts
 @@ -1,13 +1,9 @@
@@ -827,7 +987,7 @@ index 52459327..53d8bd32 100644
  /** Positive distance; apply sign in animation using `isRTL` from `useLocale`. */
  export const OUTLINED_LABEL_TRANSLATE_DISTANCE_WITH_ACCESSORY =
 diff --git a/node_modules/react-native-paper/src/components/TextInput/hooks.ts b/node_modules/react-native-paper/src/components/TextInput/hooks.ts
-index 1cc033fd..e5d62877 100644
+index 1cc033f..bb4fb78 100644
 --- a/node_modules/react-native-paper/src/components/TextInput/hooks.ts
 +++ b/node_modules/react-native-paper/src/components/TextInput/hooks.ts
 @@ -5,8 +5,8 @@ import {
@@ -836,8 +996,8 @@ index 1cc033fd..e5d62877 100644
  } from 'react';
 -import { TextInput as NativeTextInput } from 'react-native';
 -import type { BlurEvent, FocusEvent } from 'react-native';
-+import { StyleSheet, TextInput as NativeTextInput, useWindowDimensions } from 'react-native';
-+import type { BlurEvent, FocusEvent, LayoutChangeEvent } from 'react-native';
++import { StyleSheet, useWindowDimensions } from 'react-native';
++import type { BlurEvent, FocusEvent, LayoutChangeEvent, TextInputInstance } from 'react-native';
  
  import {
    interpolate,
@@ -961,7 +1121,16 @@ index 1cc033fd..e5d62877 100644
    };
  };
  
-@@ -254,6 +263,8 @@ const useTextInputLayout = ({
+@@ -187,7 +196,7 @@ const useTextInputInput = (
+ 
+ const useTextInputFocus = (
+   props: Pick<TextInputProps, 'onFocus' | 'onBlur'>,
+-  input: RefObject<NativeTextInput | null>,
++  input: RefObject<TextInputInstance | null>,
+   isDisabled: boolean,
+   { runFocusAnimation, runBlurAnimation }: TextInputAnimationHandlers,
+   getHasText: () => boolean
+@@ -254,20 +263,23 @@ const useTextInputLayout = ({
    flags,
    isFocused,
    animation,
@@ -970,7 +1139,9 @@ index 1cc033fd..e5d62877 100644
  }: {
    variant: TextInputVariant;
    props: TextInputProps;
-@@ -262,12 +273,13 @@ const useTextInputLayout = ({
+-  input: RefObject<NativeTextInput | null>;
++  input: RefObject<TextInputInstance | null>;
+   theme: InternalTheme;
    flags: TextInputFlags;
    isFocused: boolean;
    animation: TextInputAnimationState;
@@ -1007,6 +1178,15 @@ index 1cc033fd..e5d62877 100644
          },
          props
        );
+@@ -322,7 +336,7 @@ const useTextInputLayout = ({
+ export const useTextInput = (props: TextInputProps): TextInputHookReturn => {
+   const { ref, variant = 'filled', theme: themeOverride } = props;
+ 
+-  const input = useRef<NativeTextInput>(null);
++  const input = useRef<TextInputInstance>(null);
+   const init = useRef(false);
+ 
+   const theme = useInternalTheme(themeOverride);
 @@ -336,12 +350,25 @@ export const useTextInput = (props: TextInputProps): TextInputHookReturn => {
    const { hasValue, inputLength, getHasText, onChangeText } =
      useTextInputInput(props);
@@ -1052,7 +1232,7 @@ index 1cc033fd..e5d62877 100644
      counterText,
      accessibilityProps,
 diff --git a/node_modules/react-native-paper/src/components/TextInput/styles.ts b/node_modules/react-native-paper/src/components/TextInput/styles.ts
-index 0a65662a..6f77b570 100644
+index 0a65662..6f77b57 100644
 --- a/node_modules/react-native-paper/src/components/TextInput/styles.ts
 +++ b/node_modules/react-native-paper/src/components/TextInput/styles.ts
 @@ -8,9 +8,7 @@ import {
@@ -1075,7 +1255,7 @@ index 0a65662a..6f77b570 100644
    addendum: {
      flexDirection: 'row',
 diff --git a/node_modules/react-native-paper/src/components/TextInput/utils.ts b/node_modules/react-native-paper/src/components/TextInput/utils.ts
-index e8da1a4d..0f0d3afe 100644
+index e8da1a4..0f0d3af 100644
 --- a/node_modules/react-native-paper/src/components/TextInput/utils.ts
 +++ b/node_modules/react-native-paper/src/components/TextInput/utils.ts
 @@ -1,28 +1,20 @@
