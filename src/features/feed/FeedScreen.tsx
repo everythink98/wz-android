@@ -106,7 +106,8 @@ export const FeedScreen = memo(function FeedScreen({
   onLoadMore,
   onOpenTopic,
   onReadingFilterChange,
-  onRefresh
+  onRefresh,
+  onVerifyLinuxDo
 }: {
   active?: boolean;
   busy: boolean;
@@ -141,6 +142,7 @@ export const FeedScreen = memo(function FeedScreen({
   onOpenTopic: (topic: Topic) => void;
   onReadingFilterChange: (filter: ReadingFilter) => void;
   onRefresh: () => void;
+  onVerifyLinuxDo?: () => void;
 }) {
   const { styles, theme } = useReaderThemeStyles(createFeedStyles);
   const bottomBarHeight = useContext(BottomTabBarHeightContext) ?? 0;
@@ -510,9 +512,19 @@ export const FeedScreen = memo(function FeedScreen({
               scrollEventThrottle={64}
               {...FEED_LIST_PERFORMANCE_PROPS}
               ListHeaderComponent={
-                feedSource === 'all' && failedFeedSources?.length ? (
+                feedSource === 'all' && (onVerifyLinuxDo || failedFeedSources?.length) ? (
                   <View style={styles.feedListFooter}>
-                    {failedFeedSources.map((source) => (
+                    {onVerifyLinuxDo ? (
+                      <AppButton
+                        key="verify-linuxdo"
+                        testID="feed-verify-linuxdo"
+                        compact
+                        variant="ghost"
+                        label="验证 linux.do"
+                        onPress={() => canChangeFeedSelection() && onVerifyLinuxDo()}
+                      />
+                    ) : null}
+                    {failedFeedSources?.map((source) => (
                       <AppButton
                         key={source}
                         compact
@@ -629,6 +641,7 @@ export const FeedScreen = memo(function FeedScreen({
       showLoadingCover,
       onManageContentSources,
       onRefresh,
+      onVerifyLinuxDo,
       refreshing,
       renderFeedLoadingScene,
       renderTopicItem,

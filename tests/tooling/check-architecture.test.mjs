@@ -413,24 +413,8 @@ test('allows only the catalog owner to read product-map metadata, never producti
   }
 });
 
-test('rejects legacy files and unresolved imports without compatibility shells', () => {
-  const srcDir = architectureFixture({
-    'app/useDeferredNavigationTask.ts': 'export const deferred = true;',
-    'ui/theme/sharedStyles.ts': 'export const styles = true;',
-    'features/topic/screenHelpers.ts': 'export const helper = true;',
-    'features/search/controllerResults.ts': 'export const result = true;',
-    'features/account/sessionControllerHelpers.ts': 'export const session = true;',
-    'ui/components/AppControls.tsx': 'export const controls = true;',
-    'features/feed/FeedRoute.tsx': "import { aggregate } from '@/sources/aggregateRead'; export const feed = aggregate;"
-  });
-  const legacyIssues = analyzeArchitecture(srcDir).issues.filter((issue) => issue.code === 'legacy-path');
-
-  assert.equal(legacyIssues.length, 7);
-});
-
 test('rejects duplicate Account snapshot owners and epoch-scoped Account keys', () => {
   const srcDir = architectureFixture({
-    'domain/session/accountIdentityRuntime.ts': 'export const runtime = true;',
     'features/account/useSessionController.ts': 'const setSiteSessionStates = () => undefined;',
     'features/topic/controller.ts':
       "const client = { setQueryData() {} }; const accountQueryKeys = { snapshot: () => [] }; client.setQueryData(accountQueryKeys.snapshot('nodeseek'), {});",
@@ -439,7 +423,6 @@ test('rejects duplicate Account snapshot owners and epoch-scoped Account keys', 
   });
   const codes = analyzeArchitecture(srcDir).issues.map((issue) => issue.code);
 
-  assert.ok(codes.includes('legacy-path'));
   assert.ok(codes.includes('account-snapshot-owner'));
   assert.ok(codes.includes('account-query-key'));
 });

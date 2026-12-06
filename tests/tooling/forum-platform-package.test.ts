@@ -1,7 +1,10 @@
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { join } from 'node:path';
 import { XMLParser } from 'fast-xml-parser';
 import { describe, expect, it } from 'vitest';
 
+const nodeRequire = createRequire(import.meta.url);
 const native = (file: string) => readFileSync(`modules/forum-platform/android/${file}`, 'utf8');
 const xml = (file: string) => new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '' }).parse(native(file));
 
@@ -30,6 +33,44 @@ describe('forum platform Android packaging', () => {
       key: 'expo.webp.animated',
       value: 'true'
     });
+  });
+
+  it.each([undefined, '-Xmx2048m'])(
+    'sets the prebuild JVM limits from %s without losing other properties',
+    async (value) => {
+      const app = nodeRequire('../../app.json').expo;
+      expect(app.plugins).toContain('./plugins/withForumPlatform');
+      expect(app.plugins).not.toContain('./plugins/withAndroidGradleJvmMemory');
+      const withForumPlatform = nodeRequire('../../plugins/withForumPlatform');
+      const preserved = { type: 'property', key: 'android.useAndroidX', value: 'true' };
+      const properties = [preserved, ...(value ? [{ type: 'property', key: 'org.gradle.jvmargs', value }] : [])];
+      const config = withForumPlatform({ name: 'test', slug: 'test' });
+      const first = await config.mods.android.gradleProperties({ ...config, modResults: properties });
+      const second = await config.mods.android.gradleProperties(first);
+
+      expect(second.modResults).toEqual([
+        preserved,
+        { type: 'property', key: 'org.gradle.jvmargs', value: '-Xmx4096m -XX:MaxMetaspaceSize=1024m' },
+        { type: 'property', key: 'expo.webp.animated', value: 'true' },
+        { type: 'property', key: 'expo.android.cmakeObjectPathMax', value: '0' }
+      ]);
+    }
+  );
+
+  it('keeps runtime sources and test dependencies in the library, not generated App copies', () => {
+    for (const name of ['withDiagnosticJournal.js', 'withForumPlatform.js']) {
+      const plugin = readFileSync(join(process.cwd(), 'plugins', name), 'utf8');
+      expect(plugin).not.toContain('.kt');
+      expect(plugin).not.toContain('testImplementation');
+      expect(plugin).not.toContain('androidPackagePath');
+    }
+    const rules = readFileSync('modules/forum-platform/android/consumer-rules.pro', 'utf8');
+    expect(rules.split('\n').filter((line) => line.startsWith('-'))).toEqual([
+      '-dontwarn android.app.privatecompute.PccSandboxManager',
+      '-dontwarn android.net.http.Proxy$HttpConnectCallback',
+      '-dontwarn android.net.http.Proxy',
+      '-dontwarn android.net.http.ProxyOptions'
+    ]);
   });
 
   it('declares the Custom Tabs query and its direct AndroidX dependency in the library', () => {

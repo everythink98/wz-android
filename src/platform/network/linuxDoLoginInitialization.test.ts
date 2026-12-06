@@ -141,4 +141,35 @@ describe('linux.do page initialization handoff', () => {
     await expect(run()).rejects.toThrow('不支持读取');
     expect(vi.getTimerCount()).toBe(0);
   });
+
+  it('survives same-documentInstance SPA URL changes while rejecting a new timeOrigin reload', async () => {
+    const read = Promise.withResolvers<Awaited<ReturnType<typeof readManagedCookieHeader>>>();
+    vi.mocked(readManagedCookieHeader).mockReturnValueOnce(read.promise);
+    page = {
+      documentKey: 'https://linux.do/latest:1',
+      documentInstance: 'https://linux.do:1',
+      pageStatus: 'logged-in',
+      hasChallengeMarker: false,
+      hasSessionInitialization: false
+    };
+    const result = run();
+    await vi.advanceTimersByTimeAsync(100);
+    // SPA route change during polling (same documentInstance) must not abort initialization wait.
+    page = { ...page, documentKey: 'https://linux.do/:1', hasSessionInitialization: true };
+    await vi.advanceTimersByTimeAsync(100);
+    expect(readManagedCookieHeader).toHaveBeenCalledOnce();
+    // SPA route change while native cookie read is in flight (same documentInstance) still succeeds.
+    page = { ...page, documentKey: 'https://linux.do/categories:1' };
+    read.resolve({ status: 'ok', header: '_t=PRIVATE; _rt=PRIVATE' });
+    await expect(result).resolves.toBe(true);
+
+    // Real reload (new timeOrigin -> new documentInstance) still returns false.
+    const read2 = Promise.withResolvers<Awaited<ReturnType<typeof readManagedCookieHeader>>>();
+    vi.mocked(readManagedCookieHeader).mockReturnValueOnce(read2.promise);
+    const reloaded = run();
+    page = { ...page, documentKey: 'https://linux.do/latest:2', documentInstance: 'https://linux.do:2' };
+    read2.resolve({ status: 'ok', header: '_t=PRIVATE; _rt=PRIVATE' });
+    await expect(reloaded).resolves.toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
 });

@@ -93,6 +93,18 @@ describe('reader runtime state projection', () => {
     expect(next.counts.favorites).toBe(0);
     expect(next.history).toBe(current.history);
   });
+  it('validates settings while preserving all record memberships', () => {
+    const current = createEmptyReaderState();
+    const next = projectReaderCommand(current, { type: 'settings', patch: { fontScale: 100, theme: 'dark' } });
+    expect(next.settings.fontScale).toBe(1.4);
+    expect(next.settings.theme).toBe('dark');
+    expect(next.history).toBe(current.history);
+    expect(next.favorites).toBe(current.favorites);
+  });
+  it('unchanged settings preserve the current state', () => {
+    const current = createEmptyReaderState();
+    expect(projectReaderCommand(current, { type: 'settings', patch: { theme: current.settings.theme } })).toBe(current);
+  });
   it('enters existing recovery mode when local restore fails', async () => {
     const notify = vi.fn(),
       onLoaded = vi.fn();

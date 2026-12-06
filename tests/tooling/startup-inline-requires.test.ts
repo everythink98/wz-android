@@ -18,7 +18,6 @@ const worker = nativeRequire('@expo/metro-config/build/transform-worker/metro-tr
 const { getTransformFn } = nativeRequire('@expo/metro/metro/lib/transformHelpers');
 const root = path.resolve(__dirname, '../..');
 const defaults: ConfigT = getDefaultConfig(root);
-const candidate: ConfigT = nativeRequire('../../scripts/startup-inline-requires.metro.cjs');
 type Transformed = Awaited<ReturnType<typeof transform>>;
 type ModuleExports = Record<string, unknown>;
 
@@ -68,27 +67,8 @@ function evaluate(result: Transformed, load: (name: string) => ModuleExports) {
   return module.exports;
 }
 
-describe('experimental startup inline requires', () => {
-  it('preserves Expo transform options and keeps the bootstrap files eager', async () => {
-    const baseline = await defaults.transformer.getTransformOptions(
-      [],
-      { dev: false, platform: 'android' },
-      async () => []
-    );
-    const proposed = await candidate.transformer.getTransformOptions(
-      [],
-      { dev: false, platform: 'android' },
-      async () => []
-    );
-    expect({ ...proposed, transform: { ...proposed.transform, inlineRequires: false } }).toEqual(baseline);
-    expect(proposed.transform?.inlineRequires).toEqual({
-      blockList: Object.fromEntries(
-        ['index.ts', 'App.tsx', 'src/app/AppComposition.tsx'].map((file) => [path.join(root, file), true])
-      )
-    });
-  });
-
-  it('registers the background task immediately but evaluates worker dependencies only when it runs', async () => {
+describe('production startup Metro transform', () => {
+  it('registers the background task immediately and runs worker dependencies only when invoked', async () => {
     const filename = 'src/app/notificationBackgroundTask.ts';
     const proxyAuthority = 'src/platform/network/networkProxyAuthority.ts';
     const deferred = [
@@ -103,100 +83,98 @@ describe('experimental startup inline requires', () => {
       '@/platform/concurrency/keyedSerialRunner',
       './networkProxy'
     ];
-    for (const config of [defaults, candidate]) {
-      const modules = await productionTransform(config, [filename, proxyAuthority]);
-      const loads = new Set<string>();
-      let task: (() => Promise<unknown>) | undefined;
-      const settings = { contentSources: { nodeseek: true } };
-      const access = { identityKey: 'nodeseek:7', userId: '7' };
-      const snapshot: AccountSessionSnapshot = {
-        site: 'nodeseek',
-        status: 'logged-in',
-        cookieSummary: [],
-        isVerifying: false,
-        identityTrust: 'confirmed',
-        currentUser: { source: 'nodeseek', id: '7', username: 'fixture-user', url: 'https://www.nodeseek.com' }
-      };
-      const loadAccountSnapshot = vi.fn(async () => snapshot);
-      const listPage = vi.fn(async () => ({ quality: 'complete', items: [], cursor: null, hasMore: false }));
-      const applyProxy = vi.fn(async () => {});
-      const probeAccess = vi.fn(async () => access);
-      const clear = vi.fn();
-      const loadState = vi.fn();
-      const record = vi.fn();
-      const finish = vi.fn();
-      const runWorker = vi.fn(async (dependencies: NotificationWorkerDependencies<NotificationAdapterAccess>) => {
-        expect(dependencies.sources).toEqual(['nodeseek']);
-        expect(await dependencies.sourceAllowed('nodeseek')).toBe(true);
-        expect(dependencies.privateAccessAllowed).toBeTypeOf('function');
-        expect(await dependencies.privateAccessAllowed!('nodeseek', access.identityKey)).toBe(true);
-        await dependencies.network.restoreProxy();
-        expect(dependencies.network.probeAccess).toBe(probeAccess);
-        await dependencies.network.listPage('nodeseek', access, new AbortController().signal, 'next', 60);
-        expect(dependencies.store).toEqual({ clearForContentDisable: clear, load: loadState, record });
-        return { status: 'success', delivered: 0, failedSources: 0 };
-      });
-      const stubs: Record<string, ModuleExports> = {
-        'expo-background-task': { BackgroundTaskResult: { Success: 'success', Failed: 'failed' } },
-        'expo-task-manager': {
-          isTaskDefined: () => false,
-          defineTask: (_name: string, callback: typeof task) => {
-            task = callback;
-          }
-        },
-        '@/domain/reader/contentSourcePreferences': {
-          projectContentSourcePreferences: () => ({ notificationSources: ['nodeseek'] })
-        },
-        '@/platform/storage/readerDataStore': {
-          withReaderSettings: (run: (read: () => Promise<typeof settings>) => Promise<unknown>) =>
-            run(async () => settings)
-        },
-        '@/platform/storage/accountSessionStore': { loadAccountSessionSnapshot: loadAccountSnapshot },
-        '@/platform/notifications/notificationSourceLifecycle': {
-          notificationSourceLifecycles: createNotificationSourceLifecycleRegistry()
-        },
-        '@/domain/session/siteSessionState': { accountSessionAccess },
-        '@/platform/concurrency/keyedSerialRunner': { createKeyedSerialRunner },
-        './networkProxy': {
-          enabledNetworkProxyProfile: () => null,
-          loadNetworkProxyState: async () => ({ enabled: false }),
-          applyNetworkProxy: applyProxy
-        },
-        '@/platform/notifications/notificationSystem': { NOTIFICATION_BACKGROUND_TASK: 'background' },
-        '@/platform/notifications/notificationStore': {
-          notificationWorkerStore: { clearForContentDisable: clear, load: loadState, record }
-        },
-        '@/platform/diagnostics/diagnostics': {
-          beginDiagnosticTrace: () => ({}),
-          markDiagnosticStage: vi.fn(),
-          finishDiagnosticTrace: finish
-        },
-        '@/platform/diagnostics/diagnosticPolicy': { normalizeDiagnosticReason: () => 'unknown' },
-        '@/sources/notificationBackgroundAccess': { probeBackgroundNotificationAccess: probeAccess },
-        '@/sources/notificationAdapters': { notificationAdapters: { nodeseek: { listPage } } },
-        '@/platform/notifications/notificationWorker': { runNotificationBackgroundWorker: runWorker },
-        '@/platform/notifications/notificationWorkerDeadline': { createNotificationWorkerDeadline }
-      };
-      const load = (name: string): ModuleExports => {
-        loads.add(name);
-        if (name === '@/platform/network/networkProxyAuthority') return evaluate(modules.get(proxyAuthority)!, load);
-        if (name.startsWith('@babel/runtime/')) return nativeRequire(name);
-        if (!(name in stubs)) throw new Error(`Unexpected background dependency ${name}`);
-        return stubs[name];
-      };
-      evaluate(modules.get(filename)!, load);
-      expect(task).toBeTypeOf('function');
-      expect(loads.has('@/domain/notifications/notificationQuality')).toBe(false);
-      expect(deferred.filter((name) => loads.has(name))).toEqual(config === candidate ? [] : deferred);
-      expect(loadAccountSnapshot).not.toHaveBeenCalled();
-      expect(await task!()).toBe('success');
-      expect(loadAccountSnapshot).toHaveBeenCalledExactlyOnceWith('nodeseek');
-      expect(runWorker).toHaveBeenCalledTimes(1);
-      expect(applyProxy).toHaveBeenCalledExactlyOnceWith(null);
-      expect(listPage).toHaveBeenCalledExactlyOnceWith({ ...access, cursor: 'next', limit: 60 });
-      expect(finish).toHaveBeenCalledWith(expect.anything(), 'success', { delivered: 0, failedSources: 0 });
-      expect(deferred.every((name) => loads.has(name))).toBe(true);
-    }
+    const modules = await productionTransform(defaults, [filename, proxyAuthority]);
+    const loads = new Set<string>();
+    let task: (() => Promise<unknown>) | undefined;
+    const settings = { contentSources: { nodeseek: true } };
+    const access = { identityKey: 'nodeseek:7', userId: '7' };
+    const snapshot: AccountSessionSnapshot = {
+      site: 'nodeseek',
+      status: 'logged-in',
+      cookieSummary: [],
+      isVerifying: false,
+      identityTrust: 'confirmed',
+      currentUser: { source: 'nodeseek', id: '7', username: 'fixture-user', url: 'https://www.nodeseek.com' }
+    };
+    const loadAccountSnapshot = vi.fn(async () => snapshot);
+    const listPage = vi.fn(async () => ({ quality: 'complete', items: [], cursor: null, hasMore: false }));
+    const applyProxy = vi.fn(async () => {});
+    const probeAccess = vi.fn(async () => access);
+    const clear = vi.fn();
+    const loadState = vi.fn();
+    const record = vi.fn();
+    const finish = vi.fn();
+    const runWorker = vi.fn(async (dependencies: NotificationWorkerDependencies<NotificationAdapterAccess>) => {
+      expect(dependencies.sources).toEqual(['nodeseek']);
+      expect(await dependencies.sourceAllowed('nodeseek')).toBe(true);
+      expect(dependencies.privateAccessAllowed).toBeTypeOf('function');
+      expect(await dependencies.privateAccessAllowed!('nodeseek', access.identityKey)).toBe(true);
+      await dependencies.network.restoreProxy();
+      expect(dependencies.network.probeAccess).toBe(probeAccess);
+      await dependencies.network.listPage('nodeseek', access, new AbortController().signal, 'next', 60);
+      expect(dependencies.store).toEqual({ clearForContentDisable: clear, load: loadState, record });
+      return { status: 'success', delivered: 0, failedSources: 0 };
+    });
+    const stubs: Record<string, ModuleExports> = {
+      'expo-background-task': { BackgroundTaskResult: { Success: 'success', Failed: 'failed' } },
+      'expo-task-manager': {
+        isTaskDefined: () => false,
+        defineTask: (_name: string, callback: typeof task) => {
+          task = callback;
+        }
+      },
+      '@/domain/reader/contentSourcePreferences': {
+        projectContentSourcePreferences: () => ({ notificationSources: ['nodeseek'] })
+      },
+      '@/platform/storage/readerDataStore': {
+        withReaderSettings: (run: (read: () => Promise<typeof settings>) => Promise<unknown>) =>
+          run(async () => settings)
+      },
+      '@/platform/storage/accountSessionStore': { loadAccountSessionSnapshot: loadAccountSnapshot },
+      '@/platform/notifications/notificationSourceLifecycle': {
+        notificationSourceLifecycles: createNotificationSourceLifecycleRegistry()
+      },
+      '@/domain/session/siteSessionState': { accountSessionAccess },
+      '@/platform/concurrency/keyedSerialRunner': { createKeyedSerialRunner },
+      './networkProxy': {
+        enabledNetworkProxyProfile: () => null,
+        loadNetworkProxyState: async () => ({ enabled: false }),
+        applyNetworkProxy: applyProxy
+      },
+      '@/platform/notifications/notificationSystem': { NOTIFICATION_BACKGROUND_TASK: 'background' },
+      '@/platform/notifications/notificationStore': {
+        notificationWorkerStore: { clearForContentDisable: clear, load: loadState, record }
+      },
+      '@/platform/diagnostics/diagnostics': {
+        beginDiagnosticTrace: () => ({}),
+        markDiagnosticStage: vi.fn(),
+        finishDiagnosticTrace: finish
+      },
+      '@/platform/diagnostics/diagnosticPolicy': { normalizeDiagnosticReason: () => 'unknown' },
+      '@/sources/notificationBackgroundAccess': { probeBackgroundNotificationAccess: probeAccess },
+      '@/sources/notificationAdapters': { notificationAdapters: { nodeseek: { listPage } } },
+      '@/platform/notifications/notificationWorker': { runNotificationBackgroundWorker: runWorker },
+      '@/platform/notifications/notificationWorkerDeadline': { createNotificationWorkerDeadline }
+    };
+    const load = (name: string): ModuleExports => {
+      loads.add(name);
+      if (name === '@/platform/network/networkProxyAuthority') return evaluate(modules.get(proxyAuthority)!, load);
+      if (name.startsWith('@babel/runtime/')) return nativeRequire(name);
+      if (!(name in stubs)) throw new Error(`Unexpected background dependency ${name}`);
+      return stubs[name];
+    };
+    evaluate(modules.get(filename)!, load);
+    expect(task).toBeTypeOf('function');
+    expect(loads.has('@/domain/notifications/notificationQuality')).toBe(false);
+    expect(deferred.filter((name) => loads.has(name))).toEqual(deferred);
+    expect(loadAccountSnapshot).not.toHaveBeenCalled();
+    expect(await task!()).toBe('success');
+    expect(loadAccountSnapshot).toHaveBeenCalledExactlyOnceWith('nodeseek');
+    expect(runWorker).toHaveBeenCalledTimes(1);
+    expect(applyProxy).toHaveBeenCalledExactlyOnceWith(null);
+    expect(listPage).toHaveBeenCalledExactlyOnceWith({ ...access, cursor: 'next', limit: 60 });
+    expect(finish).toHaveBeenCalledWith(expect.anything(), 'success', { delivered: 0, failedSources: 0 });
+    expect(deferred.every((name) => loads.has(name))).toBe(true);
   });
 
   it('keeps diagnostic, task, notification and root registration ordered and configures Splash before rendering', async () => {
@@ -208,61 +186,54 @@ describe('experimental startup inline requires', () => {
       'src/app/notificationBackgroundTask.ts',
       'src/platform/diagnostics/diagnosticBootstrap.ts'
     ];
-    for (const config of [defaults, candidate]) {
-      const modules = await productionTransform(config, files);
-      const events: string[] = [];
-      const hide = vi.fn();
-      const stubs: Record<string, ModuleExports> = {
-        expo: { registerRootComponent: () => events.push('root') },
-        'expo-task-manager': { isTaskDefined: () => false, defineTask: () => events.push('task') },
-        'expo-splash-screen': {
-          preventAutoHideAsync: () => {
-            events.push('splash-prevent');
-            return Promise.resolve();
-          },
-          setOptions: (options: object) => {
-            expect(options).toEqual({ duration: 0, fade: false });
-            events.push('splash-options');
-          },
-          hide
+    const modules = await productionTransform(defaults, files);
+    const events: string[] = [];
+    const hide = vi.fn();
+    const stubs: Record<string, ModuleExports> = {
+      expo: { registerRootComponent: () => events.push('root') },
+      'expo-task-manager': { isTaskDefined: () => false, defineTask: () => events.push('task') },
+      'expo-splash-screen': {
+        preventAutoHideAsync: () => {
+          events.push('splash-prevent');
+          return Promise.resolve();
         },
-        '@/platform/notifications/notificationSystem': {
-          NOTIFICATION_BACKGROUND_TASK: 'background',
-          installMessageNotificationHandler: () => events.push('handler')
+        setOptions: (options: object) => {
+          expect(options).toEqual({ duration: 0, fade: false });
+          events.push('splash-options');
         },
-        './diagnosticFileStore': { initializeDiagnosticFileLogging: () => events.push('diagnostics') },
-        './startupTiming': { setStartupTimingRecorder: vi.fn(), recordStartupPhase: vi.fn() },
-        './nativeDiagnosticJournal': { nativeDiagnosticJournal: () => null }
-      };
-      const cache = new Map<string, ModuleExports>();
-      const load = (name: string, owner = 'index.ts'): ModuleExports => {
-        const relative = name.startsWith('@/')
-          ? `src/${name.slice(2)}`
-          : name.startsWith('.')
-            ? path.posix.join(path.posix.dirname(owner), name)
-            : name;
-        const file = files.find((entry) => entry === `${relative}.ts` || entry === `${relative}.tsx`);
-        if (file) {
-          if (!cache.has(file))
-            cache.set(
-              file,
-              evaluate(modules.get(file)!, (dependency) => load(dependency, file))
-            );
-          return cache.get(file)!;
-        }
-        if (name.startsWith('@babel/runtime/')) return nativeRequire(name);
-        return stubs[name] || {};
-      };
-      load('./index');
-      expect(events.filter((event) => !event.startsWith('splash-'))).toEqual([
-        'diagnostics',
-        'task',
-        'handler',
-        'root'
-      ]);
-      expect(events.filter((event) => event.startsWith('splash-'))).toEqual(['splash-prevent', 'splash-options']);
-      expect(events.indexOf('splash-options')).toBeLessThan(events.indexOf('root'));
-      expect(hide).not.toHaveBeenCalled();
-    }
+        hide
+      },
+      '@/platform/notifications/notificationSystem': {
+        NOTIFICATION_BACKGROUND_TASK: 'background',
+        installMessageNotificationHandler: () => events.push('handler')
+      },
+      './diagnosticFileStore': { initializeDiagnosticFileLogging: () => events.push('diagnostics') },
+      './startupTiming': { setStartupTimingRecorder: vi.fn(), recordStartupPhase: vi.fn() },
+      './nativeDiagnosticJournal': { nativeDiagnosticJournal: () => null }
+    };
+    const cache = new Map<string, ModuleExports>();
+    const load = (name: string, owner = 'index.ts'): ModuleExports => {
+      const relative = name.startsWith('@/')
+        ? `src/${name.slice(2)}`
+        : name.startsWith('.')
+          ? path.posix.join(path.posix.dirname(owner), name)
+          : name;
+      const file = files.find((entry) => entry === `${relative}.ts` || entry === `${relative}.tsx`);
+      if (file) {
+        if (!cache.has(file))
+          cache.set(
+            file,
+            evaluate(modules.get(file)!, (dependency) => load(dependency, file))
+          );
+        return cache.get(file)!;
+      }
+      if (name.startsWith('@babel/runtime/')) return nativeRequire(name);
+      return stubs[name] || {};
+    };
+    load('./index');
+    expect(events.filter((event) => !event.startsWith('splash-'))).toEqual(['diagnostics', 'task', 'handler', 'root']);
+    expect(events.filter((event) => event.startsWith('splash-'))).toEqual(['splash-prevent', 'splash-options']);
+    expect(events.indexOf('splash-options')).toBeLessThan(events.indexOf('root'));
+    expect(hide).not.toHaveBeenCalled();
   });
 });

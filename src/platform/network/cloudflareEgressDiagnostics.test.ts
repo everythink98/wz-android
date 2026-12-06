@@ -440,4 +440,41 @@ describe('Cloudflare verification egress diagnostics', () => {
     expect(test.probe.snapshot().fields.isSameEgress).toBe(true);
     expect(test.probe.snapshot().fields).not.toHaveProperty('probeCancelReason');
   });
+
+  it('allows same-document SPA URL changes with matching timeOrigin while rejecting new timeOrigin or foreign origin', async () => {
+    const spa = setup({
+      origin: 'https://linux.do',
+      href: 'https://linux.do/',
+      documentKey: 'https://linux.do/latest:123'
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(spa.browser).toHaveBeenCalledTimes(1);
+    expect(spa.messages[0]).toMatchObject({
+      type: 'linuxdo-egress-probe',
+      documentKey: 'https://linux.do/latest:123',
+      result: 'success'
+    });
+    expect(spa.finishes()[0]).toMatchObject({
+      outcome: 'success',
+      probeWebViewResult: 'success',
+      probeWebViewFailure: 'none',
+      isSameEgress: true
+    });
+    const reloaded = setup({
+      origin: 'https://linux.do',
+      href: 'https://linux.do/latest',
+      documentKey: 'https://linux.do/latest:124'
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reloaded.browser).not.toHaveBeenCalled();
+    expect(reloaded.finishes()[0]).toMatchObject({ probeWebViewFailure: 'document-mismatch' });
+    const foreign = setup({
+      origin: 'https://cdk.linux.do',
+      href: 'https://cdk.linux.do/login',
+      documentKey: 'https://linux.do/latest:123'
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(foreign.browser).not.toHaveBeenCalled();
+    expect(foreign.finishes()[0]).toMatchObject({ probeWebViewFailure: 'document-mismatch' });
+  });
 });

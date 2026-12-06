@@ -67,8 +67,10 @@ function traceSample(body: string, status: number): Sample {
 }
 
 function probeScript(probeId: string | number, documentKey: string) {
+  const clockSeparator = documentKey.lastIndexOf(':');
+  const documentClock = clockSeparator > 0 ? documentKey.slice(clockSeparator + 1) : '';
   return `(function () {
-    var id = ${JSON.stringify(probeId)}, documentKey = ${JSON.stringify(documentKey)};
+    var id = ${JSON.stringify(probeId)}, documentKey = ${JSON.stringify(documentKey)}, documentClock = ${JSON.stringify(documentClock)};
     var previous = window.__WZ_EGRESS_PROBE__;
     if (previous && previous.id === id && previous.documentKey === documentKey) return;
     if (previous && previous.cancel) previous.cancel();
@@ -84,7 +86,7 @@ function probeScript(probeId: string | number, documentKey: string) {
       settled = true; clearTimeout(timer); controller.abort();
     }};
     if (window.top !== window || location.origin !== 'https://linux.do' ||
-      String(location.href) + ':' + String(performance.timeOrigin || 0) !== documentKey) {
+      !documentClock || !(Number(documentClock) > 0) || String(performance.timeOrigin || 0) !== documentClock) {
       finish('invalid-response', { failure: 'document-mismatch' }); return;
     }
     timer = setTimeout(function () { finish('timeout', { failure: 'deadline' }); controller.abort(); }, ${DEADLINE_MS});

@@ -32,7 +32,8 @@ import { normalizeDiagnosticReason, type DiagnosticTrace } from '@/platform/diag
 import { isRecord, sortTopicsByTime } from '@/domain/forum/html';
 import {
   copySourceDiagnosticSummary,
-  mergeSourceDiagnosticSummaries
+  mergeSourceDiagnosticSummaries,
+  sourceDiagnosticSummary
 } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import { runForumSourceReadAggregateAttempt, runForumSourceReadAttempt } from './forumSourceReadAttempt';
 import {
@@ -563,6 +564,17 @@ export async function getFeed({
           items: selected,
           ...(forwardedTopicUpdates.length ? { topicUpdates: forwardedTopicUpdates } : {}),
           errors: mergeSettledSourceErrors(results, sources),
+          validSources: plans
+            .filter((plan, i) => {
+              const r = results[i];
+              return (
+                plan.kind === 'fetch' &&
+                r?.status === 'fulfilled' &&
+                !r.value.errors?.[plan.source] &&
+                sourceDiagnosticSummary(r.value)?.isParseEmpty !== true
+              );
+            })
+            .map((plan) => plan.source),
           hasMore: Boolean(nextCursor),
           ...(manualContinuation ? { manualContinuation: true } : {}),
           nextPage: nextCursor ? currentPage + 1 : null,

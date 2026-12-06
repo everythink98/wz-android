@@ -249,7 +249,6 @@ export function relatedNativeTasks(files) {
       'scripts/run-related-native-tests.mjs',
       'tests/tooling/native-test-plan.test.ts',
       'tests/tooling/native-unit-cases.test.ts',
-      'plugins/withAndroidGradleJvmMemory.js',
       'gradle.properties'
     ].includes(file)
   );

@@ -124,6 +124,8 @@ export const LINUXDO_WEBVIEW_PROBE_SCRIPT = `
   window.__WZ_LINUXDO_PAGE_OBSERVER__?.disconnect();
   if (window.__WZ_LINUXDO_SESSION_INIT_LISTENER__) {
     window.removeEventListener('wz-linuxdo-session-initialization', window.__WZ_LINUXDO_SESSION_INIT_LISTENER__);
+    window.removeEventListener('popstate', window.__WZ_LINUXDO_SESSION_INIT_LISTENER__);
+    window.removeEventListener('hashchange', window.__WZ_LINUXDO_SESSION_INIT_LISTENER__);
   }
   let previousState = '';
   const report = () => {
@@ -131,7 +133,8 @@ export const LINUXDO_WEBVIEW_PROBE_SCRIPT = `
   const hasLoggedOutMarker = Boolean(document.querySelector('.d-header .login-button, header .login-button, button.login-button'));
   const status = hasLoggedInMarker ? "logged-in" : hasLoggedOutMarker ? "logged-out" : "unknown";
   // Embedded Turnstile widgets can remain mounted after validation.
-  const hasChallengeMarker = Boolean(document.querySelector('#challenge-form, #cf-challenge-running'))
+  const hasChallengeMarker = Boolean(window._cf_chl_opt && typeof window._cf_chl_opt === 'object')
+    || Boolean(document.querySelector('#challenge-form, #cf-challenge-running, #challenge-stage'))
     || Array.from(document.querySelectorAll('.cf-turnstile, iframe[src^="https://challenges.cloudflare.com/"]')).some((widget) => {
       const rect = widget.getBoundingClientRect();
       const visibility = getComputedStyle(widget).visibility;
@@ -143,13 +146,14 @@ export const LINUXDO_WEBVIEW_PROBE_SCRIPT = `
       return true;
     });
   const hasSessionInitialization = window.__WZ_LINUXDO_SESSION_INITIALIZED__ === true;
-  const state = status + ':' + hasChallengeMarker + ':' + hasSessionInitialization;
+  const href = String(location.href || "");
+  const state = href + ':' + status + ':' + hasChallengeMarker + ':' + hasSessionInitialization;
   if (state === previousState) return;
   previousState = state;
   window.ReactNativeWebView.postMessage(JSON.stringify({
     type: "linuxdo-webview",
     probeId: Number.isInteger(probeId) && probeId > 0 ? probeId : undefined,
-    documentKey: String(location.href || "") + ":" + String(performance.timeOrigin || 0),
+    documentKey: href + ":" + String(performance.timeOrigin || 0),
     status,
     hasChallengeMarker,
     hasSessionInitialization,
@@ -161,7 +165,24 @@ export const LINUXDO_WEBVIEW_PROBE_SCRIPT = `
   observer.observe(document.documentElement, { subtree: true, childList: true, attributes: true, attributeFilter: ['class', 'id', 'src', 'style', 'hidden', 'width', 'height'] });
   window.__WZ_LINUXDO_PAGE_OBSERVER__ = observer;
   window.__WZ_LINUXDO_SESSION_INIT_LISTENER__ = report;
+  window.__WZ_LINUXDO_REPORT_ROUTE__ = report;
+  if (!window.__WZ_LINUXDO_HISTORY_PATCHED__ && window.history) {
+    window.__WZ_LINUXDO_HISTORY_PATCHED__ = true;
+    for (const method of ['pushState', 'replaceState']) {
+      const original = window.history[method];
+      if (typeof original !== 'function') continue;
+      try {
+        window.history[method] = function() {
+          const result = original.apply(this, arguments);
+          try { window.__WZ_LINUXDO_REPORT_ROUTE__?.(); } catch {}
+          return result;
+        };
+      } catch {}
+    }
+  }
   window.addEventListener('wz-linuxdo-session-initialization', report);
+  window.addEventListener('popstate', report);
+  window.addEventListener('hashchange', report);
   report();
 })();
 true;

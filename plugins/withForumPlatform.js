@@ -7,6 +7,8 @@ const {
 } = require('@expo/config-plugins');
 const { injectMainApplicationPackage } = require('./androidPackageRegistration');
 
+const GRADLE_JVM_ARGS = '-Xmx4096m -XX:MaxMetaspaceSize=1024m';
+
 module.exports = function withForumPlatform(config) {
   config = withAppBuildGradle(config, (mod) => {
     const rules = [
@@ -19,6 +21,7 @@ module.exports = function withForumPlatform(config) {
     return mod;
   });
   config = withGradleProperties(config, (config) => {
+    AndroidConfig.BuildProperties.updateAndroidBuildProperty(config.modResults, 'org.gradle.jvmargs', GRADLE_JVM_ARGS);
     AndroidConfig.BuildProperties.updateAndroidBuildProperty(config.modResults, 'expo.webp.animated', 'true');
     // Let CMake shorten object paths for the host's Ninja on Windows.
     AndroidConfig.BuildProperties.updateAndroidBuildProperty(config.modResults, 'expo.android.cmakeObjectPathMax', '0');

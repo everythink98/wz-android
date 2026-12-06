@@ -10,7 +10,7 @@ import {
 import { createAppStyles } from '@/app/styles';
 import { createSearchStyles } from '@/features/search/styles';
 import { createFeedStyles } from '@/features/feed/styles';
-import { createTopicStyles } from '@/features/topic/styles';
+import { createTopicStyles, createTopicTableStyles } from '@/features/topic/styles';
 import { createUserStyles } from '@/features/user/styles';
 import { createAccountHostStyles } from '@/features/account/accountHostStyles';
 import { createMoreStyles } from '@/features/more/styles';
@@ -32,7 +32,7 @@ vi.mock('react-native', () => ({
     currentHeight: 24
   },
   StyleSheet: {
-    hairlineWidth: 1,
+    hairlineWidth: 0.5,
     create: (styles: unknown) => styles
   }
 }));
@@ -240,5 +240,21 @@ describe('Android reader theme safety rails', () => {
     const styles = createAppStyles(theme);
 
     expect(styles.navItem).toMatchObject({ alignItems: 'stretch', flex: 1, minHeight: 48 });
+  });
+
+  it('lets FlashList stretch its width probe while rows keep content centered', () => {
+    const styles = createTopicStyles(createTheme(settings), resolveReaderStyleSettings(settings));
+
+    expect(styles.topicContentInner).not.toHaveProperty('alignItems');
+    expect(styles.topicListItemFrame).toMatchObject({ width: '100%', alignItems: 'center' });
+  });
+
+  it('gives the table perimeter the same single stroke as its cells', () => {
+    const theme = createTheme(settings);
+
+    expect(createTopicTableStyles(theme).htmlTableFrame).toMatchObject({
+      borderColor: theme.line,
+      borderWidth: 1
+    });
   });
 });

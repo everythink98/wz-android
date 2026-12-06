@@ -369,6 +369,7 @@ const smokeApkPath = path.join(
 if (releaseOptions['skip-verify']) {
   console.log('Explicit --skip-verify: using separately completed targeted regression; full verify is not run.');
   run('npm', ['test', '--', 'tests/tooling/patch-artifacts.test.ts']);
+  run('npm', ['run', 'build:composer']);
 } else {
   run('npm', ['run', 'verify']);
 }

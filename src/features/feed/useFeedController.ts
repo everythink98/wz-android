@@ -57,11 +57,19 @@ import {
   type FirstPageInfiniteQueryOptions
 } from '@/platform/query/useFirstPageInfiniteQuery';
 import { createFeedRefreshIntent } from './feedRefreshIntent';
+import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 
 type FeedPageParam = PagePosition;
 type FeedPage = FeedResponse & FeedPageParam;
 type FeedRead = { queryKey: ReturnType<typeof forumQueryKeys.feed>; plan: ForumReadPlan | AggregateForumReadPlan };
 type FeedSnapshot = { read: FeedRead; data: InfiniteData<FeedPage> };
+type LinuxDoSettlement = {
+  scope: string;
+  at: number;
+  error?: SourceErrorInfo;
+  nextParam?: FeedPageParam;
+  promptAt?: number;
+};
 
 const emptyFeedPages: FeedPage[] = [];
 const emptyMembership: ReaderView['history'] = {};
@@ -108,13 +116,45 @@ function nextFeedPage(lastPage: FeedPage): FeedPageParam | undefined {
   return nextPagePosition(lastPage, lastPage);
 }
 
+const isLinuxDoVerify = (e?: SourceErrorInfo) => e?.kind === 'verification-required';
+const hasLinuxDoVerifyPage = (pages: readonly FeedPage[]) => pages.some((p) => isLinuxDoVerify(p.errors?.linuxdo));
+const omitLinuxDoVerify = (e: SourceErrors): SourceErrors =>
+  isLinuxDoVerify(e.linuxdo) ? Object.fromEntries(Object.entries(e).filter(([k]) => k !== 'linuxdo')) : e;
+const isOnlyLinuxDoVerify = (e: SourceErrors) =>
+  isLinuxDoVerify(e.linuxdo) && !Object.values(omitLinuxDoVerify(e)).some(Boolean);
+const hasValidLinuxDoRead = (r: FeedResponse, page: number) =>
+  r.validSources
+    ? r.validSources.includes('linuxdo')
+    : !r.errors?.linuxdo &&
+      sourceDiagnosticSummary(r)?.isParseEmpty !== true &&
+      (page === 1 || r.items.some((t) => t.source === 'linuxdo'));
+const loadMoreVerifyParam = (e: unknown) =>
+  e instanceof FeedQueryError && e.pageParam.page > 1 && isLinuxDoVerify(e.sourceErrors.linuxdo)
+    ? e.pageParam
+    : undefined;
+function deriveCachedLinuxDo(
+  scope: string,
+  pages: readonly FeedPage[],
+  q?: { status: string; error: unknown; dataUpdatedAt: number; errorUpdatedAt: number }
+): LinuxDoSettlement | undefined {
+  const qErr = q?.status === 'error' ? sourceErrorsFromFeedError('all', q.error).linuxdo : undefined;
+  if (isLinuxDoVerify(qErr)) {
+    const nextParam = hasLinuxDoVerifyPage(pages) ? undefined : loadMoreVerifyParam(q!.error);
+    return { scope, at: q!.errorUpdatedAt, error: qErr, nextParam };
+  }
+  const p = [...pages].reverse().find((x) => isLinuxDoVerify(x.errors?.linuxdo) || hasValidLinuxDoRead(x, x.page));
+  const e = p?.errors?.linuxdo;
+  return p && { scope, at: q?.dataUpdatedAt ?? 0, error: isLinuxDoVerify(e) ? e : undefined };
+}
+
 function validateFeedPage(source: FeedSource, pageParam: FeedPageParam, response: FeedResponse): FeedPage {
   const errors = response.errors || {};
   const diagnostic = sourceDiagnosticSummary(response);
   const loadMore = pageParam.page > 1;
   const parseEmpty = diagnostic?.isParseEmpty === true && (loadMore || Number(diagnostic.validCount || 0) === 0);
   const rejectsPartial =
-    Object.keys(errors).length > 0 && (source !== 'all' || loadMore || response.items.length === 0);
+    Object.keys(errors).length > 0 &&
+    (source !== 'all' || response.items.length === 0 || (loadMore && !isOnlyLinuxDoVerify(errors)));
   if (parseEmpty) {
     throw new FeedQueryError(
       loadMore ? '加载下一页失败：返回内容无法解析，请重试。' : `${sourceLabel(source)} 返回内容无法解析，请重试。`,
@@ -131,7 +171,7 @@ function validateFeedPage(source: FeedSource, pageParam: FeedPageParam, response
 
 function mergeFeedPages(pages: FeedPage[], source: FeedSource) {
   const lastPage = pages.at(-1);
-  if (!lastPage) return { errors: {}, hasMore: false, items: [], nextPage: null };
+  if (!lastPage) return { errors: {} as SourceErrors, hasMore: false, items: [], nextPage: null };
   const merged = mergeTopics([], pages.length === 1 ? lastPage.items : pages.flatMap((page) => page.items));
   const hasUpdates = pages.some((page) => Boolean(page.topicUpdates?.length));
   let items = merged;
@@ -158,7 +198,7 @@ function mergeFeedPages(pages: FeedPage[], source: FeedSource) {
   }
   return {
     ...lastPage,
-    errors: pages.reduce((errors, page) => ({ ...errors, ...page.errors }), {}),
+    errors: pages.reduce<SourceErrors>((errors, page) => ({ ...errors, ...page.errors }), {}),
     items
   };
 }
@@ -181,6 +221,7 @@ function safeFeedSnapshot(previous: FeedSnapshot | undefined, current: FeedRead)
     errors: Object.fromEntries(
       Object.entries(page.errors || {}).filter(([source]) => retainedSources.has(source as Source))
     ),
+    ...(page.validSources && { validSources: page.validSources.filter((s) => retainedSources.has(s)) }),
     hasMore: false,
     items: page.items.filter((topic) => retainedSources.has(topic.source)),
     ...(page.topicUpdates
@@ -204,7 +245,11 @@ function firstSourceError(errors: SourceErrors): SourceErrorInfo | undefined {
   return Object.values(errors).find(Boolean);
 }
 
-export function feedOutcomeKind(itemCount: number, errors: SourceErrors): SourceLoadOutcomeKind {
+export function feedOutcomeKind(
+  itemCount: number,
+  errors: SourceErrors,
+  options?: { partialAuth?: boolean }
+): SourceLoadOutcomeKind {
   const sourceErrors = Object.values(errors).filter((error): error is SourceErrorInfo => Boolean(error));
   if (
     sourceErrors.some(
@@ -212,7 +257,7 @@ export function feedOutcomeKind(itemCount: number, errors: SourceErrors): Source
         error.kind === 'login-required' || error.kind === 'login-expired' || error.kind === 'verification-required'
     )
   ) {
-    return 'auth';
+    return options?.partialAuth && itemCount > 0 ? 'partial' : 'auth';
   }
   if (sourceErrors.length) {
     return itemCount ? 'partial' : 'error';
@@ -254,6 +299,7 @@ export function useFeedController({
   readGateway: ReadGateway;
 }) {
   const queryClient = useQueryClient();
+  const getLinuxDoFeedScope = useLatestCallback(() => readGateway.getReadPlan('linuxdo', 'feed').cacheScope);
   const feedActive = active;
   const [previousLayoutKey, setPreviousLayoutKey] = useState(feedLayoutKey);
   const [feedSource, setFeedSource] = useState<FeedSource>('all');
@@ -292,6 +338,10 @@ export function useFeedController({
     [handledReadErrors, queryClient]
   );
   const handledPartialErrorsRef = useRef<unknown>(undefined);
+  const handledLinuxDoPromptAtRef = useRef(0);
+  const promptedLinuxDoGroupRef = useRef<object | null>(null);
+  const activeLinuxDoResumesRef = useRef(0);
+  const linuxDoRefreshRoundRef = useRef(0);
   const linuxDoBlock = useRef({ group: {}, at: 0 });
   useLayoutEffect(() => {
     linuxDoBlock.current = { group: {}, at: 0 };
@@ -395,6 +445,13 @@ export function useFeedController({
 
   const [feedSnapshot, setFeedSnapshot] = useState<FeedSnapshot>();
   const feedQueryHash = hashKey(feedQueryKey);
+  const mountedFeedRead = useRef<{ hash: string; layout: string } | null>(null);
+  useLayoutEffect(() => {
+    mountedFeedRead.current = feedSourceRequestEnabled ? { hash: feedQueryHash, layout: feedLayoutKey } : null;
+    return () => {
+      mountedFeedRead.current = null;
+    };
+  }, [feedLayoutKey, feedQueryHash, feedSourceRequestEnabled]);
   const activeFeedRead = useRef<{ hash: string; layout: string } | null>(null);
   useLayoutEffect(() => {
     activeFeedRead.current =
@@ -407,6 +464,45 @@ export function useFeedController({
     const current = activeFeedRead.current;
     return current?.hash === feedQueryHash && current.layout === feedLayoutKey ? current : null;
   }, [feedLayoutKey, feedQueryHash]);
+  const feedScope = hashKey([feedQueryHash, feedLayoutKey]);
+  const [linuxDoSettlement, setLinuxDoSettlement] = useState<LinuxDoSettlement>();
+  const linuxDoSettlementRef = useRef<LinuxDoSettlement | undefined>(undefined);
+  const commitLinuxDo = (next?: LinuxDoSettlement) => {
+    linuxDoSettlementRef.current = next;
+    setLinuxDoSettlement(next);
+  };
+  useLayoutEffect(() => {
+    if (linuxDoSettlementRef.current && linuxDoSettlementRef.current.scope !== feedScope) commitLinuxDo();
+  }, [feedScope]);
+  const settleAggregateLinuxDo = (p: FeedPageParam, response: FeedResponse, rejected?: unknown) => {
+    if (feedSource !== 'all' || !currentFeedRead()) return;
+    const scoped = linuxDoSettlementRef.current?.scope === feedScope ? linuxDoSettlementRef.current : undefined;
+    const qs = queryClient.getQueryState<InfiniteData<FeedPage>>(feedQueryKey);
+    const cached = qs?.data?.pages ?? emptyFeedPages;
+    const prior = scoped ?? deriveCachedLinuxDo(feedScope, cached, qs);
+    const at = Math.max(
+      Date.now(),
+      (prior?.at ?? 0) + 1,
+      linuxDoBlock.current.at + 1,
+      handledLinuxDoPromptAtRef.current + 1
+    );
+    const error = response.errors?.linuxdo;
+    if (isLinuxDoVerify(error)) {
+      const keep = rejected && p.page > 1 && !hasLinuxDoVerifyPage(cached) && !(prior?.error && !prior.nextParam);
+      const promptAt = activeLinuxDoResumesRef.current === 0 ? at : undefined;
+      return commitLinuxDo({ scope: feedScope, at, error, nextParam: keep ? p : undefined, promptAt });
+    }
+    if (!rejected && hasValidLinuxDoRead(response, p.page)) {
+      Object.assign(linuxDoBlock.current, { group: {}, at: 0 });
+      return commitLinuxDo({ scope: feedScope, at });
+    }
+    if (prior?.error && (!scoped || prior.promptAt || (p.page === 1 && !rejected && prior.nextParam)))
+      commitLinuxDo({
+        ...prior,
+        nextParam: p.page === 1 && !rejected ? undefined : prior.nextParam,
+        promptAt: undefined
+      });
+  };
   const nodeSeekReadScope = hashKey([feedLayoutKey, categoryFilter, feedFilter, sessionEpochs.nodeseek]);
   const nodeSeekReadOwner = useRef<object | null>(null);
   const nodeSeekReadActive = feedActive && feedSourceRequestEnabled && feedSource === 'nodeseek';
@@ -418,7 +514,10 @@ export function useFeedController({
   }, [nodeSeekReadActive, nodeSeekReadScope]);
   const feedOptions: FirstPageInfiniteQueryOptions<FeedPage, FeedPageParam> = {
     queryKey: feedQueryKey,
-    enabled: feedActive && feedEnabled,
+    enabled: feedEnabled,
+    subscribed: feedActive,
+    retryOnMount: false,
+    refetchOnMount: (query) => query.state.status !== 'error',
     initialPageParam: { page: 1 } satisfies FeedPageParam,
     queryFn: async ({ pageParam, signal }) => {
       const trace = beginDiagnosticTrace('feed', 'load', {
@@ -427,12 +526,13 @@ export function useFeedController({
         hasCursor: Boolean(pageParam.cursor),
         isLoadMore: pageParam.page > 1
       });
+      let response: FeedResponse | undefined;
       try {
         markDiagnosticStage(trace, 'guard', {
           source: feedSource,
           state: pageParam.page > 1 ? 'load-more' : 'initial'
         });
-        const response = await readGateway.getFeed(
+        response = await readGateway.getFeed(
           {
             source: feedSource,
             page: pageParam.page,
@@ -495,6 +595,7 @@ export function useFeedController({
           }
         );
         const page = validateFeedPage(feedSource, pageParam, response);
+        if (!signal.aborted) settleAggregateLinuxDo(pageParam, response);
         markDiagnosticStage(trace, 'apply', {
           source: feedSource,
           itemCount: page.items.length,
@@ -507,6 +608,7 @@ export function useFeedController({
         });
         return page;
       } catch (error) {
+        if (response && !signal.aborted) settleAggregateLinuxDo(pageParam, response, error);
         const sourceError = sourceErrorFromUnknown(feedSource, error);
         finishDiagnosticTrace(
           trace,
@@ -566,6 +668,9 @@ export function useFeedController({
     () => (feedSourceRequestEnabled && hasFeedData && lastPage ? nextFeedPage(lastPage) : undefined),
     [feedSourceRequestEnabled, hasFeedData, lastPage]
   );
+  const hasSiblingFeedSources = feedSource === 'all' && enabledFeedSources.some((source) => source !== 'linuxdo');
+  const canDeferLinuxDo = hasSiblingFeedSources && mergedFeed.items.length > 0;
+  const queryErrors = feedQuery.isError ? sourceErrorsFromFeedError(feedSource, feedQuery.error) : {};
   const loadMoreError = feedSourceRequestEnabled && feedQuery.isFetchNextPageError;
   useEffect(() => {
     if (feedSource === 'yaohuo' && feedQuery.isSuccess) {
@@ -626,66 +731,128 @@ export function useFeedController({
       }),
     [activeFeedState.items, appliedReadingFilter, filterFavorites, filterHistory, serverReading, yaohuoCategoryNames]
   );
+  const activeLinuxDo =
+    feedSource !== 'all' || !feedSourceRequestEnabled
+      ? undefined
+      : linuxDoSettlement?.scope === feedScope
+        ? linuxDoSettlement
+        : deriveCachedLinuxDo(feedScope, pages, feedQuery);
+  let effectiveErrors = feedQuery.isError ? queryErrors : mergedFeed.errors;
+  if (hasSiblingFeedSources && activeLinuxDo) {
+    if (activeLinuxDo.error) effectiveErrors = { linuxdo: activeLinuxDo.error, ...effectiveErrors };
+    else if (!feedQuery.isError) effectiveErrors = omitLinuxDoVerify(effectiveErrors);
+  }
   const settledFeedOutcomeKind = !feedSourceRequestEnabled
     ? 'empty'
     : waitingForReaderData || feedQuery.isPending || feedQuery.isFetching
       ? undefined
-      : feedOutcomeKind(
-          mergedFeed.items.length,
-          feedQuery.isError ? sourceErrorsFromFeedError(feedSource, feedQuery.error) : mergedFeed.errors
-        );
-  const resumeLinuxDoFeed = useCallback(
-    async (loadMore: boolean, signal?: AbortSignal): Promise<LinuxDoReadResumeOutcome> => {
-      const owner = currentFeedRead();
-      if (!owner || signal?.aborted) return 'stale';
-      const result = loadMore ? await feedQuery.fetchNextPage({ cancelRefetch: false }) : await refreshFeedFirstPage();
-      if (signal?.aborted || activeFeedRead.current !== owner) return 'stale';
-      claimReadError(feedQueryKey, result.error);
-      const errors = result.data?.pages.at(-1)?.errors || {};
-      handledPartialErrorsRef.current = errors;
-      if (errors.linuxdo) return sourceReadRecoveryOutcome('linuxdo', errors.linuxdo);
-      if (!result.isError) return 'completed';
-      const error =
-        result.error instanceof FeedQueryError ? result.error.sourceErrors.linuxdo || result.error : result.error;
-      return sourceReadRecoveryOutcome('linuxdo', error);
-    },
-    [claimReadError, currentFeedRead, feedQuery.fetchNextPage, feedQueryKey, refreshFeedFirstPage]
-  );
+      : feedOutcomeKind(mergedFeed.items.length, effectiveErrors, {
+          partialAuth:
+            hasSiblingFeedSources && (!feedQuery.isError || loadMoreError || isLinuxDoVerify(effectiveErrors.linuxdo))
+        });
 
+  const linuxDoClearedAt =
+    feedSource === 'linuxdo' && feedQuery.isSuccess && feedQuery.data.pages.every((p) => !p.errors?.linuxdo)
+      ? feedQuery.dataUpdatedAt
+      : activeLinuxDo && !activeLinuxDo.error && enabledFeedSources.includes('linuxdo')
+        ? activeLinuxDo.at
+        : 0;
+  useEffect(() => {
+    if (linuxDoBlock.current.at && feedActive && linuxDoClearedAt > linuxDoBlock.current.at)
+      Object.assign(linuxDoBlock.current, { group: {}, at: 0 });
+  }, [feedActive, linuxDoBlock, linuxDoClearedAt]);
+  const requestLinuxDoFeedRecovery = useLatestCallback(
+    (message: string, pageParam: FeedPageParam | undefined, at: number, explicit?: true) => {
+      const owner = currentFeedRead();
+      const mountedOwner = mountedFeedRead.current;
+      if (!owner || !mountedOwner) return;
+      const expectedScope = getLinuxDoFeedScope();
+      const expectedRound = linuxDoRefreshRoundRef.current;
+      const key = feedOptions.queryKey;
+      let completed = false;
+      const isCurrent = () =>
+        Boolean(
+          activeFeedRead.current &&
+          mountedFeedRead.current === mountedOwner &&
+          linuxDoRefreshRoundRef.current === expectedRound &&
+          getLinuxDoFeedScope() === expectedScope
+        );
+      const ownsRead = () => !completed && isCurrent();
+      linuxDoBlock.current.at = Math.max(linuxDoBlock.current.at, at);
+      promptedLinuxDoGroupRef.current = linuxDoBlock.current.group;
+      const hasValidReceipt = () => {
+        const cur = linuxDoSettlementRef.current;
+        return cur?.scope === feedScope && !cur.error && cur.at > at;
+      };
+      void showLinuxDoVerification(message, {
+        queryKey: key,
+        ...(explicit && { explicit }),
+        dismissalGroup: linuxDoBlock.current.group,
+        isCurrent,
+        resume: async (signal): Promise<LinuxDoReadResumeOutcome> => {
+          activeLinuxDoResumesRef.current += 1;
+          let res: Awaited<ReturnType<typeof resumeInfiniteQueryPage<FeedPage, FeedPageParam>>>;
+          try {
+            res = await resumeInfiniteQueryPage(
+              queryClient,
+              feedOptions,
+              (state) => {
+                if (feedSource !== 'all') return pageParam ? { kind: 'next', pageParam } : { kind: 'first' };
+                if (hasValidReceipt() && !isLinuxDoVerify(sourceErrorsFromFeedError('all', state.error).linuxdo))
+                  return { kind: 'settled' };
+                const n = state.data?.pages.length ? nextFeedPage(state.data.pages.at(-1)!) : undefined;
+                if (!n || hasLinuxDoVerifyPage(state.data!.pages)) return { kind: 'first' };
+                const cur = linuxDoSettlementRef.current;
+                const c = cur?.scope === feedScope ? cur.nextParam : (loadMoreVerifyParam(state.error) ?? pageParam);
+                return c && hashKey([n]) === hashKey([c]) ? { kind: 'next', pageParam: c } : { kind: 'first' };
+              },
+              ownsRead,
+              signal
+            );
+          } finally {
+            activeLinuxDoResumesRef.current -= 1;
+          }
+          if (res.kind === 'stale') return 'stale';
+          if (res.kind === 'failed') {
+            claimReadError(key, res.error);
+            const e = res.error instanceof FeedQueryError ? (res.error.sourceErrors.linuxdo ?? res.error) : res.error;
+            return sourceReadRecoveryOutcome('linuxdo', e);
+          }
+          const errs = queryClient.getQueryData<InfiniteData<FeedPage>>(key)?.pages.at(-1)?.errors || {};
+          handledPartialErrorsRef.current = errs;
+          if (errs.linuxdo) return sourceReadRecoveryOutcome('linuxdo', errs.linuxdo);
+          if (feedSource === 'all' && !hasValidReceipt()) return 'failed';
+          completed = true;
+          return 'completed';
+        }
+      });
+    }
+  );
+  const verifyLinuxDo = canDeferLinuxDo && feedSourceRequestEnabled && hasFeedData ? activeLinuxDo : undefined;
+  const promptAggregateLinuxDo = useLatestCallback((s: LinuxDoSettlement, explicit?: true) => {
+    if (!s.error) return;
+    const p = isLinuxDoVerify(mergedFeed.errors.linuxdo) ? undefined : s.nextParam;
+    const msg = `${p ? '加载下一页失败：' : ''}${s.error.message || 'linux.do 需要完成 Cloudflare 验证'}`;
+    requestLinuxDoFeedRecovery(msg, p, s.at, explicit);
+  });
+  const invokeVerifyLinuxDoFeed = useLatestCallback(() => {
+    if (verifyLinuxDo) promptAggregateLinuxDo(verifyLinuxDo, true);
+  });
   useEffect(() => {
     if (
-      linuxDoBlock.current.at &&
-      feedActive &&
-      (feedSource === 'linuxdo' || (feedSource === 'all' && enabledFeedSources.includes('linuxdo'))) &&
-      feedQuery.isSuccess &&
-      feedQuery.dataUpdatedAt > linuxDoBlock.current.at &&
-      feedQuery.data.pages.every((page) => !page.errors?.linuxdo)
-    ) {
-      linuxDoBlock.current.group = {};
-      linuxDoBlock.current.at = 0;
-    }
-  }, [
-    enabledFeedSources,
-    feedActive,
-    feedSource,
-    feedQuery.data,
-    feedQuery.dataUpdatedAt,
-    feedQuery.isSuccess,
-    linuxDoBlock
-  ]);
-  const requestLinuxDoFeedRecovery = useCallback(
-    (message: string, continuation: boolean, at: number) => {
-      linuxDoBlock.current.at = Math.max(linuxDoBlock.current.at, at);
-      const recovery: ReadRecovery = {
-        queryKey: feedQueryKey,
-        dismissalGroup: linuxDoBlock.current.group,
-        isCurrent: () => currentFeedRead() !== null,
-        resume: (signal) => resumeLinuxDoFeed(continuation, signal)
-      };
-      void showLinuxDoVerification(message, recovery);
-    },
-    [currentFeedRead, feedQueryKey, linuxDoBlock, resumeLinuxDoFeed, showLinuxDoVerification]
-  );
+      !feedActive ||
+      feedSource !== 'all' ||
+      !feedSourceRequestEnabled ||
+      feedQuery.isFetching ||
+      !activeLinuxDo?.error ||
+      !activeLinuxDo.promptAt ||
+      activeLinuxDo.promptAt <= handledLinuxDoPromptAtRef.current
+    )
+      return;
+    handledLinuxDoPromptAtRef.current = activeLinuxDo.promptAt;
+    if (promptedLinuxDoGroupRef.current === linuxDoBlock.current.group) return;
+    promptAggregateLinuxDo(activeLinuxDo);
+  }, [activeLinuxDo, feedActive, feedQuery.isFetching, feedSource, feedSourceRequestEnabled, promptAggregateLinuxDo]);
 
   const requestNodeSeekReadRecovery = useCallback(
     (
@@ -780,9 +947,15 @@ export function useFeedController({
     }
     const linuxDoMessage = linuxDoVerificationNavigationMessage(feedSource, errors);
     if (linuxDoMessage || (feedSource === 'linuxdo' && sourceError.kind === 'verification-required')) {
+      if (feedSource === 'all') {
+        const msg =
+          canDeferLinuxDo && !loadMoreError && formatSourceErrorMessages(omitLinuxDoVerify(errors), sourceLabel);
+        if (msg) notify(msg);
+        return;
+      }
       requestLinuxDoFeedRecovery(
         linuxDoMessage ? `${loadMorePrefix}${linuxDoMessage}` : message,
-        loadMoreError,
+        loadMoreError && feedQuery.error instanceof FeedQueryError ? feedQuery.error.pageParam : undefined,
         feedQuery.errorUpdatedAt
       );
       return;
@@ -796,12 +969,14 @@ export function useFeedController({
     if (!loadMoreError) notify(message);
   }, [
     claimReadError,
+    feedQuery.error,
     feedQuery.errorUpdatedAt,
     feedQuery.isFetching,
     feedQuery.isError,
     feedQueryKey,
     feedRead.plan,
     feedOptions,
+    canDeferLinuxDo,
     feedActive,
     feedSource,
     feedSourceRequestEnabled,
@@ -825,9 +1000,14 @@ export function useFeedController({
       return;
     }
     handledPartialErrorsRef.current = errors;
+    if (feedSource === 'all') {
+      const msg = formatSourceErrorMessages(omitLinuxDoVerify(errors), sourceLabel);
+      if (msg) notify(msg);
+      return;
+    }
     const linuxDoMessage = linuxDoVerificationNavigationMessage(feedSource, errors);
     if (linuxDoMessage) {
-      requestLinuxDoFeedRecovery(linuxDoMessage, false, feedQuery.dataUpdatedAt);
+      requestLinuxDoFeedRecovery(linuxDoMessage, undefined, feedQuery.dataUpdatedAt);
     } else {
       notify(formatSourceErrorMessages(errors, sourceLabel));
     }
@@ -859,8 +1039,13 @@ export function useFeedController({
     if (!owner) return;
     if (feedSource === 'yaohuo') yaohuoLoginPromptedRef.current = false;
     if (feedSource === 'all' || feedSource === 'linuxdo') {
+      linuxDoRefreshRoundRef.current += 1;
       linuxDoBlock.current.group = {};
       linuxDoBlock.current.at = 0;
+      handledLinuxDoPromptAtRef.current = Math.max(
+        handledLinuxDoPromptAtRef.current,
+        linuxDoSettlementRef.current?.promptAt ?? 0
+      );
     }
     const refresh = refreshIntent.begin();
     publishRefresh();
@@ -965,7 +1150,10 @@ export function useFeedController({
     feedFilter,
     feedFilters,
     feedOutcomeKind: settledFeedOutcomeKind,
-    feedRefreshFailed: feedQuery.isRefetchError && !feedQuery.isFetchNextPageError,
+    feedRefreshFailed:
+      feedQuery.isRefetchError &&
+      !feedQuery.isFetchNextPageError &&
+      !(canDeferLinuxDo && isOnlyLinuxDoVerify(queryErrors)),
     feedSource,
     loadFeed,
     readingFilter,
@@ -973,6 +1161,7 @@ export function useFeedController({
     setCategoryFilter,
     setFeedFilter,
     setReadingFilter,
-    shownFeedItems
+    shownFeedItems,
+    verifyLinuxDoFeed: verifyLinuxDo?.error ? invokeVerifyLinuxDoFeed : undefined
   };
 }

@@ -402,14 +402,19 @@ describe('linux.do login WebView probe script', () => {
     const pageWindow = window as typeof window & {
       __WZ_LINUXDO_PAGE_OBSERVER__?: MutationObserver;
       __WZ_LINUXDO_SESSION_INIT_LISTENER__?: EventListener;
+      __WZ_LINUXDO_REPORT_ROUTE__?: () => void;
     };
     pageWindow.__WZ_LINUXDO_PAGE_OBSERVER__?.disconnect();
     delete pageWindow.__WZ_LINUXDO_PAGE_OBSERVER__;
     if (pageWindow.__WZ_LINUXDO_SESSION_INIT_LISTENER__) {
       window.removeEventListener('wz-linuxdo-session-initialization', pageWindow.__WZ_LINUXDO_SESSION_INIT_LISTENER__);
+      window.removeEventListener('popstate', pageWindow.__WZ_LINUXDO_SESSION_INIT_LISTENER__);
+      window.removeEventListener('hashchange', pageWindow.__WZ_LINUXDO_SESSION_INIT_LISTENER__);
       delete pageWindow.__WZ_LINUXDO_SESSION_INIT_LISTENER__;
     }
+    delete pageWindow.__WZ_LINUXDO_REPORT_ROUTE__;
     Reflect.deleteProperty(window, '__WZ_LINUXDO_SESSION_INITIALIZED__');
+    Reflect.deleteProperty(window, '_cf_chl_opt');
     document.body.innerHTML = '';
     vi.restoreAllMocks();
   });
@@ -465,17 +470,89 @@ describe('linux.do login WebView probe script', () => {
         .ReactNativeWebView.postMessage;
       post.mockClear();
       window.history.replaceState(null, '', '/next-topic');
+      expect(post).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(post.mock.lastCall?.[0] || '{}')).toMatchObject({
+        status: 'unknown',
+        documentKey: expect.stringContaining('/next-topic:')
+      });
       document.body.appendChild(document.createElement('main'));
       await Promise.resolve();
-      expect(post).not.toHaveBeenCalled();
+      expect(post).toHaveBeenCalledTimes(1);
       document.body.innerHTML = '<header class="d-header"><button class="login-button">登录</button></header>';
       await Promise.resolve();
+      expect(post).toHaveBeenCalledTimes(2);
       expect(JSON.parse(post.mock.lastCall?.[0] || '{}')).toMatchObject({
         status: 'logged-out',
         documentKey: expect.stringContaining('/next-topic:')
       });
     } finally {
       window.history.replaceState(null, '', original);
+    }
+  });
+
+  it('reports pure URL-only SPA pushState, replaceState, popstate and hashchange without DOM mutations or double-wrapping', () => {
+    const dom = new JSDOM('<header class="d-header"><li class="current-user"></li></header>', {
+      url: 'https://linux.do/latest',
+      runScripts: 'outside-only'
+    });
+    loginProbeDocuments.push(dom);
+    try {
+      const page = dom.window;
+      const postMessage = vi.fn();
+      Object.defineProperty(page, 'ReactNativeWebView', { value: { postMessage } });
+      const origPush = page.history.pushState.bind(page.history);
+      const pushSpy = vi.fn((...args: Parameters<History['pushState']>) => {
+        origPush(...args);
+        return 'push-ok' as unknown as void;
+      });
+      page.history.pushState = pushSpy as unknown as History['pushState'];
+      page.eval(LINUXDO_WEBVIEW_PROBE_SCRIPT);
+      const wrappedPush = page.history.pushState;
+      const wrappedReplace = page.history.replaceState;
+      const messages = () => postMessage.mock.calls.map(([raw]) => JSON.parse(raw));
+      expect(messages()).toHaveLength(1);
+      expect(messages()[0].documentKey).toMatch(/^https:\/\/linux\.do\/latest:/);
+
+      postMessage.mockClear();
+      const pushResult = page.history.pushState(null, '', '/t/topic/1');
+      expect(pushResult).toBe('push-ok');
+      expect(messages()).toEqual([
+        expect.objectContaining({ documentKey: expect.stringMatching(/^https:\/\/linux\.do\/t\/topic\/1:/) })
+      ]);
+
+      page.history.replaceState(null, '', '/');
+      expect(messages()).toHaveLength(2);
+      expect(messages()[1].documentKey).toMatch(/^https:\/\/linux\.do\/:/);
+
+      page.location.hash = '#sec';
+      page.dispatchEvent(new page.HashChangeEvent('hashchange'));
+      expect(messages()).toHaveLength(3);
+      expect(messages()[2].documentKey).toMatch(/^https:\/\/linux\.do\/#sec:/);
+
+      origPush(null, '', '/pop-target');
+      page.dispatchEvent(new page.PopStateEvent('popstate'));
+      expect(messages()).toHaveLength(4);
+      expect(messages()[3].documentKey).toMatch(/^https:\/\/linux\.do\/pop-target:/);
+
+      // Re-inject on the same document: never double-wrap history or duplicate listeners.
+      page.eval(LINUXDO_WEBVIEW_PROBE_SCRIPT);
+      expect(page.history.pushState).toBe(wrappedPush);
+      expect(page.history.replaceState).toBe(wrappedReplace);
+      postMessage.mockClear();
+      page.history.pushState(null, '', '/after-reinject');
+      expect(messages()).toHaveLength(1);
+      page.history.replaceState(null, '', '/after-replace');
+      expect(messages()).toHaveLength(2);
+      origPush(null, '', '/after-pop');
+      page.dispatchEvent(new page.PopStateEvent('popstate'));
+      expect(messages()).toHaveLength(3);
+      page.location.hash = '#again';
+      page.dispatchEvent(new page.HashChangeEvent('hashchange'));
+      expect(messages()).toHaveLength(4);
+    } finally {
+      Reflect.get(dom.window, '__WZ_LINUXDO_PAGE_OBSERVER__')?.disconnect();
+      dom.window.close();
+      loginProbeDocuments.pop();
     }
   });
 
@@ -505,6 +582,17 @@ describe('linux.do login WebView probe script', () => {
       type: 'linuxdo-webview',
       status,
       ...(status === 'unknown' ? {} : { loggedIn: status === 'logged-in' })
+    });
+  });
+
+  it('detects Cloudflare managed challenge markers from _cf_chl_opt and #challenge-stage without false positives', () => {
+    expect(runLinuxDoLoginProbe('<div id="challenge-stage"></div>')).toMatchObject({ hasChallengeMarker: true });
+    Reflect.set(window, '_cf_chl_opt', { cvId: '3', cType: 'managed' });
+    expect(runLinuxDoLoginProbe('<main>Just a moment</main>')).toMatchObject({ hasChallengeMarker: true });
+    Reflect.set(window, '_cf_chl_opt', null);
+    expect(runLinuxDoLoginProbe('<header class="d-header"><li class="current-user"></li></header>')).toMatchObject({
+      status: 'logged-in',
+      hasChallengeMarker: false
     });
   });
 });

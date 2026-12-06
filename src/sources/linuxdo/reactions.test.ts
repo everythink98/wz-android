@@ -56,7 +56,7 @@ describe('linux.do reaction presentation', () => {
     ]);
   });
 
-  it('uses likeCount as a heart reaction only when heart is absent', () => {
+  it('handles items without siteExtension, avoids duplicating heart, and falls back to readable text for unknown reactions', () => {
     expect(
       linuxDoReactionStats({
         likeCount: 4,
@@ -67,17 +67,17 @@ describe('linux.do reaction presentation', () => {
     expect(
       linuxDoReactionStats({
         likeCount: 4,
-        reactionSummary: [{ id: 'heart', count: 4 }]
-      })
-    ).toHaveLength(1);
-  });
-
-  it('falls back to text for unknown custom reactions', () => {
-    expect(
-      linuxDoReactionStats({
-        reactionSummary: [{ id: 'unknown_custom', count: 1 }]
+        reactionSummary: [
+          { id: 'heart', count: 4 },
+          { id: 'unknown_custom', count: 1 }
+        ]
       })
     ).toEqual([
+      {
+        id: 'heart',
+        label: 'heart',
+        value: 4
+      },
       {
         id: 'unknown_custom',
         label: 'unknown custom',

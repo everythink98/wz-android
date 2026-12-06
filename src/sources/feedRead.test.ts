@@ -1532,6 +1532,7 @@ describe('feed read', () => {
 
     await expect(getFeed({ source: 'all', fetcher, includedSources: [] })).resolves.toEqual({
       errors: {},
+      validSources: [],
       hasMore: false,
       items: [],
       nextCursor: undefined,
@@ -2558,5 +2559,35 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
       type: 'level',
       label: '需等级'
     });
+  });
+
+  it('reports validSources accurately across fetches, buffer drains, and per-source parse_empty', async () => {
+    const row = (id: number) => `<div class="cell item"><a class="topic-link" href="/t/${id}">V${id}</a></div>`;
+    let emptySite: 'none' | 'linuxdo' | 'v2ex' = 'none';
+    const fetcher = vi.fn(async (input: string) => {
+      const { hostname, pathname, searchParams } = new URL(input);
+      if (hostname === 'www.v2ex.com') {
+        if (emptySite === 'v2ex') return new Response('<div id="Main"></div>');
+        const [b, tail] = pathname === '/' ? [200, '<a href="/recent">更多</a>'] : [150, ''];
+        return new Response(Array.from({ length: 9 }, (_, i) => row(b - i)).join('') + tail);
+      }
+      if (emptySite === 'linuxdo' || !searchParams.has('order')) return json({ topic_list: { topics: [] } });
+      const first = !searchParams.get('page');
+      const topics = first ? Array.from({ length: 9 }, (_, i) => linuxDoTopic(i + 1)) : [linuxDoTopic(101)];
+      return json({ topic_list: { topics, more_topics_url: first ? '/latest?order=created&page=1' : null } });
+    });
+    const opts = { source: 'all' as const, includedSources: ['v2ex', 'linuxdo'] as const, limit: 6, fetcher };
+    const p1 = await getFeed(opts);
+    expect({ v: p1.validSources, n: p1.items.length }).toEqual({ v: ['linuxdo', 'v2ex'], n: 6 });
+    fetcher.mockClear();
+    const p2 = await getFeed({ ...opts, page: p1.nextPage!, cursor: p1.nextCursor ?? undefined });
+    expect({ v: p2.validSources, n: p2.items.length, c: fetcher.mock.calls.length }).toEqual({ v: [], n: 6, c: 0 });
+    const p3 = await getFeed({ ...opts, page: p2.nextPage!, cursor: p2.nextCursor ?? undefined });
+    expect(p3.validSources).toContain('linuxdo');
+    expect(fetcher.mock.calls.some(([url]) => url.includes('linux.do'))).toBe(true);
+    emptySite = 'linuxdo';
+    expect((await getFeed(opts)).validSources).toEqual(['v2ex']);
+    emptySite = 'v2ex';
+    expect((await getFeed(opts)).validSources).toEqual(['linuxdo']);
   });
 });

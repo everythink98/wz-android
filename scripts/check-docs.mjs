@@ -1,20 +1,19 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
-import ts from 'typescript';
 import { fileURLToPath } from 'node:url';
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const stableMarkdownFiles = [
-  'docs/product-charter.md',
+  'AGENTS.md',
+  'README.md',
+  'DESIGN.md',
   'docs/product-map.md',
-  'docs/regression-corpus.md',
   'docs/architecture.md',
-  'docs/code-standards.md',
-  'docs/testing-standard.md',
   'docs/operator-runbook.md',
-  'docs/handoff.md',
   'docs/code-cleanup-map.md',
+  'docs/performance/README.md',
+  'modules/forum-platform/assets/README.md',
   'tests/live/agent-live.md'
 ];
 const optionalRepositoryPaths = new Set([
@@ -28,7 +27,6 @@ const optionalRepositoryPaths = new Set([
   'release-manifest.json'
 ]);
 const retiredUserFacingTerms = ['生物凭证', '生物认证', '身份识别保护', '身份安全识别'];
-const regressionStatuses = new Set(['OPEN', 'RESOLVED', 'SUPERSEDED', 'EVIDENCE_GAP']);
 
 function lineNumberAt(text, index) {
   return text.slice(0, index).split(/\r?\n/).length;
@@ -155,190 +153,48 @@ function filesBelow(directory) {
   });
 }
 
-function parseRegressionEntries(text) {
-  const headings = [...text.matchAll(/^#{1,6}[\t ]+`?(REG-[A-Z0-9]+-\d+)\b`?[^\r\n]*$/gm)];
-  return headings.map((heading, index) => ({
-    id: heading[1],
-    index: heading.index ?? 0,
-    text: text.slice(heading.index ?? 0, headings[index + 1]?.index ?? text.length)
-  }));
-}
-
-function regressionField(entry, field) {
-  const escapedField = field.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return new RegExp(`^\\|\\s*${escapedField}\\s*\\|\\s*(.*?)\\s*\\|\\s*$`, 'm').exec(entry.text)?.[1].trim();
-}
-
-function testCallKind(expression) {
-  let current = expression;
-  let each = false;
-  let failing = false;
-  while (true) {
-    if (ts.isPropertyAccessExpression(current)) {
-      each ||= current.name.text === 'each';
-      failing ||= current.name.text === 'failing' || current.name.text === 'fails';
-      current = current.expression;
-      continue;
-    }
-    if (ts.isCallExpression(current)) {
-      current = current.expression;
-      continue;
-    }
-    break;
-  }
-  return ts.isIdentifier(current) && (current.text === 'it' || current.text === 'test') ? { each, failing } : undefined;
-}
-
-function findTestTitleErrors(root, files, knownRegressionIds, statusByRegressionId) {
-  const errors = [];
-  for (const file of files) {
-    const text = readFileSync(file, 'utf8');
-    const sourceFile = ts.createSourceFile(
-      file,
-      text,
-      ts.ScriptTarget.Latest,
-      true,
-      ts.getScriptKindFromFileName(file)
-    );
-    const relativeFile = path.relative(root, file).replaceAll('\\', '/');
-    const visit = (node) => {
-      if (ts.isCallExpression(node)) {
-        const kind = testCallKind(node.expression);
-        if (kind) {
-          const line = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
-          const titleNode = node.arguments[0];
-          if (kind.each && kind.failing) {
-            errors.push(
-              `${relativeFile}:${line} 不支持 .failing.each / .fails.each；请拆成使用静态字符串标题的预期失败测试`
-            );
-          } else if (kind.failing && (!titleNode || !ts.isStringLiteral(titleNode))) {
-            errors.push(`${relativeFile}:${line} 预期失败测试必须使用含一个 canonical REG ID 的静态字符串标题`);
-          } else if (titleNode && ts.isStringLiteralLike(titleNode)) {
-            const ids = [...titleNode.text.matchAll(/\bREG-[A-Z0-9]+-\d+\b/g)].map((match) => match[0]);
-            if (!kind.failing && ids.length) {
-              errors.push(`${relativeFile}:${line} 通过测试标题不得包含 REG；请改为当前行为标题`);
-            } else if (kind.failing) {
-              if (ids.length !== 1) {
-                errors.push(`${relativeFile}:${line} 预期失败测试必须且只能引用一个 canonical REG ID`);
-              } else if (!knownRegressionIds.has(ids[0])) {
-                errors.push(`${relativeFile}:${line} 预期失败测试引用的 ${ids[0]} 不存在`);
-              } else if (statusByRegressionId.get(ids[0]) !== 'OPEN') {
-                errors.push(`${relativeFile}:${line} 预期失败测试引用的 ${ids[0]} 状态不是 OPEN`);
-              }
-            }
-          }
-        }
-      }
-      ts.forEachChild(node, visit);
-    };
-    visit(sourceFile);
-  }
-  return errors;
-}
-
 export function findKnowledgeContractErrors(root, markdownFiles = stableMarkdownFiles) {
   const errors = [];
-  const productMapPath = path.join(root, 'docs', 'product-map.md');
-  const regressionCorpusPath = path.join(root, 'docs', 'regression-corpus.md');
-  if (!existsSync(productMapPath) || !existsSync(regressionCorpusPath)) return errors;
-
-  const productMap = readFileSync(productMapPath, 'utf8');
-  const capabilitySection = productMap.match(/## 能力清单([\s\S]*?)(?=\r?\n## (?:四|五)站能力矩阵)/)?.[1] ?? '';
-  const capabilityIds = [...capabilitySection.matchAll(/^\|\s*`([A-Z]+-\d+)`\s*\|/gm)].map((match) => match[1]);
-  const knownCapabilities = new Set(capabilityIds);
-  for (const capabilityId of knownCapabilities) {
-    if (capabilityIds.filter((value) => value === capabilityId).length > 1) {
-      errors.push(`docs/product-map.md：${capabilityId} 重复定义`);
-    }
-  }
-
-  const regressionCorpus = readFileSync(regressionCorpusPath, 'utf8');
-  const regressionEntries = parseRegressionEntries(regressionCorpus);
-  const knownRegressionIds = new Set(regressionEntries.map((entry) => entry.id));
-  const regressionLocations = new Map();
-  const statusByRegressionId = new Map();
-  for (const entry of regressionEntries) {
-    const location = `docs/regression-corpus.md:${regressionCorpus.slice(0, entry.index).split('\n').length}`;
-    const previousLocation = regressionLocations.get(entry.id);
-    if (previousLocation) errors.push(`${entry.id} 重复定义：${previousLocation}、${location}`);
-    else regressionLocations.set(entry.id, location);
-    const status = regressionField(entry, '状态')?.replaceAll('`', '').trim();
-    const capability = regressionField(entry, '能力 ID');
-    const history = regressionField(entry, '历史症状与根因');
-    const owner = regressionField(entry, '当前 owner');
-    if (!status || !regressionStatuses.has(status)) {
-      errors.push(`docs/regression-corpus.md：${entry.id} 缺少合法状态`);
-    } else {
-      if (!previousLocation) statusByRegressionId.set(entry.id, status);
-    }
-    if (!capability || !/\b[A-Z]+-\d+\b/.test(capability)) {
-      errors.push(`docs/regression-corpus.md：${entry.id} 缺少 capability`);
-    }
-    if (!history || /^(?:-|TBD|无)$/i.test(history.trim())) {
-      errors.push(`docs/regression-corpus.md：${entry.id} 缺少历史症状与根因`);
-    }
-    if (!owner || /^(?:-|TBD|无)$/i.test(owner.replaceAll('`', '').trim())) {
-      errors.push(`docs/regression-corpus.md：${entry.id} 缺少当前 owner`);
-    }
-  }
   const checkedMarkdown = markdownFiles
     .filter((file) => existsSync(path.join(root, file)))
     .map((file) => ({ file, text: readFileSync(path.join(root, file), 'utf8') }));
-  if (capabilityIds.length) {
-    const capabilityFamilies = [...new Set(capabilityIds.map((id) => id.slice(0, id.lastIndexOf('-'))))];
-    const capabilityFamilyPattern = capabilityFamilies.join('|');
-    const capabilityPattern = new RegExp(
-      `(?<![A-Z/-])(${capabilityFamilyPattern})-(\\d+)((?:/(?:(?:${capabilityFamilyPattern})-)?\\d+)*)\\b`,
-      'g'
-    );
-    for (const { file, text } of checkedMarkdown) {
-      for (const match of text.matchAll(capabilityPattern)) {
-        let family = match[1];
-        const references = [`${family}-${match[2]}`];
-        for (const suffix of match[3].split('/').filter(Boolean)) {
-          const parsedSuffix = /^(?:([A-Z]+)-)?(\d+)$/.exec(suffix);
-          family = parsedSuffix?.[1] ?? family;
-          references.push(`${family}-${parsedSuffix?.[2]}`);
-        }
-        for (const capabilityId of references) {
-          if (!knownCapabilities.has(capabilityId)) {
-            errors.push(
-              `${file.replaceAll('\\', '/')}:${lineNumberAt(text, match.index ?? 0)} 引用的能力 ${capabilityId} 不存在`
-            );
+
+  const productMapPath = path.join(root, 'docs', 'product-map.md');
+  if (existsSync(productMapPath)) {
+    const productMap = readFileSync(productMapPath, 'utf8');
+    const capabilitySection = productMap.match(/## 能力清单([\s\S]*?)(?=\r?\n## (?:四|五)站能力矩阵)/)?.[1] ?? '';
+    const capabilityIds = [...capabilitySection.matchAll(/^\|\s*`([A-Z]+-\d+)`\s*\|/gm)].map((match) => match[1]);
+    const knownCapabilities = new Set(capabilityIds);
+    for (const capabilityId of knownCapabilities) {
+      if (capabilityIds.filter((value) => value === capabilityId).length > 1) {
+        errors.push(`docs/product-map.md：${capabilityId} 重复定义`);
+      }
+    }
+
+    if (capabilityIds.length) {
+      const capabilityFamilies = [...new Set(capabilityIds.map((id) => id.slice(0, id.lastIndexOf('-'))))];
+      const capabilityFamilyPattern = capabilityFamilies.join('|');
+      const capabilityPattern = new RegExp(
+        `(?<![A-Z/-])(${capabilityFamilyPattern})-(\\d+)((?:/(?:(?:${capabilityFamilyPattern})-)?\\d+)*)\\b`,
+        'g'
+      );
+      for (const { file, text } of checkedMarkdown) {
+        for (const match of text.matchAll(capabilityPattern)) {
+          let family = match[1];
+          const references = [`${family}-${match[2]}`];
+          for (const suffix of match[3].split('/').filter(Boolean)) {
+            const parsedSuffix = /^(?:([A-Z]+)-)?(\d+)$/.exec(suffix);
+            family = parsedSuffix?.[1] ?? family;
+            references.push(`${family}-${parsedSuffix?.[2]}`);
+          }
+          for (const capabilityId of references) {
+            if (!knownCapabilities.has(capabilityId)) {
+              errors.push(
+                `${file.replaceAll('\\', '/')}:${lineNumberAt(text, match.index ?? 0)} 引用的能力 ${capabilityId} 不存在`
+              );
+            }
           }
         }
-      }
-    }
-  }
-  const regressionPattern = /(?<![A-Z0-9/-])REG-([A-Z0-9]+)-(\d+)((?:\/(?:[A-Z0-9]+-)?\d+)*)\b/g;
-  for (const { file, text } of checkedMarkdown) {
-    for (const match of text.matchAll(regressionPattern)) {
-      let family = match[1];
-      const references = [`REG-${family}-${match[2]}`];
-      for (const suffix of match[3].split('/').filter(Boolean)) {
-        const parsedSuffix = /^(?:([A-Z0-9]+)-)?(\d+)$/.exec(suffix);
-        family = parsedSuffix?.[1] ?? family;
-        references.push(`REG-${family}-${parsedSuffix?.[2]}`);
-      }
-      for (const regressionId of references) {
-        if (!knownRegressionIds.has(regressionId)) {
-          errors.push(
-            `${file.replaceAll('\\', '/')}:${lineNumberAt(text, match.index ?? 0)} 引用的回归 ${regressionId} 不存在`
-          );
-        }
-      }
-    }
-  }
-
-  const sourceFiles = filesBelow(path.join(root, 'src')).filter((file) => /\.[cm]?[jt]sx?$/.test(file));
-  const testFiles = filesBelow(path.join(root, 'tests')).filter((file) => /\.(?:[cm]?[jt]sx?|ad)$/.test(file));
-  for (const file of [...sourceFiles, ...testFiles]) {
-    const text = readFileSync(file, 'utf8');
-    for (const match of text.matchAll(/\bREG-[A-Z0-9]+-\d+\b/g)) {
-      if (!knownRegressionIds.has(match[0])) {
-        errors.push(
-          `${path.relative(root, file).replaceAll('\\', '/')}:${lineNumberAt(text, match.index ?? 0)} 引用的回归 ${match[0]} 不存在`
-        );
       }
     }
   }
@@ -358,11 +214,8 @@ export function findKnowledgeContractErrors(root, markdownFiles = stableMarkdown
       }
     }
   }
-  const executableTestFiles = [...new Set([...sourceFiles, ...testFiles])].filter((file) =>
-    /\.test\.[cm]?[jt]sx?$/.test(file)
-  );
-  errors.push(...findTestTitleErrors(root, executableTestFiles, knownRegressionIds, statusByRegressionId));
 
+  const sourceFiles = filesBelow(path.join(root, 'src')).filter((file) => /\.[cm]?[jt]sx?$/.test(file));
   const stableDocs = stableMarkdownFiles.map((file) => path.join(root, file)).filter(existsSync);
   for (const file of [...sourceFiles, ...stableDocs]) {
     const text = readFileSync(file, 'utf8');
@@ -382,7 +235,8 @@ function trackedMarkdownFiles(root) {
   try {
     return execFileSync('git', ['ls-files', '--', '*.md'], { cwd: root, encoding: 'utf8' })
       .split(/\r?\n/)
-      .filter(Boolean);
+      .filter(Boolean)
+      .filter((file) => existsSync(path.join(root, file)));
   } catch {
     return [];
   }

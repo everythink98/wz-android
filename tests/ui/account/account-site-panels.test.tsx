@@ -1147,6 +1147,58 @@ describe('Account site panels', () => {
     expect(props.onSetLinuxDoWebViewError).toHaveBeenCalledWith(expect.stringContaining('503'), 1, 9);
   });
 
+  it('preserves HTTP 429 and 503 error prompts and manual check entry during returning while keeping 403 usable', async () => {
+    const props = linuxDoVerifyProps({
+      onForumDocument: jest.fn(),
+      recoveryPanel: { phase: 'web', dedicated: true, results: [{ kind: 'page', outcome: 'pending' }] }
+    });
+    const view = await render(<LinuxDoVerifyModal {...props} />);
+    await act(() => {
+      mockLoginWebViewProps.onLoadStart({ nativeEvent: { url: 'https://cdk.linux.do/login' } });
+      mockLoginWebViewProps.onLoadEnd({ nativeEvent: { url: 'https://cdk.linux.do/login' } });
+      mockLoginWebViewProps.onMessage({
+        nativeEvent: {
+          url: 'https://cdk.linux.do',
+          data: JSON.stringify({
+            type: 'linuxdo-webview',
+            documentKey: 'https://cdk.linux.do/login:1000',
+            hasChallengeMarker: false
+          })
+        }
+      });
+    });
+    expect(mockLoginWebViewProps.source.uri).toBe('https://linux.do/latest');
+    jest.mocked(props.onSetLinuxDoWebViewError).mockClear();
+
+    // Early 429 before onLoadStart does not match documentUrl yet (still https://cdk.linux.do/login).
+    await act(() =>
+      mockLoginWebViewProps.onHttpError({ nativeEvent: { url: 'https://linux.do/latest', statusCode: 429 } })
+    );
+    expect(props.onSetLinuxDoWebViewError).not.toHaveBeenCalled();
+
+    // Matching main-document 403 keeps the interactive challenge usable without an error banner.
+    await act(() => mockLoginWebViewProps.onLoadStart({ nativeEvent: { url: 'https://linux.do/latest' } }));
+    jest.mocked(props.onSetLinuxDoWebViewError).mockClear();
+    await act(() =>
+      mockLoginWebViewProps.onHttpError({ nativeEvent: { url: 'https://linux.do/latest', statusCode: 403 } })
+    );
+    expect(props.onSetLinuxDoWebViewError).not.toHaveBeenCalled();
+
+    // Matching main-document 429 and 503 during returning keep both error prompt and manual check entry.
+    await act(() =>
+      mockLoginWebViewProps.onHttpError({ nativeEvent: { url: 'https://linux.do/latest', statusCode: 429 } })
+    );
+    expect(props.onSetLinuxDoWebViewError).toHaveBeenCalledWith(expect.stringContaining('429'), 1, 5);
+    expect(view.getByLabelText('检测并继续')).toBeTruthy();
+
+    jest.mocked(props.onSetLinuxDoWebViewError).mockClear();
+    await act(() =>
+      mockLoginWebViewProps.onHttpError({ nativeEvent: { url: 'https://linux.do/latest', statusCode: 503 } })
+    );
+    expect(props.onSetLinuxDoWebViewError).toHaveBeenCalledWith(expect.stringContaining('503'), 1, 5);
+    expect(view.getByLabelText('检测并继续')).toBeTruthy();
+  });
+
   it('separates permitted document navigation from display-only history callbacks', async () => {
     const onDocumentNavigation = jest.fn();
     const props = linuxDoVerifyProps({ handleLinuxDoNavigation: jest.fn(() => true) });
@@ -1159,14 +1211,16 @@ describe('Account site panels', () => {
     expect(navigation({ url: 'https://linux.do/latest', isTopFrame: false })).toBe(true);
     expect(onDocumentNavigation).not.toHaveBeenCalled();
     expect(navigation({ url: 'https://linux.do/latest' })).toBe(true);
-    expect(onDocumentNavigation).toHaveBeenCalledWith(1);
+    expect(onDocumentNavigation).toHaveBeenCalledWith(1, 'https://linux.do/latest');
+    expect(navigation({ url: 'https://linux.do/latest?__cf_chl_tk=abc' })).toBe(true);
+    expect(onDocumentNavigation).toHaveBeenLastCalledWith(1, 'https://linux.do/latest?__cf_chl_tk=abc');
     jest.mocked(props.handleLinuxDoNavigation).mockReturnValueOnce(false);
     expect(navigation({ url: 'https://example.com/' })).toBe(false);
     await view.rerender(
       <LinuxDoVerifyModal {...props} onDocumentNavigation={onDocumentNavigation} linuxDoWebViewKey={2} />
     );
     navigation({ url: 'https://linux.do/latest' });
-    expect(onDocumentNavigation).toHaveBeenCalledTimes(1);
+    expect(onDocumentNavigation).toHaveBeenCalledTimes(2);
   });
 
   it('lets Android choose the NodeSeek verification WebView user agent', async () => {

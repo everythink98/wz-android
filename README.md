@@ -34,6 +34,7 @@
   <a href="#核心特性">核心特性</a> ·
   <a href="#四站对比">四站对比</a> ·
   <a href="#下载安装">下载安装</a> ·
+  <a href="#产品原则与边界">产品原则与边界</a> ·
   <a href="#隐私边界">隐私边界</a> ·
   <a href="#开发构建">开发构建</a> ·
   <a href="#项目文档">项目文档</a>
@@ -142,6 +143,18 @@
 > [!TIP]
 > 安装后可在 **「我的 → 关于阅坛」** 直接检查并下载更新，支持断点续传；唤起系统安装器前会自动校验文件 SHA-256、包名、版本及内置签名证书。
 
+## 产品原则与边界
+
+阅坛 Android 围绕四条核心旅程组织功能：① 聚合或单站浏览首页并往返原列表状态；② 全站或单站搜索并保留关键词与筛选上下文；③ 通过本机收藏、历史和关注续读，不依赖云端账号体系；④ 按需登录来源，在原站明确权限下互动，失败保稿并回滚乐观状态。
+
+- **保持已有能力**：[产品地图](docs/product-map.md)中的现有可用能力是回归契约；修复、重构和回退不得静默降低功能，确需移除或改变时先取得用户同意。
+- **优先使用本机数据**：Cookie、NodeImage API Key、代理和阅读资料留在设备；备份继续排除敏感字段。
+- **统一阅读、按站提供互动**：四站共享发现、搜索、详情与续读流程；登录、回复、投票、编辑、删除和上传仅在原站支持、当前账号有权限且可安全验证时提供，不伪造原站不存在的能力。
+- **以原站数据为依据、隔离各来源**：登录态、权限、字段和写操作目标来自 App 内原站数据，不靠作者名或猜测补齐；单站失败不影响其他来源，请求、缓存、错误和写操作不串站。
+- **保持操作状态、采用最小完整改动**：详情、用户页、搜索与列表往返保留筛选、草稿、分页与滚动状态；改动服务于真实用户流程并配对匹配风险的验证，不为假想扩展堆砌抽象或依赖。
+- **非目标**：不要求四站功能/权限完全一致，不替代原站全部管理与账号设置，不建云端同步或服务端内容镜像，不以未登录页/桌面浏览器/第三方客户端充当登录态依据，不为目录整齐做无行为收益的大规模重构。
+- **发布节奏**：常规版本合并若干小功能或缺陷修复后发布，阻断性崩溃、隐私或核心来源故障可单独发紧急修复；每个发布候选须通过自动检查、正式构建检查与保留数据的只读设备冒烟测试。
+
 ## 隐私边界
 
 - **无自建后端**：Cookie、账号会话、草稿和本机资料均保存在设备本地，不上传到阅坛自有服务；认证材料仅用于对应原站、NodeImage、LINUX DO Credit 或用户配置的代理请求。
@@ -154,7 +167,7 @@
 ## 开发构建
 
 - **技术栈**：Expo（Development Build / Prebuild，不能使用 Expo Go）· React Native · TypeScript · TanStack Query · FlashList · Expo SQLite · Tiptap + CodeMirror · MathJax 4
-- **仓库结构**：`src/` 按 `app`、`domain`、`features`、`sources`、`platform`、`ui` 六层划分职责；根目录 `android/` 由 Expo prebuild 生成，持久配置在 `app.json` 与 `plugins/`，本地 Android 原生模块位于 `modules/forum-platform/` 与 `modules/forum-content-selection/`，第三方依赖补丁位于 `patches/`（详见[架构说明](docs/architecture.md)与[代码与项目结构规范](docs/code-standards.md)）。
+- **仓库结构**：`src/` 按 `app`、`domain`、`features`、`sources`、`platform`、`ui` 六层划分职责；根目录 `android/` 由 Expo prebuild 生成，持久配置在 `app.json` 与 `plugins/`，本地 Android 原生模块位于 `modules/forum-platform/` 与 `modules/forum-content-selection/`，第三方依赖补丁位于 `patches/`（详见[架构说明](docs/architecture.md)）。
 - **环境要求**：推荐 Node.js 24 LTS 最新补丁（最低 24.15.0，`.nvmrc` 跟随 24 系列），兼容 Node.js 22.22.2 及以上的 22 系列和 Node.js 26；具体范围以 `package.json` 的 `engines.node` 为准，CI 严格检查依赖的 Node 版本要求（`.nvmrc` 不会自动切换当前终端，执行命令前需确认 `node -v`）。另需 Android SDK、Java 构建环境，以及模拟器或已开启 USB 调试的 Android 手机；保留数据的设备必须先按[覆盖安装流程](docs/operator-runbook.md#覆盖安装)核对安装身份。
 
 ```powershell
@@ -167,24 +180,20 @@ npm run android
 
 ## 项目文档
 
-首次接手请从[交接说明](docs/handoff.md)与 [AGENTS.md](AGENTS.md) 开始。同一事实的完整说明只保留在对应权威文档中。
+首次接手请先阅读 [AGENTS.md](AGENTS.md) 与本文件。同一事实的完整说明只保留在对应权威文档中。
 
 <details>
-<summary><strong>展开全部项目文档索引（12 篇）</strong></summary>
+<summary><strong>展开全部项目文档索引（8 篇）</strong></summary>
 
 | 文档 | 用途 |
 | --- | --- |
-| [交接说明](docs/handoff.md) | 接手顺序、事实来源与文档整理 |
-| [产品章程](docs/product-charter.md) | 产品目标、取舍和功能准入 |
+| [AGENTS.md](AGENTS.md) | 协作硬约束、设备与数据安全边界、权威文档索引 |
 | [设计指南](DESIGN.md) | 已确认的视觉取舍、组件复用、配色、毛玻璃与页面规范 |
 | [产品地图](docs/product-map.md) | 当前产品行为、入口、共享实现边界与能力 ID |
-| [架构说明](docs/architecture.md) | 实现结构与数据边界 |
-| [测试标准](docs/testing-standard.md) | 测试归属、证据层、隔离和验证强度 |
-| [代码与项目结构规范](docs/code-standards.md) | 职责归属、命名、结构和静态门禁 |
-| [维护手册](docs/operator-runbook.md) | 构建、覆盖安装、Replay、Smoke 和发布步骤 |
-| [回归语料库](docs/regression-corpus.md) | 已确认历史事故、根因与当前归属 |
+| [架构说明](docs/architecture.md) | 模块职责、代码组织、接口、数据与原生配置边界 |
+| [维护手册](docs/operator-runbook.md) | 构建、验证与测试规则、覆盖安装、Replay、Smoke、性能与发布步骤 |
 | [性能与回归踩坑手册](docs/performance/README.md) | 已做实验、验证结论、失败原因、否决方案与继续入口；不依赖本机快照 |
-| [技术债务与待验收项](docs/code-cleanup-map.md) | 待解决问题、证据缺口与后续入口 |
+| [技术债务与待验收项](docs/code-cleanup-map.md) | 待解决问题、历史未决项与证据缺口 |
 | [Agent Live 验收](tests/live/agent-live.md) | App 内真实来源和系统能力的验收场景 |
 
 </details>

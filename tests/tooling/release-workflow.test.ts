@@ -13,7 +13,8 @@ import { nativeTestTasks } from '../../scripts/native-test-plan.mjs';
 const root = path.resolve(__dirname, '../..');
 const signer = 'a'.repeat(64);
 const revision = 'b'.repeat(40);
-const packageText = '{"name":"release-fixture","scripts":{}}\n';
+const enginesNode = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8')).engines.node as string;
+const packageText = `${JSON.stringify({ name: 'release-fixture', engines: { node: enginesNode }, scripts: {} })}\n`;
 const apkBytes = Buffer.from('synthetic release APK');
 const lockBytes = Buffer.from('synthetic package lock');
 const nestedPatch = 'patches/vendor/fixture+1.0.0.patch';
@@ -31,6 +32,7 @@ type Failure =
   | 'baseline'
   | 'verify'
   | 'patch-verify'
+  | 'build-composer'
   | 'prebuild'
   | 'compile'
   | 'assemble'
@@ -153,10 +155,14 @@ function release(
           : 'Picked up JAVA_TOOL_OPTIONS: fixture\nopenjdk version "17.0.12"';
     else if (args.includes('verify') && command === 'npm') stage = 'verify';
     else if (command === 'npm' && args.includes('tests/tooling/patch-artifacts.test.ts')) stage = 'patch-verify';
+    else if (command === 'npm' && args[0] === 'run' && args[1] === 'build:composer') stage = 'build-composer';
     else if (args.includes('prebuild')) {
       stage = 'prebuild';
-      put('package.json', '{"name":"release-fixture","scripts":{"ios":"expo run:ios"}}');
-    } else if (args.includes(':app:compileReleaseKotlin')) {
+      put(
+        'package.json',
+        JSON.stringify({ name: 'release-fixture', engines: { node: enginesNode }, scripts: { ios: 'expo run:ios' } })
+      );
+    } else if (args.includes(':app:testReleaseUnitTest')) {
       stage = 'compile';
       for (const name of appTests.classes)
         put(
@@ -401,7 +407,9 @@ describe('release entry execution', () => {
     expect(result.exitCode).toBe(0);
     expect(result.events).not.toContain('verify');
     expect(result.events).toContain('patch-verify');
-    expect(result.events.indexOf('patch-verify')).toBeLessThan(result.events.indexOf('prebuild'));
+    expect(result.events).toContain('build-composer');
+    expect(result.events.indexOf('patch-verify')).toBeLessThan(result.events.indexOf('build-composer'));
+    expect(result.events.indexOf('build-composer')).toBeLessThan(result.events.indexOf('prebuild'));
     const tracked = result.commands.find((command) => command.command === 'git' && command.args[0] === 'ls-files');
     expect(tracked?.args).toContain(nestedPatch);
     expect(tracked?.args).not.toContain('patches/vendor/README.md');
@@ -428,13 +436,16 @@ describe('release entry execution', () => {
     }
   );
 
-  it('stops before prebuild if the mandatory patch check fails when skipping full verification', () => {
-    const result = release({ args: ['--skip-verify'], failure: 'patch-verify' });
-    expect(result.exitCode).toBe(1);
-    expect(result.events.at(-1)).toBe('patch-verify');
-    expect(result.events).not.toContain('prebuild');
-    expect(result.events).not.toContain('assemble');
-  });
+  it.each<Failure>(['patch-verify', 'build-composer'])(
+    'stops before prebuild if %s fails when skipping full verification',
+    (failure) => {
+      const result = release({ args: ['--skip-verify'], failure });
+      expect(result.exitCode).toBe(1);
+      expect(result.events.at(-1)).toBe(failure);
+      expect(result.events).not.toContain('prebuild');
+      expect(result.events).not.toContain('assemble');
+    }
+  );
 });
 
 function readProjectFile(...parts: string[]) {
@@ -453,19 +464,5 @@ describe('release workflow trust gates', () => {
     expect(String(checkout?.with?.['fetch-depth'])).toBe('0');
     expect(checkout.if).toBeUndefined();
     expect(checkout['continue-on-error'] ?? false).toBe(false);
-  });
-
-  it('pins React Doctor while retaining the permissions used by its configured review features', () => {
-    const workflow = parseYaml(readProjectFile('.github', 'workflows', 'react-doctor.yml'));
-    const job = workflow.jobs['react-doctor'];
-    const actions = job.steps.flatMap((step: { uses?: string }) =>
-      step.uses?.startsWith('millionco/react-doctor@') ? [step.uses] : []
-    );
-    expect(actions).toEqual(['millionco/react-doctor@01820bb4fd4d0a4aebcd8df2b2a143a098649cb2']);
-    expect(job.permissions ?? workflow.permissions).toMatchObject({
-      'pull-requests': 'write',
-      issues: 'write',
-      statuses: 'write'
-    });
   });
 });

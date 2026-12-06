@@ -115,6 +115,7 @@ export function FeedRoute() {
       onOpenTopic={openTopic}
       onReadingFilterChange={controller.setReadingFilter}
       onRefresh={controller.refreshFeed}
+      onVerifyLinuxDo={controller.verifyLinuxDoFeed}
     />
   );
 }

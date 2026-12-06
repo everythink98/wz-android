@@ -24,7 +24,7 @@ vi.mock('react-native', () => ({
 
 const serverStateMocks = vi.hoisted(() => ({
   recoveryActive: vi.fn(() => true),
-  query: null as { isActive: () => boolean; state: { errorUpdateCount: number } } | null
+  query: null as { isActive: () => boolean; state: { errorUpdateCount: number; dataUpdateCount?: number } } | null
 }));
 
 const egressMocks = vi.hoisted(() => ({
@@ -57,7 +57,10 @@ vi.mock('@/platform/query/serverState', async (importOriginal) => {
       cancelQueries: vi.fn(async () => undefined),
       getQueryCache: () => ({
         find: () =>
-          serverStateMocks.query ?? { isActive: serverStateMocks.recoveryActive, state: { errorUpdateCount: 0 } }
+          serverStateMocks.query ?? {
+            isActive: serverStateMocks.recoveryActive,
+            state: { errorUpdateCount: 0, dataUpdateCount: 0 }
+          }
       })
     }
   };
@@ -111,6 +114,7 @@ function createController(
     awaitLinuxDoWebViewUnmount?: () => Promise<void>;
     canOpenLinuxDoPanel?: () => boolean;
     getRecoveryScope?: () => string;
+    isRecoveryRouteFocused?: (routeKey: string) => boolean;
   } = {}
 ) {
   const showLinuxDoPanelRef = ref(false);
@@ -158,6 +162,7 @@ function createController(
     linuxDoWebViewRef: linuxDoWebViewRef as never,
     linuxDoWebViewSessionRef,
     isLinuxDoSurfaceVisible: () => showLinuxDoPanelRef.current,
+    isRecoveryRouteFocused: options.isRecoveryRouteFocused,
     notify,
     onBeforeLinuxDoSurfaceOpened: options.onBeforeLinuxDoSurfaceOpened,
     prepareLinuxDoCookieResponseBarrier: options.prepareLinuxDoCookieResponseBarrier,
@@ -2362,4 +2367,588 @@ describe('bounded recovery sessions', () => {
     expect(resume).not.toHaveBeenCalled();
     expect(cancel).toHaveBeenCalledTimes(1);
   });
+
+  it('allows a new refresh round with incremented dataUpdateCount while blocking unchanged stamps and same-round dismissal groups', async () => {
+    vi.useFakeTimers();
+    const query = { isActive: () => true, state: { errorUpdateCount: 0, dataUpdateCount: 1 } };
+    serverStateMocks.query = query;
+    const { controller } = createController();
+    const group1 = {};
+    const group2 = {};
+    const makeRecovery = (dismissalGroup: object) => ({
+      queryKey: recoveryQueryKeyFor('aggregate-partial'),
+      dismissalGroup,
+      resume: vi.fn(async () => 'completed' as const)
+    });
+    expect(await controller.showLinuxDoVerification('首轮验证', makeRecovery(group1))).toBe(true);
+    controller.closeLinuxDoPanel();
+    await vi.advanceTimersByTimeAsync(350);
+    // Unchanged cached query stamp stays blocked even with a new dismissal group.
+    expect(await controller.showLinuxDoVerification('缓存未变', makeRecovery(group2))).toBe(false);
+    // Same-round pagination increments dataUpdateCount but shares dismissed group1 -> stays blocked.
+    query.state.dataUpdateCount = 2;
+    expect(await controller.showLinuxDoVerification('同轮翻页', makeRecovery(group1))).toBe(false);
+    // Active pull-to-refresh starts a new dismissalGroup with incremented dataUpdateCount (errorUpdateCount still 0) -> allowed once.
+    expect(await controller.showLinuxDoVerification('新一轮刷新', makeRecovery(group2))).toBe(true);
+  });
+
+  it('keeps the 5s egress probe and post-challenge auto-check across a same-document Discourse SPA route change', async () => {
+    vi.useFakeTimers();
+    let settleProbe!: () => void;
+    const probe = egressMocks.start.getMockImplementation()!(undefined);
+    probe.settled = new Promise<void>((resolve) => (settleProbe = resolve));
+    egressMocks.start.mockReturnValueOnce(probe);
+    const resume = vi.fn(async () => 'completed' as const);
+    const { controller, linuxDoWebViewSessionRef } = createController({ fetcher: vi.fn<Fetcher>() });
+    await controller.showLinuxDoVerification('验证', { queryKey: recoveryQueryKeyFor('spa'), resume });
+    const key = linuxDoWebViewSessionRef.current;
+    controller.observeLinuxDoForumDocument(key, 'challenge-return');
+    const post = (data: Record<string, unknown>, url = 'https://linux.do') =>
+      controller.handleLinuxDoMessage({ nativeEvent: { url, data: JSON.stringify(data) } } as never, key);
+    post({
+      type: 'linuxdo-webview',
+      documentKey: 'https://linux.do/latest:100',
+      status: 'unknown',
+      hasChallengeMarker: false,
+      hasSessionInitialization: false,
+      userAgent: 'agent'
+    });
+    expect(egressMocks.start).toHaveBeenCalledTimes(1);
+    // Same-document SPA route change (/latest -> /, same timeOrigin 100) must NOT cancel probe or consume automatic.
+    post({
+      type: 'linuxdo-webview',
+      documentKey: 'https://linux.do/:100',
+      status: 'logged-in',
+      hasChallengeMarker: false,
+      hasSessionInitialization: true,
+      userAgent: 'agent'
+    });
+    expect(probe.cancel).not.toHaveBeenCalled();
+    expect(egressMocks.start).toHaveBeenCalledTimes(1);
+    post({ type: 'linuxdo-egress-probe', documentKey: 'https://linux.do/latest:100', result: 'success' });
+    expect(probe.receive).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(resume).not.toHaveBeenCalled();
+    settleProbe();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(resume).toHaveBeenCalledOnce();
+  });
+
+  it.each(['document', 'continuation-race', 'generation', 'scope', 'cancel'] as const)(
+    'does not mutate automatic state or trigger a late check when a stale probe callback wakes after %s',
+    async (scenario) => {
+      vi.useFakeTimers();
+      const firstProbe = egressMocks.start.getMockImplementation()!(undefined);
+      const firstSettled = Promise.withResolvers<void>();
+      firstProbe.settled = firstSettled.promise;
+      egressMocks.start.mockReturnValueOnce(firstProbe);
+      const secondProbe = egressMocks.start.getMockImplementation()!(undefined);
+      const secondSettled = Promise.withResolvers<void>();
+      secondProbe.settled = secondSettled.promise;
+      if (scenario === 'continuation-race') egressMocks.start.mockReturnValueOnce(secondProbe);
+      let scope = 'scope-1';
+      const resume = vi.fn(async () => 'completed' as const);
+      const { controller, linuxDoWebViewSessionRef } = createController({
+        fetcher: vi.fn<Fetcher>(),
+        getRecoveryScope: () => scope
+      });
+      await controller.showLinuxDoVerification('验证', { queryKey: recoveryQueryKeyFor(`stale-${scenario}`), resume });
+      const key = linuxDoWebViewSessionRef.current;
+      controller.observeLinuxDoForumDocument(key, 'challenge-return');
+      const send = (documentKey: string, hasChallengeMarker: boolean, status = 'logged-in') =>
+        controller.handleLinuxDoMessage(
+          {
+            nativeEvent: {
+              url: 'https://linux.do',
+              data: JSON.stringify({
+                type: 'linuxdo-webview',
+                documentKey,
+                status,
+                hasChallengeMarker,
+                hasSessionInitialization: true,
+                userAgent: 'agent'
+              })
+            }
+          } as never,
+          key
+        );
+      send('https://linux.do/latest:100', false);
+      if (scenario === 'document') send('https://linux.do/latest:200', false);
+      if (scenario === 'continuation-race') {
+        // Turnstile reappears on doc 1, then main-site challenge reloads /latest -> doc 2 enters Wait #2 on secondProbe.
+        send('https://linux.do/latest:100', true, 'unknown');
+        controller.beginLinuxDoDocumentNavigation(key, 'https://linux.do/latest?__cf_chl_tk=1');
+        send('https://linux.do/latest?__cf_chl_tk=1:200', false);
+      }
+      if (scenario === 'generation') controller.changeLinuxDoPanel(true);
+      if (scenario === 'scope') scope = 'scope-2';
+      if (scenario === 'cancel') controller.resetLinuxDoWebView();
+
+      firstSettled.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(resume).not.toHaveBeenCalled();
+
+      if (scenario === 'scope') {
+        scope = 'scope-1';
+        controller.tryLinuxDoPostChallengeCheck();
+        await vi.advanceTimersByTimeAsync(10);
+        expect(resume).not.toHaveBeenCalled();
+      }
+      if (scenario === 'continuation-race') {
+        secondSettled.resolve();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(resume).toHaveBeenCalledOnce();
+      }
+    }
+  );
+
+  it.each([
+    ['same-path', true, 'https://linux.do/latest', 'https://linux.do/latest:200', true],
+    [
+      'same-path-cf-query',
+      true,
+      'https://linux.do/latest?__cf_chl_tk=abc',
+      'https://linux.do/latest?__cf_chl_tk=abc:200',
+      true
+    ],
+    ['direct-same-path', true, null, 'https://linux.do/latest?__cf_chl_tk=abc:200', true],
+    ['different-topic', true, 'https://linux.do/t/123', 'https://linux.do/t/123:200', false],
+    ['different-login', true, 'https://linux.do/login', 'https://linux.do/login:200', false],
+    ['external-host', true, 'https://evil.example/latest', 'https://linux.do/latest:200', false],
+    ['omitted-url', true, undefined, 'https://linux.do/latest:200', false],
+    ['prior-no-challenge', false, 'https://linux.do/latest', 'https://linux.do/latest:200', false],
+    ['prior-unknown-marker', undefined, 'https://linux.do/latest', 'https://linux.do/latest:200', false]
+  ] as const)(
+    'strictly gates main-site challenge continuation on %s',
+    async (_label, priorChallenge, navUrl, nextDocumentKey, shouldAutoCheck) => {
+      vi.useFakeTimers();
+      const resume = vi.fn(async () => 'completed' as const);
+      const { controller, linuxDoWebViewSessionRef } = createController({ fetcher: vi.fn<Fetcher>() });
+      await controller.showLinuxDoVerification('验证', { queryKey: recoveryQueryKeyFor(`cont-${_label}`), resume });
+      const key = linuxDoWebViewSessionRef.current;
+      controller.observeLinuxDoForumDocument(key, 'challenge-return');
+      const send = (documentKey: string, status: string, hasChallengeMarker?: boolean) =>
+        controller.handleLinuxDoMessage(
+          {
+            nativeEvent: {
+              url: 'https://linux.do',
+              data: JSON.stringify({
+                type: 'linuxdo-webview',
+                documentKey,
+                status,
+                hasChallengeMarker,
+                hasSessionInitialization: status === 'logged-in',
+                userAgent: 'agent'
+              })
+            }
+          } as never,
+          key
+        );
+      send('https://linux.do/latest:100', 'unknown', priorChallenge);
+      if (navUrl !== null) controller.beginLinuxDoDocumentNavigation(key, navUrl);
+      send(nextDocumentKey, 'logged-in', false);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(resume).toHaveBeenCalledTimes(shouldAutoCheck ? 1 : 0);
+    }
+  );
+
+  it('keeps manual login strictly manual even after a confirmed main-site challenge reload', async () => {
+    vi.useFakeTimers();
+    const { controller, linuxDoWebViewSessionRef, reconcileAccountStatus } = createController({
+      fetcher: vi.fn<Fetcher>()
+    });
+    controller.changeLinuxDoPanel(true);
+    const key = linuxDoWebViewSessionRef.current;
+    const send = (documentKey: string, status: string, hasChallengeMarker: boolean) =>
+      controller.handleLinuxDoMessage(
+        {
+          nativeEvent: {
+            url: 'https://linux.do',
+            data: JSON.stringify({
+              type: 'linuxdo-webview',
+              documentKey,
+              status,
+              hasChallengeMarker,
+              hasSessionInitialization: status === 'logged-in',
+              userAgent: 'agent'
+            })
+          }
+        } as never,
+        key
+      );
+    send('https://linux.do/latest:100', 'unknown', true);
+    controller.beginLinuxDoDocumentNavigation(key, 'https://linux.do/latest');
+    send('https://linux.do/latest:200', 'logged-in', false);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reconcileAccountStatus).not.toHaveBeenCalled();
+  });
+
+  it('records sanitized hasSessionInitialization and closed-set autoCheckReason transitions without routine spam', async () => {
+    vi.useFakeTimers();
+    const events = captureDiagnosticEvents();
+    const firstProbe = egressMocks.start.getMockImplementation()!(undefined);
+    const firstSettled = Promise.withResolvers<void>();
+    firstProbe.settled = firstSettled.promise;
+    const secondProbe = egressMocks.start.getMockImplementation()!(undefined);
+    const secondSettled = Promise.withResolvers<void>();
+    secondProbe.settled = secondSettled.promise;
+    egressMocks.start.mockReturnValueOnce(firstProbe).mockReturnValueOnce(secondProbe);
+    let focused = false;
+    const resume = vi.fn(async () => 'completed' as const);
+    const { controller, linuxDoWebViewSessionRef } = createController({
+      fetcher: vi.fn<Fetcher>(),
+      isRecoveryRouteFocused: () => focused
+    });
+    await controller.showLinuxDoVerification('验证', { queryKey: recoveryQueryKeyFor('diag'), resume }, 'feed');
+    const key = linuxDoWebViewSessionRef.current;
+    controller.observeLinuxDoForumDocument(key, 'challenge-return');
+    const send = (
+      documentKey: string,
+      status: string,
+      hasChallengeMarker: boolean,
+      hasSessionInitialization: boolean
+    ) =>
+      controller.handleLinuxDoMessage(
+        {
+          nativeEvent: {
+            url: 'https://linux.do',
+            data: JSON.stringify({
+              type: 'linuxdo-webview',
+              documentKey,
+              status,
+              hasChallengeMarker,
+              hasSessionInitialization,
+              userAgent: 'agent'
+            })
+          }
+        } as never,
+        key
+      );
+    // Routine unknown/challenge reports must NOT emit autoCheckReason spam (even while unfocused).
+    send('https://linux.do/latest?secret=PRIVATE_TOKEN:100', 'unknown', true, false);
+    send('https://linux.do/latest?secret=PRIVATE_TOKEN:100', 'unknown', true, false);
+    controller.beginLinuxDoDocumentNavigation(key, 'https://linux.do/latest?__cf_chl_tk=PRIVATE_TOKEN');
+    send('https://linux.do/latest?__cf_chl_tk=PRIVATE_TOKEN:200', 'logged-in', false, true);
+    focused = true;
+    controller.tryLinuxDoPostChallengeCheck();
+    firstSettled.resolve();
+    secondSettled.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+
+    const parseEvents = events.filter((e) => e.phase === 'parse' && e.messageRecognized === true);
+    expect(parseEvents.map((e) => e.hasSessionInitialization)).toEqual([false, false, true]);
+    const reasons = events.filter((e) => e.operation === 'check' && e.autoCheckReason).map((e) => e.autoCheckReason);
+    expect(reasons).toEqual(['armed', 'continued-after-challenge', 'skipped-unfocused', 'waiting-probe', 'triggered']);
+    expect(JSON.stringify(events)).not.toMatch(/PRIVATE_TOKEN|https:\/\/linux\.do/);
+
+    // Verify revocation & stale-callback diagnostic reasons on an active trace.
+    events.length = 0;
+    const thirdProbe = egressMocks.start.getMockImplementation()!(undefined);
+    const thirdSettled = Promise.withResolvers<void>();
+    thirdProbe.settled = thirdSettled.promise;
+    egressMocks.start.mockReturnValueOnce(thirdProbe);
+    const rev = createController({ fetcher: vi.fn<Fetcher>() });
+    await rev.controller.showLinuxDoVerification('验证', {
+      queryKey: recoveryQueryKeyFor('diag-rev'),
+      resume: vi.fn(async () => 'completed' as const)
+    });
+    const rKey = rev.linuxDoWebViewSessionRef.current;
+    rev.controller.observeLinuxDoForumDocument(rKey, 'challenge-return');
+    rev.controller.handleLinuxDoMessage(
+      {
+        nativeEvent: {
+          url: 'https://linux.do',
+          data: JSON.stringify({
+            type: 'linuxdo-webview',
+            documentKey: 'https://linux.do/latest:300',
+            status: 'logged-in',
+            hasChallengeMarker: false,
+            hasSessionInitialization: true,
+            userAgent: 'agent'
+          })
+        }
+      } as never,
+      rKey
+    );
+    rev.controller.beginLinuxDoDocumentNavigation(rKey, 'https://linux.do/t/999');
+    thirdSettled.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(events.filter((e) => e.operation === 'check' && e.autoCheckReason).map((e) => e.autoCheckReason)).toEqual([
+      'armed',
+      'waiting-probe',
+      'revoked-navigation',
+      'skipped-stale-callback'
+    ]);
+    expect(JSON.stringify(events)).not.toMatch(/PRIVATE_TOKEN|https:\/\/linux\.do/);
+  });
+
+  it('does not treat an ordinary unknown page without a challenge marker as a challenge continuation', async () => {
+    vi.useFakeTimers();
+    const events = captureDiagnosticEvents();
+    const resume = vi.fn(async () => 'completed' as const);
+    const { controller, linuxDoWebViewSessionRef } = createController({ fetcher: vi.fn<Fetcher>() });
+    await controller.showLinuxDoVerification('验证', {
+      queryKey: recoveryQueryKeyFor('plain-http-unknown'),
+      resume
+    });
+    const key = linuxDoWebViewSessionRef.current;
+    controller.observeLinuxDoForumDocument(key, 'challenge-return');
+    const send = (documentKey: string, status: string, hasSessionInitialization: boolean) =>
+      controller.handleLinuxDoMessage(
+        {
+          nativeEvent: {
+            url: 'https://linux.do',
+            data: JSON.stringify({
+              type: 'linuxdo-webview',
+              documentKey,
+              status,
+              hasChallengeMarker: false,
+              hasSessionInitialization,
+              userAgent: 'agent'
+            })
+          }
+        } as never,
+        key
+      );
+    send('https://linux.do/latest:1', 'unknown', false);
+    await vi.advanceTimersByTimeAsync(0);
+    send('https://linux.do/latest:2', 'logged-in', true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(resume).not.toHaveBeenCalled();
+    expect(events.filter((e) => e.operation === 'check' && e.autoCheckReason).map((e) => e.autoCheckReason)).toEqual([
+      'armed',
+      'revoked-document-change'
+    ]);
+  });
+
+  it('continues auto-check once when returning to the original tab after the probe settled while unfocused, and ends invalidated recoveries cleanly', async () => {
+    vi.useFakeTimers();
+    const events = captureDiagnosticEvents();
+    const probe = egressMocks.start.getMockImplementation()!(undefined);
+    const settled = Promise.withResolvers<void>();
+    probe.settled = settled.promise;
+    egressMocks.start.mockReturnValueOnce(probe);
+    let focused = true;
+    const resume = vi.fn(async () => 'completed' as const);
+    const { controller, linuxDoWebViewSessionRef } = createController({
+      fetcher: vi.fn<Fetcher>(),
+      isRecoveryRouteFocused: () => focused
+    });
+    await controller.showLinuxDoVerification(
+      '验证',
+      { queryKey: recoveryQueryKeyFor('refocus-after-settle'), resume },
+      'feed'
+    );
+    const key = linuxDoWebViewSessionRef.current;
+    controller.observeLinuxDoForumDocument(key, 'challenge-return');
+    controller.handleLinuxDoMessage(
+      {
+        nativeEvent: {
+          url: 'https://linux.do',
+          data: JSON.stringify({
+            type: 'linuxdo-webview',
+            documentKey: 'https://linux.do/latest:100',
+            status: 'logged-in',
+            hasChallengeMarker: false,
+            hasSessionInitialization: true,
+            userAgent: 'agent'
+          })
+        }
+      } as never,
+      key
+    );
+    // Switch to another in-app tab while waiting for the egress probe, let the probe settle, then return.
+    focused = false;
+    settled.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(resume).not.toHaveBeenCalled();
+
+    focused = true;
+    controller.tryLinuxDoPostChallengeCheck();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(resume).toHaveBeenCalledTimes(1);
+    expect(events.filter((e) => e.operation === 'check' && e.autoCheckReason).map((e) => e.autoCheckReason)).toEqual([
+      'armed',
+      'waiting-probe',
+      'skipped-unfocused',
+      'waiting-probe',
+      'triggered'
+    ]);
+
+    // If recovery scope became invalid while waiting unfocused, probe settlement explicitly ends auto-check.
+    events.length = 0;
+    const secondProbe = egressMocks.start.getMockImplementation()!(undefined);
+    const secondSettled = Promise.withResolvers<void>();
+    secondProbe.settled = secondSettled.promise;
+    egressMocks.start.mockReturnValueOnce(secondProbe);
+    let invalidScope = 'scope-a';
+    let invalidFocused = true;
+    const invalidResume = vi.fn(async () => 'completed' as const);
+    const invalid = createController({
+      fetcher: vi.fn<Fetcher>(),
+      getRecoveryScope: () => invalidScope,
+      isRecoveryRouteFocused: () => invalidFocused
+    });
+    await invalid.controller.showLinuxDoVerification(
+      '验证',
+      { queryKey: recoveryQueryKeyFor('invalid-while-waiting'), resume: invalidResume },
+      'feed'
+    );
+    const invalidKey = invalid.linuxDoWebViewSessionRef.current;
+    invalid.controller.observeLinuxDoForumDocument(invalidKey, 'challenge-return');
+    invalid.controller.handleLinuxDoMessage(
+      {
+        nativeEvent: {
+          url: 'https://linux.do',
+          data: JSON.stringify({
+            type: 'linuxdo-webview',
+            documentKey: 'https://linux.do/latest:200',
+            status: 'logged-in',
+            hasChallengeMarker: false,
+            hasSessionInitialization: true,
+            userAgent: 'agent'
+          })
+        }
+      } as never,
+      invalidKey
+    );
+    invalidFocused = false;
+    invalidScope = 'scope-b';
+    secondSettled.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    invalidFocused = true;
+    invalidScope = 'scope-a';
+    invalid.controller.tryLinuxDoPostChallengeCheck();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(invalidResume).not.toHaveBeenCalled();
+    expect(events.filter((e) => e.operation === 'check' && e.autoCheckReason).map((e) => e.autoCheckReason)).toEqual([
+      'armed',
+      'waiting-probe',
+      'revoked-scope'
+    ]);
+
+    // If panel availability became invalid while waiting unfocused, probe settlement also explicitly terminates.
+    events.length = 0;
+    const thirdProbe = egressMocks.start.getMockImplementation()!(undefined);
+    const thirdSettled = Promise.withResolvers<void>();
+    thirdProbe.settled = thirdSettled.promise;
+    egressMocks.start.mockReturnValueOnce(thirdProbe);
+    let panelEnabled = true;
+    let thirdFocused = true;
+    const disabledResume = vi.fn(async () => 'completed' as const);
+    const disabled = createController({
+      fetcher: vi.fn<Fetcher>(),
+      canOpenLinuxDoPanel: () => panelEnabled,
+      isRecoveryRouteFocused: () => thirdFocused
+    });
+    await disabled.controller.showLinuxDoVerification(
+      '验证',
+      { queryKey: recoveryQueryKeyFor('disabled-while-waiting'), resume: disabledResume },
+      'feed'
+    );
+    const disabledKey = disabled.linuxDoWebViewSessionRef.current;
+    disabled.controller.observeLinuxDoForumDocument(disabledKey, 'challenge-return');
+    disabled.controller.handleLinuxDoMessage(
+      {
+        nativeEvent: {
+          url: 'https://linux.do',
+          data: JSON.stringify({
+            type: 'linuxdo-webview',
+            documentKey: 'https://linux.do/latest:300',
+            status: 'logged-in',
+            hasChallengeMarker: false,
+            hasSessionInitialization: true,
+            userAgent: 'agent'
+          })
+        }
+      } as never,
+      disabledKey
+    );
+    thirdFocused = false;
+    panelEnabled = false;
+    thirdSettled.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    panelEnabled = true;
+    thirdFocused = true;
+    disabled.controller.tryLinuxDoPostChallengeCheck();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(disabledResume).not.toHaveBeenCalled();
+    expect(events.filter((e) => e.operation === 'check' && e.autoCheckReason).map((e) => e.autoCheckReason)).toEqual([
+      'armed',
+      'waiting-probe',
+      'skipped-stale-callback'
+    ]);
+  });
+
+  it.each(['direct-reload', 'with-navigation'] as const)(
+    'ignores late messages from a superseded challenge document (%s) without canceling the new homepage probe or auto-check',
+    async (mode) => {
+      vi.useFakeTimers();
+      const events = captureDiagnosticEvents();
+      const challengeProbe = egressMocks.start.getMockImplementation()!(undefined);
+      const challengeSettled = Promise.withResolvers<void>();
+      challengeProbe.settled = challengeSettled.promise;
+      const forumProbe = egressMocks.start.getMockImplementation()!(undefined);
+      const forumSettled = Promise.withResolvers<void>();
+      forumProbe.settled = forumSettled.promise;
+      egressMocks.start.mockReturnValueOnce(challengeProbe).mockReturnValueOnce(forumProbe);
+      const resume = vi.fn(async () => 'completed' as const);
+      const { controller, linuxDoWebViewSessionRef } = createController({ fetcher: vi.fn<Fetcher>() });
+      await controller.showLinuxDoVerification('验证', {
+        queryKey: recoveryQueryKeyFor(`late-old-doc-${mode}`),
+        resume
+      });
+      const key = linuxDoWebViewSessionRef.current;
+      controller.observeLinuxDoForumDocument(key, 'challenge-return');
+      const send = (
+        documentKey: string,
+        status: string,
+        hasChallengeMarker: boolean,
+        hasSessionInitialization: boolean
+      ) =>
+        controller.handleLinuxDoMessage(
+          {
+            nativeEvent: {
+              url: 'https://linux.do',
+              data: JSON.stringify({
+                type: 'linuxdo-webview',
+                documentKey,
+                status,
+                hasChallengeMarker,
+                hasSessionInitialization,
+                userAgent: 'agent'
+              })
+            }
+          } as never,
+          key
+        );
+
+      // 1. Old challenge page (Doc #1)
+      send('https://linux.do/latest:100', 'unknown', true, false);
+      if (mode === 'with-navigation') {
+        controller.beginLinuxDoDocumentNavigation(key, 'https://linux.do/latest');
+        // Late Doc #1 message arriving between navigation start and Doc #2 first paint must also be ignored.
+        send('https://linux.do/latest:100', 'unknown', false, false);
+      }
+      // 2. New homepage (Doc #2) takes over via challenge continuation and starts forumProbe
+      send('https://linux.do/latest:200', 'logged-in', false, true);
+      expect(egressMocks.start).toHaveBeenCalledTimes(2);
+      // 3. Late page messages from Doc #1 (and any unseen older clock) arrive while Doc #2's probe is still pending
+      send('https://linux.do/latest:100', 'unknown', false, false);
+      send('https://linux.do/latest:50', 'unknown', false, false);
+      expect(forumProbe.cancel).not.toHaveBeenCalled();
+      expect(egressMocks.start).toHaveBeenCalledTimes(2);
+
+      challengeSettled.resolve();
+      forumSettled.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(resume).toHaveBeenCalledTimes(1);
+      expect(events.filter((e) => e.operation === 'check' && e.autoCheckReason).map((e) => e.autoCheckReason)).toEqual([
+        'armed',
+        'continued-after-challenge',
+        'waiting-probe',
+        'triggered'
+      ]);
+    }
+  );
 });

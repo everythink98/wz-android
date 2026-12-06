@@ -870,9 +870,9 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
         !Array.isArray(result) &&
         unavailableSources.length
       ) {
-        const aggregateResult = result as { errors?: SourceErrors; items?: unknown[] };
+        const aggregateResult = result as { errors?: SourceErrors; validSources?: Source[]; items?: unknown[] };
+        const unavailableSourceSet = new Set(unavailableSources);
         if (Array.isArray(aggregateResult.items)) {
-          const unavailableSourceSet = new Set(unavailableSources);
           aggregateResult.items = aggregateResult.items.filter(
             (item) =>
               !item ||
@@ -881,6 +881,8 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
               !unavailableSourceSet.has((item as { source?: Source }).source as Source)
           );
         }
+        if (Array.isArray(aggregateResult.validSources))
+          aggregateResult.validSources = aggregateResult.validSources.filter((s) => !unavailableSourceSet.has(s));
         const aggregateErrors = { ...aggregateResult.errors };
         unavailablePlanSources.forEach((blockedSource) => {
           delete aggregateErrors[blockedSource];

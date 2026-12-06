@@ -58,33 +58,21 @@ describe('Android release packaging guards', () => {
         'npm run test:ui',
         'npm run test:docs',
         'npm run check:docs',
-        'npm run check:unused',
+        'npm run typecheck',
         'node scripts/check-version.mjs'
       ])
     );
-    expect(verifySteps).not.toContain('npm run typecheck');
-    expect(pkg.scripts['check:unused']).toBe(
+    expect(pkg.scripts['check:unused']).toBeUndefined();
+    expect(pkg.scripts['check:react']).toBeUndefined();
+    expect(pkg.scripts['pretest:ui']).toBe('npm run build:composer');
+    expect(pkg.scripts.typecheck).toBe(
       'tsc --noEmit --noUnusedLocals --noUnusedParameters --allowUnreachableCode false --allowUnusedLabels false'
     );
-    expect(pkg.scripts['pretest:ui']).toBe('npm run build:composer');
-    expect(pkg.scripts.typecheck).toBe('tsc --noEmit');
     expect(pkg.scripts.test).toMatch(/^vitest run\b/);
     expect(pkg.scripts.test).toContain('--sequence.shuffle');
     expect(pkg.scripts['test:ui']).toMatch(/^jest\b/);
     expect(pkg.scripts['test:ui']).toContain('--randomize');
     expect(pkg.scripts['test:ui']).toContain('--showSeed');
-    const reactCheck = String(pkg.scripts['check:react']).split(/\s+/);
-    expect(reactCheck).toEqual(
-      expect.arrayContaining([
-        'react-doctor@0.9.3',
-        '--no-warnings',
-        '--no-telemetry',
-        '--no-dead-code',
-        '--no-supply-chain',
-        '--blocking',
-        'error'
-      ])
-    );
     type WorkflowJob = {
       if?: unknown;
       'continue-on-error'?: unknown;
@@ -98,6 +86,17 @@ describe('Android release packaging guards', () => {
       );
     };
     expect(gatingCommands(ciWorkflow.jobs.test)).toContain('npm run verify');
+    expect(gatingCommands(ciWorkflow.jobs['node-compat'])).toEqual(
+      expect.arrayContaining([
+        'npm ci --engine-strict',
+        'npm run check:architecture',
+        'npm run test:architecture',
+        'npm run test:docs',
+        'npm run check:docs',
+        'node scripts/check-version.mjs',
+        'npx vitest run tests/tooling'
+      ])
+    );
     const python = gatingCommands(ciWorkflow.jobs.python);
     const install = python.findIndex(
       (command) =>

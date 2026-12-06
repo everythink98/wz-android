@@ -1,7 +1,8 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { nativeTestTasks } from '../../scripts/native-test-plan.mjs';
 import {
   RELEASE_REQUIRED_TRACKED_INPUTS,
@@ -10,11 +11,30 @@ import {
   assertTrackedReleaseInputs,
   parseJavaVersionOutput,
   releaseEnvironment,
+  resolveReleaseKeystorePath,
   restorePackageJsonAfterPrebuild,
   runReleaseBuildStages,
   signingReleaseChildEnv,
   unsignedReleaseChildEnv
 } from '../../scripts/release-environment.mjs';
+
+const temporaryProjects: string[] = [];
+const nodeRequire = createRequire(import.meta.url);
+const { singleApkSignerSha256 } = nodeRequire('../../scripts/apk-signing.cjs') as {
+  singleApkSignerSha256: (output: string) => string;
+};
+
+function createReleaseProject() {
+  const project = mkdtempSync(path.join(tmpdir(), 'wz-release-signing-'));
+  temporaryProjects.push(project);
+  return project;
+}
+
+afterEach(() => {
+  for (const project of temporaryProjects.splice(0)) {
+    rmSync(project, { recursive: true, force: true });
+  }
+});
 
 const signing = {
   WZ_ANDROID_KEYSTORE_PATH: 'signing/release.jks',
@@ -216,6 +236,12 @@ describe('release environment boundary', () => {
     expect(() => assertReleaseNodeVersion(version)).toThrow('Node');
   });
 
+  it('derives the allowed release Node range from engines.node rather than hardcoded versions', () => {
+    expect(() => assertReleaseNodeVersion('28.1.0', '>=28.0.0 <29')).not.toThrow();
+    expect(() => assertReleaseNodeVersion('24.15.0', '>=28.0.0 <29')).toThrow('>=28.0.0 <29');
+    expect(() => assertReleaseNodeVersion('24.15.0', '')).toThrow('engines.node');
+  });
+
   it('requires a clean checkout before release work', () => {
     expect(() => assertCleanReleaseCheckout('')).not.toThrow();
     expect(() => assertCleanReleaseCheckout(' M scripts/release-android.mjs')).toThrow('未提交改动');
@@ -259,9 +285,9 @@ describe('release environment boundary', () => {
         });
 
         expect(calls).toHaveLength(2);
-        expect(calls[0]?.args).toEqual(
-          expect.arrayContaining([':app:testReleaseUnitTest', ':app:compileReleaseKotlin'])
-        );
+        expect(calls[0]?.args).toContain(':app:testReleaseUnitTest');
+        expect(calls[0]?.args).not.toContain(':app:clean');
+        expect(calls[0]?.args).not.toContain(':app:compileReleaseKotlin');
         expect(calls[0]?.args).not.toContain(':app:assembleRelease');
         expect(calls[0]?.args).toEqual(expect.arrayContaining(['-I', '../tests/native/composer-keyboard.gradle']));
         expect(calls[0]?.args.filter((arg) => arg.startsWith('-PreactNativeArchitectures='))).toEqual([
@@ -332,5 +358,36 @@ describe('release environment boundary', () => {
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
+  });
+});
+
+describe('Android release signing preflight', () => {
+  it('accepts exactly one current signer and rejects a second signer', () => {
+    const official = 'ab'.repeat(32);
+    const other = 'cd'.repeat(32);
+
+    expect(singleApkSignerSha256(`Signer #1 certificate SHA-256 digest: ${official}`)).toBe(official);
+    expect(
+      singleApkSignerSha256(
+        [`Signer #1 certificate SHA-256 digest: ${official}`, `Signer #2 certificate SHA-256 digest: ${other}`].join(
+          '\n'
+        )
+      )
+    ).toBe('');
+  });
+
+  it('rejects a missing repository-relative keystore', () => {
+    const project = createReleaseProject();
+
+    expect(() => resolveReleaseKeystorePath(project, 'signing/release.jks')).toThrow(
+      `keystore 不存在：${path.join(project, 'signing', 'release.jks')}`
+    );
+  });
+
+  it('rejects a directory used as the release keystore', () => {
+    const project = createReleaseProject();
+    mkdirSync(path.join(project, 'signing'));
+
+    expect(() => resolveReleaseKeystorePath(project, 'signing')).toThrow('keystore 不是普通文件');
   });
 });

@@ -383,6 +383,7 @@ export interface FeedResponse {
   items: Topic[];
   topicUpdates?: Topic[];
   errors: SourceErrors;
+  validSources?: Source[];
   hasMore?: boolean;
   manualContinuation?: true;
   nextPage?: number | null;

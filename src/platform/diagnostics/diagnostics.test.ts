@@ -78,6 +78,8 @@ it('preserves bounded verification evidence while rejecting private probe payloa
     verificationAction: 'alternate-auto',
     webViewKey: 4,
     hasChallengeMarker: true,
+    hasSessionInitialization: true,
+    autoCheckReason: 'armed',
     probeNativeFailure: 'none',
     probeWebViewFailure: 'http-status',
     probeNativeDurationMs: 120,
@@ -110,6 +112,34 @@ it('preserves bounded verification evidence while rejecting private probe payloa
   for (const verificationAction of ['challenge-open?token=PRIVATE_TOKEN', 'auto-check?token=PRIVATE_TOKEN']) {
     expect(safeFields({ verificationAction })).toEqual({ verificationAction: 'redacted' });
   }
+  const autoCheckReasons = [
+    'armed',
+    'continued-after-challenge',
+    'waiting-probe',
+    'triggered',
+    'revoked-navigation',
+    'revoked-document-change',
+    'revoked-close',
+    'revoked-refresh',
+    'revoked-background',
+    'revoked-error',
+    'revoked-manual',
+    'revoked-scope',
+    'skipped-unfocused',
+    'skipped-probe-stopped',
+    'skipped-stale-callback'
+  ] as const;
+  for (const autoCheckReason of autoCheckReasons) {
+    expect(safeFields({ autoCheckReason })).toEqual({ autoCheckReason });
+  }
+  expect(safeFields({ hasSessionInitialization: false })).toEqual({ hasSessionInitialization: false });
+  expect(
+    safeFields({
+      autoCheckReason: 'https://linux.do/latest?token=PRIVATE_TOKEN',
+      hasSessionInitialization: 'PRIVATE_TOKEN'
+    })
+  ).toEqual({ autoCheckReason: 'redacted' });
+  expectTypeOf<string>().not.toExtend<DiagnosticFields['autoCheckReason']>();
   expect(
     safeFields({
       egressProbeTraceId: 'https://PRIVATE/',
@@ -799,6 +829,7 @@ describe('diagnostic traces', () => {
       userAgentSource: 'redacted',
       verificationPage: 'redacted',
       verificationAction: 'redacted',
+      autoCheckReason: 'redacted',
       errorName: 'Error',
       message: 'unknown',
       stack: 'redacted',

@@ -49,7 +49,6 @@
           "toolsButton": false
         }
       ],
-      "./plugins/withAndroidGradleJvmMemory",
       "./plugins/withAndroidBaselineProfile",
       "./plugins/withForumPlatform",
       "./plugins/withDiagnosticJournal",

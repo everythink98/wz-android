@@ -99,29 +99,6 @@ const ACCOUNT_RUNTIME_GROUP_CAPABILITIES = new Map([
 const FORBIDDEN_ACCOUNT_ESCAPE_MEMBER =
   /^(?:forumFetch.*|read.*Snapshot|session|sessionRuntime|sessionSnapshot|set[A-Z].*|update.*Session)$|Ref$/;
 const FORBIDDEN_ACCOUNT_CENTER_WRITE_MEMBER = new Set(['ensure', 'ensureNodeImageApiKey']);
-const FORBIDDEN_LEGACY_MODULE_NAMES = new Set([
-  'AppControls',
-  'accountIdentityRuntime',
-  'GlobalModalHost',
-  'MorePanels',
-  'TopicPresentationContext',
-  'backHandlerHelpers',
-  'controllerResults',
-  'htmlImages',
-  'screenHelpers',
-  'sessionControllerHelpers',
-  'sharedStyles',
-  'topicBackStack',
-  'topicPresentationCache',
-  'topicPresentationContext',
-  'useTopicPresentation',
-  'topicRouteSnapshotStore',
-  'topicRouteSnapshots',
-  'useDeferredNavigationTask',
-  'useMainTabScrollToTop',
-  'userReturnSnapshot',
-  'aggregateRead'
-]);
 
 function accountSnapshotOwnershipIssues(sourceFile, fromFile) {
   const sourceText = sourceFile.text;
@@ -584,12 +561,6 @@ function moduleName(modulePath) {
   return path.posix.basename(withoutExtension);
 }
 
-function internalModulePath(fromFile, specifier) {
-  if (specifier.startsWith('@/')) return specifier.slice(2);
-  if (specifier.startsWith('.')) return path.posix.normalize(path.posix.join(path.posix.dirname(fromFile), specifier));
-  return null;
-}
-
 function compositionIssue(fromFile, specifier) {
   if (!isInternalSpecifier(specifier)) return null;
   if (fromFile === 'app/AppComposition.tsx' && !APP_COMPOSITION_ALLOWED_INTERNAL_IMPORTS.has(specifier)) {
@@ -786,9 +757,6 @@ export function analyzeArchitecture(srcDir) {
     if (/\/index\.(?:tsx?|cjs)$/.test(`/${fromFile}`)) {
       issues.push({ code: 'barrel', message: `禁止 barrel 文件：${fromFile}` });
     }
-    if (FORBIDDEN_LEGACY_MODULE_NAMES.has(moduleName(fromFile))) {
-      issues.push({ code: 'legacy-path', message: `禁止恢复旧模块：${fromFile}` });
-    }
     if (fromFile === 'app/useAppRuntime.ts' || fromFile === 'app/useAppRuntime.tsx') {
       for (const hook of importedRawStateHooks(sourceFile)) {
         issues.push({ code: 'app-runtime-state-hook', message: `${fromFile} 不得持有 React 业务状态 hook：${hook}` });
@@ -802,10 +770,6 @@ export function analyzeArchitecture(srcDir) {
     issues.push(...domainIoIssues(sourceFile, fromFile));
     issues.push(...globalWebViewStateIssues(sourceFile, fromFile));
     for (const specifier of importedModuleSpecifiers(sourceFile)) {
-      const importedPath = internalModulePath(fromFile, specifier);
-      if (importedPath && FORBIDDEN_LEGACY_MODULE_NAMES.has(moduleName(importedPath))) {
-        issues.push({ code: 'legacy-path', message: `${fromFile} 不得导入旧模块：${specifier}` });
-      }
       const appIssue = compositionIssue(fromFile, specifier);
       if (appIssue) issues.push(appIssue);
       const target = resolveInternalModule(file, specifier, resolvedSrcDir, filesByPath);

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
-import { onlineManager, QueryObserver } from '@tanstack/react-query';
+import { onlineManager, InfiniteQueryObserver, QueryObserver } from '@tanstack/react-query';
 import { accountQueryKeys, createAppQueryClient, forumQueryKeys } from '@/platform/query/serverState';
-import { resumeExactQuery } from '@/platform/query/useFirstPageInfiniteQuery';
+import { resumeExactQuery, resumeInfiniteQueryPage } from '@/platform/query/useFirstPageInfiniteQuery';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { canonicalEnabledSourcesKey } from '@/domain/reader/contentSourcePreferences';
 import { resetForumSourceQueries } from '@/features/account/sessionQueryOwnership';
@@ -343,6 +343,86 @@ describe('forum server state', () => {
       for (const { queryKey, source } of snapshots) {
         expect(client.getQueryData(queryKey)).toBe(`${source} logged-in`);
       }
+    }
+  });
+
+  it.each(
+    'static:success static:failure static:owner-lost static:signal-abort resolver:cursor-advanced resolver:retry-failed resolver:already-settled resolver:owner-lost resolver:signal-abort'.split(
+      ' '
+    )
+  )('settles in-flight infinite page before recovery (%s)', async (spec) => {
+    type Page = { page: number; label: string; nextPage: number | null };
+    const [mode, scenario] = spec.split(':');
+    const client = createAppQueryClient();
+    const queryKey = ['infinite-recovery', spec];
+    const inFlightPage2 = Promise.withResolvers<Page>();
+    const events: string[] = [];
+    const onAbort = vi.fn();
+    let page2Attempts = 0;
+    let owned = true;
+    const queryFn = vi.fn(async ({ pageParam, signal }: { pageParam: number; signal: AbortSignal }): Promise<Page> => {
+      if (pageParam === 2 && ++page2Attempts === 1) {
+        events.push('page-2-start');
+        signal.addEventListener('abort', onAbort);
+        return inFlightPage2.promise;
+      }
+      events.push(pageParam === 2 ? 'page-2-recover' : 'page-1-recover');
+      return { page: pageParam, label: pageParam === 2 ? 'recovered-page-2' : 'recovered-page-1', nextPage: null };
+    });
+    const opt = { queryKey, enabled: true, initialPageParam: 1, queryFn, getNextPageParam: (p: Page) => p.nextPage };
+    client.setQueryData(queryKey, { pages: [{ page: 1, label: 'initial-page-1', nextPage: 2 }], pageParams: [1] });
+    const observer = new InfiniteQueryObserver(client, { ...opt, enabled: false });
+    const resolveTarget = vi.fn(({ data, error }: { data?: { pages: Page[] }; error: Error | null }) =>
+      scenario === 'already-settled'
+        ? ({ kind: 'settled' } as const)
+        : data?.pages.at(-1)?.page === 1 && data.pages.at(-1)?.nextPage === 2 && error
+          ? ({ kind: 'next', pageParam: 2 } as const)
+          : ({ kind: 'first' } as const)
+    );
+    const controller = new AbortController();
+    try {
+      const loadMore = observer.fetchNextPage({ cancelRefetch: false });
+      expect(client.getQueryState(queryKey)?.fetchStatus).toBe('fetching');
+      const target = mode === 'static' ? ({ kind: 'first' } as const) : resolveTarget;
+      const recovery = resumeInfiniteQueryPage(client, opt, target, () => owned, controller.signal);
+      await Promise.resolve();
+      expect(events).toEqual(['page-2-start']);
+      expect(resolveTarget).not.toHaveBeenCalled();
+      if (scenario === 'signal-abort') {
+        controller.abort();
+        await expect(recovery).resolves.toEqual({ kind: 'stale' });
+        expect(onAbort).not.toHaveBeenCalled();
+        inFlightPage2.resolve({ page: 2, label: 'page-2-still-finishes', nextPage: 3 });
+        await loadMore;
+      } else {
+        if (scenario === 'owner-lost') owned = false;
+        if (scenario === 'failure' || scenario === 'retry-failed') inFlightPage2.reject(new Error('page-2-failed'));
+        else inFlightPage2.resolve({ page: 2, label: 'page-2-ok', nextPage: 3 });
+        await loadMore;
+        await expect(recovery).resolves.toEqual({ kind: scenario === 'owner-lost' ? 'stale' : 'success' });
+      }
+      const stale = scenario === 'signal-abort' || scenario === 'owner-lost';
+      const settled = scenario === 'already-settled';
+      expect(resolveTarget).toHaveBeenCalledTimes(mode === 'resolver' && !stale ? 1 : 0);
+      expect(queryFn).toHaveBeenCalledTimes(stale || settled ? 1 : 2);
+      if (!stale)
+        expect(events).toEqual(
+          settled
+            ? ['page-2-start']
+            : ['page-2-start', scenario === 'retry-failed' ? 'page-2-recover' : 'page-1-recover']
+        );
+      const labels = client.getQueryData<{ pages: Page[] }>(queryKey)?.pages.map((p) => p.label);
+      const ok = settled
+        ? ['initial-page-1', 'page-2-ok']
+        : scenario === 'retry-failed'
+          ? ['initial-page-1', 'recovered-page-2']
+          : ['recovered-page-1'];
+      const staleLabels = ['initial-page-1', scenario === 'signal-abort' ? 'page-2-still-finishes' : 'page-2-ok'];
+      expect(labels).toEqual(stale ? staleLabels : ok);
+    } finally {
+      inFlightPage2.resolve({ page: 2, label: 'cleanup', nextPage: null });
+      observer.destroy();
+      client.clear();
     }
   });
 });

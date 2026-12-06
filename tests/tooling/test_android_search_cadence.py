@@ -24,8 +24,8 @@ class SearchCadenceTests(unittest.TestCase):
                 INSERT INTO metadata VALUES ('trace_time_clock_id', 6);
                 CREATE TABLE stats(name, value, severity);
                 CREATE TABLE slice(ts, name);
-                CREATE TABLE process(upid, pid, name);
-                INSERT INTO process VALUES (1, 77, 'com.wz.reader'), (2, 78, 'surfaceflinger');
+                CREATE TABLE process(upid, pid, uid, name);
+                INSERT INTO process(upid, pid, uid, name) VALUES (1, 77, 10214, 'com.wz.reader'), (2, 78, 1000, 'surfaceflinger');
                 CREATE TABLE expected_frame_timeline_slice(upid, surface_frame_token, ts, dur, layer_name);
                 CREATE TABLE actual_frame_timeline_slice(upid, surface_frame_token, display_frame_token, ts,
                                                         dur, present_type, layer_name);
@@ -39,11 +39,14 @@ class SearchCadenceTests(unittest.TestCase):
                 period = round(1e9 / (60 if change_ms is not None and elapsed >= change_ms * 1_000_000 else 90))
                 ts = self.start + elapsed
                 token = len(frames)
-                for upid, surface in ((1, token), (2, None)):
+                for upid, surface, layer in (
+                    (1, token, 'TX - com.wz.reader/com.wz.reader.MainActivity#148'),
+                    (2, None, None)
+                ):
                     database.execute("INSERT INTO expected_frame_timeline_slice VALUES (?,?,?,?,?)",
-                                     (upid, surface, ts, period, 'MainActivity'))
+                                     (upid, surface, ts, period, layer))
                     database.execute("INSERT INTO actual_frame_timeline_slice VALUES (?,?,?,?,?,?,?)",
-                                     (upid, surface, token, ts, 6_000_000, 'On-time Present', 'MainActivity'))
+                                     (upid, surface, token, ts, 6_000_000, 'On-time Present', layer))
                 frames.append(f'0,{token},{ts},{ts+6_000_000},{ts+period}')
                 elapsed += period
 

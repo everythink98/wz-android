@@ -59,7 +59,7 @@ export function AccountHost({
   webViewBlockMessage
 }: {
   onLinuxDoForumDocument?: (webViewKey: number, event: LinuxDoForumDocumentEvent) => void;
-  onLinuxDoDocumentNavigation?: (webViewKey: number) => void;
+  onLinuxDoDocumentNavigation?: (webViewKey: number, nextUrl?: string) => void;
   onLinuxDoVerificationPageEvent?: (event: LinuxDoVerificationPageEvent, webViewKey: number) => void;
   recoveryPanel?: LinuxDoRecoveryPanel;
   inlineRecovery?: InlineLoginWebView;

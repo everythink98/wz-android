@@ -1,14 +1,17 @@
 import { createHash } from 'node:crypto';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const sensitiveNames = new Set([
-  'account-readonly.ad',
-  'more-readonly.ad',
-  'nodeseek-session.ad',
-  'logged-out-readonly.ad'
-]);
+const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const officialSensitiveDirs = ['device', 'device-logged-out'].map((dir) => path.join(rootDir, 'tests', dir));
+const sensitiveNames = new Set(
+  'feed-gesture-priority,feed-source-controls,library-return,more-readonly,notifications-readonly,search-multi-source,logged-out-readonly'
+    .split(',')
+    .map((name) => `${name}.ad`)
+);
 const safeCodes = new Set([
+  'BLOCKED_BY_ENV',
   'ELEMENT_NOT_FOUND',
   'COMMAND_FAILED',
   'INVALID_ARGS',
@@ -21,9 +24,44 @@ const safeCodes = new Set([
   'PERMISSION_DENIED',
   'TIMEOUT'
 ]);
+const VIEWPORT_ENV_KEYS = new Set(['RIGHT_X', 'LEFT_X', 'LOW_Y', 'HIGH_Y', 'DX', 'DY', 'PAGE_DX', 'PAGE_Y']);
+const ALLOWED_EXTRA_STEPS = new Set(
+  'back|wait 1000|fill id="search-query" AI|fill id="search-filter-input-v2ex-author" handfeel|is text id="search-query" AI|is text id="search-filter-input-v2ex-author" handfeel|is editable id="search-filter-input-v2ex-author"'.split(
+    '|'
+  )
+);
+const WAIT_TIMEOUT_REASONS = new Set(
+  'wait_deadline_exceeded,wait_target_absent,wait_capture_stalled,wait_stable_timeout'.split(',')
+);
+const ABSENT_OR_HIDDEN_REASONS = new Set(['selector_not_found', 'predicate_failed']);
 
-export const isSensitiveReplay = (file) => sensitiveNames.has(path.basename(file));
-const failure = (code, step) => Object.assign(new Error(`Sensitive Replay step ${step}: ${code}`), { code, step });
+export const canonicalPath = (targetPath) => {
+  const resolved = path.resolve(targetPath);
+  let physical;
+  try {
+    physical = realpathSync(resolved);
+  } catch {
+    try {
+      physical = path.join(realpathSync(path.dirname(resolved)), path.basename(resolved));
+    } catch {
+      physical = resolved;
+    }
+  }
+  return process.platform === 'win32' ? physical.toLowerCase() : physical;
+};
+
+export const isWithinCanonicalDirectory = (parentDir, targetPath) => {
+  const rel = path.relative(canonicalPath(parentDir), canonicalPath(targetPath));
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+};
+
+export const isSensitiveReplay = (file) =>
+  sensitiveNames.has(path.basename(file).toLowerCase()) ||
+  officialSensitiveDirs.some((directory) => isWithinCanonicalDirectory(directory, path.resolve(rootDir, file)));
+const failure = (code, step, panelState = 'none', verdict = '步骤未验完') => {
+  const err = new Error(`Sensitive Replay step ${step}: ${code} (panelState=${panelState}, verdict=${verdict})`);
+  return Object.assign(err, { code, step, panelState, verdict });
+};
 
 function selector(value, step) {
   let parsed;
@@ -32,14 +70,29 @@ function selector(value, step) {
   } catch {
     throw failure('INVALID_SCRIPT', step);
   }
-  if (typeof parsed !== 'string' || !/^(?:id|text|label)=/.test(parsed) || /[\r\n\u0000]/.test(parsed))
+  if (typeof parsed !== 'string' || !/^(?:id|text|label|role)=/.test(parsed) || /[\r\n\u0000]/.test(parsed))
     throw failure('INVALID_SCRIPT', step);
   return parsed;
+}
+
+function parseGesturePan(line, viewportEnv, step) {
+  const tokens = line.split(/\s+/);
+  if (tokens.length !== 7 || tokens[0] !== 'gesture' || tokens[1] !== 'pan') throw failure('INVALID_SCRIPT', step);
+  const args = tokens.slice(2).map((token) =>
+    token.replace(/\$\{([A-Za-z_]+)\}/g, (_, key) => {
+      if (!viewportEnv.has(key)) throw failure('INVALID_SCRIPT', step);
+      return viewportEnv.get(key);
+    })
+  );
+  if (args.some((token, index) => !(index < 2 ? /^\d+$/ : index < 4 ? /^-?\d+$/ : /^[1-9]\d*$/).test(token)))
+    throw failure('INVALID_SCRIPT', step);
+  return ['gesture', 'pan', ...args];
 }
 
 // Deliberately only the syntax used by the sensitive journeys, not a second replay engine.
 export function sensitiveReplayPlan(source, appPackage) {
   const headers = new Map();
+  const viewportEnv = new Map();
   const steps = [];
   for (const original of source.split(/\r?\n/)) {
     const line = original.trim();
@@ -47,8 +100,13 @@ export function sensitiveReplayPlan(source, appPackage) {
     const header = /^(context|env) ([A-Za-z_]+)=(\S+)$/.exec(line);
     if (header) {
       const [, kind, key, value] = header;
+      if (steps.length) throw failure('INVALID_SCRIPT', 0);
+      if (kind === 'env' && VIEWPORT_ENV_KEYS.has(key)) {
+        if (viewportEnv.has(key) || !/^[1-9]\d*$/.test(value)) throw failure('INVALID_SCRIPT', 0);
+        viewportEnv.set(key, value);
+        continue;
+      }
       if (
-        steps.length ||
         headers.has(key) ||
         !['platform', 'timeout', 'retries', 'APP_ID'].includes(key) ||
         (kind === 'env') !== (key === 'APP_ID')
@@ -58,6 +116,10 @@ export function sensitiveReplayPlan(source, appPackage) {
       continue;
     }
     const step = steps.length + 1;
+    if (line.startsWith('gesture ')) {
+      steps.push(parseGesturePan(line, viewportEnv, step));
+      continue;
+    }
     const value = line.replaceAll('${APP_ID}', appPackage);
     if (/\$\{|\$[A-Za-z_]/.test(value)) throw failure('INVALID_SCRIPT', step);
     if (value === `open ${appPackage} --relaunch`) steps.push(['open', appPackage, '--relaunch']);
@@ -65,11 +127,12 @@ export function sensitiveReplayPlan(source, appPackage) {
     else if (value === 'fill id="search-query" codex') steps.push(['fill', 'id="search-query"', 'codex']);
     else if (value === 'keyboard dismiss') steps.push(['keyboard', 'dismiss']);
     else if (value === 'wait 8000') steps.push(['wait', '8000']);
+    else if (ALLOWED_EXTRA_STEPS.has(value)) steps.push(value.split(' '));
     else if (/^scroll (?:top|bottom|down 0\.3)$/.test(value)) steps.push(value.split(' '));
     else if (/^wait stable (?:500 10000|1500 15000)$/.test(value)) steps.push(value.split(' '));
     else if (value.startsWith('press ')) steps.push(['press', selector(value.slice(6), step)]);
     else {
-      const wait = /^wait (.+) (10000|60000|240000)$/.exec(value);
+      const wait = /^wait (.+) (2000|5000|10000|60000|240000)$/.exec(value);
       const find = /^find (.+) click$/.exec(value);
       if (wait && Number(wait[2]) <= Number(headers.get('timeout')))
         steps.push(['wait', selector(wait[1], step), wait[2]]);
@@ -89,14 +152,53 @@ export function sensitiveReplayPlan(source, appPackage) {
   return { steps, timeout };
 }
 
-export function sensitiveReplayErrorCode(error) {
-  try {
-    const code = JSON.parse(typeof error?.stdout === 'string' ? error.stdout : '').error?.code;
-    if (safeCodes.has(code)) return code;
-  } catch {
-    // A backend's message, details and output are never evidence for a sensitive journey.
+function parseReplayError(input) {
+  let payload = input;
+  if (input instanceof Error || typeof input?.stdout === 'string') {
+    try {
+      payload = JSON.parse(typeof input?.stdout === 'string' ? input.stdout : '');
+    } catch {
+      return { code: 'COMMAND_FAILED', timeout: false, absent: false };
+    }
   }
-  return 'COMMAND_FAILED';
+  const rawCode = payload?.error?.code;
+  const rawReason = payload?.error?.details?.reason;
+  return {
+    code: safeCodes.has(rawCode) ? rawCode : 'COMMAND_FAILED',
+    timeout: rawCode === 'TIMEOUT' || WAIT_TIMEOUT_REASONS.has(rawReason),
+    absent: rawCode === 'ELEMENT_NOT_FOUND' || (rawCode === 'COMMAND_FAILED' && ABSENT_OR_HIDDEN_REASONS.has(rawReason))
+  };
+}
+
+export const sensitiveReplayErrorCode = (error) => parseReplayError(error).code;
+
+/** @param {{ flags: string[]; options: Record<string, unknown>; deadlineAt?: number; remaining?: number; runAgentDevice: (args: string[], options?: Record<string, unknown>) => string }} params */
+export function probeVerificationPanel({ flags, options, deadlineAt, remaining, runAgentDevice }) {
+  const dead = deadlineAt ?? performance.now() + (remaining ?? 0);
+  const probe = (expr) => {
+    const budget = Math.floor(dead - performance.now());
+    if (budget <= 0) return { kind: 'unknown', code: 'TIMEOUT' };
+    let info;
+    try {
+      const out = runAgentDevice(['is', 'visible', expr, ...flags], { ...options, timeout: Math.min(budget, 10_000) });
+      const parsed = JSON.parse(out);
+      if (parsed?.success === true) {
+        const pass = parsed.data?.pass;
+        return typeof pass === 'boolean'
+          ? { kind: pass ? 'visible' : 'none' }
+          : { kind: 'unknown', code: 'COMMAND_FAILED' };
+      }
+      info = parseReplayError(parsed);
+    } catch (cause) {
+      info = parseReplayError(cause);
+    }
+    return info.absent ? { kind: 'none' } : { kind: 'unknown', code: info.code };
+  };
+  const content = probe('id="login-webview-content"');
+  if (content.kind !== 'visible') return content;
+  const inlineClose = probe('id="linuxdo-read-recovery-close"');
+  if (inlineClose.kind === 'unknown') return inlineClose;
+  return { kind: 'visible', panel: inlineClose.kind === 'visible' ? 'linuxdo-read-recovery' : 'login-webview-modal' };
 }
 
 export function runSensitiveReplay({
@@ -141,55 +243,80 @@ export function runSensitiveReplay({
   let cleanupError;
   let attemptedOpen = false;
   let sourceHash;
+  let panelState = 'none';
+  let failureVerdict = '步骤未验完';
   try {
     const source = readFileSync(replayFile, 'utf8');
     sourceHash = createHash('sha256').update(source).digest('hex');
     plan = sensitiveReplayPlan(source, appPackage);
+    failureVerdict = plan.steps.some(([command]) => command === 'gesture') ? '手势未验完' : '步骤未验完';
+    const deadlineAt = started + plan.timeout;
     for (const [index, args] of plan.steps.entries()) {
       const before = performance.now();
-      const remaining = Math.floor(plan.timeout - (before - started));
       let code;
-      if (remaining <= 0) code = 'TIMEOUT';
-      else {
+      let stepPanel = 'none';
+      let panelResolved = false;
+      let timeoutFailure = false;
+      if (args[0] === 'gesture' || args[0] === 'scroll') {
+        const probe = probeVerificationPanel({ flags, options, deadlineAt, runAgentDevice });
+        if (probe.kind !== 'none') {
+          code = probe.kind === 'visible' ? 'BLOCKED_BY_ENV' : probe.code;
+          stepPanel = probe.kind === 'visible' ? `${probe.panel}-intercepting` : 'unknown';
+          panelResolved = true;
+        }
+      }
+      const remaining = Math.floor(deadlineAt - performance.now());
+      if (!code && remaining <= 0) [code, timeoutFailure] = ['TIMEOUT', true];
+      else if (!code) {
         if (args[0] === 'open') attemptedOpen = true;
         try {
           const command =
             args[0] === 'wait' ? [...args.slice(0, -1), String(Math.min(Number(args.at(-1)), remaining))] : args;
           const result = JSON.parse(runAgentDevice([...command, ...flags], { ...options, timeout: remaining }));
-          if (result.success !== true) code = safeCodes.has(result.error?.code) ? result.error.code : 'COMMAND_FAILED';
+          if (result?.success !== true) ({ code, timeout: timeoutFailure } = parseReplayError(result));
+          else if (args[0] === 'is' && result.data?.pass !== true) code = 'COMMAND_FAILED';
         } catch (cause) {
-          code = sensitiveReplayErrorCode(cause);
+          ({ code, timeout: timeoutFailure } = parseReplayError(cause));
         }
       }
-      cases.push({ step: index + 1, command: args[0], code, seconds: (performance.now() - before) / 1000 });
+      if (code && !panelResolved && attemptedOpen && args[0] !== 'open') {
+        const post = probeVerificationPanel({ flags, options, deadlineAt, runAgentDevice });
+        if (post.kind === 'visible') stepPanel = `${post.panel}-${timeoutFailure ? 'after-timeout' : 'after-failure'}`;
+        else if (post.kind === 'unknown') stepPanel = 'unknown';
+      }
+      const seconds = (performance.now() - before) / 1000;
+      cases.push({ step: index + 1, command: args[0], code, panelState: stepPanel, seconds });
       if (code) {
-        error = failure(code, index + 1);
+        panelState = stepPanel;
+        error = failure(code, index + 1, panelState, failureVerdict);
         break;
       }
     }
   } catch {
-    error = failure('INVALID_SCRIPT', 0);
-    cases.push({ step: 0, command: 'preflight', code: 'INVALID_SCRIPT', seconds: 0 });
+    error = failure('INVALID_SCRIPT', 0, 'none', failureVerdict);
+    cases.push({ step: 0, command: 'preflight', code: 'INVALID_SCRIPT', panelState: 'none', seconds: 0 });
   } finally {
     if (attemptedOpen) {
       try {
         const result = JSON.parse(runAgentDevice(['close', ...flags], { ...options, timeout: 15000 }));
         if (result.success !== true && result.error?.code !== 'SESSION_NOT_FOUND')
-          cleanupError = failure('CLEANUP_FAILED', 0);
+          cleanupError = failure('CLEANUP_FAILED', 0, panelState, failureVerdict);
       } catch (cause) {
-        if (sensitiveReplayErrorCode(cause) !== 'SESSION_NOT_FOUND') cleanupError = failure('CLEANUP_FAILED', 0);
+        if (sensitiveReplayErrorCode(cause) !== 'SESSION_NOT_FOUND')
+          cleanupError = failure('CLEANUP_FAILED', 0, panelState, failureVerdict);
       }
     }
   }
-  if (cleanupError) cases.push({ step: 0, command: 'cleanup', code: 'CLEANUP_FAILED', seconds: 0 });
+  if (cleanupError) cases.push({ step: 0, command: 'cleanup', code: 'CLEANUP_FAILED', panelState, seconds: 0 });
+  const verdict = error || cleanupError ? failureVerdict : 'passed';
   const completedSteps = cases.filter(({ step }) => step > 0).length;
   const skipped = plan ? plan.steps.length - completedSteps : 0;
   const failures = cases.filter(({ code }) => code).length;
   const xml = [
     `<testsuite name="sensitive-replay" tests="${cases.length + skipped}" failures="${failures}" skipped="${skipped}">`,
     ...cases.map(
-      ({ step, command, code, seconds }) =>
-        `<testcase name="step ${step} ${command}" time="${seconds.toFixed(3)}">${code ? `<failure message="${code}"/>` : ''}</testcase>`
+      ({ step, command, code, panelState: stepPanel, seconds }) =>
+        `<testcase name="step ${step} ${command}" time="${seconds.toFixed(3)}">${code ? `<failure message="${code}" type="${stepPanel}">verdict=${verdict} panelState=${stepPanel}</failure>` : ''}</testcase>`
     ),
     ...Array.from(
       { length: skipped },
@@ -205,6 +332,8 @@ export function runSensitiveReplay({
         mode: 'sensitive-atomic',
         sourceHash,
         status: error || cleanupError ? 'failed' : 'passed',
+        verdict,
+        panelState,
         totalSteps: plan?.steps.length,
         timeoutMs: plan?.timeout,
         retries: 0,
@@ -214,5 +343,5 @@ export function runSensitiveReplay({
       2
     )}\n`
   );
-  return { error, cleanupError };
+  return { error, cleanupError, panelState, verdict };
 }

@@ -38,7 +38,6 @@
     "format": "prettier --write \"**/*.{ts,tsx,mts,js,mjs,cjs,json,yml,yaml}\"",
     "format:check": "prettier --check \"**/*.{ts,tsx,mts,js,mjs,cjs,json,yml,yaml}\"",
     "test": "vitest run --sequence.shuffle",
-    "test:watch": "vitest",
     "test:performance": "vitest run tests/integration/performance --sequence.shuffle --maxWorkers=1 --no-file-parallelism --silent=false --disableConsoleIntercept && npm test -- src/platform/query/discourseReadingRuntime.test.ts && npm run test:ui -- --runTestsByPath tests/ui/account/account-performance-stress.test.tsx tests/ui/account/session-controller-browser-flow.test.tsx tests/ui/search/search-performance-stress.test.tsx tests/ui/topic/composer-performance-stress.test.tsx tests/ui/topic/media-pressure.test.tsx tests/ui/app/app-navigator.test.tsx tests/ui/app/content-source-query-cleanup.test.tsx tests/ui/topic-composer/topic-composer-performance-stress.test.tsx tests/ui/topic-composer/topic-draft-controller.test.tsx tests/ui/notifications/notifications-performance-stress.test.tsx tests/ui/more/app-update-runtime.test.tsx",
     "test:architecture": "node scripts/run-node-tests.mjs \"tests/tooling/**/*.test.mjs\"",
     "pretest:ui": "npm run build:composer",
@@ -52,18 +51,13 @@
     "test:docs": "node scripts/run-node-tests.mjs \"scripts/**/*.test.mjs\"",
     "check:docs": "node scripts/check-docs.mjs",
     "check:architecture": "node scripts/check-architecture.mjs",
-    "check:react": "npx --yes react-doctor@0.9.3 . --no-warnings --no-telemetry --no-dead-code --no-supply-chain --blocking error",
-    "check:unused": "tsc --noEmit --noUnusedLocals --noUnusedParameters --allowUnreachableCode false --allowUnusedLabels false",
-    "verify": "npm run lint && npm run format:check && npm run check:architecture && npm run test:architecture && npm test && npm run test:ui && npm run test:docs && npm run check:docs && npm run check:unused && node scripts/check-version.mjs",
+    "verify": "npm run lint && npm run format:check && npm run check:architecture && npm run test:architecture && npm test && npm run test:ui && npm run test:docs && npm run check:docs && npm run typecheck && node scripts/check-version.mjs",
     "preandroid": "npm run build:composer",
     "android": "expo run:android",
-    "prerelease:android": "npm run build:composer",
     "release:android": "node scripts/release-android.mjs",
     "profile:android": "node scripts/performance/android-baseline-profile.mjs",
-    "presmoke:android": "npm run build:composer",
     "smoke:android": "node scripts/smoke-android.mjs",
-    "pretypecheck": "npm run build:composer",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit --noUnusedLocals --noUnusedParameters --allowUnreachableCode false --allowUnusedLabels false"
   },
   "dependencies": {
     "@codemirror/commands": "6.11.0",

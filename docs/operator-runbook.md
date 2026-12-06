@@ -1,29 +1,29 @@
 # 维护手册
 
-本手册说明开发、设备验证和发布的操作步骤。产品契约、能力 ID 和共享实现边界见[产品地图](product-map.md)，历史行为判定依据见[回归语料库](regression-corpus.md)，证据层与授权规则见[测试标准](testing-standard.md)，代码边界见[代码规范](code-standards.md)和[架构说明](architecture.md)。当前版本从 `package.json` 和 `app.json` 读取。
+本手册说明开发、验证与测试规则、设备验收、性能采样和发布的操作步骤。产品契约、能力 ID 和共享实现边界见[产品地图](product-map.md)，模块与代码规范见[架构说明](architecture.md)，历史性能结论见[性能与回归踩坑手册](performance/README.md)，待处理项与未决缺口见[待处理项](code-cleanup-map.md)。当前版本从 `package.json` 和 `app.json` 读取。
 
-下文的 Replay 指设备脚本重放，Smoke 指冒烟测试，Agent Live 指 App 内真实来源或系统能力验收。专项 runner 指对应的执行脚本；proof APK 指用于专项验证的隔离构建。命令、场景 ID 和证据状态保留原有英文标识。
+下文的 Replay 指设备脚本重放，Smoke 指冒烟测试，Agent Live 指 App 内真实来源或系统能力验收。专项 runner 指对应的执行脚本；proof APK 指用于专项验证的隔离构建。
 
 ## 阅读导航
 
-- 本地开发：[标准命令](#标准命令)、[依赖补丁](#依赖补丁可安装性)、[可视状态](#可视状态语料库)。
-- 设备验证：[覆盖安装](#覆盖安装)、[Replay](#replay)、[首页手势](#首页手势完整回归)、[Release 性能](#release-性能回归)。
+- 本地开发：[标准命令](#标准命令)、[验证与测试规则](#验证与测试规则)、[依赖补丁](#依赖补丁可安装性)、[可视状态](#可视状态语料库)。
+- 设备验证：[覆盖安装](#覆盖安装)、[Replay](#replay)、[首页手势](#首页手势完整回归)、[Release 性能](#release-性能回归)、[Hermes 返回采样](#android-release-hermes-返回采样)、[Baseline Profile](#android-baseline-profile)。
 - 真实来源：[Agent Live](#agent-live)、[直达主题](#直接打开主题链接)。
 - 发布与清理：[正式发布](#正式发布)、[工具进程](#工具进程收口)。
 
 ## 开发与交付
 
-1. 产品行为或运行时改动先在产品地图选择直接影响的能力 ID，并检查共用实现的其他入口。纯测试、文档或治理改动记录证据归属。
-2. 改动涉及已知事故的实现边界时，查阅回归语料库。当前必跑项以产品地图的主要验证证据和测试标准为准。
-3. 记录 Git 修订号与未提交状态，完成最小完整改动。
-4. 按测试标准执行最低可靠层的验证；涉及设备、真实来源或写操作时，遵守相应授权边界。
-5. 交付时按能力 ID 或证据归属报告证据层、恢复状态和未验证范围。
+1. 产品行为或运行时改动先在[产品地图](product-map.md)选择直接影响的能力 ID，并检查共用实现的其他入口。纯测试、文档或治理改动记录实际检查对象。
+2. 改动涉及已知未决缺口或历史性能路线时，分别查阅[待处理项](code-cleanup-map.md)与[性能与回归踩坑手册](performance/README.md)。
+3. 查看当前 Git 修订号与未提交状态，完成最小完整改动。
+4. 按[验证与测试规则](#验证与测试规则)执行最低可靠层的验证；涉及设备、真实来源或写操作时，遵守相应授权边界。
+5. 交付时按受影响入口报告实测命令/随机 seed、实际结果、恢复状态和未验证范围。
 
 ## 标准命令
 
 命令定义以 `package.json` 为准。首次开发按以下顺序准备：
 
-1. 推荐 Node.js 24 LTS 的最新补丁，最低 24.15.0，`.nvmrc` 跟随 24 系列；兼容范围为 `package.json` 的 `engines.node`（22.22.2 及以上的 22 系列、24.15.0 及以上的 24 系列、26 系列）。CI 在三条版本线及 24 的最低支持版本执行严格 engines 安装、完整 JS 门禁和 Android bundle 导出，原生检查使用最新的 24 系列。`.nvmrc` 不会自动切换当前终端；使用便携 Node 时须将其目录放到本次命令的 PATH 首位，让 npm 与 Gradle 调用相同版本，并核对 `node -v`。
+1. 推荐 Node.js 24 LTS 的最新补丁，最低 24.15.0，`.nvmrc` 跟随 24 系列；兼容范围为 `package.json` 的 `engines.node`（22.22.2 及以上的 22 系列、24.15.0 及以上的 24 系列、26 系列）。CI 在 Node `24.15.0` 执行全量 JS/导出/prebuild/原生检查，并在 `22.22.2` 与 `26` 执行严格 engines 安装及工具/架构/文档兼容边界检查。`.nvmrc` 不会自动切换当前终端；使用便携 Node 时须将其目录放到本次命令的 PATH 首位，让 npm 与 Gradle 调用相同版本，并核对 `node -v`。
 2. 执行 `npm ci`，安装锁文件中的依赖。postinstall 随后自动应用源码补丁并构建 Composer。
 3. 启动 Android 前，准备 SDK 和 Java 环境，并按下文核对安装身份。
 
@@ -47,11 +47,7 @@
 
 表情布局专项选择 `composerCases.filter(case => case.stress === 'expressions')` 的场景 ID，覆盖两站富文本/源码、半屏/全屏、私信、发帖、深浅主题和 1.3 倍字号。`expressions-open/close.ad` 走实际工具按钮；DOM 断言检查完整可选行、固定分类遮挡、长窗口的正文预览和未加载图片的可见占位；Native 断言核对选择器位于 IME 与导航区上方。
 
-agent-device 打开入口可能启用无界面的测试输入法；runner 在表情验收前恢复记录的真实系统 IME，搜索聚焦和几何检查不能在测试输入法下执行。模式切换与显式关闭后核对正文和真实 IME；贴纸选择按 `WRITE-05` 的连续点选契约核对，不等待自动关闭。截图另行人工核对。当前 App 锁定竖屏，改变系统旋转设置不能作为横屏证据；短窗口须在独立设备按下文小屏流程记录实际 viewport 并恢复显示设置。
-
-2026-10-05 两台既有 proof AVD 出现安装元数据存在但 `pm path` 为空，已冻结安装变更；本轮另建独立 `WZ_ComposerExpressions_Test_API35_20261005`，数据目录为本轮 ignored scratch，确认全新空设备后首次安装匹配 proof APK，再按同一覆盖安装与身份门禁运行。该精确 AVD 名也在 runner allowlist 中，不能借此重置旧 AVD 或主登录态设备。用户随后要求关闭全部模拟器并只重开主设备，本轮隔离矩阵因此中止；局部结果不作为完整 `DEVICE_REPLAY_PASS`，普通入口在主设备另做只读验收。
-
-2026-11-14 状态模型重构验收发现，上述 ComposerExpressions AVD 的 ini 仍在，但其数据目录已不存在；未修改或重建该历史设备。本轮新建专用 `WZ_StateModel_Composer_API35_20261114`，数据目录位于本工作区 `.codex-tmp/state-model-refactor/b04/execution/composer-device.avd`。首次启动已确认没有 App 安装、使用 API 35、1080×2400 和真实系统 IME。操作者仅可在这个已确认空白的新设备上首次安装匹配源码与签名的 proof APK，记录安装身份后再运行 runner；后续仍只能覆盖安装，不能借此放宽主设备或历史 AVD 的数据保护。
+agent-device 打开入口可能启用无界面的测试输入法；runner 在表情验收前恢复记录的真实系统 IME，搜索聚焦和几何检查不能在测试输入法下执行。模式切换与显式关闭后核对正文和真实 IME；贴纸选择按 `WRITE-05` 的连续点选契约核对，不等待自动关闭。截图另行人工核对。当前 App 锁定竖屏，改变系统旋转设置不能作为横屏证据；短窗口须在独立设备按下文小屏流程记录实际 viewport 并恢复显示设置。隔离 AVD 名单以各 runner 脚本允许列表为准，主登录态设备不运行 proof 构建。
 
 长输入定向使用 `--cases stress-ime-fast,stress-ime-slow --ime-cycles 20 --ime-chars 512 --ime-timeout-minutes 20`。两种动画速度各循环 20 次，每轮交替富文本/源码，输入可区分的确定性 ASCII 块，验证完整 WebView 文档只插入一次、收起重开保稿、全屏几何和最终模拟提交全文；结果逐轮保存。
 
@@ -83,18 +79,82 @@ L 站 metadata/body 分步失败及重启恢复另由 source/controller/SQLite o
 | 任务 | 命令与前置条件 |
 | --- | --- |
 | 日常开发 | `npm run android` 编译并安装 development build；已安装匹配构建时用 `npm start` 启动 Metro。 |
-| 完整自动检查 | `npm run verify`；组合以 package scripts 为准。 |
-| 定向逻辑 / UI | `npm test`、`npm run test:ui`；按测试标准选择文件。 |
+| 完整自动检查 | `npm run verify`；组合以 `package.json` 为准（含严格版 `typecheck`）。 |
+| 定向逻辑 / UI | `npm test`、`npm run test:ui`；按[验证与测试规则](#验证与测试规则)选择文件。 |
 | 文档整理 | `npm run test:docs`、`npm run check:docs`、`git diff --check`。 |
 | 类型 / 架构 | `npm run typecheck`、`npm run check:architecture`、`npm run test:architecture`。 |
-| React 检查 | `npm run check:react`。 |
 | 可视状态 | `npm run visual:gallery`；见下文开发入口。 |
 | 主设备 / 未登录 Replay | `npm run test:device`、`npm run test:device:logged-out`；使用各自匹配设备。 |
 | 正文选择 Native | `npm run test:native:forum-selection`；独立 AVD 具备条件后才运行 `npm run test:instrumented:forum-selection`。 |
 | 覆盖安装与启动检查 | `npm run smoke:android`；先完成下文安装身份检查。 |
 | 正式发布 | 仅在当次明确授权后，按[正式发布](#正式发布)执行。 |
 
-Vitest 与 Jest 的默认随机顺序及 seed 重放规则见[测试标准](testing-standard.md#四随机顺序与可重放性)。局部开发先运行受影响测试，交付前按改动风险补齐门禁。
+Vitest 与 Jest 的默认随机顺序及 seed 重放规则见[随机顺序与可重放性](#随机顺序与可重放性)。局部开发先运行受影响测试，交付前按改动风险补齐门禁。
+
+## 验证与测试规则
+
+本节合并原测试标准的核心规则，规定测试归属（canonical owner）、高风险删并负向控制、随机顺序与固定 `seed` 重放、授权边界及按改动类型的验证强度。测试应以尽量少且可靠的用例阻止行为回退，不以覆盖率、mutation、LOC、测试数量或文档长度作为门禁。
+
+### Canonical owner 与高风险删并负向控制
+
+- **Canonical owner**：指在最低可靠层负责证明某项行为的主要测试；一个独立行为格由 `capability + 前置状态 + 用户动作 + 可观察结果 + production seam` 定义。同一行为格只保留一个最低可靠层的主要测试；仅当跨层连接可能独立出错时才额外保留连接测试，不因一个 Bug 涉及多个文件就在每层永久复制同一断言。
+- **冲突裁决**：同一行为格出现不同预期时，按「用户最新要求 → 当前运行事实 → [产品地图](product-map.md)」裁决，不得让两套相反预期同时通过。
+- **高风险测试删并临时负向控制**：删除或合并高风险测试前，先做一次临时负向控制——故意破坏对应的生产实现，确认替代或留存的主要测试失败；若测试仍通过，必须先补强断言，再完成删并。负向控制只用于证明测试能识别缺陷，确认后立即还原生产代码，不进入长期代码。
+- **最低可靠证据层**：纯数据和确定性协议优先用 Vitest（默认 Node 环境，仅实际执行编辑器 DOM 或 WebView 注入脚本的文件声明 `@vitest-environment jsdom`）；必须经过 React 状态、布局投影或用户交互才能观察的行为用 Jest/RNTL；真实 Android 生命周期、登录态、WebView、原站动态数据或原生手势使用匹配构建的设备 Replay 或 Agent Live。单层通过不代替其他层，未执行或被环境阻断的分支直接写明未验证范围与原因；源码字符串、App 启动、快照或 mock 调用本身不能替代用户可观察结果。
+- **测试设计原则**：
+  - 标题描述当前行为，不写修复过程、实现函数名或「should work」。
+  - 通过 public interface、可访问文案、role/label、稳定 `testID`、持久化结果或请求契约断言；除非内部 seam 本身是安全、协议或性能合同，不读取私有状态。
+  - mock 只放在真实外部边界（网络、时间、随机数、文件系统、平台 API、昂贵第三方组件），不 mock 被测业务函数，也不复制生产算法计算期望值；普通用例数据 identity 默认逐测试唯一，不得为测试向生产代码暴露 reset API。
+  - 异步更新须在测试生命周期内等待完成或显式取消；React 更新使用 `act`/`waitFor`，不屏蔽 warning；每例结束后恢复 fake timer、mock、module cache、DOM/React root 与全局变量。
+  - 产品 Bug 修复遵循 Red → Green → Refactor：修前先在最低可靠层确认断言因该缺陷失败，再做最小根因修复并在全绿下收口。
+
+### 随机顺序与可重放性
+
+- `npm test` 默认使用 Vitest shuffled sequence，`npm run test:ui` 默认使用 Jest randomize 并输出 seed，`npm run verify` 继承两者。随机顺序是常规隔离门禁。
+- **固定 `seed` 重放**：失败时先复制输出 seed 重放同一文件或套件：Vitest 使用 `--sequence.shuffle --sequence.seed=<seed>`，Jest 使用 `--randomize --seed=<seed> --showSeed`。固定 seed 转绿后还必须再运行一次默认随机 seed；只在固定顺序通过不能证明隔离完成。
+- 顺序失败优先修复 owner 生命周期（重建/清空共享状态、等待异步结算、回收 root/DOM/timer/mock），禁止用固定排序、全局重试、扩大 timeout、吞 warning 或生产 reset API 隐藏污染。
+- Jest 中保留 TanStack Query 默认通知，不给每个 Query 通知再套同步 `act`；用例手动释放网络或存储结果时在该动作的 `act` 中完成交付，结束后先卸载组件再清空共享 Query 缓存。
+
+### 关键专项测试与原生升级边界
+
+- **账号、安全与备份**：账号 fixture 经真实 observation → Account snapshot → view model 投影；发送安全的 Topic 与签到 owner 使用真实 NodeSeek action client 和代理等待链证明身份/epoch/认证 surface 变化后零 POST；恢复模式由真实 ReaderRuntime 与来源消费者组合验证零业务请求。备份 parse/export 归 `src/domain/reader/readerBackup.test.ts`，导入合并、拒绝不变与回滚归 `src/platform/storage/readerDataStore.test.ts`。
+- **正文、媒体与主楼选择**：Topic 内容守恒由共享 compiler 的 Vitest 契约拥有，Topic Presentation Contract 的 canonical wiring owner 从 sanitizer → compiler 真实挂载 production renderer；双向续读、前插保留与普通校正的几何 oracle 须使用实际安装的 FlashList recycler controller 与 `RecyclerViewManager` 公开 API。Android 主楼连续选择分三层（compiler UTF-16 logical tape、RNTL visible opening → manifest → row marker 与 `selectable=false`、Native JVM 与独立 API 35 AVD instrumentation 验证 marker-only 身份、同 draw 高亮与 viewport/surface handle wrapper、ActionMode Copy/Select all/Share/`PROCESS_TEXT`/TextClassifier 排序与隐私），三层互不替代。
+- **Composer、键盘、选图与诊断**：Composer UI owner 须经生产发送按钮、snapshot、校验、controller/gateway、响应确认与草稿结算，仅在 HTTP/adapter 边界注入结果（不直接调用 `completeSubmission()`）；原生键盘交接、Insets、返回预热与选图 IO 分别由 `tests/native/ComposerKeyboardHostTest.kt`、`tests/native/ComposerKeyboardTest.kt`、`tests/native/ComposerWebViewInsetsTest.kt`、`tests/native/ComposerWebViewPrewarmTest.kt`、`tests/native/DocumentPickerThreadingTest.kt` 承接，实际键盘动画与选图返程须用匹配 APK 录屏核对。诊断 owner 须读取序列化事件验证字段未脱敏错误、关联未丢且无 secret 泄露；`tests/tooling/diagnostic-symbols.test.ts` 与隔离 `scripts/run-diagnostic-device-proof.mjs` 分别覆盖 Retrace fixture 与真实 R8/Hermes 跨进程符号还原。
+- **原生测试与补丁可安装性**：`tests/tooling/native-test-plan.test.ts` 与 `tests/tooling/native-unit-cases.test.ts` 验证变更路径到 Gradle 任务映射及新鲜非零 JUnit XML；`tests/tooling/patch-artifacts.test.ts` 对已安装依赖执行 `git apply --reverse --check --unsafe-paths`。
+- **隔离设备 proof 与视觉回归**：`tests/tooling/review-proof-checkpoint.test.ts` 拥有十二文件 SQLite/WAL/SHM/AsyncStorage 检查点与还原契约；`tests/tooling/visual-device.test.ts` 与 `npm run test:visual:device` 拥有 14 帧视觉像素回归契约（缺基准、环境漂移、尺寸变化或像素差异均失败，不自动放宽阈值）；`dev/media-pressure-proof` 与 `scripts/run-media-pressure-device-proof.mjs` 验证本地合成音视频回收与全屏交接；`TopicShareCaptureTest`、`TopicShareCaptureInstrumentedTest` 与 `dev/topic-share-capture-proof/index.tsx` 验证 1440 px 长图 PNG 编码与接缝。
+- **性能合同**：以语义输入、工作量和提交次数为 oracle，对比性能在同一 runtime、同 workload 预热后取多轮中位数，不设桌面墙钟门槛；纯算法优化须用固定输入对照原输出，随机差分保留 seed。
+- **原生依赖升级最低验收**（Expo SDK 58 仅将 `async-storage@3.1.1` 排除在自动对齐之外以防降级至 `2.2.0`）：
+
+| 原生依赖 | 产品 owner | 最低升级证据 |
+| --- | --- | --- |
+| `@react-native-async-storage/async-storage` | `DATA-01/02`、`ACCOUNT-01`、`NOTIFY-*` | Store 单测；保留数据覆盖安装后冷启，核对 ReaderData、设置、会话和通知水位。 |
+| `@react-native-community/datetimepicker` | `SEARCH-03` | V2EX/Discourse 日期筛选 UI；匹配 APK 打开、取消和确认，核对筛选值与键盘/弹层几何。 |
+| `@react-native-community/slider` | `MORE-03`、`TOPIC-02` | 字号与音频进度 UI；匹配 APK 连续拖动、无障碍值和返回恢复。 |
+| `@shopify/flash-list` | `FEED-*`、`SEARCH-*`、`TOPIC-*`、`USER-*`、`LIBRARY-*`、`NOTIFY-*` | 各列表 canonical UI；匹配 APK 核对多列表回收、分页、滚动/返回和 rich cell 身份。 |
+| `react-native-gesture-handler` | `FEED-02`、`NOTIFY-01`、`TOPIC-02`、`MORE-05`、`WRITE-01` | 首页完整手势回归和通知刷新取消；图片缩放/翻页、代码与表格横滑、内容源拖排和 composer 滚动；匹配 APK 核对手势仲裁。 |
+| `react-native-pager-view` | `FEED-02` | `feed-navigation-motion` 与 `feed-screen`；匹配 APK 核对慢拖、快甩、回拖、取消、连续反向及跨页点击，取消零读取、最终选择只读取一次。 |
+| `react-native-safe-area-context` | `NAV-01`、`TOPIC-02`、`WRITE-01` | 导航、预览、Modal/Sheet UI；匹配 APK 核对状态栏、底部手势区和键盘边界。 |
+| `react-native-screens` | `NAV-*`、`TOPIC-03`、`USER-02` | Native stack UI；匹配 APK 核对返回、嵌套路由、freeze 和原 route 状态恢复。 |
+| `react-native-svg` | `TOPIC-02`、`USER-01` | SVG fallback、公式与头像 UI；匹配 APK 核对真实 SVG/Math 渲染和返回稳定性。 |
+| `react-native-webview` | `ACCOUNT-*`、`WRITE-01`、`TOPIC-02` | Bridge/session/UI 测试；匹配 APK 核对登录页、结构化编辑器和 fallback，IME 无法自动区分时转物理设备。 |
+| `react-native-worklets` | `TOPIC-02`、`MORE-05` | 图片/代码/表格与拖排的 worklet→RN 边界测试；匹配 APK 核对快速反向、取消和重挂。 |
+
+### 按改动类型验证与授权边界
+
+- 测试、诊断和验收默认只读；真实发帖、回复、编辑、删除、点赞、投票、收藏切换、上传附件、清 Cookie、清 App 数据、卸载或重置模拟器均须当次逐项授权。
+- MCP 与 Replay 不互相替代：MCP 用于探索定位，Replay 只保留经审查的稳定只读入口与断言，不写动态对象、当天首条或固定耗时；敏感页正常与失败路径均不导出页面内容。
+
+| 改动类型 | 最低要求 |
+| --- | --- |
+| 纯文档/注释 | 内容、引用、一致性检查，`npm run test:docs`、`npm run check:docs`、`git diff --check`；不强制无关 typecheck。 |
+| 仅测试/harness | 受影响测试先按复现 seed 再按默认随机 seed；高风险删并执行临时负向控制；涉及类型时运行 `npm run typecheck`。 |
+| 确定性 runtime 逻辑 | 最小 Red/Green owner、相关 Vitest、`npm run typecheck`；共享 seam 展开相关 sibling。 |
+| React Native 渲染/交互 | 相关 Vitest/RNTL、`npm run typecheck`；用户流程或真实布局风险再做匹配 APK 的只读设备验收。 |
+| 首页手势 / Pager / 刷新 / 原生补丁 | 相关单元/UI/Native 测试，加匹配 APK 的[首页手势完整回归](#首页手势完整回归)与 `LIVE-FEED-01`。 |
+| Android 主楼正文连续选择 | compiler Vitest、`topic-rich-text-selection` 与 `topic-components` RNTL、`npm run test:native:forum-selection`、API 35 专机 `npm run test:instrumented:forum-selection`，及匹配 APK 的只读 Live 核对。 |
+| WebView、登录态、真实来源或原生生命周期 | 静态/单元/UI owner 加 targeted build；按本手册做身份匹配的覆盖安装、Replay 或 Live，未验证/未授权分支明确单列。 |
+| 版本、签名或原生配置的普通开发改动 | 相关 tooling test、fresh prebuild/compile 或 targeted build；不运行要求 clean tree 的正式 release。 |
+| 用户明确要求正式发布 | 按[正式发布](#正式发布)运行 `npm run release:android`；当次明确授权特殊发布时先完成受影响入口回归再按显式选项发布。 |
 
 Composer 原生键盘、返回预热与系统选图 IO 补丁的定向回归使用实际依赖类与 Robolectric Android 35：`android/gradlew.bat -p android :app:testReleaseUnitTest --tests com.wz.reader.ComposerKeyboardTest --tests com.wz.reader.ComposerWebViewInsetsTest --tests com.wz.reader.ComposerWebViewPrewarmTest --tests com.wz.reader.DocumentPickerThreadingTest -I ../tests/native/composer-keyboard.gradle -PreactNativeArchitectures=x86_64 --no-daemon`。该 init script 仅为测试增加 source set 与 JVM Android 环境，不改变产品 APK；没有安装或清理设备状态。`package.json` 的 `expo.autolinking.android.buildFromSource` 包含 `expo-document-picker`，确保持久化 IO patch 进入源码构建而不被预编译 AAR 绕过；此接线由 `tests/tooling/release-packaging.test.ts` 固定。之后仍须用匹配 APK 验证系统选图器返回和键盘连续开合，并记录 `adb shell dumpsys webviewupdate` 的实际 provider/version。WebView 124 的通过不能代替 139+ 的 IME visual viewport 行为；录屏要分别检查原生标题、HTML 工具栏、正文、底部发送栏。缓存图片的正式 `GET_CONTENT` 入口须分别走 Photos 与 Browse 文件路线，覆盖超过 10 秒的停留后取消/成功返回；比较动画设置时保持停留时长一致，短停留通过不能替代后台绘制资源回收后的验收。返回预热的最终无探针 APK 按 Photos/Browse × 有/无实际停靠键盘 × 取消/成功分别留证，记录去程和返程原帧；visual callback 成功与 2 秒失败释放要区分，临时探针通过不能替代最终构建验收。
 
@@ -151,7 +211,7 @@ node scripts/check-reader-scroll-boundaries.mjs '<main-session>' '<ignored-evide
 
 ## Android 覆盖安装、Replay 与 Smoke
 
-关联 Native 变更可在 fresh prebuild 后运行 `node scripts/run-related-native-tests.mjs`。本地读取相对 HEAD 的修改与未跟踪文件，CI 使用 `--base <revision>`。任务表覆盖 forum-platform、selection、App、ReactAndroid、react-native-screens、Expo FileSystem、Expo Blur 和 Expo Image。App 通过 `tests/native/composer-keyboard.gradle` 加入 Composer 与系统选图 IO 测试。runner 按本次选中的测试方法核对 JUnit XML 并输出各任务耗时。selection 变更须执行相应测试任务，设备 instrumentation 按下文独立 AVD 规则执行。CI 的原生检查使用 Node 24，Node `22.22.2` 与 `24.15.0` 分别验证对应版本线的最低 JS 工具链要求。配置与补丁的证据边界见[取证记录](review-remediation.md)。
+关联 Native 变更可在 fresh prebuild 后运行 `node scripts/run-related-native-tests.mjs`。本地读取相对 HEAD 的修改与未跟踪文件，CI 使用 `--base <revision>`。任务表覆盖 forum-platform、selection、App、ReactAndroid、react-native-screens、Expo FileSystem、Expo Blur 和 Expo Image。App 通过 `tests/native/composer-keyboard.gradle` 加入 Composer 与系统选图 IO 测试。runner 按本次选中的测试方法核对 JUnit XML 并输出各任务耗时。selection 变更须执行相应测试任务，设备 instrumentation 按下文独立 AVD 规则执行。CI 在 Node `24.15.0` 执行全量原生与 JS 检查，在 `22.22.2` 与 `26` 执行兼容边界检查。
 
 用 `python -B scripts/run-python-tests.py tests/tooling` 运行 Python 工具测试。该命令递归查找 `test_*.py`，每个文件至少要运行一个用例。CI 的独立 Python 作业安装 NumPy 和无界面版 OpenCV，包含像素跟踪用例。
 
@@ -177,7 +237,7 @@ JS 同时只有一个 Native batch 在写，其余事件合并等待，在写与
 
 异常入口按真实 RN 管线判断，不能只看是否存在 `RN$registerExceptionListener`：当 `RN$useAlwaysAvailableJSErrorHandling` 不为 true 时，已就绪的 JS/renderer 异常仍走 legacy 入口。当前保留 Native listener，同时包装 `ExceptionsManager.handleException`（不可用才用 ErrorUtils），完整委托并去重。系统 `ApplicationExitInfo` 的 EXCESSIVE_RESOURCE_USAGE 记录为 `resource-limit`，保留 `exitReasonCode`；即使同一进程已有 JS 致命异常，也不把该退出原因猜成 crash。
 
-鸿蒙详情触摸专项探针已在真机复测通过后撤除；不再采集逐次触摸、视图路径或每秒心跳。常规脱敏请求、Cookie 存在性、验证恢复与错误日志沿用现有有界 journal。历史专项日志按其原 buildId 使用已归档符号，不用新包覆盖旧符号；事故结论见 `REG-TOPIC-172`。
+鸿蒙详情触摸专项探针已在真机复测通过后撤除；不再采集逐次触摸、视图路径或每秒心跳。常规脱敏请求、Cookie 存在性、验证恢复与错误日志沿用现有有界 journal。历史专项日志按其原 buildId 使用已归档符号，不用新包覆盖旧符号。
 
 发布脚本把 exact combined source map、R8 mapping 和 APK SHA 归档到 ignored `diagnostic-symbols/<buildId>/`。保留对应目录，不用重建产物覆盖。JS、renderer、Promise 与 Java/Kotlin 未捕获异常统一使用以下脱敏堆栈还原命令：
 
@@ -247,7 +307,7 @@ NodeSeek 隐藏脚本另有真实 WebView 专项。先执行 `node scripts/prepa
 
 导出先看 `diagnostic-account-summary`：`localSnapshot` 是本地身份，`lastCheckResult/lastCheckAt/checkedInCurrentProcess` 才说明日志中的最近核对。按请求 trace/request/call 与账号隔离 epoch 关联 `cookie-request`（实际发送的登录 Cookie 是否存在）、`cookie-response`（类别、设置/删除/未知、平台逐项接受）、`cookie-persist`（persisted/flush_failed）和 `cookie-barrier`（闭集原因与开启/释放）。`settled/accepted` 不等于已落盘，`flush_failed` 不等于已清除。source_denied、redirect_denied、barrier_blocked、epoch_changed、callback_timeout、pending_write 和平台 rejected 各自处理；旧日志 canceled 表示旧版本丢弃已收到的响应，新版本消费者取消不再丢弃合格 Cookie 更新，旧日志 stale/baseline_changed 只作旧语义读取。`site-config` 单独标识 `/site.json`；`loginCookieCount/storedLoginCookieCount/isLoginCookieCurrent` 仅比较实际发送 Header 与当时准确 URL 的存储，缺字段表示未知；并发写入可能造成比较不一致，不能单凭 false 定性旧凭据。WebView 内部响应不可见；只记录可信页面交接和前后凭据存在、最终协议结果，不推测内部 Set-Cookie。
 
-现场只在按安装身份步骤覆盖安装正常开发包后，用现有登录态进行只读浏览，等至少两次自然登录 Cookie 更新并看到落盘确认，再按保留数据方式结束/重启 App，核对 `/session/current.json` 与账号结果。不得清 Cookie、自动登录或重放写操作来制造条件。无真实登录或观察窗口内没有自然续签记 `NOT_VERIFIED`，缺隔离设备记 `BLOCKED_BY_ENV`。若服务端明确删除，继续追溯此前是否有客户端漏续签；不能只因 stale 消失就关闭 `REG-ACCOUNT-048`。
+现场只在按安装身份步骤覆盖安装正常开发包后，用现有登录态进行只读浏览，等至少两次自然登录 Cookie 更新并看到落盘确认，再按保留数据方式结束/重启 App，核对 `/session/current.json` 与账号结果。不得清 Cookie、自动登录或重放写操作来制造条件。无真实登录或观察窗口内没有自然续签记为未验证，缺隔离设备记为环境受阻。若服务端明确删除，继续追溯此前是否有客户端漏续签，待处理状态见[待处理项](code-cleanup-map.md)。
 
 ### 网络设置与四站连通性验收
 
@@ -257,7 +317,7 @@ NodeSeek 隐藏脚本另有真实 WebView 专项。先执行 `node scripts/prepa
 
 按现场可用条件验证系统直连、系统 VPN、已生效的 HTTP 和 SOCKS5 代理。VPN 按阅坛的系统路由和分流规则验收。检查代理路径时，以受控代理实际收到的目的站点为据。保留数据的设备使用同签名覆盖安装，记录安装身份和账号状态，测试结束时恢复原网络设置。
 
-原生网络和 Cookie 回写测试见 `NetworkProxyRuntimeTest`、`NetworkProxyProfileTest` 和 `ManagedCookieResponsesTest`。过去的实验条件和真机对照见[未发布的 DoH 实验记录](performance/android-doh-retrospective.md)。
+原生网络和 Cookie 回写测试见 `NetworkProxyRuntimeTest`、`NetworkProxyProfileTest` 和 `ManagedCookieResponsesTest`。过去未发布的 DoH 实验条件与证伪结论见[性能与回归踩坑手册](performance/README.md#已证伪与已否决路线总表)。
 
 ### 下拉刷新 Native 验证
 
@@ -402,7 +462,7 @@ cd android
 .\gradlew.bat :expo-file-system:testDebugUnitTest --tests expo.modules.filesystem.DownloadResponseTest --no-daemon
 ```
 
-报告位于 `node_modules/expo-file-system/android/build/test-results/testDebugUnitTest/`，必须有非零测试。它覆盖 206/200/416、错误范围写入前拒绝、断流、暂停结算及当前受管 client，仍不替代真实 JS/Android 生命周期。该包必须保留在 `package.json` 的 `expo.autolinking.android.buildFromSource`；补丁升级按 testing standard 在独立干净依赖目录执行 forward check → postinstall → reverse check。临时目录若位于现有仓库下，先建立自己的空 Git 仓库，避免 `git apply` 因子目录 prefix 跳过全部 patch。
+报告位于 `node_modules/expo-file-system/android/build/test-results/testDebugUnitTest/`，必须有非零测试。它覆盖 206/200/416、错误范围写入前拒绝、断流、暂停结算及当前受管 client，仍不替代真实 JS/Android 生命周期。该包必须保留在 `package.json` 的 `expo.autolinking.android.buildFromSource`；补丁升级按上文[依赖补丁可安装性](#依赖补丁可安装性)在独立干净依赖目录执行 forward check → postinstall → reverse check。临时目录若位于现有仓库下，先建立自己的空 Git 仓库，避免 `git apply` 因子目录 prefix 跳过全部 patch。
 
 设备 proof 使用独立未登录 AVD，先按下节核对安装身份，仅覆盖安装匹配本次源码的开发 APK。普通开发构建在 android 目录执行 `gradlew.bat :app:assembleDebug -PreactNativeArchitectures=x86_64 --no-daemon`，不运行正式 release。保留原 APK 以便同签名同版本覆盖恢复。
 
@@ -423,18 +483,18 @@ L 站 CSRF 请求经隐藏 WebView 接力失败时，保留原始 CF 响应的�
 
 ### CF 验证循环：先核对实际出口
 
-出现原生请求要求挑战、验证页却不出现挑战或验证后仍失败时，先按以下顺序排查。历史反例见[回归语料库的代理出口案例](regression-corpus.md#环境反例2026-09-20-cf-验证与上报出口不一致)。这是环境诊断步骤，不授权修改用户网络，也不把普通 403 一律归为 CF。
+出现原生请求要求挑战、验证页却不出现挑战或验证后仍失败时，先按以下顺序核对原生与 WebView 的实际公网出口是否一致。这是环境诊断步骤，不授权修改用户网络，也不把普通 403 一律归为 CF。
 
 包含出口诊断的新构建会在 L 站验证文档就绪时自动采样，用户无需另开浏览器：复现后从「更多」导出诊断，查找 `operation=egress-probe`，通过 `parentTraceId` 关联本次验证。`probeNativeResult` 与 `probeWebViewResult` 均为 `success` 时，`isSameEgress=false` 表示该次采样出口不同，`true` 仅排除该次 trace 采样的差异；两端协议和出口地址族分别由 `probeNativeProtocol/probeWebViewProtocol`、`probeNativeAddressFamily/probeWebViewAddressFamily` 记录。任一侧 timeout、canceled、`http-error`、network-error 或 invalid-response 时不输出相等结论，不能当作出口不同或相同。手动检测不等待探测，过早检测可能只有取消记录；CDK 返回后的自动检测等待当前主域探针结算，最多沿用其五秒窗口，失败、超时或出口不同也继续检测。旧构建没有该事件，无法从已有 Cookie、UA 或 socket `addressFamily` 反推公网出口。采样不保存 IP 或正文，不改变代理设置与登录态。
 
 详细证据按以下顺序读取：
 
 - 验证页面事件与检测共用 trace，以 `webViewKey` 关联 WebView 会话；同一 key 可先后加载 CDK 和主域文档，须结合页面分类及加载事件区分，不能作为唯一文档标识。重新验证的 trace 在 `intent.parentTraceId` 接续上一轮检测。`verificationPage` 仅有 `challenge/alternate/alternate-login/forum/login/other`，`verificationAction` 仅有 `challenge-open/auto-check/alternate-auto/alternate-manual/load-start/load-end/http-error/load-error/return-to-forum/message-ignored/renderer-gone/load-timeout`。`challenge-open → return-to-forum → auto-check` 串起直接 CDK 入口、可信返回与自动检测；历史 `alternate-*` 分类保留用于旧日志。仅合格 CDK 文档消息用于返回，其余 CDK 消息每文档至多记录一次 `message-ignored`，不保存原始 URL 或消息内容。
-- `http-error` 保留平台 HTTP 错误回调的实际 `status`；`isDocumentUrlMatch` 表示其 URL 是否等于最后一次加载开始的 URL。先记录再按既有 UI 归属条件过滤，因此被 UI 忽略的回调仍保留错误事实；匹配为 false 不等于请求成功，也不能把该状态强归给当前主文档。`load-end` 只记录 `hasLoadError`，false 不能排除被过滤的 HTTP 错误，更不能推断 HTTP 200 或业务通过。候选包 `17224373ade94a22a77e446ad41a0327` 因漏记 404 被拒绝；补修构建 `b185ae5eb4e1465082cd4712357efd50` 的模拟器实际分享导出已获 `LIVE_PASS`，记录了先于对应加载开始、匹配为 false 的 404。详细证据与未验范围见 `REG-ACCOUNT-054`。
-- 在验证 trace 中找 `egressCheckpoint=check`：`egressProbeTraceId` 指向出口采样，`egressProbeState` 区分未开始、进行中与已完成；`egressProbeAgeMs` 是距采样启动的时间。用户长时间停留或中途换网后，旧的出口一致结果不能当作检测当刻的结论。`pageStatus` 与 `hasChallengeMarker` 仅描述页面结构，`pageObservationAgeMs` 表示距最后一次观察的时间，不代表 CF 已签发有效凭据。
-- 页面消息已识别、UA 已取得，但检查点一直为 `not-started` 且没有 `egress-probe` 时，先查诊断启动链，不把它归为探测超时或出口不同。Android 现代 WebMessageListener 的 `event.url` 只有 origin，旧桥接才给完整页面 URL；它不能直接用作完整 `documentKey` 的前缀。当前构建会把未通过文档校验的消息记为同一验证 trace 下的 `channel=webview`、`phase=guard`、`reason=invalid_response`；无需导出原始 URL 或文档标识。用匹配构建确认页面就绪后实际出现双通道采样终态，再继续代理归因；历史逃逸见 `REG-MORE-008`。
+- `http-error` 保留平台 HTTP 错误回调的实际 `status`；`isDocumentUrlMatch` 表示其 URL 是否等于最后一次加载开始的 URL。先记录再按既有 UI 归属条件过滤，因此被 UI 忽略的回调仍保留错误事实；匹配为 false 不等于请求成功，也不能把该状态强归给当前主文档。`load-end` 只记录 `hasLoadError`，false 不能排除被过滤的 HTTP 错误，更不能推断 HTTP 200 或业务通过。
+- 在验证 trace 中找 `egressCheckpoint=check`：`egressProbeTraceId` 指向出口采样，`egressProbeState` 区分未开始、进行中与已完成；`egressProbeAgeMs` 是距采样启动的时间。用户长时间停留或中途换网后，旧的出口一致结果不能当作检测当刻的结论。`linuxdo-webview` 的 `parse` 事件记录 `pageStatus`、`hasChallengeMarker` 与 `hasSessionInitialization` 布尔值，`pageObservationAgeMs` 表示距最后一次观察的时间，均仅描述页面结构、不代表 CF 已签发有效凭据。同一 `credential/check` trace 仅在自动检测状态转移、撤销或非平凡跳过时记录闭集 `autoCheckReason`（15 项：`armed`、`continued-after-challenge`、`waiting-probe`、`triggered`、`revoked-navigation`、`revoked-document-change`、`revoked-close`、`revoked-refresh`、`revoked-background`、`revoked-error`、`revoked-manual`、`revoked-scope`、`skipped-unfocused`、`skipped-probe-stopped`、`skipped-stale-callback`），不对常规 `unknown` 页面消息刷屏，也不保存 URL、Cookie 或正文。
+- 页面消息已识别、UA 已取得，但检查点一直为 `not-started` 且没有 `egress-probe` 时，先查诊断启动链，不把它归为探测超时或出口不同。Android 现代 WebMessageListener 的 `event.url` 只有 origin，旧桥接才给完整页面 URL；它不能直接用作完整 `documentKey` 的前缀。当前构建会把未通过文档校验的消息记为同一验证 trace 下的 `channel=webview`、`phase=guard`、`reason=invalid_response`；无需导出原始 URL 或文档标识。用匹配构建确认页面就绪后实际出现双通道采样终态，再继续代理归因。
 - 两侧 `probeNativeFailure/probeWebViewFailure` 区分 HTTP 拒绝、传输失败、正文读取失败、可观察的重定向、超长/无效 trace、文档不匹配、桥接注入失败与超时；`probeNativeDurationMs/probeWebViewDurationMs` 记录从本轮启动到该侧结果被宿主收到的耗时。浏览器仅抛通用网络异常时保留 `transport`，不猜测具体 TLS/DNS 或重定向原因。取消的 `probeCancelReason` 说明是检测、关闭、导航、刷新、后台、页面错误还是卸载触发。
-- 探测已启动但正常停留仍变成 `canceled`，或返回主域后不再自动检测时，核对 `probeCancelReason=navigation` 前是否只有重复的 `load-start`。Android `doUpdateVisitedHistory` 也发送该事件，`loading` 按 `progress != 100` 计算，true 与 false 均不能证明新文档；不应仅凭此布尔值取消。允许的顶层导航回调或真实 `documentKey` 变化才使旧文档证据失效。验收须同时取得双侧有效采样、检测检查点持有该完整样本，以及关联 Cookie 交接和检测终态，并重复打开验证窗口；不能以首轮成功或手动兜底完成替代自动检测通过。导出健康计数是跨进程累计值，应与本轮基线比较新增量，不能把历史非零写失败或丢弃计数说成本轮失败，也不能称累计值全零。
+- 探测已启动但正常停留仍变成 `canceled`，或返回主域后不再自动检测时，核对 `probeCancelReason=navigation` 前是否只有重复的 `load-start`。Android `doUpdateVisitedHistory` 也发送该事件，`loading` 按 `progress != 100` 计算，true 与 false 均不能证明新文档；不应仅凭此布尔值取消。同一 `webViewKey` 上经原生 `https://linux.do` origin 与匹配正值 `performance.timeOrigin` 确认的同文档 Discourse SPA 路由变更（如 `/latest` → `/`）不会触发 `probeCancelReason=navigation` 或中断五秒出口探针（网页侧探针按顶层 `https://linux.do` origin 与 `performance.timeOrigin` 校验，真重载或异域仍报 `document-mismatch`）。仅允许的顶层导航回调 `beginLinuxDoDocumentNavigation(key, nextUrl)` 或真实新文档（`timeOrigin` 变化）才使旧文档证据失效，并按同验证入口 pathname 明确挑战标记续接规则决定是否保留自动检测；已退役或 `timeOrigin` 更早的旧主域文档迟到消息直接丢弃，不得取消新文档探针或撤销自动检测。验收须同时取得双侧有效采样、检测检查点持有该完整样本，以及关联 Cookie 交接和检测终态，并重复打开验证窗口；不能以首轮成功或手动兜底完成替代自动检测通过。导出健康计数是跨进程累计值，应与本轮基线比较新增量，不能把历史非零写失败或丢弃计数说成本轮失败，也不能称累计值全零。
 - 检测的 Cookie 交接 `cookie-barrier` 用 `parentTraceId` 关联验证，原生 Cookie 日志沿该 barrier 的 `traceId` 读取。`surfaceGeneration` 仅是已有窗口状态旁证，专用阅读验证可能复用该值，不能作唯一关联键。再按验证中的 `batchId` 对齐同一 App session 的阅读上报和补发，检查原生请求的 Cookie/UA 一致性、CF Ray 与业务终态。诊断请求成功不能代替原业务成功。
 - Cookie 对照必须覆盖全部同名 `cf_clearance`：`cfClearanceCount/storedCfClearanceCount` 记录发送与平台按请求 URL 读取的数量，`cfClearanceDistinctCount/storedCfClearanceDistinctCount` 记录不同值数量，`isCfClearanceCurrent` 比较完整有序集合，`didCfClearanceChange` 比较窗口打开与交接时根 URL 的完整集合。缺少这些计数字段的旧构建只比较首枚，不能排除第二枚遗漏或变化。窗口打开/交接时，`cfClearanceInfoResult=success` 才提供 `cfClearancePartitionedCount/cfClearanceUnpartitionedCount`；`unsupported/failed` 表示属性未知，不能当作零枚。属性采样限于 `https://linux.do/` 对应视角，不枚举整个 Cookie 库；同一次交接的 intent/finish/persist 复用该快照，不是独立采样。分区数量不代表 WebView 已通过挑战，也不自动决定哪枚 Cookie 有效；日志不保存 Cookie 值或摘要。
 - 出口对照同时核对原请求、原生探针、恢复请求的 Native `connection-acquired`：同一进程下比较 `lane/generation/poolId/connectionId`。实际复用同一连接可排除「探针另建连接、业务滞留旧连接」的解释；跨进程不能按相同对象 ID 字符串认作同一连接。Cookie 集合一致和同出口仍不证明 CF 接受原生请求，不能据此自动清除登录或更换请求通道。
@@ -458,15 +518,11 @@ Mihomo 客户端可试验以下定向规则，插在已有规则之前并保留�
 
 ### L 站 CF 验证与自动检测验收
 
-读取恢复新建的验证网页直接进入 [CDK](https://cdk.linux.do/)，不再先访问主站 `/challenge`。账号页可点击「网站验证」，普通登录或已经复用的登录网页保留原入口。当前文档须精确为 CDK `/login`、无已知加载错误，且收到既有原生注入探针的合格消息、无挑战标记，才返回主域 `/latest`；无需登录 CDK。CDK 阶段不在 `onLoadEnd` 手动补注入，避免把 Android 网络错误前的普通 finish 当成成功。其他 CDK 最终页保留手动检测；不清 Cookie 或登录态，不修改代理或业务传输。
+读取恢复新建的验证网页直接进入 [CDK](https://cdk.linux.do/)，不再先访问主站 `/challenge`。账号页可点击「网站验证」，普通登录或已经复用的登录网页保留原入口。当前文档须精确为 CDK `/login`（不含带 query 或 hash 的变体）、无已知加载错误，且收到既有原生注入探针的合格消息、无挑战标记，才返回主域 `/latest`；无需登录 CDK。CDK 阶段不在 `onLoadEnd` 手动补注入，避免把 Android 网络错误前的普通 finish 当成成功。其他 CDK 最终页保留手动检测；不清 Cookie 或登录态，不修改代理或业务传输。
 
-可信返回后，等待同一主域文档的已知页面状态、无挑战标记，以及既有五秒出口探针结算，再自动执行一次当前检测；探针质量不作为业务准入条件。读取恢复只恢复本轮 exact Query / 阅读 batchId，账号页「网站验证」只走既有账号检测。保留手动「检测并继续」，手动检测会消耗本轮自动机会。重复消息不重复检测；关闭、刷新、真实导航、后台、身份变化或页面错误撤销待执行动作。失败结果留屏，用户点击「重新验证」才再次进入 CDK，不自动循环。
+可信返回后，等待同一主域文档的已知页面状态、无挑战标记，以及既有五秒出口探针结算，再自动执行一次当前检测；探针质量不作为业务准入条件。页面探针脚本同时识别 `window._cf_chl_opt` 与 `#challenge-stage` 托管挑战标记，并覆盖无 DOM 变化的纯 URL SPA 跳转（`history.pushState` / `history.replaceState` 幂等接管 + `popstate` / `hashchange` 监听与 `location.href` 状态对比）；同一 `webViewKey` 上经原生 `https://linux.do` origin 与正值 `performance.timeOrigin` 确认的同文档 SPA 路由变更保留进行中的五秒探针、未消耗自动检测机会以及 `waitForLinuxDoLoginInitialization` 的登录初始化等待（按 `documentInstance ?? documentKey` 校验，真实新 `timeOrigin` 重载仍中止）。已退役或 `timeOrigin` 更早的旧文档迟到页面消息直接丢弃，不得覆写当前文档、取消新文档探针或撤销自动检测。探针异步回调唤醒前校验 `waitToken`、`webViewKey`、`generation`、`scope`、`documentInstance` 与探针归属：过期回调零状态写回；当前轮次已失效时明确结束为 `consumed`；若原恢复与原文档仍有效且仅因切到其他 App 内标签失焦，状态退回 `armed`，回到原页后继续执行一次。主站挑战页重载仅在全部满足「未消耗 `armed`/`waiting`、新导航停留在精确 `https://linux.do` 同验证入口 pathname（缺省 `nextUrl` 保守撤销）、上一主站文档已观察到明确 `hasChallengeMarker === true`，且非关闭/刷新/后台/错误/手动检测/scope 切换触发」时保留自动检测机会；仅收到普通 HTTP `429`/`503` 而无主文档挑战标记时保留错误提示与手动检测入口，其余无挑战证据 `unknown` 重载与普通导航立即撤销，「我的 → 登录」始终保持纯手动。Account 侧关闭抑制按 Query 更新戳 `errorUpdateCount:dataUpdateCount` 记录，使首页「全部」在用户关闭首轮弹窗后的同轮翻页保持关闭，而在主动下拉刷新开启新 `dismissalGroup` 并返回新局部验证错误（`dataUpdateCount` 递增、`errorUpdateCount` 不变）时允许新一轮自动弹出一次（未新拉取的旧缓存仍受抑制）。读取恢复只恢复本轮 exact Query / 阅读 batchId，账号页「网站验证」只走既有账号检测。保留手动「检测并继续」，手动检测会消耗本轮自动机会。重复消息不重复检测；关闭、刷新、普通导航、后台、身份变化或页面错误撤销待执行动作。失败结果留屏，用户点击「重新验证」才再次进入 CDK，不自动循环。
 
-验收确认直接入口、可信返回、新主域 probe、单次自动检测、Cookie barrier 及原请求终态，并核对手动检测仍可用、失败不循环。CDK 消息不作为主域登录、UA 或出口证据；普通 finish 后收到网络错误、旧 key 或旧文档消息均不得误触发返回或自动检测。主站 404、CDK 200、Cookie 更新和同出口不能替代实际 API 成功。阅读恢复仍使用原 batchId 和原始 100 秒期限；过期、取消或结果不明不得重放，主动产生真实阅读上报仍须逐项授权。页面及原生事件顺序由 `tests/ui/account/account-site-panels.test.tsx` 承接，自动检测、撤销及交接由 `src/features/account/useVerificationController.test.ts` 承接，真实 reading 接线由 `tests/ui/account/account-runtime.test.tsx` 承接。
-
-`REG-ACCOUNT-054` 保留此前真实 CF → CDK 挑战 → 原生恢复对照，以及旧手动入口构建 `b129345cd5cd4cf3977a7b0cffa3bf3e` 的按钮链路 `LIVE_PASS`。后者保留数据覆盖安装，三站登录保留；实际进入 CDK 后回主域，取得新 probe，检测交接完成，后续两个自然阅读 POST 200，分享导出与 Native journal 匹配且健康计数零新增。该 UI 验收沿用此前已恢复的 clearance，未重新制造 CF，不能将两次证据合称新包完整 CF 恢复。
-
-此前一次性备用引导版本已获 `UI_PASS`，该模拟器包的手动备用、回主域采样、检测交接、自然阅读和日志导出已获 `LIVE_PASS`，但未自然重现受阻业务。历史摘要见 `.codex-tmp/cf-auto-verification-logs/acceptance.md`；其分享曾触及 128 MB 上限，仅将本任务旧失败候选导出校验哈希归档后移除设备冗余副本，再完成导出和分享，未清 Cookie 或登录态，不据此授权清理其他导出。本轮首个候选因第二轮 history 误取消被拒绝交付；最终修复构建在已登录主 AVD、深色/140% 下连续两次自动完成账号「网站验证」，无手动检测，双侧采样及交接完整，后续两次自然阅读 POST 200。实际 UI 分享导出与关键 journal 匹配，健康计数零新增，获此范围 `LIVE_PASS`；回执为 `.codex-tmp/cf-verification-polish/emulator-receipt.json`，安装与打包核验见同目录 `.codex-tmp/cf-verification-polish/install-after.txt`、`.codex-tmp/cf-verification-polish/emulator-sanity.json`。新受阻原批次恢复、新 CF 挑战、实体机及小屏原生结果态仍为 `NOT_VERIFIED`；完整证据边界见 `REG-ACCOUNT-054`。
+验收确认直接入口、可信返回、新主域 probe、单次自动检测、Cookie barrier 及原请求终态，并核对手动检测仍可用、失败不循环。CDK 消息不作为主域登录、UA 或出口证据；普通 finish 后收到网络错误、旧 key 或旧文档消息均不得误触发返回或自动检测。主站 404、CDK 200、Cookie 更新和同出口不能替代实际 API 成功。阅读恢复仍使用原 batchId 和原始 100 秒期限；过期、取消或结果不明不得重放，主动产生真实阅读上报仍须逐项授权。页面及原生事件顺序由 `tests/ui/account/account-site-panels.test.tsx` 承接，自动检测、撤销及交接由 `src/features/account/useVerificationController.test.ts` 承接，真实 reading 接线由 `tests/ui/account/account-runtime.test.tsx` 承接。待补验分支（新受阻原批次恢复、新 CF 挑战、实体机及小屏原生结果态）见[待处理项](code-cleanup-map.md)。
 
 ### L 站访问与等级入账验收
 
@@ -520,11 +576,21 @@ Windows runner 优先直接执行 PATH 中可信 npm 安装旁的 Node CLI，避
 $env:WZ_ANDROID_TEST_DEVICE = '<device>'
 $env:WZ_ANDROID_TEST_APK = '<absolute-apk-path>'
 npm run test:device
+# 单项隔离重跑（省略 --artifacts-dir 时自动分配独立目录，不覆盖既有产物）
+node scripts/run-device-replay.mjs --replay tests/device/<name>.ad
+# 或显式指定空产物目录
+node scripts/run-device-replay.mjs --replay tests/device/<name>.ad --artifacts-dir <ignored-temp-dir>
 ```
 
-runner 会校验设备实际 `base.apk` 的版本和 SHA-256，再执行 `tests/device/`。每个 Replay 使用唯一 session、零重试；既有 manifest、对应 `.tmp`、录屏进程或 orphan scratch 会阻断并保留现场。runner 只清理自己 manifest 中同时匹配 session/device 的录屏，不停止 daemon、MCP 或未知进程。全部旅程通过才形成 `DEVICE_REPLAY_PASS`。
+runner 会校验设备实际 `base.apk` 的版本和 SHA-256，再执行 `tests/device/`；也支持通过 `--replay <path>`（仍兼容位置参数 `[apkPath]` 或 `WZ_ANDROID_TEST_APK`）单独重跑某一条 `.ad`。单项模式省略 `--artifacts-dir` 时会自动在 `tmp/agent-device/single-runs/<name>-<ts>-<id>` 创建独立目录；显式指定 `--artifacts-dir <dir>` 时必须位于被忽略的 `tmp/`、`.codex-tmp/` 或仓库外临时目录。在单项模式或显式 `--artifacts-dir` 下，执行前会通过独占 `.<lowerName>.claim` 文件（`O_CREAT | O_EXCL`）原子预留 `(artifactsDir, <lowerName>)` 输出槽位，并在持锁期间忽略大小写检查既有 `<name>.junit.xml` 与 `<name>/result.json`：并发写同一脚本名或存在既有结果均立即拒绝且不修改原产物（不同脚本名使用独立 `.claim` 文件，可并发共用同一 `--artifacts-dir`），槽位持续持有至结果写完并在 `finally` 中释放。每个 Replay 使用唯一 session、零重试；既有 manifest、对应 `.tmp`、录屏进程或 orphan scratch 会阻断并保留现场。runner 只清理自己 manifest 中同时匹配 session/device 的录屏，不停止 daemon、MCP 或未知进程。全部旅程通过才形成 `DEVICE_REPLAY_PASS`。
 
-默认八项全部执行。`account-readonly.ad`、`more-readonly.ad`、`nodeseek-session.ad` 涉及账号或代理页面，依照 [Live 取证边界](../tests/live/agent-live.md#全局边界)使用受限原子 CLI 执行，不录像、不进入 Replay 的失败截图、screen refs 或 overflow 分支；只保存步骤编号、固定错误码和 JUnit。执行前整份校验既有语法与总期限，未知命令或变量拒绝运行；失败清理仍由同一 owner 负责。其余五项保留普通录像回放。该路径依赖已核对的 CLI 行为，升级后须重新做隔离合成值的正常与失败取证检查，不能只删除 `--record-video` 参数就认定敏感信息安全。
+按规范化真实路径（Windows 下忽略大小写）归属在 `tests/device/`（6 条 `.ad`）与 `tests/device-logged-out/`（`logged-out-readonly.ad`）下的全部 7 条官方旅程（含大小写变体）都会从「全部」首页启动或访问 linux.do / NodeSeek，均可能触发站点安全验证或认证弹层。依照 [Live 取证边界](../tests/live/agent-live.md#全局边界)，这 7 条官方旅程统一经 `scripts/sensitive-replay.mjs` 使用受限原子 CLI（`--no-record --json --level digest --config atomic-config.json`，并剥离非 daemon 连接的 `AGENT_DEVICE_*` 环境变量）执行：不录像，不调用 `test`、`replay`、`snapshot`、`screenshot`、`record`、`--out` 或 `--record-video`，也不进入 Replay 的失败截图、WebView 无障碍树、screen refs 或 overflow 分支。执行前整份校验闭集语法与总期限（仅放行既有导航与等待、视口整数 `env` 供 `gesture pan` 代入、白名单公开搜索词 `fill` 与 `is` 检查，以及 `back`、`back --system`、`keyboard dismiss`，拒绝未知命令、任意变量或凭据填充）；`is` 断言严格要求 `success === true` 且 `data.pass === true`（缺失或非真一律按 `COMMAND_FAILED` 失败）；失败清理仍由同一 owner 负责。非官方自定义 `.ad` 目录仍保留 `scripts/run-device-replay.mjs` 的普通 `agent-device test` 与完整回放校验分支。该受限路径依赖已核对的 CLI 行为，升级 `agent-device` 后须重新做隔离合成值的正常与失败泄漏检查，不能只删除 `--record-video` 参数就认定敏感信息安全。
+
+受限回放中的验证页探测采用显式三态（`visible`、`none`、`unknown`）并只查询 App 自有内层控件：仅通过 `agent-device is visible` 检查 `id="login-webview-content"`，确认为 `visible` 后再检查 `id="linuxdo-read-recovery-close"` 区分 `linuxdo-read-recovery` 与 `login-webview-modal`（第二次探测为 `unknown` 时整体返回 `unknown`，不猜测）；两次探测共享单条旅程唯一的绝对截止时刻 `deadlineAt`（`started + plan.timeout`），每次调用 CLI 前重新计算剩余预算，预算耗尽（`<= 0 ms`）时不再调用 CLI 并直接返回 `unknown`（`TIMEOUT`）。绝不使用 `snapshot` 或单独探测已挂载但隐藏的外层 `id="linuxdo-read-recovery"`。仅当 `id="login-webview-content"` 明确返回 `data.pass === false`、`ELEMENT_NOT_FOUND` 或闭集 `COMMAND_FAILED`（`details.reason` 为 `selector_not_found` / `predicate_failed`）时才视为 `none`；设备断连、会话失效、超时、非法 JSON 或缺失布尔 `data.pass` 一律视为 `unknown`。
+
+- **无目标触摸前门禁（`gesture` 与 `scroll`）**：每次下发无目标触摸（`gesture` 或 `scroll`）前先探测验证面板——若为 `visible`，立即停止且不下发触摸，归类为 `BLOCKED_BY_ENV`、`panelState` 为 `linuxdo-read-recovery-intercepting` 或 `login-webview-modal-intercepting`；若为 `unknown`，同样不下发触摸，以探测安全错误码停止并记 `panelState` 为 `unknown`；仅确认 `none` 后才下发触摸。
+- **已执行步骤失败绝不改写为 `BLOCKED_BY_ENV`**：`open` 之后的任意失败若无前置探测结论（包含 `wait` 耗尽整条旅程预算或剩余时间归零），一律保留原始错误码并按 `deadlineAt` 做失败后探测——仅当错误码为 `TIMEOUT` 或闭集 `details.reason` 属于等待超时原因（`wait_deadline_exceeded`、`wait_target_absent`、`wait_capture_stalled`、`wait_stable_timeout`）且探测为 `visible` 时记 `linuxdo-read-recovery-after-timeout` 或 `login-webview-modal-after-timeout`；其余非超时失败（例如 `is text` 失败、`ELEMENT_NOT_FOUND`、`wait` 的 `INVALID_ARGS` 或不带超时原因的 `COMMAND_FAILED`）在探测为 `visible` 时记 `linuxdo-read-recovery-after-failure` 或 `login-webview-modal-after-failure`；失败后探测为 `unknown`（包括预算仅剩 `0 ms` 时）一律记 `unknown` 而非 `none`。
+- **脱敏产物**：JUnit XML、result.json 与抛出异常仅包含步骤编号、命令名、闭集错误码、闭集 `panelState` 与闭集 `verdict`（`passed`、`手势未验完` 或 `步骤未验完`），保持非零退出，不得写入 WebView DOM、无障碍树、原始 `error.message` 或任意 `details`。
 
 普通通知回放 `tests/device/notifications-readonly.ad` 需要可读取通知的 linux.do 会话。先在目标设备进入「消息 → linux.do」，确认「只看未读」开关可见。回放会依次核对全部、只看未读、再切回全部。匿名会话只能验证账号提示，这三项需在已登录设备验收。
 
@@ -536,13 +602,11 @@ $env:WZ_ANDROID_TEST_APK = '<absolute-apk-path>'
 npm run test:device:logged-out
 ```
 
-runner 会拒绝与 `WZ_ANDROID_TEST_DEVICE` 或 `WZ_ANDROID_SMOKE_DEVICE` 相同的设备。不要克隆、卸载或清除主 AVD 来制造未登录状态。
-
-独立未登录旅程也会进入认证页面，因此同样使用无页面取证的受限原子路径；只增加该脚本现有的公开搜索词输入、关闭键盘和固定等待语法，不允许借此填写凭据。未知动作仍在任何设备操作前拒绝。
+runner 对所有归属在 `tests/device-logged-out/` 下或文件名匹配 `logged-out-readonly.ad`（忽略大小写，即使复制到其他目录或经 `node scripts/run-device-replay.mjs --replay ...` / `scripts/smoke-android.mjs` 传入设备调用）的旅程，均强制通过 `WZ_ANDROID_LOGGED_OUT_DEVICE` 解析独立未登录设备（不因调用方传入 `device` 而跳过校验）：在任何 `adb` 与 APK 校验前即拒绝缺失环境变量、与 `WZ_ANDROID_TEST_DEVICE` / `WZ_ANDROID_SMOKE_DEVICE` 冲突，或与调用方传入设备不一致的情况，绝不回落到主设备，且禁止在同一批回放中混跑主设备与未登录脚本。不要克隆、卸载或清除主 AVD 来制造未登录状态。该旅程同样复用上述 `scripts/sensitive-replay.mjs` 闭集受限原子路径（仅允许该脚本既有的公开搜索词输入、关闭键盘和固定等待，不允许填写凭据；未知动作在任何设备操作前拒绝）。
 
 ### 首页手势完整回归
 
-相关改动按 `docs/testing-standard.md` 执行以下整套流程；各项共用已核对的 APK 和独占设备输入，不能把一项通过当成整套通过。
+相关改动按[验证与测试规则](#验证与测试规则)执行以下整套流程；各项共用已核对的 APK 和独占设备输入，不能把一项通过当成整套通过。
 
 1. 核对安装身份、版本与 APK SHA-256；覆盖安装后执行 `APK_SANITY` 和 `tests/device/feed-gesture-priority.ad`。
 2. 打开首页，顺序执行下方连续手势矩阵、双向 CANCEL/UP、独立惯性、首页刷新和边界交叉脚本。
@@ -627,9 +691,9 @@ Android skill 自带 trace_processor 当前为 v58.3，既有项目入口为 v59
 
 从官方仓库固定版本取得 `tools/record_android_trace` 后，使用项目配置录制。下例在工作区执行，`TRACE` 替换成 ignored 目录内的新文件路径，录制开始后执行待测动作；冷启动必须覆盖进程创建之前，普通静置与切页分别采集。配置只有 15 秒，不用于长时间 heap 观察。
 
-默认配置保留 `view`、App atrace、sched 和 FrameTimeline，不启用 `gfx`。本机 API 35 的 guest GL encode marker 会显著增加追踪计时成本；只有确需 GL 命令细节时，在 ignored 配置副本添加 `atrace_categories: "gfx"`，并单列侵入性诊断。去掉 gfx 后仍有 HWUI marker 和 HPET 开销，不能将较轻 trace 的帧时作为 App 提速。暖切页实测保留 255/255 个同名 DrawFrames，FrameTimeline 为 254/255，缺少的一个 token 单列证据缺口，见[宿主链路核对](performance/android-host-chain.md)。
+默认配置保留 `view`、App atrace、sched 和 FrameTimeline，不启用 `gfx`。本机 API 35 的 guest GL encode marker 会显著增加追踪计时成本；只有确需 GL 命令细节时，在 ignored 配置副本添加 `atrace_categories: "gfx"`，并单列侵入性诊断。去掉 gfx 后仍有 HWUI marker 和 HPET 开销，不能将较轻 trace 的帧时作为 App 提速；具体宿主链路核对见[性能与回归踩坑手册](performance/README.md#测量方法与分析踩坑)。
 
-`Trace started` 只证明录制命令已启动，不能证明 App atrace 已完整覆盖。自动触发时先预留 2 秒，再开始启动或页面动作，并在结果中核对实际覆盖；四页动作各保留 3.3 秒时，将配置复制到 ignored 证据目录并延长至 20 秒，冷启动归因使用 30 秒。若缺少进程创建、首个转场前段或完整帧，只分析已覆盖区段，不将空结果记成零耗时，也不据此直接修改 profileable 或运行配置。本轮补录已取得真实 cold startup、WZ 初始化与首个 Search 完整转场，见[执行记录](performance/android-official-skills-execution.md)。
+`Trace started` 只证明录制命令已启动，不能证明 App atrace 已完整覆盖。自动触发时先预留 2 秒，再开始启动或页面动作，并在结果中核对实际覆盖；四页动作各保留 3.3 秒时，将配置复制到 ignored 证据目录并延长至 20 秒，冷启动归因使用 30 秒。若缺少进程创建、首个转场前段或完整帧，只分析已覆盖区段，不将空结果记成零耗时，也不据此直接修改 profileable 或运行配置；历史补录结论见[性能与回归踩坑手册](performance/README.md#测量方法与分析踩坑)。
 
 ```powershell
 python .codex-tmp/perfetto/record_android_trace.py --serial emulator-5554 -c scripts/performance/android-app.pftxt -o TRACE -n
@@ -656,9 +720,9 @@ python C:/Users/ljx/.codex/skills/perfetto/bin/trace_processor query --remote wz
 python C:/Users/ljx/.codex/skills/perfetto/bin/trace_processor server kill wz-android-tls
 ```
 
-SQL 可重复执行，动态读取 build/processSession、UPID/UTID，并输出健康、连接候选、TLS 线程状态覆盖与 failure/cancel 的安全投影。先核对预期进程和动作首尾、日志 tag、事件可用性、unfinished TLS 与 coverage；没有匹配进程、零候选或多个候选均为证据缺口。SYN_SENT 可能早于 autobind，端口由同 socket 生命周期后续状态解析，遇 CLOSE 或下一次 SYN 后不再复用。成功 h2 调用最终 acquired 的连接也可能不同于新建候选，不能只凭端口不同判错。状态窗不是线上 RTT；线程 sleep 不指定具体等待；TLS 成功后的 send_reset 不证明握手 reset。带 trace 的冷启、journal 读取与人为间隔不混入普通 Release 性能对照。实际结果及尚未复现的故障见 [TLS 与切页继续核对](performance/android-tls-frame-followup.md)。
+SQL 可重复执行，动态读取 build/processSession、UPID/UTID，并输出健康、连接候选、TLS 线程状态覆盖与 failure/cancel 的安全投影。先核对预期进程和动作首尾、日志 tag、事件可用性、unfinished TLS 与 coverage；没有匹配进程、零候选或多个候选均为证据缺口。SYN_SENT 可能早于 autobind，端口由同 socket 生命周期后续状态解析，遇 CLOSE 或下一次 SYN 后不再复用。成功 h2 调用最终 acquired 的连接也可能不同于新建候选，不能只凭端口不同判错。状态窗不是线上 RTT；线程 sleep 不指定具体等待；TLS 成功后的 send_reset 不证明握手 reset。带 trace 的冷启、journal 读取与人为间隔不混入普通 Release 性能对照；历史 TLS 归因与未复现边界见[性能与回归踩坑手册](performance/README.md)与[待处理项](code-cleanup-map.md)。
 
-本机 Emulator 36.5.11/API 35 的同主 AVD A/B/A 已确认默认 Netsim 存在额外连接等待，见[宿主链路核对](performance/android-host-chain.md)。当前仅该主 AVD 保留官方 legacy Wi-Fi 参数。需要复现此启动方式时，先按保留数据规则核对安装身份、正常关闭原 AVD、确认原 QEMU 已退出，再执行以下命令；不并行启动同一 userdata，不修改全局 SDK feature 文件。启动后再次核对 UID、firstInstallTime、APK SHA、IME 和实际登录状态。去掉最后两个参数即可回到默认后端；切换不代表修复了旧 TLS reset。
+本机 Emulator 36.5.11/API 35 的同主 AVD A/B/A 已确认默认 Netsim 存在额外连接等待，见[性能与回归踩坑手册](performance/README.md#测量方法与分析踩坑)。当前仅该主 AVD 保留官方 legacy Wi-Fi 参数。需要复现此启动方式时，先按保留数据规则核对安装身份、正常关闭原 AVD、确认原 QEMU 已退出，再执行以下命令；不并行启动同一 userdata，不修改全局 SDK feature 文件。启动后再次核对 UID、firstInstallTime、APK SHA、IME 和实际登录状态。去掉最后两个参数即可回到默认后端；切换不代表修复了旧 TLS reset。
 
 ```powershell
 Start-Process -FilePath "$env:LOCALAPPDATA/Android/Sdk/emulator/emulator.exe" -ArgumentList @('-avd', 'WZ_Pixel_API_35', '-no-snapshot-load', '-no-snapshot-save', '-feature', '-WiFiPacketStream') -WindowStyle Hidden
@@ -688,28 +752,7 @@ node scripts/check-cold-start.mjs --serial <serial> --apk <匹配的本地APK路
 
 首次覆盖安装、旧版迁移和设备重启后的启动单独观察，不纳入普通冷启动。前后保持来源设置、资料规模、设备、电源状态和构建类型一致；计时期间不运行构建、测试、Hermes sampling 或其他设备操作。报告三批中位数、p90、最慢值，以及首次详情/公式/编辑器和通知/深链接的独立结果；页面就绪信号不能代替实际交互或首批帖子。退出、缺少页面就绪、构建或安装身份变化立即停止并保留结果。原生图标视觉必须使用 Release 包检查，开发客户端不作效果证据。
 
-常规构建使用 Expo 默认配置。`scripts/startup-inline-requires.metro.cjs` 供独立编译实验使用，它继承默认值并开启 `inlineRequires`。`index.ts`、`App.tsx`、`src/app/AppComposition.tsx` 保持原求值方式，保留启动注册与 Splash 初始化。真实 Metro/Expo 转换后执行的任务注册、依赖延迟和启动顺序由 `tests/tooling/startup-inline-requires.test.ts` 验证。正常启动行为仍由原有 App/Account owner 验证。GitHub 依据、实际产物和限制见 `REG-NAV-010`，配置生效不代表首帧变快。
-
-复跑编译对照时，先使用项目支持的 Node.js 版本，并在两组对照中保持版本一致，在 `.codex-tmp` 下新建空输出目录。以下命令只生成本地 bundle，不运行 App 或请求外站；示例目录已存在时应换新目录，不覆盖旧证据：
-
-```powershell
-$startupOutput = '.codex-tmp/startup-inline-requires-new'
-New-Item -ItemType Directory -Path $startupOutput -ErrorAction Stop | Out-Null
-$startupPreviousMetroConfig = $env:EXPO_OVERRIDE_METRO_CONFIG
-try {
-  $env:EXPO_OVERRIDE_METRO_CONFIG = $null
-  node node_modules/expo/bin/cli export:embed --platform android --entry-file index.ts --dev false --minify true --max-workers 2 --unstable-transform-profile hermes-stable --bundle-output "$startupOutput/baseline.bundle" --sourcemap-output "$startupOutput/baseline.map"
-  if ($LASTEXITCODE -ne 0) { throw 'Baseline bundle failed' }
-  $startupCandidateConfig = Resolve-Path -LiteralPath scripts/startup-inline-requires.metro.cjs
-  $env:EXPO_OVERRIDE_METRO_CONFIG = $startupCandidateConfig.Path
-  node node_modules/expo/bin/cli export:embed --platform android --entry-file index.ts --dev false --minify true --max-workers 2 --unstable-transform-profile hermes-stable --bundle-output "$startupOutput/candidate.bundle" --sourcemap-output "$startupOutput/candidate.map"
-  if ($LASTEXITCODE -ne 0) { throw 'Candidate bundle failed' }
-} finally {
-  $env:EXPO_OVERRIDE_METRO_CONFIG = $startupPreviousMetroConfig
-}
-```
-
-Expo 57 的对照实测中，`export:embed --config` 未把参数传入实际 loader。`EXPO_OVERRIDE_METRO_CONFIG` 必须在启动 CLI 前设置；它是 Expo 内部接口，升级时重新核对。核对两份 source map 的源文件集合及内容 hash 完全一致、四个 bootstrap factory 相同、后台任务的顶层依赖调用确实变化，再用 Android 构建实际选择的 `hermesc` 优化编译两份 bundle。模块延迟、bundle 字节数和编译耗时只属于编译证据；采用候选前仍须执行本节的零外站配对首帧对照，并单列首次非首页访问、通知/深链接与后台任务验收。
+常规构建使用 Expo 默认 Metro 配置，不全局开启 `inlineRequires`；`index.ts`、`App.tsx`、`src/app/AppComposition.tsx` 保持原有求值顺序，保留启动注册与 Splash 初始化。真实生产 Metro/Hermes 转换后的四步冷启顺序与后台任务依赖延迟由 `tests/tooling/startup-inline-requires.test.ts` 验证；历史 `inlineRequires` 对比实验结论见[性能与回归踩坑手册](performance/README.md#已证伪与已否决路线总表)。
 
 ### ReaderData SQLite 升级验收
 
@@ -785,7 +828,7 @@ Runner 不构建或安装；它核对已安装 APK SHA、UID、首次安装时�
 
 主登录态设备使用 `WZ_Pixel_API_35`，保留原数据和网络启动参数。禁止通过快照恢复、切换 AVD、wipe data、卸载或清除 App 数据来准备样本。安装身份或登录态异常时停止设备变更。模拟器卡死时也沿用该重启流程。
 
-正式门槛使用与当前 revision、APK SHA、PID 和主登录态 AVD 匹配的 Release `FrameTimeline/gfxinfo` 与 `meminfo`。返回呈现的普通批用轻量 Perfetto 同时记录输入与 FrameTimeline。核对每次切页或返回后的首页可读，仍打开的站点验证浮层按验证场景留证。加入调度、视图、渲染或堆采样的详细轨迹、Hermes sampling 以及录屏各自单独运行。每个页面把首次挂载与预热路径分开统计，PSS 以同一 PID 的 Feed 静置基线计算增量。2026-11-27 的基线、诊断对照和普通包结果见[全应用流畅度验收记录](performance/android-fluidity-acceptance.md)。
+正式门槛使用与当前 revision、APK SHA、PID 和主登录态 AVD 匹配的 Release `FrameTimeline/gfxinfo` 与 `meminfo`。返回呈现的普通批用轻量 Perfetto 同时记录输入与 FrameTimeline。核对每次切页或返回后的首页可读，仍打开的站点验证浮层按验证场景留证。加入调度、视图、渲染或堆采样的详细轨迹、Hermes sampling 以及录屏各自单独运行。每个页面把首次挂载与预热路径分开统计，PSS 以同一 PID 的 Feed 静置基线计算增量。历史基线、诊断对照与验证结论见[性能与回归踩坑手册](performance/README.md#已保留的量化结论与现行取舍)。
 
 比较两份 APK 时，保留各批宿主 CPU 采样、同时运行的构建或其他模拟器、进程起点与实际刷新周期。若早晚结果相差很大，可在相邻的安静时段换回旧包，再测候选包，保持帖子、手势、冷暖访问顺序和取样方式一致。分别报告候选是否达标、两版同条件下的差值。测自然驻留时用系统侧 `dumpsys meminfo --local -s` 连续观察，最后再做会请求 App GC 的常规 `dumpsys meminfo`。两种采样分别注明时点和增量。
 
@@ -805,64 +848,71 @@ Runner 不构建或安装；它核对已安装 APK SHA、UID、首次安装时�
 
 `displayPacing` 从已匹配的 DOWN 到最后一次原生滚动回调，将 SurfaceFlinger 实际呈现 MainActivity 新画面的时刻排序、去重。两次呈现相隔 ≥50 ms 且期间仍有滚动回调时，记一次显示间隔命中。报告每百手势命中数、实际覆盖数、录屏各段的目标刷新周期，以及间隔两侧确有同向像素运动的手势。判定正文位置停顿还需中间画面一直停在原处的像素证据。
 
-Search 空态固定执行三批，每批 10 次 Feed → Search → Feed。每次转向前重置 `gfxinfo`，同时报告两个方向和整批的 p95、worst、missed deadline。门槛为每批 p95 `<=25ms`、worst `<=35ms`，且连续目标刷新周期（间隔处于目标周期的 `0.5×–1.5×` 区间内）同时超期为 0 对。[流畅度验收记录](performance/android-fluidity-acceptance.md#搜索暖切)按同一次转向内的连续刷新周期统计；跨越数秒的两次独立转向不再按记录顺序拼成相邻超期。另取原始分辨率截图和 Native tree，确认最近记录保持单张圆角分组面板、hairline 分隔和互不重叠的 `48dp` 点击区，最多 20 条记录按列表项挂载。节点减少但 traversal/draw 仍稳定在 21–26 ms 时，只 profile Header 控件，避免叠加全局 memo、延时或预挂载。
+Search 空态固定执行三批，每批 10 次 Feed → Search → Feed。每次转向前重置 `gfxinfo`，同时报告两个方向和整批的 p95、worst、missed deadline。门槛为每批 p95 `<=25ms`、worst `<=35ms`，且连续目标刷新周期（间隔处于目标周期的 `0.5×–1.5×` 区间内）同时超期为 0 对（按同一次转向内的连续刷新周期统计，跨越数秒的两次独立转向不按记录顺序拼成相邻超期；历史暖切记录见[性能与回归踩坑手册](performance/README.md)）。另取原始分辨率截图和 Native tree，确认最近记录保持单张圆角分组面板、hairline 分隔和互不重叠的 `48dp` 点击区，最多 20 条记录按列表项挂载。节点减少但 traversal/draw 仍稳定在 21–26 ms 时，只 profile Header 控件，避免叠加全局 memo、延时或预挂载。
 
 每次测量须等上一转向及原生延迟淡出完全结束后再重置 `gfxinfo`；重置时间不能当作真实点击时间，逐帧判断页面归属须另取实际输入时序。当前 API 35 每次转向完成后至少保留 3 秒完整采样窗口，以覆盖已观察到的晚帧；若独立归因证明仍有更晚帧，应延长窗口并保留全部有效帧，不得裁剪晚帧、关闭滚动条或修改系统动画来满足门槛。
 
-重图 Topic 只使用主登录态 AVD `WZ_Pixel_API_35` 和 NodeSeek `https://www.nodeseek.com/post-863650-1`，不换未登录模拟器，也不再用其他图片帖代替或扩样。基线与新版必须使用相同构建类型、AVD、滚动动作和采样点：每次独立运行先在 Feed 静置并记录 PID/PSS，再以 deep link 打开目标，同一 PID 连续两轮各 40 次向下、40 次向上，返回 Feed 后再记录 0/30/60 秒 PSS；同时报告 FrameTimeline/gfxinfo、warm/running/original、重复 identity、cancel、Fatal、ANR、OOM 和模拟器响应。历史 `+150MB/+80MB/p95 50ms` 仅作为观察值，不再作为中止或撤销正确性修复的固定门槛；以基线三轮中位数及最大自然偏差判断非回退，首次同方向超出后补一轮复测，仍变差才定位并重做对应层。新增崩溃、空白、比例变化、较早卡死或 PID 退出直接记为回退；新旧都触发独立 `system_server` 故障时记 `BLOCKED_BY_ENV`。
-
-2026-10-17 的旧 90b 硬件渲染 NS160 观察，经「更多 → 收藏 → 历史 → NodeSeek → 整活帖」进入，仅打开分享链接 chooser 核对规范 URL 后取消，未选择外部接收者。该运行是正常 UI 入口的历史观察，未覆盖本节 deep link，且缺少三轮匹配基线、精确 Native 注入时序及部分计数轴，不能记为完整性能非回退或 deep-link 通过。2026-10-18 的 c094 候选已从 Library 后栈使用 `exp+wz-android://open-topic?url=<encoded canonical URL>` 直达同一目标，后续正文与 chooser URL 核对成功；证据为 ignored `.codex-tmp/project-fluidity-20261017/auth-ns-deep-link*.json`、`.codex-tmp/project-fluidity-20261017/auth-ns-topic-state.json` 与 `.codex-tmp/project-fluidity-20261017/auth-ns-link-proof.json`。该轮保留 104 次完整动作记录，第 105 次 pan 成功后的 AX snapshot 失败；随后切到 Android 桌面，SurfaceFlinger 查询和截屏仍超时。160 动作与返回 PSS 未完成，记为 `BLOCKED_BY_ENV`，不判断 App 性能非回退。原结果保留在 `auth-hardware-nodeseek-160/result.json`，系统显示探测见 `.codex-tmp/project-fluidity-20261017/amd-freeze-home-probes.json`。以上操作差异不改变原目标、流程与门槛；deep link 失败继续按「直接打开主题链接」取证，不能将 UI 历史入口改写为 deep-link 成功。
+重图 Topic 只使用主登录态 AVD `WZ_Pixel_API_35` 和 NodeSeek `https://www.nodeseek.com/post-863650-1`，不换未登录模拟器，也不再用其他图片帖代替或扩样。基线与新版必须使用相同构建类型、AVD、滚动动作和采样点：每次独立运行先在 Feed 静置并记录 PID/PSS，再以 deep link 打开目标，同一 PID 连续两轮各 40 次向下、40 次向上，返回 Feed 后再记录 0/30/60 秒 PSS；同时报告 FrameTimeline/gfxinfo、warm/running/original、重复 identity、cancel、Fatal、ANR、OOM 和模拟器响应。历史 `+150MB/+80MB/p95 50ms` 仅作为观察值，不再作为中止或撤销正确性修复的固定门槛；以基线三轮中位数及最大自然偏差判断非回退，首次同方向超出后补一轮复测，仍变差才定位并重做对应层。新增崩溃、空白、比例变化、较早卡死或 PID 退出直接记为回退；新旧都触发独立 `system_server` 故障时记为环境受阻。deep link 失败按[直接打开主题链接](#直接打开主题链接)取证，不能将 UI 历史入口改写为 deep-link 成功。
 
 Glide 5.0.5 与详情 FlashList 回收池 40 是当前固定基线，不再循环测试 5.0.9 或 32/24。已确认的 viewport、稳定 lease、尺寸元数据和 Native resize 竞争分别按自己的行为 oracle 修复；整体 PSS 改善不明显但行为正确且性能中性的修复继续保留。只有 Perfetto/heapprofd 证明同一 identity 重复解码、base 回滚解码或正文原图目标尺寸过大时，才分别增加有界 viewport 滞后、正文 base `memory-disk` 或受限 `useImage(maxWidth/maxHeight)` 原型；不提交清全局图片缓存、低色深、`largeHeap`、页面特判或新图片库。
 
+### Android Release Hermes 返回采样
+
+`dev/android-hermes-sampling/` 中的独立 Android Instrumentation APK 在目标进程中启停 Hermes，打开公开主题、核实正文已加载并滚动回稳后注入系统 Back，等待首页恢复。测试包只包含采集器本身，沿用目标应用经过 R8 优化的运行库；采样会重启专用设备上的阅坛进程并影响调度与帧耗时，每轮调用栈仅用于归因 JS 工作，普通 Release 呈现耗时沿用独立 FrameTimeline 计时。
+
+#### 构建与预检
+
+从仓库根目录执行，输出目录位于本次独立的 `.codex-tmp` 子目录：
+
+```powershell
+$work = (New-Item -ItemType Directory -Path (Join-Path '.codex-tmp' ('hermes-' + [guid]::NewGuid().ToString('N')))).FullName
+android/gradlew.bat -p dev/android-hermes-sampling --project-cache-dir "$work/gradle" --offline --no-daemon --max-workers=1 "-PproofBuildDir=$work/build" "-Pandroid.useAndroidX=true" assembleRelease
+$runner = "$work/build/outputs/apk/release/ReaderHermesSamplingTest-release.apk"
+node scripts/performance/android-hermes-returns.mjs --target $apk --runner $runner --audit $audit --map $map
+```
+
+`$apk`、`$audit` 和 `$map` 分别指向冻结的普通 Release APK、该次构建的 APK 审计 JSON 和合成 Hermes source map。宿主预检验证目标 APK、双方签名、source map 哈希及三处生产函数的字节码映射。
+
+#### 专用设备采集与判读
+
+采集器只接受已验收的 API 35 专机 `WZ_Performance_Isolated_20261201`（主设备 `WZ_Pixel_API_35` 专用于普通 Release 测量）。每项取样前按[Release 性能回归](#release-性能回归)正常关机并冷启动，复核目标 APK 实物、UID 和首次安装时间。默认执行 3 次返回（NodeSeek 863650）：
+
+```powershell
+node scripts/performance/android-hermes-returns.mjs --target $apk --runner $runner --audit $audit --map $map --serial $serial --out $work --rounds 3
+```
+
+采集器复核两个已安装 APK 的哈希与同签身份并导出压缩采样，输出目录内的 `instrumentation.txt` 可再传给 `--transcript` 独立分析。同轮记录系统 Back 分发与 SurfaceFlinger 呈现时追加 `--perfetto`（生成 return.pftrace 与 report.json），判断 Back 后 JS 线程是否在 CPU 上运行时追加 `--perfetto-sched`；仅确需定位 Skia/OpenGL 调用时才加 `--perfetto-gfx`（API 35 模拟器图形追踪开销见[性能与回归踩坑手册](performance/README.md#测量方法与分析踩坑)）：
+
+```powershell
+python -B scripts/performance/android_hermes_return_windows.py --report "$capture/report.json" --trace "$capture/return.pftrace" --processor $processor --out "$capture/presented.json"
+```
+
+- Hermes 采样数组 `samples` 中每项的 `ts` 为单调时钟微秒，Back `KeyEvent` 为同源 uptime 毫秒；输出按输入前 100 ms 及输入后 0–50、50–120、120–300 ms 分段。分析仅接纳目标 PID 的 `mqt_v_js`/`mqt_js` 线程及冻结字节码函数范围内坐标，无可用返回样本时退出码为 2。
+- Instrumentation 重启应用时，Perfetto 偶尔把新子进程登记为 `zygote64`；帧查询须结合操作回执 PID、阅坛 UID 与该进程自己的完整 `MainActivity` 图层共同确认身份，归因首个已呈现应用帧时核对该帧完成时间。
+
 ### Android Baseline Profile
 
-生成、测量和常规打包共用 Expo prebuild。常规 `:app:assembleRelease` 从 [`baseline-prof.txt`](../dev/android-baseline-profile/profile/baseline-prof.txt) 读取六条使用路径生成的规则，与依赖规则合并，使用 ProfileInstaller `1.4.1`。生成和测量通过 `wzProfileTools` 按需接入 AndroidX 模块。常规构建无需该参数或规则覆盖参数，`profileable` 仅供基准构建使用。Startup Profile 继续单独测量。
+常规 `:app:assembleRelease` 从 [`baseline-prof.txt`](../dev/android-baseline-profile/profile/baseline-prof.txt) 读取已验证路径生成的规则并与依赖规则合并（ProfileInstaller `1.4.1`），日常构建无需额外参数，`profileable` 仅供按需基准构建使用。常规发版与开发不执行双 APK（`--control-apk` / `--startup-profile`）对照重编或 9 场景 × 10 轮跑批仪式；仅在修改 Baseline Profile、React Native/Expo/Kotlin 启动链路或 Android 打包插件时按需重生成并执行单包离线解码校验。
 
-#### 生成规则
+#### 按需生成规则
 
-1. 完成 `npx expo prebuild --platform android --clean --no-install`。在 `android/` 内运行 `java -jar gradle/wrapper/gradle-wrapper.jar :app:assembleNonMinifiedRelease -PwzProfileTools=generate -PreactNativeArchitectures=x86_64`。将该 APK 安装到 API 35 专机，保留该 AVD 已有安装身份。
-2. 在仓库根目录运行 `npm run profile:android -- fixture --output .codex-tmp/profile-fixture`。将生成的「reader-profile-fixture.json」放入专用 AVD 的 Downloads，在「我的 → 备份 / 恢复」导入。首次进入历史须看到测试记录。通过搜索界面提交 Android、Kotlin、Perfetto 三个公用关键词，清除输入后确认最近搜索行出现。夹具启用 V2EX 和 NodeSeek，以验证有内容的首页与原重图公开帖。
-3. 运行 `npm run profile:android -- generate --serial <专用 AVD serial> --output .codex-tmp/profile-generated`。使用独立 prebuild 目录时加 `--android-project <目录>`。采集桌面冷启动、首页列表滚动、搜索暖切、非空历史首开下半屏与滚动，以及验收帖的连续下翻、回翻和独立的系统返回。输出 `profile/baseline-prof.txt` 和仅冷启动的 `startup-prof.txt`。首轮只给构建传入 `profile/`，固定 DEX 布局。调整 React Native、Expo、Kotlin 或更改采集路径后，重新生成并核验 APK。 [Google 生成指南](https://developer.android.com/topic/performance/baselineprofiles/create-baselineprofile) · [Meta 工程实践](https://engineering.fb.com/2025/10/01/android/accelerating-our-android-apps-with-baseline-profiles/)
+1. 完成 `npx expo prebuild --platform android --clean --no-install`，在 `android/` 内运行 `java -jar gradle/wrapper/gradle-wrapper.jar :app:assembleNonMinifiedRelease -PwzProfileTools=generate -PreactNativeArchitectures=x86_64`，并按保留身份规程覆盖安装到 API 35 专机。
+2. 运行 `npm run profile:android -- fixture --output .codex-tmp/profile-fixture`，在专机导入「reader-profile-fixture.json」并提交公用搜索词准备历史与最近搜索状态。
+3. 运行 `npm run profile:android -- generate --serial <专用 AVD serial> --output .codex-tmp/profile-generated`（更换重图帖可附加 `--heavy-topic-url <帖子链接>` 与 `--heavy-topic-title "<标题片段>"`），输出更新后的 `profile/baseline-prof.txt`。 [Google 生成指南](https://developer.android.com/topic/performance/baselineprofiles/create-baselineprofile)
 
-#### 构建和测量
+#### 最终单包离线解码校验
 
-- 生成规则时，以及测量 `heavyTopicBack`、`longTopicScroll` 时，可以用 `--heavy-topic-url <帖子链接>` 更换重图帖，再按需用 `--heavy-topic-title "标题片段"` 核对标题。测试先核对详情页实际显示的帖子来源和 ID，再执行滚动或返回。生成报告（generation.json）和这两个场景的测量报告（measurement.json）保存 `heavyTopic.source`、`heavyTopic.id`。比较两份结果时，先确认它们使用同一篇帖。
+改动 Baseline Profile 或 Android 打包链后，对常规 `:app:assembleRelease` 产物及匹配 R8 `mapping.txt` 运行一次离线单包解码（零设备依赖）：
 
-- 在同一次 prebuild 上运行 `:app:assembleBenchmarkRelease :baselineprofile:assembleBenchmarkRelease -PwzProfileTools=measure`。仅依赖规则用 `-PwzAppBaselineProfile=off`，候选用 `-PwzAppBaselineProfile=<生成的 profile 目录绝对路径>`。每次构建后把 APK 和 R8 `mapping.txt` 保存到各自的 ignored 目录。验收真机使用匹配已安装包的签名和 `arm64-v8a`，沿用覆盖安装规程。通过 `scripts/android-release-apk.gradle` 和现有签名环境构建本地对照包。
-- 运行 `python -B scripts/performance/verify_android_baseline_profile.py --apk <候选 APK> --mapping <候选 mapping.txt> --project-profile <baseline-prof.txt> --control-apk <仅依赖 APK> --control-mapping <仅依赖 mapping.txt>`。工具解码二进制 Profile，核对新增的项目规则及两包的 DEX 与 Hermes 内容。
-- 每个测量批次使用一个新的目录。`npm run profile:android -- measure --serial <serial> --apk <已安装目标 APK> --test-apk <baselineprofile APK> --scenario <路径> --compilation <none|profile> --iterations 10 --output .codex-tmp/<批次>`。路径为 `startup`、`startupLayout`、`searchCold`、`searchWarm`、`historyCold`、`historyScroll`、`heavyTopicBack`、`feedScroll` 或 `longTopicScroll`。`none` 对应 `verify`，`profile` 对应 `speed-profile`。每次运行把实际编译状态、Macrobenchmark JSON 和轨迹留在输出目录。冷启同时核对原有 `page-ready`、`feed-content` 与 `feed-terminal`。
-- PHK110 沿用已登录状态，按每个场景、每个条件约 10 次采样。在同一包上先测完本组场景，再覆盖安装下一组。历史冷首开使用新进程，两次启动至少间隔 20 秒。站点重复触发验证时先确认账号与内容可用性，再放慢节奏。在同一候选 APK 上比较 `none`/`profile` 可估计 ART 编译收益，在两份 APK 都使用 `profile` 时比较项目规则增量。测搜索暖切时，保留每次转向的 3 秒晚帧窗口和本章原有 25/35 ms 口径。
-- PHK110 的 ColorOS 会在屏幕亮着时冻结独立测量 App。到 `com.wz.reader.baselineprofile` 的「应用详情 → 耗电管理 → 耗电行为控制」选「完全允许后台行为」，再用同一候选跑满 10 次确认。仅执行 `adb shell cmd deviceidle whitelist +com.wz.reader.baselineprofile` 仍会触发 ColorOS 冻结。排查时按测量 App 的 PID 对照 `OplusHansManager` 的冻结事件和最后一个 Macrobenchmark 阶段。设置已生效时，`StrictMode` 仍可能临时冻结测量进程。等待 `exit strictMode` 后复跑受影响批次。
-- 每批采样前，确认阅坛首页读到当前站点的内容。若出现站点验证，先按阅坛正常流程完成，再确认读取恢复。退出预检使用的 UI 自动化会话后再开始计时，以免与 Macrobenchmark 争用 `UiAutomation`。跑批中遇到验证面板时，将该轮标为无效并立即停止本批。测量命令返回退出码 `2`，尽量保留中止前的轨迹。完成验证后，使用新输出目录重采受影响的批次。常规排障在确认连接故障后才换节点。按当次指定的其他节点复验时另开一组，同组对照使用同一节点。
-- 仪器批次超时时保留已收到的输出，可用 1–2 次的短批复验冷启动。完整批次和有效样本数均须在结果中标出。
-- 历史冷首开和搜索暖切运行 `python -B scripts/performance/android_baseline_frames.py <measurement.json> --hz 120 --processor <trace_processor>`。检查实际输入、App 帧和 SurfaceFlinger 关联，单列混合刷新率、验证页阻断、缺失轨迹和无法关联的轮次。搜索暖切同时报告两个方向的帧数据，以及处于连续目标刷新周期内（`0.5×–1.5×` 刷新周期）的转向内与跨转向相邻超期，不将相隔数秒的独立转向拼成相邻超期。历史正式门槛仍用 App 帧 35 ms 和既有实际呈现口径。另录同一条历史冷首开，按[历史页对照](regression-corpus.md#reg-library-005-非空浏览历史首开的文字图集上传与卡片挂载)的画面起点核对首条标题和下半屏填充，录像与普通采样分开。
-- 打开重图帖会更新本机浏览历史。历史首开与录像对照前，先对齐两组首屏条目的内容和顺序。在两组之间安排重图回放时，测前重新核对历史首屏。录像对齐实际列表文字和位置，再比较填充时点。
-- 保留的搜索页和首页可能每次切换只提交一帧。目标帧间隔不足时，可用 Composer 在转向期间的硬件 VSync 核实周期。硬件脉冲稀疏时，需同时拿到呈现前后的同周期硬件脉冲、转向期间的 SurfaceFlinger `VSYNC-app` 调度节奏，以及该 App 帧的实际呈现。切换前后留足轨迹长度，便于捕获两侧的硬件脉冲。[Perfetto 帧时间线](https://perfetto.dev/docs/data-sources/frametimeline) · [Android 刷新率策略](https://source.android.com/docs/core/graphics/multiple-refresh-rate)
-- 重图返回用 `heavyTopicBack` 场景，沿现有只读深链对齐同一重图正文，同进程执行固定滑动和系统 Back。用同一帧分析命令和设备的实际 `--hz`，报告 Back 抬键到首页首次实际呈现，以及相邻目标周期连续超期。沿用本章原有 50 ms 与相邻超期门槛。
-- 首页滚动用 `feedScroll`，确认首卡移出视口并在回翻后重新出现。长帖用 `longTopicScroll`，在指定帖子中连续下翻和回翻，确认两段都改变了正文视口。两项用 `FrameTimingMetric` 做同配置对照。有账号资料的模拟器可先用真实内容复现动作并定位慢帧，PHK110 负责实际 120 Hz 性能验收。 [Google 编译态对照](https://developer.android.com/topic/performance/baselineprofiles/measure-baselineprofile)
+```powershell
+python -B scripts/performance/verify_android_baseline_profile.py --apk <Release APK> --mapping <mapping.txt> --project-profile dev/android-baseline-profile/profile/baseline-prof.txt --reader-font modules/forum-platform/android/src/main/res/font/noto_sans_sc.ttf
+```
 
-#### 单独测量 Startup Profile
-
-两份包使用同一份 `baseline-prof.txt`。对照输入目录只有该文件，候选输入目录同时放入同次生成的 `startup-prof.txt`。两次构建各用 `-PwzAppBaselineProfile=<输入目录>`，保持签名、Hermes 和 R8 的其他配置一致。R8 消费启动规则，重排启动代码在 DEX 中的位置。用上面的 APK 校验命令加 `--startup-profile <startup-prof.txt>`，核对两包的 Hermes、共同保留的项目规则和主 DEX 的启动类数量。[Android Startup Profile 指南](https://developer.android.com/topic/performance/startupprofiles/dex-layout-optimizations)
-
-两份已安装包均用 `--scenario startupLayout --compilation profile` 测桌面冷启。这个场景到 `page-ready` 结束，同时保留 `StartupTimingMetric` 的首次显示时间。Feed 首批和请求终态继续用 `startup` 场景。交错顺序并重复同一配置，记录自然波动和无效轮次。
-
-#### 验证常规侧载
-
-用干净 prebuild 构建普通 `:app:assembleRelease`。核对合并 manifest、签名和 Hermes，再用前述脚本及匹配的 R8 `mapping.txt` 解码 APK 内的 `baseline.prof` 和 `baseline.profm`，确认包内有项目规则。核验常规包时加上 `--reader-font modules/forum-platform/android/src/main/res/font/noto_sans_sc.ttf`，脚本按字体内容定位最终 ZIP 条目，确认缩名后的字体仍以 `STORED` 方式打包。通过同签名覆盖安装和桌面正常启动，让 ProfileInstaller 自动写入。等待系统后台 dexopt，或运行 `adb shell cmd package compile -r bg-dexopt com.wz.reader`，用 `adb shell pm art dump com.wz.reader` 核对主 ABI 进入 `speed-profile`。记录覆盖后的初始状态、正常启动和编译结果。强制广播的实验结果单独保存。 [Android 侧载和二进制校验指南](https://developer.android.com/topic/performance/baselineprofiles/manually-create-measure)
-
-默认启用的范围为桌面冷启动、首页列表滚动、搜索首开和暖切、非空历史首开和滚动、长图帖下翻与回翻、重图帖系统返回。搜索暂停进一步优化，已有结果保留供回归复现。更新规则时，按受影响路径比较启动 `page-ready`、`frameOverrunMs`、实际呈现或首屏可读时间，记录自然波动和可复现的退化。设备收尾核对安装身份和登录态，恢复本批临时刷新率与常亮设置。实验包测完覆盖回原包，验证过的常规包可按当次安排保留。 [首轮采用结果](performance/android-perfetto-execution.md#2026-11-30-常规-release-启用六条路径)
+该校验解码最终 APK 内的 `baseline.prof` 与 `baseline.profm`，确认项目 Reader 规则未被 R8 静默洗空，并确认缩名后的内置字体 `.ttf` 仍以 `STORED` 免压缩打包。仅在需要核实设备 ART 启用态时，才在同签名覆盖安装后运行 `adb shell cmd package compile -r bg-dexopt com.wz.reader` 与 `adb shell pm art dump com.wz.reader` 检查 `speed-profile`；仅在明确宣称启动或帧时提速时，才按[Release 性能回归](#release-性能回归)与[性能与回归踩坑手册](performance/README.md#已保留的量化结论与现行取舍)单独做性能对照。 [Android 侧载和二进制校验指南](https://developer.android.com/topic/performance/baselineprofiles/manually-create-measure)
 
 ### 本机模拟器日常配置
 
-`WZ_Pixel_API_35` 日常使用 `hw.gpu.mode=auto`，当前宿主冷启动实际选择 AMD Radeon RX 7900 XTX。启动时不再覆盖为 SwiftShader；保留 6 vCPU、8192 MiB RAM、1080×2400、420 dpi、90 Hz、1.0 字号及下节 native EGL 配置。后续性能收据仍记录实际 renderer，不能仅凭 `auto` 判定已使用硬件，也不能把模拟器改善算作 App 修复。
-
-2026-10-18，用户自行将 AMD 驱动从 Adrenalin 24.5.1 更新为 26.8.1，Windows Driver Store 为 `32.0.31041.1004`，实际启动 GLES 为 `26.8.1.260810`，版本映射见 [AMD 官方说明](https://www.amd.com/en/resources/support-articles/release-notes/RN-RAD-WIN-26-8-1.html)。当前按用户要求保持 Vulkan 开启，使用原默认硬件启动参数，不传 `-feature -Vulkan`；实际选择 AMD Vulkan device，guest Vulkan 可用，WHPX 生效。默认 `useVulkanComposition=false` 与 `useVulkanNativeSwapchain=false` 不表示禁用了 Vulkan，也不能据此声称所有界面都由 Vulkan 合成。此前临时关闭 Vulkan 仅核对过启动响应，保留为历史排障候选，不作为当前配置或持续负载通过证据。AVD `config.ini` 未变化，测试后按用户要求保持模拟器开启。
-
-同一 c094 普通包、PID `2974`、startTicks `2107` 已完成 NodeSeek 指定重图帖两轮各 40 次向下、40 次向上，共 160 个完整动作，随后记录返回 Feed 后 0/30/60 秒 PSS。该轮未重现原系统显示冻结，负载后 SurfaceFlinger 与截屏分别在约 39/163 ms 响应；60 秒 PSS 仍比本轮 Feed 基线高 85539 KiB，不能称无泄漏或回到基线。原 104 动作后冻结的失败记录保持不变，本轮结果见 ignored `.codex-tmp/project-fluidity-20261017/amd-vulkan-nodeseek-160-from-opening/result.json`，不能拼接为旧失败已通过。
-
-随后完成首页 All、V2EX 原电台帖各 16 次向下滚动，以及 LinuxDo `https://linux.do/t/topic/482293` 在实际加载 530 条评论后连续两轮共 32 次向上滚动，评论增至 620 条。普通采样不录屏或 trace：首页/V2EX 的 p95 为 23.34/23.09 ms，worst 为 41.21/42.76 ms；LinuxDo 两轮 p95 为 22.77/22.82 ms，worst 为 34.09/25.63 ms，仍有 missed deadline，完整帧覆盖未获证明。以上只记录本轮观察，不能证明长期零冻结、无手势抢占、零回顶或完整性能非回退；三轮匹配基线、120 Hz 真机、BlueStacks 与全功能最终验收仍未验证。结束时首页 All、账号已登录 3/3、Gboard 自动显示和 native EGL 配置保持，系统输入未冻结，SurfaceFlinger 与截屏约 41/167 ms 响应。四组普通采样、安装身份和原始引用 hash 汇总在 `.codex-tmp/project-fluidity-20261017/amd-vulkan-final-observation.json`，最终健康探测见 `.codex-tmp/project-fluidity-20261017/amd-vulkan-final-health.json`。
+`WZ_Pixel_API_35` 日常使用 `hw.gpu.mode=auto`，当前宿主冷启动实际选择 AMD Radeon RX 7900 XTX（开启 Vulkan，不传 `-feature -Vulkan`），保留 6 vCPU、8192 MiB RAM、1080×2400、420 dpi、90 Hz、1.0 字号及下节 native EGL 配置。后续性能收据仍记录实际 renderer，不能仅凭 `auto` 判定已使用硬件，也不能把模拟器改善算作 App 修复。
 
 默认使用系统 Gboard，并在输入框获得焦点时显示软键盘：
 
@@ -875,7 +925,7 @@ adb -s emulator-5554 shell settings put secure show_ime_with_hard_keyboard 1
 
 ### 本机 WebView 图形配置
 
-主 API 35 模拟器的 WebView `156.0.8062.0` 在 ANGLE 与 host GL 交接时，曾每次 drawGl 执行 5602 次状态查询，导致真实回复表情列表停顿。已验证的本机配置改用 native EGL；App 的硬件层、HWUI renderer、provider、APK 和用户数据保持。因果对照与真实帖子证据见 `REG-WRITE-087`，不能把这个环境配置算作生产 App 或真机修复。
+主 API 35 模拟器的 WebView `156.0.8062.0` 在 ANGLE 与 host GL 交接时，曾每次 drawGl 执行 5602 次状态查询，导致真实回复表情列表停顿。已验证的本机配置改用 native EGL；App 的硬件层、HWUI renderer、provider、APK 和用户数据保持。该环境配置不能算作生产 App 或真机修复（背景见[性能与回归踩坑手册](performance/README.md)）。
 
 先关闭正在编辑的面板，再执行：
 
@@ -902,7 +952,7 @@ Android 主楼正文连续选择的 targeted Live 固定展开 `TOPIC-01/02/03` 
 - 直达 NodeSeek `https://www.nodeseek.com/post-652056-1`，保持主楼与至少一条回复同时挂载：主楼表格必须仍能静止长按进入连续选择；回复 row 必须零 opening marker、不能进入主楼 manifest 或 Native 映射，长按回复只执行独立的原有整条复制并核对剪贴板，不出现主楼 coordinator 的手柄/ActionMode。对当前实际显示的评论和已采纳答案逐项重复该负向 marker 验收；当前真实对象不具备某一类型时该分支记 `NOT_VERIFIED`，不用普通回复冒充。
 - 直达 NodeSeek `https://www.nodeseek.com/post-863650-1`，分别在选择前、选择中和取消后记录父 FlashList row、mounted media、warm/running/original 高水位、PID 与 PSS；选择不得增加 row/media 挂载，继续满足每 row `<=4`、warm `<=8`、running `<=4`、original `<=1`，并以同条件基线的 PSS 曲线与自然偏差作非回退判断，同一 PID 连续两轮相同滚动后 PSS 不得持续增长。
 
-主楼双击出现任何局部选区、静止长按未进入自定义选择、滚动后 overlay 与当前文字错位或留下旧屏残影、可见端点缺少对应手柄、手柄仍由 TextView/marked-row host 承载而在行底或相邻 row 被裁剪、viewport/surface wrapper 使用缓存的 screen 坐标而未在 draw 时重投影、生产 surface 依赖关闭 `clipChildren/clipToPadding`、创建 `PopupWindow`/独立 ViewRoot、手柄形状/方向不匹配同页原生标题、手柄主体压住端点文字、hotspot 误差 `>2px`、按下时端点跳变、端点未变仍请求触感或端点已变却无 `TEXT_HANDLE_MOVE`、瞬态映射缺失取消逻辑选区、回复/评论/采纳答案出现 opening marker 或参与主楼 manifest，以及空白/重复 row 或 marker、无效 tape、revision 复用、稳定帧仍无法映射当前端点等结构性失败，连同整条长按复制退化、主楼复制顺序错误、位置变化、额外挂载、ANR/OOM/Fatal 或 PID 意外重启都记为明确失败。只有端点文字本身未挂载或被真实 viewport/祖先裁剪时，单个瞬态帧才可跳过当帧命中或绘制并等待稳定映射；文字端点已经可见却缺少手柄仍直接失败。外部内容变化或独立 AVD/主 AVD 不可用记 `BLOCKED_BY_ENV`；缺少物理 Android 设备时仅实际触感记 `NOT_VERIFIED`，其余分支不能据此跳过，且都不能用局部单测或 App 启动替代。`REG-TOPIC-100` 在上述主楼正向、回复/评论/采纳答案负向、回收、布局、触感和性能 Live 分支全部取得 `LIVE_PASS` 前不得记为 `RESOLVED`。
+主楼双击出现任何局部选区、静止长按未进入自定义选择、滚动后 overlay 与当前文字错位或留下旧屏残影、可见端点缺少对应手柄、手柄仍由 TextView/marked-row host 承载而在行底或相邻 row 被裁剪、viewport/surface wrapper 使用缓存的 screen 坐标而未在 draw 时重投影、生产 surface 依赖关闭 `clipChildren/clipToPadding`、创建 `PopupWindow`/独立 ViewRoot、手柄形状/方向不匹配同页原生标题、手柄主体压住端点文字、hotspot 误差 `>2px`、按下时端点跳变、端点未变仍请求触感或端点已变却无 `TEXT_HANDLE_MOVE`、瞬态映射缺失取消逻辑选区、回复/评论/采纳答案出现 opening marker 或参与主楼 manifest，以及空白/重复 row 或 marker、无效 tape、revision 复用、稳定帧仍无法映射当前端点等结构性失败，连同整条长按复制退化、主楼复制顺序错误、位置变化、额外挂载、ANR/OOM/Fatal 或 PID 意外重启都记为明确失败。只有端点文字本身未挂载或被真实 viewport/祖先裁剪时，单个瞬态帧才可跳过当帧命中或绘制并等待稳定映射；文字端点已经可见却缺少手柄仍直接失败。外部内容变化或独立 AVD/主 AVD 不可用记为环境受阻；缺少物理 Android 设备时仅实际触感记为未验证，其余分支不能据此跳过，且都不能用局部单测或 App 启动替代。
 
 - ActionMode targeted proof：任一主楼选区执行 Select all 后，浮动菜单必须立即物理移除 Select all，并把可执行 Copy 直接留在一级菜单；端点缩回后 Select all 恢复，整个流程不得依赖系统是否显示浮动菜单返回箭头。记录同页原生标题和主楼在当前设备上的平台动作：标准 Share 必须用 `ACTION_SEND` `text/plain` 进入 Android Sharesheet，不自行枚举分享目标；API 23+ 只显示设备当前可解析且满足 same-package/exported/permission 边界的 `PROCESS_TEXT` 动作，名称、数量和顺序允许随系统/OEM/已安装 App 变化，不要求固定出现「翻译」。classifier 按系统版本验收：API 24–25 无 classifier 动作；API 26–27 至多一个 legacy label/icon/onClick-or-intent 动作；API 28+ 为动态 `RemoteAction` 列表。API 26+ 动作都允许异步出现，但改变/取消选区后旧 snapshot 的晚到动作不得回填或执行。classifier 可能在菜单打开时就把选区纯文本交给系统/OEM 实现，因此该只读展示也只能使用不敏感测试文本；Share、`PROCESS_TEXT` 或 classifier 动作的外部执行则必须逐项取得用户明确授权。点击 Share 后核对 `EXTRA_TEXT` 在 100,000 UTF-16 字符 parcel-safe 上限内严格等于当下 canonical 选区、超限不劈 surrogate；点击 `PROCESS_TEXT` 后核对只读 extra 与未经裁剪的当下 canonical 文本；点击 classifier action 只核对仍匹配 snapshot 的 legacy listener/intent 或 `PendingIntent` 被执行，未授权分支记 `NOT_VERIFIED`。成功启动 Sharesheet 可结束选区；取消目标选择不产生正文写回，Share launch 失败必须保留选区，无 handler、query、分类、Intent 或 `PendingIntent` 失败都不得崩溃、修改正文或损坏 Copy/Select all；不得输出 Intent payload、选区正文或外部 App 数据到日志/交付物。
 
@@ -956,11 +1006,11 @@ WZ_ANDROID_SMOKE_ABI=x86_64
 npm run release:android
 ```
 
-脚本会执行 preflight、`npm run verify`、clean Expo prebuild、Release native 测试与编译、正式 arm64 签名构建、签名/版本校验、同代码开发签名 x86_64 Smoke 构建及 manifest 生成。原生测试复用 `scripts/native-test-plan.mjs` 的 App task spec 与 init overlay；签名构建前检查本次生成的 XML，全部指定 class 必须有实际执行的成功结果。缺失、过期、失败或全部跳过报告均阻止打包，Gradle 退出 0 或 `NO-SOURCE` 不能单独放行。签名变量只注入正式 `assembleRelease` 子进程；正式 APK 禁止 debug 签名。
+脚本会执行 preflight、`npm run verify`、clean Expo prebuild、无签名 Release native 单元测试（`:app:testReleaseUnitTest` 及 XML 回执校验）、正式 arm64 签名构建、签名/版本校验、同代码开发签名 x86_64 Smoke 构建及 manifest 生成。原生测试复用 `scripts/native-test-plan.mjs` 的 App task spec 与 init overlay；签名构建前检查本次生成的 XML，全部指定 class 必须有实际执行的成功结果。缺失、过期、失败或全部跳过报告均阻止打包，Gradle 退出 0 或 `NO-SOURCE` 不能单独放行。签名变量只注入正式 `assembleRelease` 子进程；正式 APK 禁止 debug 签名。
 
-用户当次明确授权特殊发布、并且受影响能力及共享 seam 的定向回归已完成时，可执行 `npm run release:android -- --skip-verify --replay-directory <专项目录>`。`--skip-verify` 跳过脚本内的全量 `npm run verify`；`--replay-directory` 将 Smoke 后的默认设备 Replay 批次替换为指定目录中的 `.ad` 文件，仍先执行覆盖安装、首次安装时间与 APK_SANITY 检查。版本、clean-tree、prebuild、原生测试/编译和签名校验仍执行。只要跳过全量 `verify`，或把设备 Replay 换成专项目录，manifest 的 `verificationScope` 就记为 `targeted`。执行全量 `verify` 且使用默认 `tests/device` 目录时才记为 `full`。单独传 `--skip-verify` 仍执行默认 Replay。专项目录只放本次实际需要的回放文件，并遵守各脚本的设备与偏好前置条件；例如 Feed 手势发布可单独选择 `tests/device/feed-gesture-priority.ad`，不能把含其他专项的整个目录当成最小回归。内部交付记录必须列出实际通过的范围与未验证范围，不能沿用历史全量通过结论。GitHub push 仍按现有 CI 独立运行，不因本机特殊发布关闭 CI。
+用户当次明确授权特殊发布、并且受影响能力及共享 seam 的定向回归已完成时，可执行 `npm run release:android -- --skip-verify --replay-directory <专项目录>`。`--skip-verify` 跳过脚本内的全量 `npm run verify`，但仍会在 prebuild 前执行 `npm run build:composer` 与补丁反向校验（`tests/tooling/patch-artifacts.test.ts`）；`--replay-directory` 将 Smoke 后的默认设备 Replay 批次替换为指定目录中的 `.ad` 文件，仍先执行覆盖安装、首次安装时间与启动稳定性检查。版本、clean-tree、prebuild、无签名原生单元测试和签名校验仍执行。只要跳过全量 `verify`，或把设备 Replay 换成专项目录，manifest 的 `verificationScope` 就记为 `targeted`。执行全量 `verify` 且使用默认 `tests/device` 目录时才记为 `full`。单独传 `--skip-verify` 仍执行默认 Replay。专项目录只放本次实际需要的回放文件，并遵守各脚本的设备与偏好前置条件；例如 Feed 手势发布可单独选择 `tests/device/feed-gesture-priority.ad`，不能把含其他专项的整个目录当成最小回归。内部交付记录必须列出实际通过的范围与未验证范围，不能沿用历史全量通过结论。GitHub push 仍按现有 CI 独立运行，不因本机特殊发布关闭 CI。
 
-发布脚本会检查 `patches/` 及其子目录中的 `.patch` 文件是否已由 Git 跟踪。传入 `--skip-verify` 时，脚本仍会在 Expo prebuild 前对已安装依赖运行 `npm run verify` 包含的严格补丁反向检查。
+发布脚本会检查 `patches/` 及其子目录中的 `.patch` 文件是否已由 Git 跟踪。传入 `--skip-verify` 时，脚本仍会在 Expo prebuild 前补跑一次 `npm run build:composer`，并对已安装依赖运行严格补丁反向检查。
 
 预期产物：
 

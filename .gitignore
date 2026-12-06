@@ -13,22 +13,10 @@ AGENTS.md
 memory/
 # 稳定、脱敏文档进入版本控制；模拟器基线等运行态资料继续只留本机。
 docs/*
-!docs/product-charter.md
 !docs/product-map.md
-!docs/regression-corpus.md
 !docs/architecture.md
-!docs/testing-standard.md
 !docs/operator-runbook.md
-!docs/handoff.md
 !docs/code-cleanup-map.md
-!docs/code-standards.md
-!docs/review-remediation.md
-!docs/state-machine-batches.md
-!docs/state-machine-batches.csv
-!docs/state-model-refactor.md
-!docs/state-model-review.json
-!docs/state-invariants.md
-!docs/state-invariant-audit.json
 !docs/performance/
 docs/performance/*
 !docs/performance/*.md

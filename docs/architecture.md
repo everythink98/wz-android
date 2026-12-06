@@ -4,7 +4,7 @@
 
 | 关注点 | 章节 |
 | --- | --- |
-| 模块与来源 | [主要结构](#主要结构)、[来源边界](#来源边界) |
+| 模块、代码组织与来源 | [主要结构](#主要结构)、[代码组织与静态门禁](#代码组织与静态门禁)、[来源边界](#来源边界) |
 | 请求与页面状态 | [请求生命周期](#服务器状态与请求生命周期)、[导航](#导航与状态边界)、[首页筛选](#首页筛选) |
 | 身份与系统能力 | [账号](#账号中心)、[消息](#消息与后台通知)、[更新](#更多与更新)、[代理](#服务器代理) |
 | 阅读与写入 | [详情](#详情页)、[回复写操作](#回复写操作)、[本机收藏](#收藏页) |
@@ -12,7 +12,7 @@
 
 ## 文档职责
 
-本文说明当前模块、接口、数据和原生配置的边界。产品行为见[产品地图](product-map.md)，代码组织见[代码规范](code-standards.md)，验收强度见[测试标准](testing-standard.md)，操作命令见[维护手册](operator-runbook.md)。各类事实的权威位置见[交接说明](handoff.md#事实源地图)。
+本文说明当前模块、代码组织、静态门禁、接口、数据和原生配置的边界。产品行为见[产品地图](product-map.md)，验证与测试规则及操作命令见[维护手册](operator-runbook.md)，各类事实的权威位置见 [AGENTS.md](../AGENTS.md#文档索引)。
 
 下文的 owner 表示负责状态或生命周期的模块，seam 表示共享实现边界。controller 负责协调页面状态和动作，gateway 是统一请求入口，adapter 适配来源协议，transport 执行请求。这些术语用于对应代码职责；具体类型、字段和接口名保持原样。
 
@@ -34,7 +34,7 @@
 | `src/platform/query/serverState.ts` | TanStack Query 的唯一 client，以及四站类型化 query/mutation key |
 | `src/sources/readGateway.ts` | App 统一来源读取入口，隐藏四站读取 adapter 差异 |
 | `src/sources/linuxdo/reader.ts`、`src/sources/discourse/actionRequest.ts` | linux.do 读取配置与标准 Discourse 写请求建模；站点 transport 仍独立 |
-| `scripts/check-architecture.mjs` | 六类根目录、import 方式、依赖矩阵、组合链 allowlist、旧路径、barrel 和循环依赖门禁 |
+| `scripts/check-architecture.mjs` | 六类根目录、import 方式、依赖矩阵、组合链 allowlist、barrel 和循环依赖门禁 |
 | `plugins/` | Expo config plugin，持久化 Android 配置与必要启动注册；其余现有原生能力按各自 owner 维护 |
 | `modules/forum-platform/` | 直接编译网络、诊断、SVG、文件保存、长图导出、安装器、Custom Tab、通知摘要和区域图片的本地 Android 模块；保留既有桥接名称 |
 | `modules/forum-content-selection/` | Android 主楼正文连续选择的原生模块，负责选区、高亮、手柄和系统文本操作 |
@@ -56,13 +56,62 @@ Android 默认浏览器身份不进入模块求值或普通本地恢复门禁。
 
 正常可见 route 的导航与实际容器布局完成后，`useAppStartupRuntime` 只安排一次可取消的 idle 诊断导出维护；错误恢复布局不产生正常 `page-ready` 或维护。首页先为已启用来源排好二级分类栏，隐藏页只显示静态列表占位，主题列表按当前来源挂载。首批内容不阻塞启动画面的关闭。linux.do `ManagedCookieResponses.setBarrier(..., "startup")` 不读取 Cookie 作诊断，未观察字段缺席；pending 结算、dirty flush 与其他 reason 的观察不变。canonical owners 为 `tests/ui/app/app-composition.test.tsx`、`tests/ui/feed/feed-navigation-motion.test.tsx` 与 Native `ManagedCookieResponsesTest.kt`。
 
-2026-10-14 上述启动机制已通过完整门禁及匹配普通 APK 的范围内验收，对应机制事故为 `RESOLVED`；构建身份、Native 分轮测试与设备范围统一归 `REG-NAV-010`。`page-ready`、Splash 和 `feed-content` 仍是逻辑阶段，不能当作实际首帧或性能对照；整体间歇慢启动继续 `OPEN`，pending 刷新交叉与物理设备未验。
+`page-ready`、Splash 和 `feed-content` 属于逻辑阶段标记，不能当作实际首帧或性能对照；整体间歇慢启动等未决缺口见[待处理项](code-cleanup-map.md)。
 
 `startupTiming` 通过 bootstrap 注入现有 Native journal 的固定阶段记录器，使纯存储模块不依赖 React Native；Native 以进程启动以来的单调时间记录首次阶段，重复阶段与非白名单输入均丢弃。`startup-timing` 与旧日志初始化 `startup` 事件不同；闭集阶段和构建/进程身份可进入 `WzStartup` logcat，正文、账号、Cookie 和凭据不进入计时事件。
 
+## 代码组织与静态门禁
+
+本节规定仓库内的代码组织、模块导入、测试归属和静态质量门禁，是这些规则的唯一权威说明。代码中的模块名、接口名和目录名保持原样。
+
+### Ownership 目录与依赖方向
+
+`src/` 根目录不得放源码文件，也不得新增 `app`、`domain`、`features`、`sources`、`platform`、`ui` 六类以外的一级目录。仓库根 `App.tsx` 是 Expo 入口，在唯一的 `QueryClientProvider` 中直接挂载 `AppComposition`。
+
+- 跨模块 import 使用 `@/* -> src/*`；同一 feature、provider 或基础模块内部使用相对路径。
+- 允许依赖方向如下，未列出的方向全部禁止：
+
+| 调用方 | 可依赖 |
+| --- | --- |
+| `domain` | `domain` |
+| `platform` | `domain`、`platform` |
+| `sources` | `domain`、`platform`、`sources` |
+| `ui` | `domain`、`platform`、`ui` |
+| `features/<name>` | `domain`、`platform`、`sources`、`ui`、同一个 `features/<name>` |
+| `app` | 六类模块 |
+
+- feature 不得反向依赖 app，也不得跨 feature 直接调用；共享语义下沉到 `domain`/`platform`/`ui`，共享来源能力留在 `sources`。
+- source 不得依赖 UI 或 feature。具体 provider 不得横向依赖另一个 provider；`src/sources/feedRead.ts`、`src/sources/searchRead.ts`、`src/sources/sourceRead.ts`、`src/sources/accountRead.ts`、`src/sources/readGateway.ts`、`src/sources/discourseNotifications.ts`、`src/sources/notificationAdapter.ts`、`src/sources/notificationAdapters.ts`、`src/sources/notificationForegroundAccess.ts`、`src/sources/notificationBackgroundAccess.ts` 与 `src/sources/notificationGateway.ts` 是允许承担来源组合的根模块。
+- `src/sources/readGateway.ts` 是论坛读取统一入口，`src/sources/notificationGateway.ts` 是消息读取与已读协议的独立统一入口。写操作继续复用现有 action client；不为目录整洁另造 service、factory 或 provider registry。
+- 禁止新增 barrel `index.ts`、旧内部路径 re-export 和纯转发 facade。移动内部模块时一次性更新调用方、测试与文档。
+- App 组合链固定为 `App.tsx → AppComposition → AppRoutes → AppNavigator`。`App.tsx` 的仓库内依赖仅限 `AppComposition` 和 Query 客户端。`useAppRuntime` 只组合深 runtime、用 `useMemo` 投影 route capability，不得持有 `useState/useRef/useEffect/useCallback` 或导入 Screen/component。`AppComposition` 只依赖深 runtime、全局 provider 与 `AppRoutes`。`AppRoutes` 只映射八个 feature route entry。`AppNavigator` 不得依赖 feature。
+- Feed、Search、Notifications、More 四个 tab 长期挂载，以 `active` 控制 Query 和副作用。Library 是栈内页面。Topic/User 的 controller、list ref、草稿、筛选和滚动状态归各自 native route。禁止恢复 Topic presentation cache、route snapshot、手工 back stack、全局 openTopic/openUser ref 或 deferred navigation registry。
+
+### 模块拆分与共享状态边界
+
+- 按职责归属和独立变化原因拆分，不按行数拆分。复杂 hook 若仍独自负责完整生命周期，就保留为一个内聚模块。
+- Screen 只拥有渲染与局部交互；远端状态、取消、草稿、返回栈、身份 epoch 等状态继续由现有 controller 或 Query owner 管理。
+- Runtime 跨 owner 只暴露按旅程分组的语义能力。Account 的公开接口固定为 `read`、`write`、`center`、`hosts`；`hosts` 只提供 Account 自己生成的 host 节点、surface 状态和语义命令，不得泄漏 raw session、setter、ref、WebView controller 或 registry。Route runtime 不得用 `ComponentProps<typeof Screen>` 反向复制 Screen props。
+- Android WebView 共享状态由 Account 单一 owner 管理：功能组件只能显式传入文档级 WebView props，不得用 props spread 暴露原生组件能力；truthy/dynamic `incognito`、`removeAllCookies`、`removeSessionCookies`、`WebStorage.deleteAllData` 与 `clearCache(true)` 在生产 TypeScript、tracked plugin 和 `modules/*/android/src/main` 中一律由 `global-webview-state-owner` 拒绝。显式 `incognito={false}` 与实例级 `clearCache(false)` 允许；`sharedCookiesEnabled={false}` 不承担 Android 隔离语义。
+- 只有语义、生命周期、权限和错误处理一致时才复用实现。仅结构相似、行为不同的 provider、feature 和写操作保持独立。
+- 样式跟随 owner：feature 样式位于对应 feature，跨旅程 token/primitive 位于 UI；`ReaderStyleContextValue` 只提供 `theme/settings`，控件和 feature 用自己的 style factory 消费，禁止恢复全局 feature-style registry。
+- 通用有状态 UI 在自研前依次核对平台控件、现有依赖和成熟受控组件；展示组件可以拥有拖动中的临时预览，但最终值、播放真相、网络身份、错误语义和领域生命周期必须留在现有 owner，禁止为了现成皮肤引入第二套播放内核或网络边界。
+- 不增加未要求的扩展点、配置层或只有一个实现的接口。新增抽象必须减少现有重复或消除实际存在的反向依赖。
+- `modules/forum-platform` 直接拥有网络、诊断、SVG、文件保存、安装器、Custom Tab、通知摘要、安全随机和区域图片源码与测试；plugin 仅修改配置及必要启动注册。新原生能力优先进入已有模块，不恢复 Kotlin 复制、包名替换或测试源码注入。
+
+### 测试归属与静态质量门禁
+
+- 确定性单元测试与实现同目录，使用 Vitest；跨模块安全、数据与行为契约放在 `tests/integration/`；脚本、plugin、release 和构建门禁测试放在 `tests/tooling/`。视觉 catalog 的既有 UI owner 可精确读取 `docs/product-map.md` 的能力元数据并比较实际 catalog；额外生产源码读取仍由架构门禁拒绝。
+- React Native 用户可见行为按能力族放在 `tests/ui/<family>/`；共享 fixture 只保留在 `tests/ui/` 根目录。可重复视觉状态放在 `tests/ui/visual/scenarios/<family>/manifest.tsx`，`tests/ui/visual/catalog.tsx` 是唯一聚合 owner；`dev/visual-gallery/` 只承载独立开发入口和浏览壳，生产 `App.tsx`、`index.ts` 与 `src/` 不得导入开发入口或视觉场景。
+- 通过测试使用当前行为标题，同一行为只保留[维护手册](operator-runbook.md#验证与测试规则)定义的最低可靠 canonical owner。
+- TypeScript/JavaScript 使用单引号、分号、无尾逗号和 120 列；全部受管文本使用 LF，JSON/YAML 遵循 Prettier 的合法语法。Markdown、`package-lock.json`、生成目录与产物不做批量格式化。
+- 具体质量命令和组合只以 `package.json` 为准，`npm run verify` 是最终随机顺序质量门禁；Vitest/Jest 失败必须保留并重放输出 seed。
+- `scripts/check-architecture.mjs` 使用 TypeScript AST 检查六类根目录、依赖矩阵、跨 feature/provider、domain 网络 I/O 全局、组合链 allowlist、`App.tsx` 和 `useAppRuntime` 的状态 hook、route 的 Screen props 投影、Account raw session/host 能力逃逸、全局 WebView 状态 owner、AppNavigator feature 隔离、行为测试读取生产源码字符串、barrel 和依赖环，并递归检查 tracked plugin 的进程级 WebView 清理调用。合法/非法 fixture 由 `npm run test:architecture` 固定。规则失败应修正 ownership，不得用文件级豁免绕过，也不得新增 LOC、文件数或 props 数量门禁。
+- 结构重构默认保持站点协议、Query key、缓存生命周期、权限、持久化 key、备份 schema、SecureStore/Cookie 边界、原生 plugin 和发布配置不变；每批提交应能独立验证和回滚。
+
 ## 来源边界
 
-- User 读取在现有 gateway 中分为 `getCurrentUserIdentity`、`getUserDetails`、`getUserTopics`、`getUserReplies`。`UserIdentity` 仅承载已确认身份，资料与活动分别返回 canonical 字段的窄投影；这些是本地接口，不是新增原站字段。Query 分别拥有资料、主题和回复的 data/error/retry；失败活动不再以空数组播种成功。妖火首个活动 URL 仍从资料 HTML 解析，因此保留必要的资料读取；后台身份核对直接使用已确认 `currentUser`。各站字段和请求依据见[本次取证记录](review-remediation.md#字段与请求证据)。
+- User 读取在现有 gateway 中分为 `getCurrentUserIdentity`、`getUserDetails`、`getUserTopics`、`getUserReplies`。`UserIdentity` 仅承载已确认身份，资料与活动分别返回 canonical 字段的窄投影；这些是本地接口，不是新增原站字段。Query 分别拥有资料、主题和回复的 data/error/retry；失败活动不再以空数组播种成功。妖火首个活动 URL 仍从资料 HTML 解析，因此保留必要的资料读取；后台身份核对直接使用已确认 `currentUser`。各站字段和请求协议以对应来源 adapter 实现与单测夹具为准。
 
 - Feature controller 通过 `src/sources/readGateway.ts` 的 `getFeed`、`searchTopics`、`getTopic`、`getReplies` 和用户资料 interface 读取四站数据；NodeSeek username 定位只通过 managed `resolveNodeSeekUser` 进入 `src/sources/nodeseek/reader.ts`，Controller 不直接调用具体 provider。
 - `src/domain/forum/sourceCatalog.ts` 是来源集合的唯一静态事实源。来源类型、四站主 `baseUrl`、规范来源顺序、筛选状态、managed session、credential/诊断枚举、页面 action capability 和 NodeSeek canonical host 判定都从这里派生。当前所有来源都进入 Feed/Search。既有 provider protocol 常量引用 catalog 值，登录、迁移、链接、读取与 action endpoint 从对应 `baseUrl` 组合。SoV2EX、NodeImage、`connect.linux.do` 等独立服务保留各自协议边界。
@@ -166,11 +215,10 @@ Effect 的观察者与已经派发的 I/O 分开退役。切账号、来源、�
 - `src/sources/forumSourceReadAttempt.ts` 是读取 runtime 轮换的 source-proof 与最终请求所有权边界。NodeSeek/linux.do 的 transport fallback 只能把同一 `Response` 登记为候选，不能因 HTTP 200 直接轮换；具体 source parser 以 Response proof 接受或拒绝证据。单站 `ReadGateway` 与 `accountRead` 只在 typed operation 成功后提交；Feed/Categories/Search 聚合 child 即使先解析完成也只把自身 proven evidence 暂存到 aggregate attempt，全部 sibling 结算并形成最外层 typed result 后才统一提交，另一站成功不能替失败站证明。Gateway eligibility 随 fetcher 传入聚合 child；最终 Gateway session generation 必须仍 current、所属 signal 必须未 abort，且多个 evidence 在每次 commit 前重验，失效后不再提交后续证据。一个 operation 内主请求与可降级辅助请求各自结算：辅助 poll/分类 hydration 的解析失败被吞为 partial 时不得确认自己的候选，主 fallback 已被证明时其后的辅助 direct 成功也不得抹掉主证据；另一条更新且已解析成功的 direct operation 则使旧迟到候选失效。无 attempt scope、aggregate 失败或最终 owner 失效时 fail-closed，合法空 JSON/明确匿名仍按 adapter 成功契约提交，rotation 失败和 attempt 门禁都不改变已解析结果及 Gateway 原有取消语义。
 - linux.do 等级原生面板通过 `level` ReadPlan 读取论坛摘要与当前会话。摘要的显式用户名和同源摘要最终 URL 与已确认的账号核对，发生冲突时进入账号复核。LV2 和 LV3 使用共享受管会话 GET Connect 官方首页，读出当次等级条件和站点通过状态。只见昵称时，Connect 进度随当前读取作用域临时显示。可信回执绑定到已确认论坛账号后，才按账号串行比较和保存 Connect 快照。ReadPlan 变化时停止旧读取，收回对应缓存的展示权。账号交接结束后按当前权限重新读取。
 - NodeSeek 的 `protocol` 在排除非 HTML 与可读业务页后，将 403 且标题匹配 `NodeSeek | security check` 的响应识别为校验页，交由既有 managed fallback；普通权限 403、JSON 或业务正文中同名文字不触发恢复。隐藏浏览器在文档加载前安装已有轮询脚本，并保留幂等 `onLoadEnd` 注入：security 页等待网站自行导航，正文就绪即可提交，不等待图片等全部资源完成，账号 probe 仍要求身份证据。主文档 `onLoadStart` 按 request ID 清除旧 HTTP 状态，当前错误与旧请求的迟到事件保持原归属边界。最终 Response 直接交回原 reader 解析，不额外 Native 回读、不延长 deadline、不改变 ReadPlan 或 Cookie lane。
-- NodeSeek 账号概要通过 `src/platform/network/browserFetchIntent.ts` 的 `account-overview` owner 区别于普通本人资料和账号 probe：等待运行时配置自有 `user` 为 object 或 null，不以首页列表或 Username 提前结算；返回的 HTML 副本保留列表 DOM 与已有 embedded payload，只补当前 user，原账号 adapter 继续校验身份。API JSON 先于 HTML 的账号就绪判断结算，正常 JSON 和业务 401／403 不进入「缺少账号 HTML」补读。此追加修复及前台消息接线的当前验证归 `REG-ACCOUNT-068`，不得沿用主题修复包的结果。
+- NodeSeek 账号概要通过 `src/platform/network/browserFetchIntent.ts` 的 `account-overview` owner 区别于普通本人资料和账号 probe：等待运行时配置自有 `user` 为 object 或 null，不以首页列表或 Username 提前结算；返回的 HTML 副本保留列表 DOM 与已有 embedded payload，只补当前 user，原账号 adapter 继续校验身份。API JSON 先于 HTML 的账号就绪判断结算，正常 JSON 和业务 401／403 不进入「缺少账号 HTML」补读。
 - NodeSeek 的普通 JSD `challenge-platform` script src 不能在列表异步渲染或 runtime user 到达前触发失败与 `window.stop()`。脚本只在没有可读内容的终态将其计入 challenge；明确挑战 title／heading、Turnstile、挑战 form／iframe 与 inline `_cf_chl_opt` 仍及时失败。整个请求从队列激活起限时 15 秒，桥接消息上限为 900,000 字符，未可读终态不能返回空 200。
-- NodeSeek 浏览器恢复沿用各 adapter 的数据协议。Feed／分类、主题／回复与登录态站内搜索消费 HTML／embedded；当前身份与概要消费页面身份证据及 runtime user。用户资料与活动、通知、签到看板、鸡腿／星辰流水仍请求原 API 并解析 JSON，Native 校验失败时由 WebView 恢复同一 API 的 JSON，没有覆盖任意网页的通用 HTML parser。用户已接受先补齐该临时兜底，服务端 Native 403 精确原因另行追查；public lane、业务 JSON 403、POST 与 headless 范围不变。
-- NodeSeek 搜索 reader 在 HTTP 成功／桥接 200 后遇到完整 JSON 对象的显式 `success:false` 与非空字符串 `message` 时，拒绝成功证据并保留业务消息，不将其变成 CF、空列表或 HTML 完整性错误。真实非 2xx 仍先走原 HTTP 错误路径，本次未证明 429 原消息贯穿 reader；字段不成立时执行原搜索完整性检查，HTML selector 不变。
-- 上述修复已有有效行为反例、完整门禁及匹配普通包 `bf585abbbaa9424987aec726339f0475` 的 Feed、两帖／有限图片、账号概要、前台消息与 `codex` 搜索实际数据。临时诊断包另以指定 Native 只读 GET 本地 403、真实 WebView 网络验证恢复路径；该手动过程没有 tracked replay，不能记 `DEVICE_REPLAY_PASS` 或自然挑战通过。最终普通包窗口 Native 为 200，服务端精确判据按用户要求后续再查；Cookie／UA 等值与不严格等值的 Header 对照不足以确定 TLS、JS 等原因，正式 Native 恢复原基线，不加推测性 Header 或传输替换。首次 AI incomplete 原因未知；最终构建、门禁、历史失败与证据边界见 `REG-ACCOUNT-068`。
+- NodeSeek 浏览器恢复沿用各 adapter 的数据协议。Feed／分类、主题／回复与登录态站内搜索消费 HTML／embedded；当前身份与概要消费页面身份证据及 runtime user。用户资料与活动、通知、签到看板、鸡腿／星辰流水仍请求原 API 并解析 JSON，Native 校验失败时由 WebView 恢复同一 API 的 JSON，没有覆盖任意网页的通用 HTML parser。public lane、业务 JSON 403、POST 与 headless 范围不变；正式 Native 保持原基线，不加推测性 Header 或传输替换，服务端 Native 403 精确原因见[待处理项](code-cleanup-map.md)。
+- NodeSeek 搜索 reader 在 HTTP 成功／桥接 200 后遇到完整 JSON 对象的显式 `success:false` 与非空字符串 `message` 时，拒绝成功证据并保留业务消息，不将其变成 CF、空列表或 HTML 完整性错误。真实非 2xx 仍先走原 HTTP 错误路径；字段不成立时执行原搜索完整性检查，HTML selector 不变。
 - 无中断交接标记时，正常启动只恢复本机终态，不遍历来源核对。更多页公共刷新并行核对当前已启用 managed 来源，每来源沿用既有 5 秒预算且同来源 single-flight；开始、超时、断网、403、429、Cloudflare 或解析失败均保留原 snapshot 和 ReadPlan。逐站账号状态只影响对应 operation 的 ReadPlan scope，不能形成全局 barrier。
 - 聚合 Feed/Categories/Search 为每个 included source 捕获显式 child ReadPlan 与 fetcher。全部来源 Feed 与远程 Categories 的网络准备依赖沿 App → Account → Session Gateway 注入；准备与读取由 `readWithinAggregateSourceBudget` 分段计时，具体预算合同以产品地图 `FEED-01/02/04` 为准。聚合来源在 feedRead 独立准备和读取；远程单站分类由网关包住完整 attempt、恢复与重放，再调用不重复计时的 `getSourceCategories`。catalog hook 只拥有 Query 生命周期。V2EX 与有保存 UA 的 child 不等待其他来源的默认 UA；准备取消不取消共享 provider/代理 apply，来源超时仍保留 `aggregate_timeout`，准备超时使用独立 `preparation_timeout`。Search 沿用各站 HTTP 请求预算，同样在准备 UA 后才开始计时。公开 child 可在其他来源 unknown 时独立结算，严格 child 以 typed blocked 终态退出而不发 transport，另一站成功也不能证明它。Controller 只保留当前 enabled set、ReadPlan scope 与 epoch 仍匹配的可信页；计划或身份切换取消旧请求、关闭旧 cursor，并拒绝迟到结果。NodeSeek 与 linux.do 的受管 WebView 队列仍按获授权写操作、前台可见读取、后台账号健康检查排序，同级 FIFO；公开 lane 不进入该队列。
 
@@ -272,8 +320,8 @@ L 站业务请求的 `401` 由 Account 按同一账号和代次合并复核。�
 - 原站响应维护 Cookie 与 App 主动清除是两种权限。`ManagedCookieResponses` 只接受实际完成受管 Cookie 读取、HTTPS L 站域、来源仍许可的响应；逐条原始 `Set-Cookie` 按准确响应 URL 转交 `CookieManager.setCookie`，包括失败响应的新增、续期和明确删除。已收到的合格响应不因消费者取消而丢弃 Cookie；响应前取消不会产生更新，旧 epoch 与来源屏障仍优先。public/omit、其他站、无效来源以及离源后返回的请求零写入；Cronet fallback 复用相同校验。账号隔离 epoch 与诊断回写序号分离：只有交接/来源/身份/清除改变 epoch，普通更新不淘汰其他在途响应，也不比较整份 Header。网络保持并发，仅平台写入批次串行，普通 Cookie 使用平台到达覆盖语义；原生请求发出的 `_t` 已明确被当前值替代时，只过滤该回包的 `_t` 更新。回调超时停止未提交项、持续跟踪已提交项；收敛前后续平台写入和交接不能越过；普通响应收敛后可继续，失败的交接必须显式重试后才释放屏障，失败批次不重放。平台逐项接受与后台 flush 分开记账；落盘失败保留内存 Cookie，下一次合法原生响应（包括无新 Cookie）重试 flush，无后台重试定时器。登录页挂载前等待屏障；手动检测、关闭和读取恢复共用按网页所有权复用的交接 Promise，先等待 WebView 卸载提交，再推进原生代次并 flush，成功后才执行身份核对或恢复原请求。刷新/换页使旧交接失效；手动检测期间保留面板及 Account 业务 barrier，已交接的原生接收权不因面板仍可见或身份切换而重新锁住。落盘或回调失败保留屏障并允许显式重试；关闭后账号页刷新仍经过同一交接，失败结算检查活动，不能把刷新按钮永久留在忙碌态。旧隐藏请求在交接时取消，不发布身份。屏障失败不挂载登录页或宣称清除成功。普通错误没有 Cookie 指令就没有 Cookie 删除，平台失败不重发 HTTP，也不改变身份。诊断保留请求关联、Cookie 类别/动作/寿命、平台逐项结果、epoch/序号、闭集 barrier 原因与耗时；登录凭据只记录存在/变化/与准确 URL 存储一致的布尔值及同名条目数，不保留值、哈希、任意名称、header、URL 或正文。实现参考 React Native `ForwardingCookieHandler` 的原始响应转交与 OkHttp `BridgeInterceptor` 的生命周期，默认 Jar 仍不可写且不受 RN/Fresco 替换。
 - 历史取舍与外部参照（2026-09-09）：`ab4dc4d4` 防止旧快照回灌、检测失败清 Cookie、名称白名单漏凭据和默认 Jar 无边界写入；此次只纠正响应更新入口缺失。Discourse 的 [UserAuthToken](https://github.com/discourse/discourse/blob/main/app/models/user_auth_token.rb) 默认十分钟轮换且接受上一 token，[refresh_session](https://github.com/discourse/discourse/blob/main/lib/auth/default_current_user_provider.rb) 通过响应续期，也可明确过期已失效 token。故丢续期是已证实缺陷，但不能单独证明用户三次失效的唯一根因。参照 [RN 原始响应转交](https://github.com/facebook/react-native/blob/main/packages/react-native/ReactAndroid/src/main/java/com/facebook/react/modules/network/ForwardingCookieHandler.kt) 和 [FluxDO 响应 generation/重定向隔离](https://github.com/Lingyan000/fluxdo/blob/main/lib/services/network/cookie/app_cookie_manager.dart)；不采用后者双存储同步、选择同名 winner 或清除后重灌，也不采用 [R-lz 客户端](https://github.com/R-lz/LINUX-DO/blob/main/lib/net/http_client.dart) 的 ignoreExpires、名称重组和 Cookie 驱动身份。平台完整执行原站属性，App 不延长有效期。
 - WebView 正常 `onPageFinished` 沿依赖自身调用 `CookieManager.flush()`；加载提前取消可能只销毁页面。现有 `react-native-webview` source patch 在 `RNCWebView.destroy()` 后补一次平台 flush，覆盖可见/隐藏 WebView 的销毁入口，仅持久化当前平台状态，不生成、恢复或删除任何 Cookie。
-- Android WebView 共享认证资产的 App 主动删除权限只属于 Account 的显式按站清除事务；编辑器、预览器、read recovery 与普通站点页面即使不可见也只有页面状态权限。等价的进程级清理由 `docs/code-standards.md` 与架构门禁统一阻断。
-- 当前身份 endpoint 与失效语义必须有可追溯来源：优先官方源码/文档，其次当前站点实际调用，再次成熟客户端；测试 fixture 或 mock 不能自行创造生产接口及其状态码契约。任何原站登录清理都是破坏性权限，只有明确用户操作可以授予；当前行为归产品地图，历史事故归回归语料库。
+- Android WebView 共享认证资产的 App 主动删除权限只属于 Account 的显式按站清除事务；编辑器、预览器、read recovery 与普通站点页面即使不可见也只有页面状态权限。等价的进程级清理由本文[代码组织与静态门禁](#代码组织与静态门禁)与架构门禁统一阻断。
+- 当前身份 endpoint 与失效语义必须有可追溯来源：优先官方源码/文档，其次当前站点实际调用，再次成熟客户端；测试 fixture 或 mock 不能自行创造生产接口及其状态码契约。任何原站登录清理都是破坏性权限，只有明确用户操作可以授予；当前行为归[产品地图](product-map.md)，未决缺口归[待处理项](code-cleanup-map.md)。
 - 对账确认 A→B、A→anonymous 或 anonymous→B 时，先提交 probe 结果到稳定的 canonical Account snapshot key，再取消旧内容请求并递增目标站 session epoch；目标站及 `all` 私有 Query、Level/AI、Topic 服务端数据与 managed media 身份缓存一起失效，其他站不变。A→A 只更新确认时间并解除 barrier；unknown 保留旧 epoch、可信身份和已加载内容只读。Feed `all` 的 barrier key 可以刷新其他来源，但展示层仍合并同 epoch 旧聚合中 dirty 来源的可信条目；换 epoch 后不得再合并。Topic 的主题选择、滚动、筛选和草稿属于 mounted route 的本地 React state；User route 只保存 `UserReference` 定位字段，旧 resolution、Profile、正文、回复、头像、简介、等级与活动列表不得跨 epoch 复用。
 - 未登录验收不在 App 内模拟身份或过滤 Cookie，而是在独立 AVD 上安装同一待测 APK，让 Account Query、CookieManager 和来源 adapter 走生产路径。该 AVD 不复制主设备数据、不登录论坛；Cloudflare 要求验证时可在 App 内原站 WebView 完成访客验证并保留 clearance。`verified` 只表示访客验证已通过，仍保持 `isLoggedIn=false` 并使用匿名来源协议，不能被 Replay 当作已登录或失败。默认/Release Replay 与未登录 Replay 分目录、分设备执行。
 - 搜索协议由 operation-level ReadPlan 决定：V2EX 使用 SoV2EX，妖火远程搜索严格依赖已确认会话；linux.do 与 NodeSeek 只有 authenticated lane 调用原站搜索。两站 public lane 保持 `public:omit` cache scope，但 transport 固定为 `none`，Search Controller 只用 `URLSearchParams` 构造 exact `https://www.google.com/search?q=site:<forum> <keyword>` 并交给受控 Android Custom Tab，绝不调用 ReadGateway、解析 Google HTML 或进入 HiddenBrowserHost。单站提交立即打开，聚合搜索只按来源顺序展示两个已结算的外部入口而不自动弹窗；匿名态隐藏站内筛选。Custom Tab 的固定菜单「在阅坛中打开当前主题」通过 explicit mutable `PendingIntent` 把当前 URL 交给 `MainActivity`；拥有该原生模块的 `forum-platform` library 同时直接声明 `androidx.browser:browser:1.10.0`，不依赖 Expo 的传递依赖。App 仍用 `parseForumTopicDestination` 只接受既有 linux.do/NodeSeek 主题或楼层 URL，Google 页、首页、用户页、其他域名全部拒绝。没有第三方 HTTP(S) intent filter 或 App Links 声明，普通网页点击不会被 App 劫持；native provider 不可用时退回普通浏览器并明确只能浏览。会话切换只改变该来源 scope：旧结果不得泄漏，也不得异步打开浏览器。
@@ -392,7 +440,7 @@ linux.do 的表情反应与 Boost 归 `Topic` 写事务所有。`discoursePostFi
 
 - linux.do/NodeSeek 的 Topic 回复、楼层回复、回复编辑和 Markdown 私信统一进入 `StructuredReplyComposer`；妖火继续由独立 UBB/纯文本 `YaohuoReplyComposer` 负责，V2EX 不挂写入口。`ComposerBottomSheet` 只拥有蒙层、75% Sheet、同实例全屏、键盘/Back 和安全区；APK 内离线 WebView runtime 拥有 Tiptap 文档、CodeMirror 源码、选区、撤销栈、Markdown codec 和唯一一套通用 Tiptap UI。标题/列表/链接/表格等 GFM 控件共用同一实现，可见能力按站点发布协议投影：NodeSeek 与 linux.do 均展示原站支持的删除线，NodeSeek 仅隐藏原站未提供的下划线，linux.do 保留两者；Emoji/贴纸、投票、Stardust、模板和私有语法仍按站点区分。表格上下文菜单直接由当前 table selection 决定可见性与命令能力，锚定整张 `<table>`，不写入共享 Builder 或保存第二份 selection。Markdown 与 NodeSeek pending-poll sidecar 是唯一草稿边界，Tiptap JSON/HTML 不持久化也不发送。RN→Editor 只发送初始化、命令、模式、主题和 snapshot 请求，Editor→RN 只发送 ready、revision state、snapshot、受限 host action、上传命令确认 `UPLOAD_COMMAND_RESULT` 和 error；所有 payload 经 Zod 严格解析，Cookie、CSRF、签名、session ticket、上传凭据和正文 diagnostics 永不跨入 WebView。输入不逐键过桥，停止 600 ms 自动 snapshot，关闭、路由离开、模式切换和提交前强制结算；回复/私信进入后台时请求 snapshot，新帖则先持久化最后确认的快照，恢复前台后由既有自动快照继续同步，不额外请求暂停中的 WebView；提交只接受不旧于当前 revision 的 snapshot，renderer gone 只以最后确认 Markdown/sidecar 重载，不回退旧 TextInput。
 - 已知初始编辑模式的草稿随离线 HTML 提供一次惰性 JSON `INIT` 数据，转义 `<`，由同一 `composerHostMessageSchema` 校验并进入既有初始化函数；不等待 `onLoadEnd` 后再传一次正文。后续编辑不改变 WebView source，重载取消初始数据并通过递增 document epoch 发送当前确认稿，过期 READY 仍拒绝。未提供初始模式的回复沿用偏好读取和消息初始化。移动端参照为 Notesnook 的 [Tiptap WebView 容器](https://github.com/streetwriters/notesnook/blob/bf909697d8bb2979d698334374f935a0f6161669/apps/mobile/app/screens/editor/index.tsx#L147)与[保留编辑器的主面板](https://github.com/streetwriters/notesnook/blob/bf909697d8bb2979d698334374f935a0f6161669/apps/mobile/app/navigation/fluid-panels-view.tsx#L418)，以及 TenTap 的[初始内容传递](https://github.com/10play/10tap-editor/blob/562f738632b5c670e863bda2c3081525c837b38b/src/RichText/utils.ts#L50)和 [Tiptap 初始化](https://github.com/10play/10tap-editor/blob/562f738632b5c670e863bda2c3081525c837b38b/src/webEditorUtils/useTenTap.tsx#L82)。参照限于生命周期与初始数据时序，不引入第三方编辑器、全局 WebView 池或复制其网络/文件权限配置；Notesnook 当前使用 Tiptap 2，本项目使用 Tiptap 3，不直接移植其 extension API。
-- `StructuredReplyComposer` 的 WebView origin、CSP、导航和文档存储配置只隔离编辑器文档；它不得创建、切换或清理 Android WebView profile。具体禁用项和 `global-webview-state-owner` 门禁由 `docs/code-standards.md` 唯一维护。
+- `StructuredReplyComposer` 的 WebView origin、CSP、导航和文档存储配置只隔离编辑器文档；它不得创建、切换或清理 Android WebView profile。具体禁用项和 `global-webview-state-owner` 门禁由本文[代码组织与静态门禁](#代码组织与静态门禁)唯一维护。
 - Editor runtime 的通用 GFM 与每种站点私有语法分别由 Tiptap extension/Markdown codec 持有：严格表格不允许 merge/width/color；Emoji/贴纸 marker 由内联原子节点只保存原始源码，预览由 extension-local NodeView 从当前目录解析，目录晚到只刷新已挂载视图，不改写 ProseMirror 文档。所有 block 私有节点通过同一插入函数在其他 atom 后建立尾随段落与文本选区，同类型选中节点才原位更新；StarterKit 的官方 TrailingNode 保证 INIT、编辑预填和源码重解析后的任意终止 block 后仍有可输入段落，不能用 GapCursor CSS 或站点分支掩盖。CodeMirror 与 Tiptap 的程序同步均不进入用户 undo history；源码未变化时不重建富文本文档，直接保留原 selection 与 BubbleMenu。linux.do poll、details、spoiler、footnote、date/time、formula、ToC、scrolling、Mermaid、Build Chart、Graphviz 和未知 paired block 保持结构或原始源码；poll 用户组通过受限 host action 在同一 writable ticket 前后并行读取 `/site.json` 与 `/session/current.json`，WebView 只接收经校验的组目录和 Staff 能力。动态模板只经 host action 读取后插入当前选区。NodeSeek pending poll 在编辑期只使用受保护本地 token/sidecar；提交方取得同 revision snapshot 和 writable ticket 后才创建远端 poll，并在每次成功物化后立即保存 `localId + fingerprint + remoteId` journal，回复失败的手动重试复用同 fingerprint，明确 create 失败可重试，结果不明 fail closed。journal 仅存储 key 不存在时默认返回空，合法空数组仍有效；读取、JSON、结构、任一条目或重复 localId 校验失败均阻断物化，不清空、不覆盖、不自动重发。新主题容器、分类、标签和 rank 不属于该模块。
 - `src/features/topic-composer/TopicComposerRoute.tsx` 是发帖与本人主帖编辑的统一 route owner，runtime 只注入三站能力、账号会话、代理门禁、Fetcher 与 editor 服务；不复用 Topic 详情的 mutation scope。`useTopicComposerController` 持有当前站点的受控表单和提交事务，`src/domain/forum/topicComposer.ts` 持有明确的 create/edit intent、原始编辑基线、字段权限、草稿类型、初值、分类模板转换与确定性校验。三站独立 `src/sources/*/topicCreation.ts` 读取原站规则并构造请求；linux.do 创建配置由 `readGateway.getLinuxDoTopicCreationContext` 复用已有私有读取与 WebView 恢复通道，上传和发布仍走写入门禁，不随读取重试。成功解析不复用回复成功猜测。NodeSeek pending poll 物化共享其 source seam 和幂等 journal，不复制到新主题 controller。
 - `src/platform/persistence/topicDrafts.ts` 的 `topic-drafts.db` 保存 source + identityKey + target 草稿、最后选择站点和 durable submission attempt；`BEGIN IMMEDIATE`、revision 与 discarded draft tombstone 防止晚到 autosave 复活已提交/丢弃草稿。confirmed posted/enqueued/saved 与清当前目标稿在同一事务结算；未知或明确拒绝保留稿，进程中断的 sending 不自动重发。正文仅 Markdown/UBB 与 sidecar，不保存 editor JSON/HTML。v2 事务迁移把 v1 草稿、attempt、tombstone 映射到 create，失败回滚；edit:<topicId> 保存原始基线与逐步 confirmed 回执。此专库不进入 ReaderData 备份，不修改原站草稿。`src/platform/media/topicDraftAttachments.ts` 把选择文件复制到应用私有目录，目录绑定 source/identity/draft。每次进程启动后，首次打开该账号的草稿或复制附件时，核对该账号全部新帖和编辑草稿的 SQLite 引用，回收上次中断留下的无引用副本。同进程复制等待这次核对结束。妖火本地文件留到最终发布 multipart。
@@ -456,7 +504,7 @@ ReaderData、投票 journal 与发帖草稿共用 `src/platform/storage/sqliteEx
 - Network/Diagnostics/SVG、文件保存、长图导出、APK 安装器、Custom Tab、通知摘要与区域图片的源码与测试位于 `modules/forum-platform/android/src`，直接由 library source sets 编译；plugin 不复制 Kotlin、不替换源码包名、不注入测试源码。`modules/forum-platform/android/src/test` 为模块 JVM owner，`modules/forum-platform/android/src/testShared` 为共享 fixture，`modules/forum-platform/android/src/hostTest` 经 `tests/native/forum-platform.gradle` 挂到真实 App instrumentation。安全随机数由 `expo-crypto` 提供。启动顺序保持 `DiagnosticJournal.install → NetworkProxyRuntime.install → loadReactNative`。关联变更由 `scripts/native-test-plan.mjs` 选择模块/App/RN 测试，并核验新鲜非零 XML；instrumentation 独立运行。
 
 - Expo 入口 `App.tsx` 直接挂载 `AppComposition`，随后由 `AppRoutes` 装配 `AppNavigator`。
-- `android/` 是生成目录；Android 长期配置通过 `app.json` 与 `plugins/` 持久化。`withAndroidGradleJvmMemory` 将 Gradle daemon 固定为 4 GiB heap / 1 GiB metaspace，避免源码构建沿用模板的 2 GiB / 512 MiB 上限；不直接维护生成的 `android/gradle.properties`。`MainApplication` 注册由 `plugins/androidPackageRegistration.js` 维护；`withForumPlatform` 注册统一的 `ForumPlatformPackage`，其他已有 package 的注册和启动顺序保持各自 owner。运行时 Kotlin 与测试不再由 plugin 生成；安装权限、Custom Tabs query、FileProvider 及 XML 路径资源由 library Manifest merger 合入应用。
+- `android/` 是生成目录；Android 长期配置通过 `app.json` 与 `plugins/` 持久化。`withForumPlatform` 将 Gradle daemon 固定为 4 GiB heap / 1 GiB metaspace（避免源码构建沿用模板的 2 GiB / 512 MiB 上限）并注册统一的 `ForumPlatformPackage`，不直接维护生成的 `android/gradle.properties`。`MainApplication` 注册由 `plugins/androidPackageRegistration.js` 维护；其他已有 package 的注册和启动顺序保持各自 owner。运行时 Kotlin 与测试不再由 plugin 生成；安装权限、Custom Tabs query、FileProvider 及 XML 路径资源由 library Manifest merger 合入应用。
 - 不改变备份 JSON version、安全存储键、Cookie、NodeImage API Key、代理、签名或更新 manifest 的既有可信字段，除非有单独迁移方案和兼容验证。Release manifest 可附加 provenance 字段，但更新检查仍只信任原有签名、包名、版本与 APK hash。
 - `scripts/release-android.mjs` 独占正式发布编排与 release manifest provenance；签名只进入最终产物步骤，普通检查子进程不得继承签名材料。具体环境、clean-tree、prebuild、编译和发布顺序只在 `docs/operator-runbook.md` 维护。
 - 技术债务按 [用户旅程技术债务清单](code-cleanup-map.md) 分批处理，不以目录、文件大小或代码行数作为清理优先级。

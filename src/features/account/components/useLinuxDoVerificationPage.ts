@@ -51,7 +51,7 @@ export type LinuxDoVerificationPageProps = {
   onSetLoadingLinuxDoPage: (value: boolean, webViewKey?: number) => void;
   onVerificationPageEvent?: (event: LinuxDoVerificationPageEvent, webViewKey: number) => void;
   onForumDocument?: (webViewKey: number, event: LinuxDoForumDocumentEvent) => void;
-  onDocumentNavigation?: (webViewKey: number) => void;
+  onDocumentNavigation?: (webViewKey: number, nextUrl?: string) => void;
 };
 
 export function useLinuxDoVerificationPage({
@@ -157,7 +157,7 @@ export function useLinuxDoVerificationPage({
       const allowed = handleLinuxDoNavigation(request);
       if (allowed && request.isTopFrame !== false) {
         form.retire();
-        onDocumentNavigation?.(key);
+        onDocumentNavigation?.(key, request.url);
         if (isForumDocument(request.url)) onForumDocument?.(key, 'navigation');
       }
       return allowed;

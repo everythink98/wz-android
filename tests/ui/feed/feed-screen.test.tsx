@@ -21,6 +21,7 @@ import { NavigationBackdropProvider, NavigationBackdropTarget, NavigationGlass }
 import * as loadingPlaceholder from '@/ui/controls/ContentLoadingPlaceholder';
 import type { ReadingFilter } from '@/domain/forum/feed';
 import type { Category, FeedFilterState, FeedSource, Source, SourceFeedFilter, Topic } from '@/domain/forum/models';
+import type { ReadRecovery } from '@/platform/query/readRecovery';
 
 let mockTabViewProps: {
   initialLayout?: { width: number };
@@ -358,7 +359,8 @@ function ControllerFeed({
     onCategoryChange: controller.setCategoryFilter,
     onReadingFilterChange: controller.setReadingFilter,
     onLoadMore: controller.loadFeed,
-    onRefresh: controller.refreshFeed
+    onRefresh: controller.refreshFeed,
+    onVerifyLinuxDo: controller.verifyLinuxDoFeed
   });
 }
 
@@ -436,6 +438,88 @@ describe('feed initial content readiness', () => {
     await fireEvent.press(view.getByRole('button', { name: '前往 linux.do 重试' }));
     await waitFor(() => expect(view.getByText(recovered.title)).toBeTruthy());
     expect(getFeed.mock.calls.map(([request]) => request.source)).toEqual(['all', 'linuxdo']);
+  });
+
+  it.each(['initial', 'pull-to-refresh'] as const)('keeps linux.do verify & paging on %s block', async (trigger) => {
+    appQueryClient.clear();
+    const sources: Source[] = ['v2ex', 'linuxdo'];
+    const p1: Topic = { ...topic, source: 'v2ex', id: `${trigger}-1`, title: 'V2EX 第一页可读' };
+    const p2: Topic = { ...p1, id: `${trigger}-2`, title: 'V2EX 第二页可读' };
+    const ld: Topic = { ...p1, source: 'linuxdo', id: 'agg-ld', title: 'L站恢复', url: 'https://linux.do/t/1' };
+    const err = { linuxdo: { kind: 'verification-required' as const, message: '验证', verificationRequired: true } };
+    const pg = (items: Topic[], extra = {}) => ({ items, errors: {}, hasMore: false, nextPage: null, ...extra });
+    const more = (nextPage: number) => ({ hasMore: true, nextPage, nextCursor: `c${nextPage}` });
+    const vs = { validSources: sources };
+    const init = trigger === 'initial';
+    let phase: 'initial' | 'blocked' | 'recovered' = init ? 'blocked' : 'initial';
+    const getFeed = jest.fn<ReadGateway['getFeed']>(async ({ source, page = 1 }) => {
+      expect(source).toBe('all');
+      if (page === 2) return pg([p2], { ...more(3), errors: init ? err : {}, validSources: init ? ['v2ex'] : [] });
+      if (phase === 'initial') return pg([p1], { ...more(2), ...vs });
+      if (phase === 'blocked')
+        return pg(init ? [p1] : [], { errors: err, validSources: init ? ['v2ex'] : [], ...(init ? more(2) : {}) });
+      return pg([p1, ld], vs);
+    });
+    const show = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
+    const plan = { state: 'ready', lane: 'public', transport: 'native-no-cookie', cacheScope: 'public:omit' };
+    const getReadPlan = (source: Source, operation: string) => ({ source, operation, ...plan });
+    const gw = { getFeed, getReadPlan } as unknown as ReadGateway;
+    const ui = <ControllerFeed enabledSources={sources} gateway={gw} showLinuxDoVerification={show} />;
+    const view = await render(<QueryTestWrapper>{ui}</QueryTestWrapper>);
+    const { getByRole, getByTestId, getByText, queryByTestId, queryByText } = view;
+    try {
+      await waitFor(() => expect(getByText(p1.title)).toBeTruthy());
+      if (!init) {
+        expect(queryByTestId('feed-verify-linuxdo')).toBeNull();
+        expect(getByRole('button', { name: '加载第 2 页' })).toBeEnabled();
+        phase = 'blocked';
+        await act(async () => view.getByLabelText('列表，支持下拉刷新').props.refreshControl.props.onRefresh());
+      }
+      await waitFor(() => expect(getByTestId('feed-outcome-partial-all-default')).toBeTruthy());
+      await waitFor(() => expect(show).toHaveBeenCalledTimes(1));
+      const autoRecovery = show.mock.calls[0]?.[1];
+      expect([
+        autoRecovery?.explicit,
+        Boolean(autoRecovery?.dismissalGroup),
+        queryByText('需要登录或验证，请完成后重试。')
+      ]).toEqual([undefined, true, null]);
+      expect([getByText(p1.title), getByRole('button', { name: '验证 linux.do' })]).toHaveLength(2);
+      expect(getByRole('button', { name: '加载第 2 页' })).toBeEnabled();
+      await fireEvent.press(getByRole('button', { name: '加载第 2 页' }));
+      await waitFor(() => expect(getByText(p2.title)).toBeTruthy());
+      expect(getByRole('button', { name: '加载第 3 页' })).toBeEnabled();
+      expect([getByTestId('feed-outcome-partial-all-default'), getByTestId('feed-verify-linuxdo')]).toHaveLength(2);
+      expect(show).toHaveBeenCalledTimes(1);
+      await act(async () => view.getByLabelText('列表，支持下拉刷新').props.refreshControl.props.onRefresh());
+      await waitFor(() => expect(show).toHaveBeenCalledTimes(2));
+      expect(show.mock.calls[1]?.[1]?.explicit).toBeUndefined();
+      expect(show.mock.calls[1]?.[1]?.dismissalGroup).not.toBe(autoRecovery?.dismissalGroup);
+      phase = 'recovered';
+      await fireEvent.press(getByTestId('feed-verify-linuxdo'));
+      expect(getByTestId('feed-source-all').props.accessibilityState).toMatchObject({ selected: true });
+      const recovery = show.mock.calls[2]?.[1];
+      expect([show.mock.calls.length, recovery?.explicit]).toEqual([3, true]);
+      await act(async () => expect(await recovery?.resume()).toBe('completed'));
+      await waitFor(() => expect([getByText(ld.title), getByTestId('feed-outcome-data-all-default')]).toHaveLength(2));
+      expect(getByTestId('feed-source-all').props.accessibilityState).toMatchObject({ selected: true });
+      expect(queryByTestId('feed-verify-linuxdo')).toBeNull();
+    } finally {
+      await view.unmount();
+      appQueryClient.clear();
+    }
+  });
+
+  it('coexists linux.do verification button with sibling retries and preserves filter-empty copy', async () => {
+    const [onVerifyLinuxDo, onFeedSourceChange] = [jest.fn(), jest.fn()];
+    const partial = { feedOutcomeKind: 'partial' as const, onVerifyLinuxDo };
+    const opts = { ...partial, failedFeedSources: ['nodeseek'] as Source[], onFeedSourceChange };
+    const view = await render(renderFeed(false, [topic], opts));
+    expect(view.getByRole('button', { name: '前往 NodeSeek 重试' })).toBeTruthy();
+    await fireEvent.press(view.getByTestId('feed-verify-linuxdo'));
+    expect([onVerifyLinuxDo.mock.calls.length, onFeedSourceChange.mock.calls.length]).toEqual([1, 0]);
+    await view.rerender(renderFeed(false, [], { ...partial, readingFilter: 'unread' }));
+    expect(view.queryByText('需要登录或验证，请完成后重试。')).toBeNull();
+    expect([view.getByText('当前筛选没有匹配主题'), view.getByTestId('feed-verify-linuxdo')]).toHaveLength(2);
   });
 
   it.each(['unavailable', 'verification'] as const)(

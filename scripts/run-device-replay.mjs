@@ -1,9 +1,10 @@
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmdirSync, unlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
 
 import {
   assertAgentDeviceVersion,
@@ -11,7 +12,7 @@ import {
   runAgentDevice,
   selectedDeviceName
 } from './agent-device-runtime.mjs';
-import { isSensitiveReplay, runSensitiveReplay } from './sensitive-replay.mjs';
+import { isSensitiveReplay, isWithinCanonicalDirectory, runSensitiveReplay } from './sensitive-replay.mjs';
 
 const scriptPath = fileURLToPath(import.meta.url);
 const rootDir = path.resolve(path.dirname(scriptPath), '..');
@@ -169,11 +170,53 @@ function recoverOwnedReplayRecording(device, replaySession) {
 }
 
 function resolveExpectedApkPath(value = process.argv[2] || process.env.WZ_ANDROID_TEST_APK) {
-  const apkPath = value ? path.resolve(rootDir, value) : '';
+  const candidate = value && !String(value).startsWith('-') ? value : process.env.WZ_ANDROID_TEST_APK;
+  const apkPath = candidate ? path.resolve(rootDir, candidate) : '';
   if (!apkPath || path.extname(apkPath).toLowerCase() !== '.apk' || !existsSync(apkPath)) {
     throw new Error('必须通过参数或 WZ_ANDROID_TEST_APK 指定当前待验证 APK，Replay 不接受未声明身份的已安装 App。');
   }
   return apkPath;
+}
+
+export const isLoggedOutReplay = (file) =>
+  path.basename(file).toLowerCase() === 'logged-out-readonly.ad' ||
+  isWithinCanonicalDirectory(path.join(rootDir, 'tests', 'device-logged-out'), path.resolve(rootDir, file));
+
+function reserveReplayOutputSlot(artifactsDir, replayName) {
+  const lower = replayName.toLowerCase();
+  const claim = path.join(artifactsDir, `.${lower}.claim`);
+  try {
+    writeFileSync(claim, `${process.pid}:${Date.now()}\n`, { flag: 'wx' });
+  } catch (error) {
+    if (/** @type {NodeJS.ErrnoException} */ (error)?.code === 'EEXIST')
+      throw new Error(`Replay 拒绝并发写入或覆盖已有槽位：${claim}`);
+    throw error;
+  }
+  const release = () => rmSync(claim, { force: true });
+  try {
+    for (const entry of existsSync(artifactsDir) ? readdirSync(artifactsDir, { withFileTypes: true }) : []) {
+      const name = entry.name.toLowerCase();
+      const sub = entry.isDirectory() && name === lower ? path.join(artifactsDir, entry.name) : '';
+      if (name === `${lower}.junit.xml`)
+        throw new Error(`Replay 拒绝覆盖已有结果文件：${path.join(artifactsDir, entry.name)}`);
+      if (sub && readdirSync(sub).some((item) => item.toLowerCase() === 'result.json'))
+        throw new Error(`Replay 拒绝覆盖已有结果目录：${path.join(sub, 'result.json')}`);
+    }
+  } catch (error) {
+    release();
+    throw error;
+  }
+  return release;
+}
+
+export function parseDeviceReplayCliArgs(argv = process.argv.slice(2)) {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    allowPositionals: true,
+    options: { replay: { type: 'string' }, 'artifacts-dir': { type: 'string' } }
+  });
+  if (positionals.length > 1) throw new Error('run-device-replay 仅接受最多一个位置参数 [apkPath]。');
+  return { apkPath: positionals[0], replayFile: values.replay, artifactsDir: values['artifacts-dir'] };
 }
 
 export function normalizedAndroidDeviceName(value) {
@@ -210,6 +253,18 @@ export function resolveAndroidDevice(selectedDevice) {
   return matches[0];
 }
 
+/** @param {Record<string, string | undefined>} [environment] @param {typeof resolveAndroidDevice} [resolveDevice] */
+export function resolveLoggedOutDevice(environment = process.env, resolveDevice = resolveAndroidDevice) {
+  const selection = environment.WZ_ANDROID_LOGGED_OUT_DEVICE?.trim();
+  if (!selection) throw new Error('必须设置 WZ_ANDROID_LOGGED_OUT_DEVICE；未登录验收不会使用主测试设备。');
+  const device = resolveDevice(selection);
+  for (const value of [environment.WZ_ANDROID_TEST_DEVICE, environment.WZ_ANDROID_SMOKE_DEVICE]) {
+    if (value?.trim() && matchingAndroidDevices([device], value.trim()).length > 0)
+      throw new Error('WZ_ANDROID_LOGGED_OUT_DEVICE 必须与主测试/Smoke 设备不同。');
+  }
+  return device;
+}
+
 function verifyInstalledApk({ apkPath, deviceId }) {
   const packageInfo = parseAndroidPackageInfo(runAdb(['-s', deviceId, 'shell', 'dumpsys', 'package', appPackage]));
   if (packageInfo.versionName !== expectedVersionName || packageInfo.versionCode !== expectedVersionCode) {
@@ -238,10 +293,7 @@ function verifyInstalledApk({ apkPath, deviceId }) {
     }
     return { ...packageInfo, sha256: installedSha256 };
   } finally {
-    if (existsSync(localInstalledApk)) {
-      unlinkSync(localInstalledApk);
-    }
-    rmdirSync(tempDir);
+    rmSync(tempDir, { recursive: true, force: true });
   }
 }
 
@@ -256,7 +308,7 @@ function gitIdentity() {
 
 export function listReplayFiles(deviceDir = path.join(rootDir, 'tests', 'device')) {
   return readdirSync(deviceDir, { withFileTypes: true })
-    .filter((entry) => entry.isFile() && entry.name.endsWith('.ad'))
+    .filter((entry) => entry.isFile() && entry.name.toLowerCase().endsWith('.ad'))
     .map((entry) => path.join(deviceDir, entry.name))
     .sort((left, right) => left.localeCompare(right));
 }
@@ -294,32 +346,72 @@ export async function runReplayBatch(replayFiles, executeReplay) {
   }
 }
 
-/** @param {{apkPath?: string, selectedDevice?: string, device?: {id: string, name: string}, replayDirectory?: string}} [options] */
-export async function runDeviceReplay({
-  apkPath: apkValue,
-  selectedDevice: selectedValue,
-  device: providedDevice,
-  replayDirectory = path.join(rootDir, 'tests', 'device')
-} = {}) {
+/** @typedef {{apkPath?: string, selectedDevice?: string, device?: {id: string, name: string}, replayDirectory?: string, replayFile?: string, artifactsDir?: string}} DeviceReplayOptions */
+/** @param {DeviceReplayOptions} [options] */
+export async function runDeviceReplay(options = {}) {
+  /** @type {Array<() => void>} */
+  const slotReleases = [];
+  try {
+    await runDeviceReplayCore(options, slotReleases);
+  } finally {
+    for (const release of slotReleases.reverse()) release();
+  }
+}
+/** @param {DeviceReplayOptions} options @param {Array<() => void>} slotReleases */
+async function runDeviceReplayCore(options, slotReleases) {
+  const { apkPath: apkValue, selectedDevice: selectedValue, device: providedDevice } = options;
+  const { replayDirectory = path.join(rootDir, 'tests', 'device'), replayFile: singleReplayFile } = options;
   const apkPath = resolveExpectedApkPath(apkValue);
-  const selectedDevice = selectedDeviceName(selectedValue);
-  assertAgentDeviceVersion(rootDir);
-  const device = providedDevice || resolveAndroidDevice(selectedDevice);
+  const singlePath = singleReplayFile ? path.resolve(rootDir, singleReplayFile) : '';
+  if (singlePath && (path.extname(singlePath).toLowerCase() !== '.ad' || !existsSync(singlePath)))
+    throw new Error(`指定的单个 Replay 文件不存在或不是 .ad：${singleReplayFile}`);
+  const replayFiles = singlePath ? [singlePath] : listReplayFiles(replayDirectory);
+  if (!replayFiles.length) throw new Error(`${path.relative(rootDir, replayDirectory)} 中没有可执行的 .ad Replay。`);
+  const needsGuest = replayFiles.some(isLoggedOutReplay);
+  if (needsGuest && replayFiles.some((file) => !isLoggedOutReplay(file)))
+    throw new Error('不能在同一批 Replay 中混跑未登录设备脚本与主设备脚本。');
+  let device;
+  if (needsGuest) {
+    device = resolveLoggedOutDevice(process.env, (t) => (assertAgentDeviceVersion(rootDir), resolveAndroidDevice(t)));
+    if (providedDevice && providedDevice.id !== device.id)
+      throw new Error(
+        `未登录 Replay 禁止使用非 WZ_ANDROID_LOGGED_OUT_DEVICE 设备：${providedDevice.id} !== ${device.id}。`
+      );
+    if (selectedValue?.trim() && !matchingAndroidDevices([device], selectedValue.trim()).length)
+      throw new Error(`未登录 Replay 选择器与 WZ_ANDROID_LOGGED_OUT_DEVICE 不匹配：${selectedValue.trim()}。`);
+  } else {
+    assertAgentDeviceVersion(rootDir);
+    device = providedDevice || resolveAndroidDevice(selectedDeviceName(selectedValue));
+  }
+  const baseDir = path.join(rootDir, 'tmp', 'agent-device');
+  const singleId = singlePath
+    ? `${path.basename(singlePath, path.extname(singlePath)).toLowerCase()}-${Date.now()}-${randomUUID().slice(0, 8)}`
+    : '';
+  const artifactsDir = options.artifactsDir
+    ? path.resolve(rootDir, options.artifactsDir)
+    : singleId
+      ? path.join(baseDir, 'single-runs', singleId)
+      : baseDir;
+  const inAllowedTmp = ['tmp', '.codex-tmp'].some((d) =>
+    isWithinCanonicalDirectory(path.join(rootDir, d), artifactsDir)
+  );
+  if (isWithinCanonicalDirectory(rootDir, artifactsDir) && !inAllowedTmp)
+    throw new Error(`Replay 产物目录必须位于被忽略的 tmp/、.codex-tmp/ 或仓库外临时目录：${artifactsDir}`);
+  if (singleReplayFile || options.artifactsDir) {
+    mkdirSync(artifactsDir, { recursive: true });
+    for (const file of replayFiles)
+      slotReleases.push(reserveReplayOutputSlot(artifactsDir, path.basename(file, path.extname(file))));
+  }
   const identity = verifyInstalledApk({ apkPath, deviceId: device.id });
   assertNoExistingAgentDeviceRecording(device.id);
-  const artifactsDir = path.join(rootDir, 'tmp', 'agent-device');
   mkdirSync(artifactsDir, { recursive: true });
-  const replayFiles = listReplayFiles(replayDirectory);
-  if (replayFiles.length === 0) {
-    throw new Error(`${path.relative(rootDir, replayDirectory)} 中没有可执行的 .ad Replay。`);
-  }
 
   const git = gitIdentity();
   console.log(
     `Replay identity: revision=${git.revision} dirty=${git.dirty} version=${identity.versionName} versionCode=${identity.versionCode} apkSha256=${identity.sha256} device=${device.name}(${device.id})`
   );
   await runReplayBatch(replayFiles, async (replayFile) => {
-    const replayName = path.basename(replayFile, '.ad');
+    const replayName = path.basename(replayFile, path.extname(replayFile));
     const replaySession = `wz-replay-${randomUUID()}-${replayName}`;
     const replayArtifactsDir = path.join(artifactsDir, replayName);
     const junitPath = path.join(artifactsDir, `${replayName}.junit.xml`);
@@ -395,7 +487,7 @@ export async function runDeviceReplay({
 }
 
 if (import.meta.main) {
-  runDeviceReplay().catch((error) => {
+  runDeviceReplay(parseDeviceReplayCliArgs()).catch((error) => {
     console.error(error);
     process.exitCode = 1;
   });

@@ -11,12 +11,20 @@ import {
   type QueryClient,
   type QueryFunction,
   type QueryKey,
+  type QueryState,
   type UseInfiniteQueryOptions
 } from '@tanstack/react-query';
 
 export type FirstPageInfiniteQueryOptions<Page, Cursor> = Pick<
   UseInfiniteQueryOptions<Page, Error, InfiniteData<Page, Cursor>, QueryKey, Cursor>,
-  'queryKey' | 'queryFn' | 'initialPageParam' | 'getNextPageParam' | 'getPreviousPageParam' | 'structuralSharing'
+  | 'queryKey'
+  | 'queryFn'
+  | 'initialPageParam'
+  | 'getNextPageParam'
+  | 'getPreviousPageParam'
+  | 'refetchOnMount'
+  | 'retryOnMount'
+  | 'structuralSharing'
 > & { enabled: boolean; subscribed?: boolean };
 
 /** Keep all cached pages visible until an explicit refresh has a new first page. */
@@ -76,12 +84,31 @@ async function resumeRead<Data>(
   queryKey: QueryKey,
   ownsRead: () => boolean,
   signal: AbortSignal | undefined,
-  load: (query: Query<Data>, guard: GuardRead) => Promise<unknown> | undefined
+  load: (query: Query<Data>, guard: GuardRead) => Promise<unknown> | 'settled' | undefined
 ): Promise<ExactReadOutcome> {
   const findQuery = () => client.getQueryCache().find<Data>({ queryKey, exact: true });
   const query = findQuery();
-  if (!query || signal?.aborted || !ownsRead() || query.state.fetchStatus !== 'idle') return { kind: 'stale' };
+  if (!query || signal?.aborted || !ownsRead()) return { kind: 'stale' };
   const current = () => !signal?.aborted && ownsRead() && findQuery() === query;
+  const fetchStatus = () => query.state.fetchStatus;
+  while (fetchStatus() !== 'idle') {
+    const inFlight = fetchStatus() === 'fetching' ? query.promise : undefined;
+    if (!inFlight) return { kind: 'stale' };
+    await new Promise<void>((resolve) => {
+      const done = () => {
+        unsubscribe();
+        signal?.removeEventListener('abort', done);
+        resolve();
+      };
+      const unsubscribe = client.getQueryCache().subscribe((event) => {
+        if (event.query === query && (event.type === 'removed' || fetchStatus() !== 'fetching')) done();
+      });
+      signal?.addEventListener('abort', done, { once: true });
+      if (fetchStatus() !== 'fetching') done();
+      else void inFlight.then(done, done);
+    });
+    if (!current() || (fetchStatus() !== 'idle' && query.promise === inFlight)) return { kind: 'stale' };
+  }
   let recoveryFetch: typeof query.promise | null;
   let recoveryQueryFn: object | undefined;
   const cancelFetch = (fetch: typeof recoveryFetch) => {
@@ -112,6 +139,7 @@ async function resumeRead<Data>(
   const abort = () => cancelFetch(recoveryFetch);
   try {
     const pending = load(query, guard);
+    if (pending === 'settled') return current() ? { kind: 'success' } : { kind: 'stale' };
     if (!pending) return { kind: 'stale' };
     // Offline reads already have a promise. A synchronous listener may have replaced one before load returned.
     if (recoveryFetch === undefined && query.options.queryFn === recoveryQueryFn) recoveryFetch = query.promise;
@@ -146,17 +174,30 @@ export async function resumeExactQuery<Data>(
   );
 }
 
+export type InfiniteQueryResumeTarget<Cursor> =
+  { kind: 'first' } | { kind: 'settled' } | { kind: 'next' | 'previous'; pageParam: Cursor };
+export type InfiniteQueryResumeState<Page, Cursor> = Pick<
+  QueryState<InfiniteData<Page, Cursor>, Error>,
+  'data' | 'error' | 'status' | 'dataUpdatedAt' | 'errorUpdatedAt'
+>;
+export type InfiniteQueryResumeTargetResolver<Page, Cursor> = (
+  state: InfiniteQueryResumeState<Page, Cursor>
+) => InfiniteQueryResumeTarget<Cursor> | null | undefined;
+
 /** Retry the failed page in its original cache, even while the UI observes another read scope. */
 export async function resumeInfiniteQueryPage<Page, Cursor>(
   client: QueryClient,
   options: FirstPageInfiniteQueryOptions<Page, Cursor>,
-  target: { kind: 'first' } | { kind: 'next' | 'previous'; pageParam: NoInfer<Cursor> },
+  target: InfiniteQueryResumeTarget<NoInfer<Cursor>> | InfiniteQueryResumeTargetResolver<Page, NoInfer<Cursor>>,
   ownsRead: () => boolean,
   signal?: AbortSignal
 ): Promise<ExactReadOutcome> {
   const { queryKey, queryFn, initialPageParam, getNextPageParam, getPreviousPageParam, structuralSharing } = options;
   if (typeof queryFn !== 'function') return { kind: 'stale' };
   return resumeRead<InfiniteData<Page, Cursor>>(client, queryKey, ownsRead, signal, (query, guard) => {
+    const resolved = typeof target === 'function' ? target(query.state) : target;
+    if (!resolved) return;
+    if (resolved.kind === 'settled') return 'settled';
     const exactOptions = {
       queryKey,
       queryFn: guard(queryFn),
@@ -165,10 +206,10 @@ export async function resumeInfiniteQueryPage<Page, Cursor>(
       getPreviousPageParam,
       ...(structuralSharing === undefined ? {} : { structuralSharing })
     };
-    if (target.kind === 'first') return client.fetchInfiniteQuery({ ...exactOptions, pages: 1, staleTime: 0 });
+    if (resolved.kind === 'first') return client.fetchInfiniteQuery({ ...exactOptions, pages: 1, staleTime: 0 });
     const previous = query.state.data;
     if (!previous?.pages.length) return;
-    const previousPage = target.kind === 'previous';
+    const previousPage = resolved.kind === 'previous';
     const index = previousPage ? 0 : previous.pages.length - 1;
     const pageParam = (previousPage ? getPreviousPageParam : getNextPageParam)?.(
       previous.pages[index]!,
@@ -176,7 +217,7 @@ export async function resumeInfiniteQueryPage<Page, Cursor>(
       previous.pageParams[index]!,
       previous.pageParams
     );
-    if (pageParam == null || hashKey([pageParam]) !== hashKey([target.pageParam])) return;
+    if (pageParam == null || hashKey([pageParam]) !== hashKey([resolved.pageParam])) return;
     const observer = new InfiniteQueryObserver(client, { ...exactOptions, enabled: false });
     const fetchOptions = { cancelRefetch: false, throwOnError: true };
     return (previousPage ? observer.fetchPreviousPage(fetchOptions) : observer.fetchNextPage(fetchOptions)).finally(

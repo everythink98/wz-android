@@ -45,6 +45,15 @@ jest.mock('expo-video', () => ({
 }));
 
 import { visualScenarioCatalog, VisualScenarioView } from './catalog';
+import { dataVisualScenarios } from './scenarios/data/manifest';
+import { feedVisualScenarios } from './scenarios/feed/manifest';
+import { libraryVisualScenarios } from './scenarios/library/manifest';
+import { moreVisualScenarios } from './scenarios/more/manifest';
+import { navVisualScenarios } from './scenarios/nav/manifest';
+import { notificationVisualScenarios } from './scenarios/notifications/manifest';
+import { searchVisualScenarios } from './scenarios/search/manifest';
+import { userVisualScenarios } from './scenarios/user/manifest';
+import type { VisualScenarioDefinition } from './types';
 import { VisualGalleryApp } from '../../../dev/visual-gallery/VisualGalleryApp';
 
 describe('visual scenario catalog', () => {
@@ -136,6 +145,73 @@ describe('visual scenario catalog', () => {
       expect(scenario.capabilityIds.length).toBeGreaterThan(0);
       expect(scenario.capabilityIds.every((id) => /^[A-Z]+-\d{2}$/.test(id))).toBe(true);
     }
+  });
+
+  it('keeps data background semantics non-visual and the system picker device-only', () => {
+    expect(Array.from(new Set(dataVisualScenarios.flatMap(({ capabilityIds }) => capabilityIds))).sort()).toEqual([
+      'DATA-01',
+      'DATA-02',
+      'DATA-03'
+    ]);
+    expect(dataVisualScenarios.find(({ id }) => id === 'data.reader.persistence')?.kind).toBe('non-visual');
+    expect(dataVisualScenarios.find(({ id }) => id === 'data.reader.migration')?.kind).toBe('non-visual');
+    expect(dataVisualScenarios.find(({ id }) => id === 'data.backup.system-picker')?.kind).toBe('device-only');
+  });
+
+  it('classifies every Library capability with stable ids', () => {
+    expect(Array.from(new Set(libraryVisualScenarios.flatMap(({ capabilityIds }) => capabilityIds))).sort()).toEqual([
+      'LIBRARY-01',
+      'LIBRARY-02',
+      'LIBRARY-03'
+    ]);
+    expect(libraryVisualScenarios.every(({ id }) => id.startsWith('library.'))).toBe(true);
+    expect(libraryVisualScenarios.every(({ kind }) => kind === 'rendered')).toBe(true);
+  });
+
+  it('classifies every More capability and keeps system UI out of rendered scenes', () => {
+    expect(Array.from(new Set(moreVisualScenarios.flatMap(({ capabilityIds }) => capabilityIds))).sort()).toEqual([
+      'MORE-01',
+      'MORE-02',
+      'MORE-03',
+      'MORE-04',
+      'MORE-05'
+    ]);
+    expect(moreVisualScenarios.every(({ id }) => id.startsWith('more.'))).toBe(true);
+    expect(moreVisualScenarios.find(({ id }) => id === 'more.update.system-installer')?.kind).toBe('device-only');
+    expect(moreVisualScenarios.find(({ id }) => id === 'more.sources.talkback-drag')?.kind).toBe('device-only');
+  });
+
+  it('classifies every assigned content surface capability with unique ids', () => {
+    const contentSurfaceScenarios: readonly VisualScenarioDefinition[] = [
+      ...navVisualScenarios,
+      ...feedVisualScenarios,
+      ...searchVisualScenarios,
+      ...userVisualScenarios,
+      ...notificationVisualScenarios
+    ];
+    const expected = [
+      'FEED-01',
+      'FEED-02',
+      'FEED-03',
+      'FEED-04',
+      'NAV-01',
+      'NAV-02',
+      'NAV-03',
+      'NOTIFY-01',
+      'NOTIFY-02',
+      'NOTIFY-03',
+      'SEARCH-01',
+      'SEARCH-02',
+      'SEARCH-03',
+      'SEARCH-04',
+      'USER-01',
+      'USER-02'
+    ];
+    const actual = Array.from(new Set(contentSurfaceScenarios.flatMap(({ capabilityIds }) => capabilityIds))).sort();
+    const ids = contentSurfaceScenarios.map(({ id }) => id);
+
+    expect(actual).toEqual(expected);
+    expect(new Set(ids).size).toBe(ids.length);
   });
 
   it.each(

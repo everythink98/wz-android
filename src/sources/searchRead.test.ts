@@ -87,4 +87,28 @@ describe('search read', () => {
     });
     expect(result).toMatchObject({ items: [], hasMore: false, nextPage: null });
   });
+
+  it('rejects blank V2EX titles at the searchRead boundary', async () => {
+    await expect(
+      searchTopics({
+        source: 'v2ex',
+        query: 'codex',
+        fetcher: async () =>
+          Response.json({
+            hits: [
+              {
+                _source: {
+                  id: 1001,
+                  title: '   ',
+                  member: 'tester',
+                  created: '2026-08-06T00:00:00.000Z',
+                  replies: 0
+                }
+              }
+            ],
+            total: 1
+          })
+      })
+    ).rejects.toThrow('搜索结果缺少标题');
+  });
 });

@@ -70,6 +70,15 @@ describe('Avatar image fallback', () => {
     }
   });
 
+  it('keeps emoji initials as complete characters and falls back to ? for blank or missing names', () => {
+    expect(avatarInitial('🔥妖火')).toBe('🔥');
+    expect(avatarInitial('👨‍💻dev')).toBe('👨‍💻');
+    expect(avatarInitial('张三')).toBe('张');
+    expect(avatarInitial('alice')).toBe('A');
+    expect(avatarInitial('  ')).toBe('?');
+    expect(avatarInitial()).toBe('?');
+  });
+
   it('does not probe SVG when the large native bitmap succeeds', async () => {
     mockLoadRemoteAvatarSvgText.mockResolvedValue(null);
 

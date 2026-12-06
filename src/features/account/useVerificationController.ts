@@ -29,8 +29,10 @@ import type { LinuxDoVerificationRecovery, LinuxDoVerificationRequest } from '@/
 import type { AuthSurfaceCloseReason } from '@/domain/session/authSurfaceCoordinator';
 
 const LINUXDO_PANEL_CLOSE_SETTLE_MS = 350;
+const LINUXDO_ORIGIN = 'https://linux.do';
 
 type Ref<T> = RefObject<T>;
+type AutoCheckReason = NonNullable<DiagnosticFields['autoCheckReason']>;
 
 type PostChallengePhase = 'armed' | 'waiting' | 'consumed';
 
@@ -41,16 +43,32 @@ type PostChallengeCheck =
       webViewKey: number;
       generation: number;
       scope: string;
-      documentKey?: string;
+      documentInstance?: string;
+      expectedPathname?: string;
+      waitToken: number;
     };
+
+type ObservedLinuxDoPage = LinuxDoLoginPage & {
+  documentInstance: string;
+  documentClock: number;
+  pathname: string;
+  at: number;
+};
 
 type LinuxDoDocumentState = {
   automatic: PostChallengeCheck;
   mainSiteEntered: boolean;
-  observation: { phase: 'unobserved' } | { phase: 'observed'; page: LinuxDoLoginPage & { at: number } };
+  observation: { phase: 'unobserved' } | { phase: 'observed'; page: ObservedLinuxDoPage };
   probe:
     | { phase: 'empty' }
-    | { phase: 'active' | 'stopped'; documentKey: string; probe: ReturnType<typeof startCloudflareEgressProbe> };
+    | {
+        phase: 'active' | 'stopped';
+        documentKey: string;
+        documentInstance: string;
+        documentClock: number;
+        probe: ReturnType<typeof startCloudflareEgressProbe>;
+      };
+  retiredDocumentInstances: Set<string>;
 };
 
 function observedLinuxDoPage(observation: LinuxDoDocumentState['observation']) {
@@ -59,6 +77,52 @@ function observedLinuxDoPage(observation: LinuxDoDocumentState['observation']) {
 
 function probeDocumentKey(probe: LinuxDoDocumentState['probe']) {
   return probe.phase === 'empty' ? undefined : probe.documentKey;
+}
+
+function queryUpdateStamp(query: { state: { errorUpdateCount: number; dataUpdateCount?: number } }) {
+  return `${query.state.errorUpdateCount}:${query.state.dataUpdateCount ?? 0}`;
+}
+
+function parseTrustedLinuxDoPathname(url?: string) {
+  if (typeof url !== 'string' || !/^https:\/\/linux\.do(?:\/|$|\?|#)/.test(url)) return null;
+  try {
+    const parsed = new URL(url);
+    if (parsed.origin !== LINUXDO_ORIGIN || parsed.username || parsed.password || parsed.port) return null;
+    return parsed.pathname;
+  } catch {
+    return null;
+  }
+}
+
+function parseLinuxDoDocumentKey(documentKey: unknown, nativeUrl: string) {
+  if (typeof documentKey !== 'string' || documentKey.length > 2048) return null;
+  const clockSeparator = documentKey.lastIndexOf(':');
+  if (clockSeparator <= 0) return null;
+  const documentUrl = documentKey.slice(0, clockSeparator);
+  const documentClock = documentKey.slice(clockSeparator + 1);
+  if (!/^https:\/\/linux\.do\//.test(documentUrl)) return null;
+  // Android's WebMessageListener reports the sender origin; the legacy bridge reports its full URL.
+  if (nativeUrl !== LINUXDO_ORIGIN && nativeUrl !== `${LINUXDO_ORIGIN}/` && nativeUrl !== documentUrl) return null;
+  if (!/^\d+(?:\.\d+)?$/.test(documentClock)) return null;
+  const clockNum = Number(documentClock);
+  if (!Number.isFinite(clockNum) || !(clockNum > 0)) return null;
+  const pathname = parseTrustedLinuxDoPathname(documentUrl);
+  if (!pathname) return null;
+  return {
+    documentKey,
+    documentClock: clockNum,
+    documentInstance: `${LINUXDO_ORIGIN}:${documentClock}`,
+    pathname
+  };
+}
+
+function revocationReasonForCheckpoint(reason: NonNullable<DiagnosticFields['egressCheckpoint']>): AutoCheckReason {
+  if (reason === 'close' || reason === 'unmount') return 'revoked-close';
+  if (reason === 'refresh') return 'revoked-refresh';
+  if (reason === 'background') return 'revoked-background';
+  if (reason === 'webview-error') return 'revoked-error';
+  if (reason === 'check') return 'revoked-manual';
+  return 'revoked-navigation';
 }
 
 type LinuxDoVerificationPhase = 'idle' | 'preparing' | 'awaiting-clearance' | 'checking-clearance';
@@ -320,16 +384,18 @@ export function useVerificationController({
   const linuxDoVerificationGenerationRef = useRef(0);
   const standaloneVerification = useRef(false);
   const linuxDoEgressSequenceRef = useRef(0);
+  const postChallengeWaitTokenRef = useRef(0);
   const linuxDoDocumentRef = useRef<LinuxDoDocumentState>({
     automatic: { phase: 'unarmed' },
     mainSiteEntered: false,
     observation: { phase: 'unobserved' },
-    probe: { phase: 'empty' }
+    probe: { phase: 'empty' },
+    retiredDocumentInstances: new Set()
   });
   const linuxDoInitializationConfirmedRef = useRef(false);
   const linuxDoTerminalWebViewSessionRef = useRef<number | null>(null);
   const recoverySessionRef = useRef<RecoverySession | null>(null);
-  const canceledQueriesRef = useRef(new WeakMap<object, number>());
+  const canceledQueriesRef = useRef(new WeakMap<object, string>());
   const dismissedRecoveryGroups = useRef(new WeakSet<object>());
   const recoveryRouteFocused = useCallback(() => {
     const routeKey = recoverySessionRef.current?.routeKey;
@@ -349,18 +415,77 @@ export function useVerificationController({
     ((message?: string, request?: LinuxDoVerificationRequest, routeKey?: string) => Promise<boolean>) | null
   >(null);
 
-  const cancelLinuxDoEgressProbe = useCallback(
-    (reason: NonNullable<DiagnosticFields['egressCheckpoint']>, forgetDocument = true) => {
+  const recordAutoCheckReason = useCallback((reason: AutoCheckReason, webViewKey?: number) => {
+    const trace = linuxDoVerificationTraceRef.current;
+    if (!trace) return;
+    markDiagnosticStage(trace, 'guard', {
+      source: 'linuxdo',
+      channel: 'webview',
+      autoCheckReason: reason,
+      ...(webViewKey === undefined ? {} : { webViewKey })
+    });
+  }, []);
+
+  const revokeAutomatic = useCallback(
+    (reason: AutoCheckReason) => {
       const automatic = linuxDoDocumentRef.current.automatic;
-      const current = linuxDoDocumentRef.current.probe;
-      // The expected CDK -> forum navigation precedes binding the returned document.
+      if (automatic.phase !== 'armed' && automatic.phase !== 'waiting') return;
+      automatic.phase = 'consumed';
+      automatic.waitToken = ++postChallengeWaitTokenRef.current;
+      automatic.expectedPathname = undefined;
+      recordAutoCheckReason(reason, automatic.webViewKey);
+    },
+    [recordAutoCheckReason]
+  );
+
+  const canContinueAfterChallenge = useCallback(
+    (webViewKey: number, nextPathname: string | null) => {
+      if (!nextPathname) return false;
+      const doc = linuxDoDocumentRef.current;
+      const automatic = doc.automatic;
       if (
-        automatic.phase !== 'unarmed' &&
-        (reason !== 'navigation' ||
-          current.phase !== 'empty' ||
-          linuxDoDocumentRef.current.observation.phase === 'observed')
+        (automatic.phase !== 'armed' && automatic.phase !== 'waiting') ||
+        automatic.webViewKey !== webViewKey ||
+        automatic.generation !== linuxDoVerificationGenerationRef.current ||
+        automatic.scope !== getRecoveryScope()
       )
-        automatic.phase = 'consumed';
+        return false;
+      const page = observedLinuxDoPage(doc.observation);
+      if (page) {
+        if (page.pathname !== nextPathname) return false;
+        return page.hasChallengeMarker === true;
+      }
+      return Boolean(automatic.expectedPathname && automatic.expectedPathname === nextPathname);
+    },
+    [getRecoveryScope]
+  );
+
+  const continueAfterChallenge = useCallback(
+    (nextPathname: string) => {
+      const automatic = linuxDoDocumentRef.current.automatic;
+      if (automatic.phase !== 'armed' && automatic.phase !== 'waiting') return;
+      const alreadyContinuingSamePath =
+        linuxDoDocumentRef.current.observation.phase === 'unobserved' && automatic.expectedPathname === nextPathname;
+      automatic.phase = 'armed';
+      automatic.documentInstance = undefined;
+      automatic.expectedPathname = nextPathname;
+      automatic.waitToken = ++postChallengeWaitTokenRef.current;
+      if (!alreadyContinuingSamePath) recordAutoCheckReason('continued-after-challenge', automatic.webViewKey);
+    },
+    [recordAutoCheckReason]
+  );
+
+  const cancelLinuxDoEgressProbe = useCallback(
+    (
+      reason: NonNullable<DiagnosticFields['egressCheckpoint']>,
+      forgetDocument = true,
+      automaticHandling: 'revoke' | 'preserve' = 'revoke',
+      revokeReason?: AutoCheckReason
+    ) => {
+      const current = linuxDoDocumentRef.current.probe;
+      if (automaticHandling === 'revoke') {
+        revokeAutomatic(revokeReason ?? revocationReasonForCheckpoint(reason));
+      }
       const trace = linuxDoVerificationTraceRef.current;
       const snapshot = current.phase === 'empty' ? undefined : current.probe.snapshot();
       const page = observedLinuxDoPage(linuxDoDocumentRef.current.observation);
@@ -387,10 +512,13 @@ export function useVerificationController({
         });
       }
       if (current.phase === 'active') current.probe.cancel(reason);
+      if (!forgetDocument && current.phase !== 'empty') {
+        linuxDoDocumentRef.current.retiredDocumentInstances.add(current.documentInstance);
+      }
       linuxDoDocumentRef.current.probe =
         forgetDocument || current.phase === 'empty' ? { phase: 'empty' } : { ...current, phase: 'stopped' };
     },
-    []
+    [revokeAutomatic]
   );
 
   const publishRecovery = useCallback(
@@ -532,43 +660,97 @@ export function useVerificationController({
     const automatic = linuxDoDocumentRef.current.automatic;
     const page = observedLinuxDoPage(linuxDoDocumentRef.current.observation);
     const probe = linuxDoDocumentRef.current.probe;
-    if (
-      automatic.phase !== 'armed' ||
-      !recoveryRouteFocused() ||
-      !page ||
-      page.pageStatus === 'unknown' ||
-      page.hasChallengeMarker !== false ||
-      (probe.phase !== 'empty' && (probe.phase === 'stopped' || probe.documentKey !== page.documentKey))
-    )
+    if (automatic.phase !== 'armed' || !page) return;
+    if (automatic.scope !== getRecoveryScope()) {
+      revokeAutomatic('revoked-scope');
       return;
-    automatic.documentKey = page.documentKey;
+    }
+    const entryStillValid =
+      automatic.webViewKey === linuxDoWebViewSessionRef.current &&
+      automatic.generation === linuxDoVerificationGenerationRef.current &&
+      isLinuxDoSurfaceVisible() &&
+      canOpenLinuxDoPanel() &&
+      linuxDoActiveCheckRef.current === null &&
+      (!recoverySessionRef.current || recoverySessionRef.current.phase === 'web');
+    if (!entryStillValid) {
+      revokeAutomatic('skipped-stale-callback');
+      return;
+    }
+    if (page.pageStatus === 'unknown' || page.hasChallengeMarker !== false) return;
+    if (!recoveryRouteFocused()) {
+      recordAutoCheckReason('skipped-unfocused', automatic.webViewKey);
+      return;
+    }
+    if (probe.phase === 'stopped') {
+      recordAutoCheckReason('skipped-probe-stopped', automatic.webViewKey);
+      return;
+    }
+    if (probe.phase === 'active' && probe.documentInstance !== page.documentInstance) return;
+    const waitToken = ++postChallengeWaitTokenRef.current;
+    const expectedProbe = probe.phase === 'active' ? probe.probe : null;
+    const expectedDocumentInstance = page.documentInstance;
+    const expectedWebViewKey = automatic.webViewKey;
+    const expectedGeneration = automatic.generation;
+    const expectedScope = automatic.scope;
+    automatic.documentInstance = expectedDocumentInstance;
+    automatic.waitToken = waitToken;
     automatic.phase = 'waiting';
+    if (expectedProbe) recordAutoCheckReason('waiting-probe', expectedWebViewKey);
     // A diagnostic failure or timeout is still a completion, never a business verdict.
-    void ((probe.phase === 'empty' ? undefined : probe.probe.settled) || Promise.resolve()).then(() => {
-      if (automatic.phase === 'waiting') automatic.phase = 'armed';
-      const currentPage = observedLinuxDoPage(linuxDoDocumentRef.current.observation);
-      if (
-        linuxDoDocumentRef.current.automatic !== automatic ||
-        automatic.phase === 'consumed' ||
-        automatic.webViewKey !== linuxDoWebViewSessionRef.current ||
-        automatic.generation !== linuxDoVerificationGenerationRef.current ||
-        automatic.scope !== getRecoveryScope() ||
-        !isLinuxDoSurfaceVisible() ||
-        !canOpenLinuxDoPanel() ||
-        !recoveryRouteFocused() ||
-        (recoverySessionRef.current && recoverySessionRef.current.phase !== 'web') ||
-        !currentPage ||
-        currentPage.documentKey !== automatic.documentKey ||
-        currentPage.pageStatus === 'unknown' ||
-        currentPage.hasChallengeMarker !== false
-      )
+    void (expectedProbe?.settled || Promise.resolve()).then(() => {
+      const scopeMatches = expectedScope === getRecoveryScope();
+      const currentDoc = linuxDoDocumentRef.current;
+      const currentProbe = currentDoc.probe;
+      const currentPage = observedLinuxDoPage(currentDoc.observation);
+      const focused = recoveryRouteFocused();
+      const sameWait =
+        currentDoc.automatic === automatic && automatic.phase === 'waiting' && automatic.waitToken === waitToken;
+      if (!sameWait) {
+        recordAutoCheckReason('skipped-stale-callback', expectedWebViewKey);
         return;
+      }
+      if (!scopeMatches) {
+        revokeAutomatic('revoked-scope');
+        return;
+      }
+      const probeValid =
+        expectedProbe === null
+          ? currentProbe.phase === 'empty'
+          : currentProbe.phase === 'active' &&
+            currentProbe.probe === expectedProbe &&
+            currentProbe.documentInstance === expectedDocumentInstance;
+      const recoveryStillValid =
+        expectedWebViewKey === linuxDoWebViewSessionRef.current &&
+        expectedGeneration === linuxDoVerificationGenerationRef.current &&
+        isLinuxDoSurfaceVisible() &&
+        canOpenLinuxDoPanel() &&
+        linuxDoActiveCheckRef.current === null &&
+        (!recoverySessionRef.current || recoverySessionRef.current.phase === 'web') &&
+        probeValid &&
+        currentPage !== null &&
+        currentPage.documentInstance === expectedDocumentInstance;
+      if (!recoveryStillValid) {
+        revokeAutomatic('skipped-stale-callback');
+        return;
+      }
+      if (!focused) {
+        automatic.phase = 'armed';
+        automatic.waitToken = ++postChallengeWaitTokenRef.current;
+        recordAutoCheckReason('skipped-unfocused', expectedWebViewKey);
+        return;
+      }
+      if (currentPage.pageStatus === 'unknown' || currentPage.hasChallengeMarker !== false) {
+        automatic.phase = 'armed';
+        automatic.waitToken = ++postChallengeWaitTokenRef.current;
+        return;
+      }
       automatic.phase = 'consumed';
       markDiagnosticStage(currentLinuxDoVerificationTrace('manual'), 'guard', {
         source: 'linuxdo',
         channel: 'webview',
         verificationAction: 'auto-check',
         verificationPage: 'forum',
+        autoCheckReason: 'triggered',
         webViewKey: automatic.webViewKey
       });
       void checkLinuxDoCookieRef.current();
@@ -579,7 +761,9 @@ export function useVerificationController({
     getRecoveryScope,
     isLinuxDoSurfaceVisible,
     linuxDoWebViewSessionRef,
-    recoveryRouteFocused
+    recordAutoCheckReason,
+    recoveryRouteFocused,
+    revokeAutomatic
   ]);
 
   const observeLinuxDoForumDocument = useCallback(
@@ -599,8 +783,10 @@ export function useVerificationController({
         webViewKey,
         generation: linuxDoVerificationGenerationRef.current,
         scope: getRecoveryScope(),
-        phase: 'armed'
+        phase: 'armed',
+        waitToken: ++postChallengeWaitTokenRef.current
       };
+      recordAutoCheckReason('armed', webViewKey);
       tryLinuxDoPostChallengeCheck();
     },
     [
@@ -608,6 +794,7 @@ export function useVerificationController({
       getRecoveryScope,
       isLinuxDoSurfaceVisible,
       linuxDoWebViewSessionRef,
+      recordAutoCheckReason,
       tryLinuxDoPostChallengeCheck
     ]
   );
@@ -634,6 +821,7 @@ export function useVerificationController({
     (reason: 'check' | 'close' | 'refresh') => {
       cancelLinuxDoEgressProbe(reason);
       linuxDoDocumentRef.current.observation = { phase: 'unobserved' };
+      linuxDoDocumentRef.current.retiredDocumentInstances.clear();
       if (reason !== 'check') {
         linuxDoDocumentRef.current.mainSiteEntered = false;
         linuxDoInitializationConfirmedRef.current = false;
@@ -678,10 +866,27 @@ export function useVerificationController({
   );
 
   const beginLinuxDoDocumentNavigation = useCallback(
-    (webViewKey: number) => {
+    (webViewKey: number, nextUrl?: string) => {
       if (webViewKey !== linuxDoWebViewSessionRef.current || !isLinuxDoSurfaceVisible() || !canOpenLinuxDoPanel())
         return;
-      cancelLinuxDoEgressProbe('navigation', false);
+      const doc = linuxDoDocumentRef.current;
+      const hasBoundDocument =
+        doc.probe.phase !== 'empty' ||
+        doc.observation.phase === 'observed' ||
+        Boolean(doc.automatic.phase !== 'unarmed' && doc.automatic.expectedPathname);
+      const nextPathname = parseTrustedLinuxDoPathname(nextUrl);
+      if (!hasBoundDocument) {
+        // The expected CDK -> forum navigation precedes binding the returned document.
+        cancelLinuxDoEgressProbe('navigation', false, 'preserve');
+      } else if (canContinueAfterChallenge(webViewKey, nextPathname)) {
+        continueAfterChallenge(nextPathname!);
+        cancelLinuxDoEgressProbe('navigation', false, 'preserve');
+      } else {
+        cancelLinuxDoEgressProbe('navigation', false, 'revoke', 'revoked-navigation');
+      }
+      const priorPage = observedLinuxDoPage(doc.observation);
+      if (priorPage) doc.retiredDocumentInstances.add(priorPage.documentInstance);
+      if (doc.probe.phase !== 'empty') doc.retiredDocumentInstances.add(doc.probe.documentInstance);
       linuxDoDocumentRef.current.observation = { phase: 'unobserved' };
       linuxDoInitializationConfirmedRef.current = false;
       if (linuxDoActiveCheckRef.current !== null) {
@@ -692,8 +897,10 @@ export function useVerificationController({
       }
     },
     [
+      canContinueAfterChallenge,
       cancelLinuxDoEgressProbe,
       canOpenLinuxDoPanel,
+      continueAfterChallenge,
       finishLinuxDoVerificationTrace,
       invalidateLinuxDoCheck,
       isLinuxDoSurfaceVisible,
@@ -824,7 +1031,7 @@ export function useVerificationController({
         if (userDismissed && !('kind' in recovery)) {
           if (recovery.dismissalGroup) dismissedRecoveryGroups.current.add(recovery.dismissalGroup);
           const query = appQueryClient.getQueryCache().find({ queryKey: recovery.queryKey, exact: true });
-          if (query) canceledQueriesRef.current.set(query, query.state.errorUpdateCount);
+          if (query) canceledQueriesRef.current.set(query, queryUpdateStamp(query));
         }
         cancelRecoveryTarget(target);
       };
@@ -1106,7 +1313,7 @@ export function useVerificationController({
         }
         if (!('kind' in recovery) && !recovery.explicit) {
           const query = appQueryClient.getQueryCache().find({ queryKey: recovery.queryKey, exact: true });
-          if (query && canceledQueriesRef.current.get(query) === query.state.errorUpdateCount) return false;
+          if (query && canceledQueriesRef.current.get(query) === queryUpdateStamp(query)) return false;
           if (query) canceledQueriesRef.current.delete(query);
         }
         const session = recoverySessionRef.current;
@@ -1248,16 +1455,30 @@ export function useVerificationController({
           hasChallengeMarker?: unknown;
           hasSessionInitialization?: unknown;
         };
-        if (
-          data.type === 'linuxdo-webview' &&
-          linuxDoDocumentRef.current.probe.phase === 'stopped' &&
-          data.documentKey === linuxDoDocumentRef.current.probe.documentKey
-        )
-          return;
         const isEgressDocument =
           canOpenLinuxDoPanel() &&
           webViewKey !== undefined &&
           /^https:\/\/linux\.do(?:\/|$)/.test(event.nativeEvent.url);
+        const parsedDocument =
+          data.type === 'linuxdo-webview' && isEgressDocument
+            ? parseLinuxDoDocumentKey(data.documentKey, event.nativeEvent.url)
+            : null;
+        const currentDocState = linuxDoDocumentRef.current;
+        const currentObservedPage = observedLinuxDoPage(currentDocState.observation);
+        const currentProbeState = currentDocState.probe;
+        const isStoppedProbeDocument =
+          currentProbeState.phase === 'stopped' &&
+          (data.documentKey === currentProbeState.documentKey ||
+            (parsedDocument !== null && parsedDocument.documentInstance === currentProbeState.documentInstance));
+        const latestDocumentClock = Math.max(
+          currentObservedPage?.documentClock ?? 0,
+          currentProbeState.phase !== 'empty' ? currentProbeState.documentClock : 0
+        );
+        const isStaleDocument =
+          parsedDocument !== null &&
+          (currentDocState.retiredDocumentInstances.has(parsedDocument.documentInstance) ||
+            (latestDocumentClock > 0 && parsedDocument.documentClock < latestDocumentClock));
+        if (data.type === 'linuxdo-webview' && (isStoppedProbeDocument || isStaleDocument)) return;
         if (data.type === 'linuxdo-egress-probe') {
           if (
             isEgressDocument &&
@@ -1271,12 +1492,13 @@ export function useVerificationController({
         }
         const pageStatus = data.status === 'logged-in' || data.status === 'logged-out' ? data.status : 'unknown';
         const hasChallengeMarker = typeof data.hasChallengeMarker === 'boolean' ? data.hasChallengeMarker : undefined;
+        const hasSessionInitialization = data.hasSessionInitialization === true;
         const trace = linuxDoVerificationTraceRef.current;
         if (trace) {
           markDiagnosticStage(trace, 'parse', {
             source: 'linuxdo',
             messageRecognized: data.type === 'linuxdo-webview',
-            ...(data.type === 'linuxdo-webview' ? { pageStatus, hasChallengeMarker } : {}),
+            ...(data.type === 'linuxdo-webview' ? { pageStatus, hasChallengeMarker, hasSessionInitialization } : {}),
             userAgentSource:
               data.type === 'linuxdo-webview' && typeof data.userAgent === 'string' ? 'webview' : 'unknown',
             ...(data.type === 'linuxdo-webview' && typeof data.userAgent === 'string'
@@ -1289,55 +1511,68 @@ export function useVerificationController({
           if (userAgent) {
             commitLinuxDoWebViewUserAgent(userAgent);
           }
-          const documentKey = data.documentKey;
           const webView = linuxDoWebViewRef.current;
-          const clockSeparator = typeof documentKey === 'string' ? documentKey.lastIndexOf(':') : -1;
-          const documentUrl = typeof documentKey === 'string' ? documentKey.slice(0, clockSeparator) : '';
-          const documentClock = typeof documentKey === 'string' ? documentKey.slice(clockSeparator + 1) : '';
-          // Android's WebMessageListener reports the sender origin; the legacy bridge reports its full URL.
-          const hasDocumentKey =
-            isEgressDocument &&
-            typeof documentKey === 'string' &&
-            documentKey.length <= 2048 &&
-            /^https:\/\/linux\.do\//.test(documentUrl) &&
-            (event.nativeEvent.url === 'https://linux.do' ||
-              event.nativeEvent.url === 'https://linux.do/' ||
-              event.nativeEvent.url === documentUrl) &&
-            /^\d+(?:\.\d+)?$/.test(documentClock) &&
-            Number.isFinite(Number(documentClock));
-          if (fetcher && webView && !hasDocumentKey && trace) {
+          if (fetcher && webView && !parsedDocument && trace) {
             markDiagnosticStage(trace, 'guard', { source: 'linuxdo', channel: 'webview', reason: 'invalid_response' });
           }
-          if (
-            fetcher &&
-            webView &&
-            hasDocumentKey &&
-            documentKey !== probeDocumentKey(linuxDoDocumentRef.current.probe)
-          ) {
-            cancelLinuxDoEgressProbe('navigation');
-            const parentTrace = currentLinuxDoVerificationTrace('open');
-            linuxDoDocumentRef.current.probe = {
-              phase: 'active',
-              documentKey,
-              probe: startCloudflareEgressProbe({
-                fetcher,
-                userAgent,
-                documentKey,
-                parentTraceId: parentTrace.traceId,
-                probeId: `${parentTrace.traceId}-egress-${++linuxDoEgressSequenceRef.current}`,
-                injectJavaScript: (script) => webView.injectJavaScript(script)
-              })
-            };
-          }
-          if (hasDocumentKey) {
+          if (parsedDocument && webViewKey !== undefined) {
+            const currentDoc = linuxDoDocumentRef.current;
+            const priorPage = observedLinuxDoPage(currentDoc.observation);
+            const currentProbe = currentDoc.probe;
+            const sameObservedDocument =
+              priorPage !== null && priorPage.documentInstance === parsedDocument.documentInstance;
+            const sameActiveProbe =
+              currentProbe.phase === 'active' && currentProbe.documentInstance === parsedDocument.documentInstance;
+            const isDocumentChange =
+              (priorPage !== null && !sameObservedDocument) || (currentProbe.phase === 'active' && !sameActiveProbe);
+            if (isDocumentChange) {
+              if (priorPage) currentDoc.retiredDocumentInstances.add(priorPage.documentInstance);
+              if (currentProbe.phase !== 'empty')
+                currentDoc.retiredDocumentInstances.add(currentProbe.documentInstance);
+              if (canContinueAfterChallenge(webViewKey, parsedDocument.pathname)) {
+                continueAfterChallenge(parsedDocument.pathname);
+                if (currentDoc.automatic.phase !== 'unarmed') currentDoc.automatic.expectedPathname = undefined;
+                if (currentProbe.phase === 'active') cancelLinuxDoEgressProbe('navigation', true, 'preserve');
+              } else if (currentProbe.phase === 'active') {
+                cancelLinuxDoEgressProbe('navigation', true, 'revoke', 'revoked-document-change');
+              } else {
+                revokeAutomatic('revoked-document-change');
+              }
+            } else if (currentDoc.automatic.phase !== 'unarmed' && currentDoc.automatic.expectedPathname) {
+              if (parsedDocument.pathname === currentDoc.automatic.expectedPathname) {
+                currentDoc.automatic.expectedPathname = undefined;
+              } else {
+                revokeAutomatic('revoked-document-change');
+              }
+            }
+            if (fetcher && webView && !sameActiveProbe) {
+              const parentTrace = currentLinuxDoVerificationTrace('open');
+              linuxDoDocumentRef.current.probe = {
+                phase: 'active',
+                documentKey: parsedDocument.documentKey,
+                documentInstance: parsedDocument.documentInstance,
+                documentClock: parsedDocument.documentClock,
+                probe: startCloudflareEgressProbe({
+                  fetcher,
+                  userAgent,
+                  documentKey: parsedDocument.documentKey,
+                  parentTraceId: parentTrace.traceId,
+                  probeId: `${parentTrace.traceId}-egress-${++linuxDoEgressSequenceRef.current}`,
+                  injectJavaScript: (script) => webView.injectJavaScript(script)
+                })
+              };
+            }
             linuxDoDocumentRef.current.mainSiteEntered = true;
             linuxDoDocumentRef.current.observation = {
               phase: 'observed',
               page: {
-                documentKey,
+                documentKey: parsedDocument.documentKey,
+                documentInstance: parsedDocument.documentInstance,
+                documentClock: parsedDocument.documentClock,
+                pathname: parsedDocument.pathname,
                 pageStatus,
                 hasChallengeMarker,
-                hasSessionInitialization: data.hasSessionInitialization === true,
+                hasSessionInitialization,
                 at: Date.now()
               }
             };
@@ -1357,14 +1592,17 @@ export function useVerificationController({
       }
     },
     [
+      canContinueAfterChallenge,
       canOpenLinuxDoPanel,
       cancelLinuxDoEgressProbe,
       commitLinuxDoWebViewUserAgent,
+      continueAfterChallenge,
       currentLinuxDoVerificationTrace,
       fetcher,
       linuxDoWebViewRef,
       linuxDoWebViewSessionRef,
       isLinuxDoSurfaceVisible,
+      revokeAutomatic,
       tryLinuxDoPostChallengeCheck
     ]
   );
@@ -1603,8 +1841,7 @@ export function useVerificationController({
   );
 
   const checkLinuxDoCookie = useCallback(async () => {
-    const automatic = linuxDoDocumentRef.current.automatic;
-    if (automatic.phase !== 'unarmed') automatic.phase = 'consumed';
+    revokeAutomatic('revoked-manual');
     const session = recoverySessionRef.current;
     if (session) return checkRecovery(session);
     if (!canOpenLinuxDoPanel() || !isLinuxDoSurfaceVisible()) return;
@@ -1767,6 +2004,7 @@ export function useVerificationController({
     setLoadingLinuxDoPage,
     notify,
     reconcileAccountStatus,
+    revokeAutomatic,
     setChecking,
     setLinuxDoWebViewError,
     showLinuxDoVerification,

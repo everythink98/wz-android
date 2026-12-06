@@ -1,5 +1,6 @@
 import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import {
   beginNativeTestReportRun,
@@ -23,9 +24,7 @@ export const RELEASE_REQUIRED_TRACKED_INPUTS = Object.freeze([
   'patches/react-native-pager-view+9.0.7.patch',
   'patches/react-native+0.88.1.patch',
   'patches/react-native-webview+14.0.1.patch',
-  'plugins/withAndroidGradleJvmMemory.js',
   'src/ui/composer/css.d.ts',
-  'tests/tooling/android-gradle-jvm-memory-plugin.test.ts',
   'vitest.config.mts'
 ]);
 
@@ -82,17 +81,78 @@ export function signingReleaseChildEnv(unsigned, release) {
   return child;
 }
 
-export function assertReleaseNodeVersion(version) {
-  const match = /^(22|24|26)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u.exec(String(version));
-  if (
-    !match ||
-    match[0] !== version ||
-    (match[1] === '22' && (Number(match[2]) < 22 || (Number(match[2]) === 22 && Number(match[3]) < 2))) ||
-    (match[1] === '24' && Number(match[2]) < 15)
-  ) {
-    throw new Error(
-      `正式发布要求 Node >=22.22.2 <23 || >=24.15.0 <25 || >=26 <27（推荐 Node 24 LTS），当前为 ${version || 'unknown'}。`
-    );
+const defaultPackageJsonPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'package.json');
+
+function readReleaseNodeEngineRange(packageJsonPath = defaultPackageJsonPath) {
+  const pkg = JSON.parse(readFileSync(packageJsonPath, 'utf8'));
+  const range = typeof pkg?.engines?.node === 'string' ? pkg.engines.node.trim() : '';
+  if (!range) {
+    throw new Error('package.json 缺少 engines.node 版本范围。');
+  }
+  return range;
+}
+
+function parseStrictSemver(version) {
+  if (typeof version !== 'string') {
+    return null;
+  }
+  const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u.exec(version);
+  return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : null;
+}
+
+function compareSemver(left, right) {
+  for (let index = 0; index < 3; index += 1) {
+    if (left[index] !== right[index]) {
+      return left[index] - right[index];
+    }
+  }
+  return 0;
+}
+
+function parseNodeEngineComparator(token, range) {
+  const match = /^(>=|<=|>|<|=)(0|[1-9]\d*)(?:\.(0|[1-9]\d*)(?:\.(0|[1-9]\d*))?)?$/u.exec(token);
+  if (!match) {
+    throw new Error(`无法解析 package.json 的 engines.node 范围：${range}`);
+  }
+  const op = match[1];
+  const major = Number(match[2]);
+  const minor = match[3] === undefined ? undefined : Number(match[3]);
+  const patch = match[4] === undefined ? undefined : Number(match[4]);
+  const lower = [major, minor ?? 0, patch ?? 0];
+  if (op === '>=') return (version) => compareSemver(version, lower) >= 0;
+  if (op === '<') return (version) => compareSemver(version, lower) < 0;
+  if (op === '<=') {
+    if (patch !== undefined) return (version) => compareSemver(version, lower) <= 0;
+    const upper = minor !== undefined ? [major, minor + 1, 0] : [major + 1, 0, 0];
+    return (version) => compareSemver(version, upper) < 0;
+  }
+  if (op === '>') {
+    if (patch !== undefined) return (version) => compareSemver(version, lower) > 0;
+    const next = minor !== undefined ? [major, minor + 1, 0] : [major + 1, 0, 0];
+    return (version) => compareSemver(version, next) >= 0;
+  }
+  if (patch !== undefined) return (version) => compareSemver(version, lower) === 0;
+  if (minor !== undefined) return (version) => version[0] === major && version[1] === minor;
+  return (version) => version[0] === major;
+}
+
+function parseNodeEngineRange(range) {
+  const branches = range.split('||').map((part) => part.trim());
+  if (branches.length === 0 || branches.some((branch) => !branch)) {
+    throw new Error(`无法解析 package.json 的 engines.node 范围：${range}`);
+  }
+  return branches.map((branch) => branch.split(/\s+/u).map((token) => parseNodeEngineComparator(token, range)));
+}
+
+export function assertReleaseNodeVersion(version, nodeRange = readReleaseNodeEngineRange()) {
+  const range = String(nodeRange || '').trim();
+  if (!range) {
+    throw new Error('package.json 缺少 engines.node 版本范围。');
+  }
+  const branches = parseNodeEngineRange(range);
+  const parsed = parseStrictSemver(version);
+  if (!parsed || !branches.some((branch) => branch.every((matches) => matches(parsed)))) {
+    throw new Error(`正式发布要求 Node ${range}（推荐 Node 24 LTS），当前为 ${version || 'unknown'}。`);
   }
 }
 
@@ -186,9 +246,7 @@ export function runReleaseBuildStages({ androidDir, builtAbis, ordinaryEnv, rele
       '-jar',
       'gradle/wrapper/gradle-wrapper.jar',
       '--no-daemon',
-      ':app:clean',
       task,
-      ':app:compileReleaseKotlin',
       ...nativeTest.args.filter((arg) => !arg.startsWith('-PreactNativeArchitectures=')),
       ...commonArgs
     ],

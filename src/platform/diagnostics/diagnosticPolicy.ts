@@ -578,6 +578,23 @@ const categoricalFieldValues = {
     'renderer-gone',
     'load-timeout'
   ),
+  autoCheckReason: closedValues(
+    'armed',
+    'continued-after-challenge',
+    'waiting-probe',
+    'triggered',
+    'revoked-navigation',
+    'revoked-document-change',
+    'revoked-close',
+    'revoked-refresh',
+    'revoked-background',
+    'revoked-error',
+    'revoked-manual',
+    'revoked-scope',
+    'skipped-unfocused',
+    'skipped-probe-stopped',
+    'skipped-stale-callback'
+  ),
   probeNativeFailure: closedValues(
     'none',
     'document-mismatch',
