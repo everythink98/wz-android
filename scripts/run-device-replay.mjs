@@ -422,7 +422,7 @@ async function runDeviceReplayCore(options, slotReleases) {
     let cleanupOutcome = { kind: 'none' };
     try {
       if (isSensitiveReplay(replayFile)) {
-        const result = runSensitiveReplay({
+        const result = await runSensitiveReplay({
           replayFile,
           replaySession,
           deviceSerial: device.id,

@@ -1536,14 +1536,14 @@ describe('Android release evidence guards', () => {
     }
   );
 
-  const runSens = (file: string, run: (a: string[], o?: { timeout?: number }) => string, extra?: string) => {
+  const runSens = async (file: string, run: (a: string[], o?: { timeout?: number }) => string, extra?: string) => {
     const dir = mkdtempSync(path.join(tmpdir(), 'wz-sens-'));
     const replayFile = extra === undefined ? path.join(rootDir, file) : path.join(dir, path.basename(file));
     if (extra !== undefined) writeFileSync(replayFile, `${readProjectFile(file)}${extra}\n`);
     const junitPath = path.join(dir, 'result.xml');
     try {
       const cfg = { replayFile, replaySession: 'c', deviceSerial: 'c', appPackage: 'com.wz.reader', artifactsDir: dir };
-      const r = runSensitiveReplay({ ...cfg, junitPath, runAgentDevice: run, cwd: rootDir });
+      const r = await runSensitiveReplay({ ...cfg, junitPath, runAgentDevice: run, cwd: rootDir });
       const code = (r.error as Error & { code?: string })?.code;
       const summary = JSON.parse(readFileSync(path.join(dir, 'result.json'), 'utf8'));
       const junit = readFileSync(junitPath, 'utf8');
@@ -1553,7 +1553,7 @@ describe('Android release evidence guards', () => {
     }
   };
 
-  it('routes all 7 official sensitive replays and rejects non-allowlisted syntax', () => {
+  it('routes all 7 official sensitive replays and rejects non-allowlisted syntax', async () => {
     const devNames =
       'feed-gesture-priority,feed-source-controls,library-return,more-readonly,notifications-readonly,search-multi-source'.split(
         ','
@@ -1585,7 +1585,7 @@ describe('Android release evidence guards', () => {
       'screenshot x.png|press label="${UNKNOWN}"|press label="${RIGHT_X}"|context recordVideo=true|env SECRET=p|env RIGHT_X=0|env RIGHT_X=abc|gesture pan 100 200 abc 0 250|gesture swipe left|is visible id="main-tab-feed"|fill label="账号" p|fill id="search-query" PRIVATE_CANARY|fill id="account-site-linuxdo" codex|fill text="search-query" codex|keyboard show|wait 9000';
     for (const bad of bads.split('|')) {
       const run = vi.fn();
-      const res = runSens('tests/device/more-readonly.ad', run, `\n${bad}`);
+      const res = await runSens('tests/device/more-readonly.ad', run, `\n${bad}`);
       expect([res.code, run.mock.calls.length, res.junit.includes('failures="1"')]).toEqual([
         'INVALID_SCRIPT',
         0,
@@ -1594,7 +1594,108 @@ describe('Android release evidence guards', () => {
     }
   });
 
-  it('classifies panel causality, tri-state probes, wait reasons, strict is checks and shared deadlineAt', () => {
+  it.each([
+    ['feed-source-controls', 5],
+    ['feed-gesture-priority', 16],
+    ['more-readonly', 5]
+  ] as const)(
+    'rechecks the covered assertion in %s at step %i after the panel closes itself',
+    async (journey, step) => {
+      const file = `tests/device/${journey}.ad`;
+      const { steps } = sensitiveReplayPlan(readProjectFile(file), 'com.wz.reader');
+      const target = steps[step - 1][1];
+      let waits = 0;
+      let visiblePolls = 0;
+      const executedInputs: string[][] = [];
+      const res = await runSens(file, (args) => {
+        if (args[0] === 'is' && args[1] === 'visible') {
+          return ok({ pass: args[2] === 'id="login-webview-content"' ? visiblePolls-- > 0 : true });
+        }
+        if (args[0] === 'wait' && args[1] === target && ++waits === 1) {
+          visiblePolls = 2;
+          return errOut('COMMAND_FAILED', 'covered', {
+            reason: target === 'stable' ? 'wait_stable_timeout' : 'wait_deadline_exceeded'
+          });
+        }
+        if (['press', 'gesture'].includes(args[0])) executedInputs.push(args.slice(0, args.indexOf('--session')));
+        return ok({ pass: true });
+      });
+      expect(res.tuple).toEqual([undefined, 'none', 'passed']);
+      expect(res.summary.steps[step - 1].panelState).toBe('linuxdo-read-recovery-cleared');
+      expect(res.junit).toContain('failures="0" skipped="0"');
+      expect(waits).toBe(steps.filter(([command, selector]) => command === 'wait' && selector === target).length + 1);
+      expect(executedInputs).toEqual(steps.filter(([command]) => ['press', 'gesture'].includes(command)));
+    }
+  );
+
+  it('executes the original gesture once when a panel seen before dispatch closes itself', async () => {
+    const file = 'tests/device/feed-gesture-priority.ad';
+    const { steps } = sensitiveReplayPlan(readProjectFile(file), 'com.wz.reader');
+    let panelReads = 0;
+    let panelVisible = false;
+    const gestures: string[][] = [];
+    const res = await runSens(file, (args) => {
+      if (args[0] === 'is' && args[1] === 'visible') {
+        if (args[2] === 'id="login-webview-content"') panelVisible = panelReads-- > 0;
+        return ok({ pass: panelVisible });
+      }
+      if (args[0] === 'wait' && args[1] === 'id="feed-outcome-data-v2ex-all"') panelReads = 1;
+      if (args[0] === 'gesture') {
+        expect(panelVisible).toBe(false);
+        gestures.push(args.slice(0, args.indexOf('--session')));
+      }
+      return ok({ pass: true });
+    });
+    expect(res.r.error).toBeUndefined();
+    expect(gestures).toEqual(steps.filter(([command]) => command === 'gesture'));
+  });
+
+  it('fails the original assertion if it is still false after the panel closes', async () => {
+    let checks = 0;
+    let panelVisible = false;
+    const result = await runSens('tests/device/search-multi-source.ad', ([command, predicate, selector]) => {
+      if (command === 'is' && predicate === 'text') {
+        panelVisible = ++checks === 1;
+        return ok({ pass: false });
+      }
+      if (command === 'is' && predicate === 'visible') {
+        if (selector === 'id="linuxdo-read-recovery-close"') {
+          panelVisible = false;
+          return ok({ pass: true });
+        }
+        return ok({ pass: panelVisible });
+      }
+      return ok();
+    });
+    expect(checks).toBe(2);
+    expect(result.tuple).toEqual(['COMMAND_FAILED', 'linuxdo-read-recovery-cleared', '步骤未验完']);
+  });
+
+  it.each([
+    [0, 30_000],
+    [239_500, 500]
+  ])(
+    'bounds panel waiting after %i ms of the journey and leaves the covered input untouched',
+    async (elapsed, budget) => {
+      vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+      try {
+        const run = vi.fn(([command]: string[]) => {
+          if (command === 'open') vi.advanceTimersByTime(elapsed);
+          return ok({ pass: true });
+        });
+        const replay = runSens('tests/device/more-readonly.ad', run);
+        await vi.runAllTimersAsync();
+        const result = await replay;
+        expect(performance.now()).toBe(elapsed + budget);
+        expect(result.code).toBe('BLOCKED_BY_ENV');
+        expect(run.mock.calls.some(([[command]]) => command === 'press')).toBe(false);
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+  );
+
+  it('classifies panel causality, tri-state probes, wait reasons, strict is checks and shared deadlineAt', async () => {
     const canaries = ['cf-chl-widget-CANARY', 'Verifying...', 'PRIVATE_WEBVIEW_CANARY'];
     const ct = canaries.join(' ');
     const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
@@ -1607,8 +1708,7 @@ describe('Android release evidence guards', () => {
     ].map((n) => `tests/device/${n}.ad`);
     const lo = 'tests/device-logged-out/logged-out-readonly.ad';
     const cSel = 'id="login-webview-content"';
-    let now = 0;
-    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
     try {
       const panelRes = (kind: string, sel: string, hit: boolean) => {
         if (kind === 'inline' || (kind === 'after-in' && hit)) return ok({ pass: true, details: ct });
@@ -1628,10 +1728,14 @@ describe('Android release evidence guards', () => {
         if (kind === 'deadline' && a[0] === 'wait' && s.touched)
           return ((s.hit = true), failWith('COMMAND_FAILED', ct, { reason: 'wait_deadline_exceeded' }));
         if (kind === 'invalidWait' && a[0] === 'wait') return ((s.hit = true), failWith('INVALID_ARGS', 'bad'));
-        if (kind === 'press' && a[0] === 'press' && a[1] === 'id="account-site-linuxdo"')
+        if (kind === 'press' && a[0] === 'press' && a[1] === 'id="account-site-linuxdo"') {
+          s.hit = true;
           return failWith('ELEMENT_NOT_FOUND', ct);
-        if (kind === 'isFail' && a[0] === 'is' && a[1] === 'text')
+        }
+        if (kind === 'isFail' && a[0] === 'is' && a[1] === 'text') {
+          s.hit = true;
           return failWith('COMMAND_FAILED', ct, { reason: 'predicate_failed' });
+        }
         if (kind === 'isEmpty' && a[0] === 'is' && a[1] === 'text') return ok({});
         return ok({ raw: ct });
       };
@@ -1642,8 +1746,8 @@ describe('Android release evidence guards', () => {
         [gest, 'gesture', false, 'modal', 'waitTo', ['BLOCKED_BY_ENV', `${modP}-intercepting`, '手势未验完']],
         [gest, 'gesture', true, 'after-in', 'waitTo', ['TIMEOUT', `${inP}-after-timeout`, '手势未验完']],
         [gest, 'gesture', true, 'after-mod', 'waitTo', ['TIMEOUT', `${modP}-after-timeout`, '手势未验完']],
-        [more, null, false, 'modal', 'press', ['ELEMENT_NOT_FOUND', `${modP}-after-failure`, '步骤未验完']],
-        [search, null, false, 'inline', 'isFail', ['COMMAND_FAILED', `${inP}-after-failure`, '步骤未验完']],
+        [more, null, false, 'after-mod', 'press', ['ELEMENT_NOT_FOUND', `${modP}-after-failure`, '步骤未验完']],
+        [search, null, false, 'after-in', 'isFail', ['COMMAND_FAILED', `${inP}-after-failure`, '步骤未验完']],
         [lo, null, false, 'none', 'ok', [undefined, 'none', 'passed']],
         [gest, 'gesture', true, 'after-in', 'deadline', ['COMMAND_FAILED', `${inP}-after-timeout`, '手势未验完']],
         [ctrl, null, false, 'after-in', 'invalidWait', ['INVALID_ARGS', `${inP}-after-failure`, '步骤未验完']],
@@ -1657,11 +1761,16 @@ describe('Android release evidence guards', () => {
         const s = { touched: false, hit: false };
         const probes: string[] = [];
         let sawTouch = false;
-        const res = runSens(file, (a) => {
+        let failedPresses = 0;
+        const replay = runSens(file, (a) => {
           if (a[0] === 'is' && a[1] === 'visible') return (probes.push(a[2]), panelRes(pKind, a[2], s.hit));
           if (touchCmd && a[0] === touchCmd) sawTouch = true;
+          if (sKind === 'press' && a[0] === 'press' && a[1] === 'id="account-site-linuxdo"') failedPresses++;
           return stepRes(sKind, a, s);
         });
+        await vi.runAllTimersAsync();
+        const res = await replay;
+        if (sKind === 'press') expect(failedPresses).toBe(1);
         if (touchCmd) expect(sawTouch).toBe(expTouch);
         expect([probes.includes('id="linuxdo-read-recovery"'), ...res.tuple]).toEqual([false, ...exp]);
         if (exp[0]) expect(res.junit).toContain(`message="${exp[0]}" type="${exp[1]}">verdict=${exp[2]}`);
@@ -1672,6 +1781,8 @@ describe('Android release evidence guards', () => {
         expect(res.files.some((f) => /\.(?:png|mp4)$|overflow|divergence/.test(f))).toBe(false);
       }
 
+      let now = 0;
+      vi.spyOn(performance, 'now').mockImplementation(() => now);
       const opts = { cwd: rootDir, capture: true, echoCapture: false, env: {} };
       const probeAt = (run: (a: string[], o?: { timeout?: number }) => string) =>
         probeVerificationPanel({ flags: ['--json'], options: opts, deadlineAt: 1000, runAgentDevice: run });
@@ -1693,7 +1804,7 @@ describe('Android release evidence guards', () => {
         const run = vi.fn((a: string[]) =>
           a[0] === 'open' ? ((now = openAt), ok()) : a[0] === 'wait' && waitOut ? ((now = 240001), waitOut) : ok()
         );
-        const res = runSens(more, run);
+        const res = await runSens(more, run);
         const seen = run.mock.calls.map(([a]) => a[0]);
         expect([res.code, res.r.panelState, res.summary.panelState, seen]).toEqual([
           expCode,
@@ -1704,7 +1815,7 @@ describe('Android release evidence guards', () => {
         expect(res.junit).toContain('type="unknown"');
       }
     } finally {
-      clock.mockRestore();
+      vi.useRealTimers();
       log.mockRestore();
       errLog.mockRestore();
     }
@@ -1905,7 +2016,7 @@ describe('Android release evidence guards', () => {
     );
   });
 
-  it('bounds atomic waits by the remaining journey deadline and closes once without retrying', () => {
+  it('bounds atomic waits by the remaining journey deadline and closes once without retrying', async () => {
     const directory = mkdtempSync(path.join(tmpdir(), 'wz-sensitive-deadline-'));
     const replayFile = path.join(directory, 'more-readonly.ad');
     let now = 0;
@@ -1921,7 +2032,7 @@ describe('Android release evidence guards', () => {
     });
     try {
       writeFileSync(replayFile, readProjectFile('tests/device/more-readonly.ad'));
-      const result = runSensitiveReplay({
+      const result = await runSensitiveReplay({
         replayFile,
         replaySession: 'controlled',
         deviceSerial: 'controlled-device',
@@ -1944,13 +2055,14 @@ describe('Android release evidence guards', () => {
     { outcome: 'a confirmed account after 64 seconds', elapsed: 165_000, terminalAfter: 64_000, error: null },
     { outcome: 'a confirmed account after the deadline', elapsed: 181_000, terminalAfter: 64_000, error: 'TIMEOUT' },
     { outcome: 'an account that stays unknown', elapsed: 165_000, terminalAfter: Infinity, error: 'TIMEOUT' }
-  ])('spends the remaining logged-out journey budget on $outcome', ({ elapsed, terminalAfter, error }) => {
+  ])('spends the remaining logged-out journey budget on $outcome', async ({ elapsed, terminalAfter, error }) => {
     const directory = mkdtempSync(path.join(tmpdir(), 'wz-sensitive-account-'));
     const junitPath = path.join(directory, 'result.xml');
     let now = 0;
     let refreshing = false;
     const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
     const run = vi.fn((args: string[]) => {
+      if (args[0] === 'is' && args[1] === 'visible') return ok({ pass: false });
       if (args[0] === 'press' && args[1] === 'label="刷新账号"') {
         now = elapsed;
         refreshing = true;
@@ -1964,7 +2076,7 @@ describe('Android release evidence guards', () => {
       return JSON.stringify({ success: true });
     });
     try {
-      const result = runSensitiveReplay({
+      const result = await runSensitiveReplay({
         replayFile: path.join(rootDir, 'tests/device-logged-out/logged-out-readonly.ad'),
         replaySession: 'controlled',
         deviceSerial: 'controlled-device',
@@ -1974,7 +2086,7 @@ describe('Android release evidence guards', () => {
         runAgentDevice: run,
         cwd: rootDir
       });
-      const commands = run.mock.calls.map(([args]) => args);
+      const commands = run.mock.calls.map(([args]) => args).filter(([command]) => command !== 'is');
       const refresh = commands.findIndex(
         ([command, selector]) => command === 'press' && selector === 'label="刷新账号"'
       );
@@ -1997,7 +2109,7 @@ describe('Android release evidence guards', () => {
     }
   });
 
-  it('bounds the fixed logged-out delay by the remaining deadline without changing its command shape', () => {
+  it('bounds the fixed logged-out delay by the remaining deadline without changing its command shape', async () => {
     const directory = mkdtempSync(path.join(tmpdir(), 'wz-sensitive-delay-'));
     const replayFile = path.join(directory, 'logged-out-readonly.ad');
     let now = 0;
@@ -2016,7 +2128,7 @@ describe('Android release evidence guards', () => {
         'context platform=android\ncontext timeout=240000\ncontext retries=0\nenv APP_ID=com.wz.reader\n' +
           'open ${APP_ID} --relaunch\nwait 8000\nkeyboard dismiss\n'
       );
-      const result = runSensitiveReplay({
+      const result = await runSensitiveReplay({
         replayFile,
         replaySession: 'controlled',
         deviceSerial: 'controlled-device',

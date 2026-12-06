@@ -17,18 +17,17 @@ Agent Live 在保留真实登录态的 Android App 上验证动态来源、系�
 
 - **设备与根状态**：每个场景从可确认根状态开始；仅冷启动/重启本身是 oracle 时才 relaunch。严禁卸载、清 App 数据/Cookie/登录态、退出账号或重置模拟器；保留数据设备仅允许覆盖安装并核对 `firstInstallTime` 不变。
 - **语义定位**：优先用可见文案、accessibility role/label 与稳定 `testID`；仅明确要求物理触控几何的场景（如 `LIVE-NAV-01`、`LIVE-READ-06` 慢横拖）允许从当前匹配设备 hierarchy 推导坐标并在结束恢复根状态，坐标步骤不得录成 tracked `.ad`。
-- App 内原站 WebView 出现普通 Cloudflare checkbox 时按下文自动恢复协议处理，不暂停整轮，也不在运行中等待用户。登录表单、账号授权、一次性验证码、选图/文字题或其他交互式 CAPTCHA 仍是人工边界；只阻塞对应来源，随后继续其他独立场景。
+- 原站验证按下文「CF 验证与无人值守」结算。当前来源受阻时继续其他独立场景。
 - **目标与取证**：用户提供主题 URL 时，以 `exp+wz-android://open-topic?url=<encoded>` 直达 App 详情，不得用搜索或相似帖子替代；无合格动态目标记 `NOT_VERIFIED`。凭据、登录/认证、代理配置页禁止截图与导出 UI hierarchy，仅记脱敏状态摘要；普通页若意外暴露敏感值立即停止并删除相关运行产物。
 - **永久排除**：编辑或删除已有历史内容/他人内容/无法清理的临时内容；NodeSeek「反对」；备份上云；真实发送含图草稿；清除登录、卸载、清数据或重置设备；未经当次授权的正式更新确认安装（只读/取消与受控验证见 `LOCAL-UPDATE-01`）。
 - **逐次授权门禁**：先完成并汇报全部非远端写入场景，再逐项请求本次授权。`LIVE-ACCOUNT-03`、`LIVE-WRITE-01` 至 `LIVE-WRITE-03` 与 `LIVE-WRITE-05`（含三站图片上传草稿，即使不发送亦按远端写入处理）仅对当次同意的对象与动作有效，不跨任务延续；未回复/拒绝/未列入项记 `NOT_VERIFIED`。可逆写操作须记录初态、恢复并刷新核对；不可逆操作只提交一次，结果不明确时不得重试。NodeSeek 获准发帖/回复/编删优先在 App 内原站确认并使用「沙盒」测试分区（不硬编码 category ID），使用唯一中文标识并在结束清理确认；本机收藏/关注、图片保存、备份导入导出、代理和外观变更不属于远端写入，有初态者须恢复。
 
-### Cloudflare checkbox 自动恢复协议
+### CF 验证与无人值守
 
-1. 只在 App 自己打开的目标站 WebView 中操作，并同时确认 Cloudflare challenge 上下文、唯一可用的 checkbox role，以及 `Verify you are human` 或语义等价 label。每次操作前重新获取 snapshot，只按语义 ref 点击一次；禁止坐标、图像猜点、DOM 注入、Cookie 导出或独立浏览器旁路。
-2. 点击后按 UI 状态有界等待，最长 30 秒，不用固定长 sleep。checkbox 消失且目标页开始加载后，调用 App-owned canonical 检测动作：NodeSeek 等待 `nodeseek-login-webview-settled` 后点「检测登录」，linux.do 在验证页点「检测并继续」；不能以 checkbox 被点击、WebView 空白或页面看似正常代替账号/clearance 结论。
-3. canonical 检测成功后，只恢复触发验证的原始 Query 一次，并等待该请求自己的 `data/empty/partial/error/auth` outcome；不得重跑整套场景或自动重放任何写请求。
-4. checkbox 不唯一、没有语义节点、30 秒内未通过、canonical 检测仍返回 `verification-required`，或页面升级为登录、授权、一次性验证码及其他交互式挑战时，不继续猜测或重复点击。保存不含凭据的最小证据，将对应来源的数据轴记 `BLOCKED_BY_ENV`，跳过该来源后续依赖场景并继续其余场景；只在整轮汇报中说明需要用户恢复会话，不在中途等待回复。
-5. 全程不得清 Cookie、退出账号、卸载、重置设备或自动提交登录表单。远端写操作仍受逐次授权门禁约束，验证恢复不得让既有写请求自动重放。
+1. 原站验证页打开后，如果网页仍在自动检查，最多等 30 秒确认是否放行。明确要求人工点框、登录、授权或输入验证码时，交由在场测试人员操作。无人接手就立即结算当前场景。
+2. 人工完成验证或网页自行放行后，由 App 确认访问已恢复。需要手动检测时，MCP 可以操作 App 的「检测并继续」等检测按钮。核对仍有效的原只读请求只继续一次，并等待该请求自己的结果。已取消的操作不得收到旧结果，写请求不得自动重放。
+3. 需要人工操作但无人接手，或自动检查超时且原站仍在拦截时，只将受阻场景的外部数据轴记为 `BLOCKED_BY_ENV`。记录来源、场景和脱敏原因，通过 App 的关闭或返回退出验证页。回到可确认的界面后，跳过依赖同一受阻会话的用例，继续其他来源和本地用例。如果无法安全返回，记录设备端阻塞，继续可独立执行的离线检查。整轮结束后汇报待复验项，会话恢复后只补跑这些场景。
+4. App 没有打开应有的验证面板、面板意外关闭，或确认放行后原只读请求仍未恢复，均按 App 流程失败记录。验证页只保留脱敏摘要。
 
 ## 结算三轴与唯一 Probe Owner
 
@@ -60,7 +59,7 @@ Agent Live 在保留真实登录态的 Android App 上验证动态来源、系�
 ### LIVE-READ-01 四站 Feed 与 Topic
 
 - **能力与自动化基线**：`FEED-01/02`、`TOPIC-01`、`NAV-02/03`（NodeSeek security 恢复另覆盖 `TOPIC-01/02`、共享 `ACCOUNT-01/02`）。静态控件与终态由 `tests/device/feed-source-controls.ad` 覆盖，本场景负责真实四站数据与正文。
-- **步骤与 oracle**：逐站切换 V2EX、linux.do、NodeSeek、妖火等待明确 outcome，有数据时各打开一帖验证来源/标题/作者/正文或明确错误态，返回保持原来源与列表态；数据轴逐站报告。NodeSeek security 恢复另用匹配普通 APK 直达 `https://www.nodeseek.com/post-832584-1` 与 `https://www.nodeseek.com/post-863650-1`，核对真实标题/正文/结算与返回（千图帖正文可读后不等全部图片）；自然出现 `NodeSeek | security check` 时按人工接手流程验收。以原请求读到目标正文为通过，打开 WebView 或收到 HTTP 200 均不足以通过。分别记录超时、403 和用户取消。未自然触发时只将该分支记为 `NOT_VERIFIED`，保留缓存与登录态。
+- **步骤与 oracle**：逐站切换 V2EX、linux.do、NodeSeek、妖火等待明确 outcome，有数据时各打开一帖验证来源/标题/作者/正文或明确错误态，返回保持原来源与列表态；数据轴逐站报告。NodeSeek security 恢复另用匹配普通 APK 直达 `https://www.nodeseek.com/post-832584-1` 与 `https://www.nodeseek.com/post-863650-1`，核对真实标题/正文/结算与返回（千图帖正文可读后不等全部图片）；自然出现 `NodeSeek | security check` 时按「CF 验证与无人值守」验收。以原请求读到目标正文为通过，打开 WebView 或收到 HTTP 200 均不足以通过。分别记录超时、403 和用户取消。未自然触发时只将该分支记为 `NOT_VERIFIED`，保留缓存与登录态。
 
 ### LIVE-FEED-01 来源导航连续反馈
 
@@ -94,7 +93,7 @@ Agent Live 在保留真实登录态的 Android App 上验证动态来源、系�
 ### LIVE-READ-04 NodeSeek 用户名内导航与 UID 归一
 
 - **能力与前置**：`TOPIC-02/03`、`USER-01`、`NAV-02`（共享 `USER-02`、`LIBRARY-02`、`NAV-03`）。须身份匹配、NodeSeek 已确认登录且目标链接存在有效 href，否则记 `BLOCKED_BY_ENV`/`NOT_VERIFIED`。
-- **步骤与 oracle**：直达 `https://www.nodeseek.com/post-832584-1`，依次点正文 `@lcy0828`、正文 `@xy`、回复 `@Tokin` 及 `/space/1414` 的 `@男朋友`（每 username 至多一次 resolver，`/space/1414` 零 resolver，禁连点预取）。每次均保持 `com.wz.reader` 前台进入 `user-screen-loaded`（不拉起外部浏览器）；`@xy` 归一到 exact canonical UID `8052`，Profile/分页/关注目标只用数字 UID；解析中不显关注，无匹配/网络/429 留 App 显可刷新错误与显式「原站」（零自动重试/外开）。每次 Android Back 回原帖原位。全程只读；遇 Cloudflare/交互挑战交由用户完成，完成后只恢复原 User Query 一次。
+- **步骤与 oracle**：直达 `https://www.nodeseek.com/post-832584-1`，依次点正文 `@lcy0828`、正文 `@xy`、回复 `@Tokin` 及 `/space/1414` 的 `@男朋友`（每 username 至多一次 resolver，`/space/1414` 零 resolver，禁连点预取）。每次均保持 `com.wz.reader` 前台进入 `user-screen-loaded`（不拉起外部浏览器）；`@xy` 归一到 exact canonical UID `8052`，Profile/分页/关注目标只用数字 UID；解析中不显关注，无匹配/网络/429 留 App 显可刷新错误与显式「原站」（零自动重试/外开）。每次 Android Back 回原帖原位。全程只读；遇 Cloudflare 或交互式挑战按「CF 验证与无人值守」结算。确认放行后，仍有效的原 User Query 只恢复一次。
 
 ### LIVE-READ-05 四站真实回复顺序
 
@@ -134,7 +133,7 @@ Agent Live 在保留真实登录态的 Android App 上验证动态来源、系�
 ### LIVE-ACCOUNT-01 三站账号状态
 
 - **能力与自动化基线**：`ACCOUNT-01/02/04`、`SEARCH-04`、`NOTIFY-01`。未登录态基线由独立 AVD 运行 `npm run test:device:logged-out`（`tests/device-logged-out/logged-out-readonly.ad`）覆盖；Native 交接与 hidden 排队由 `tests/ui/account/session-controller-browser-flow.test.tsx` 覆盖；未决边界见 [docs/code-cleanup-map.md](../../docs/code-cleanup-map.md)。
-- **Live 步骤与 oracle**：在底栏「我的」的账号中心刷新三站状态（登录/验证页只能从 App 内打开）。真实登录、授权、验证码及交互式挑战交由用户完成，Agent 不读/输/截图凭据；回 App 与重启后核对身份保持，取消/拒绝/过期状态明确且不混淆，返回后账号中心仍可操作。若同轮自然触发 linux.do Cloudflare，验证面板须保持到 WebView 挂载并交由用户完成验证后执行 canonical 检测，随后仅恢复原 Query 一次（后台 More 重渲染不得关闭；无自然 challenge 记 `NOT_VERIFIED`）。配合 `LIVE-READ-01` 核对 NodeSeek security 恢复前后身份一致（正文可读不改匿名态，临时失败不覆盖 confirmed 身份）。在身份已确认设备上展开 NodeSeek 概要等待主题/回复/鸡腿/星辰分别结算并核对收起重开无回退，再只读刷新 NodeSeek 消息未读总数（不点未读/不标已读/不发送）。
+- **Live 步骤与 oracle**：在底栏「我的」的账号中心刷新三站状态（登录/验证页只能从 App 内打开）。真实登录、授权、验证码及交互式挑战交由用户完成，Agent 不读/输/截图凭据；回 App 与重启后核对身份保持，取消/拒绝/过期状态明确且不混淆，返回后账号中心仍可操作。若同轮自然触发 linux.do Cloudflare，验证面板须保持到 WebView 挂载，后台 More 重渲染时也保持打开。按「CF 验证与无人值守」处理，确认放行后仅恢复原 Query 一次。未自然触发该分支记 `NOT_VERIFIED`。配合 `LIVE-READ-01` 核对 NodeSeek security 恢复前后身份一致（正文可读不改匿名态，临时失败不覆盖 confirmed 身份）。在身份已确认设备上展开 NodeSeek 概要等待主题/回复/鸡腿/星辰分别结算并核对收起重开无回退，再只读刷新 NodeSeek 消息未读总数（不点未读/不标已读/不发送）。
 
 ### LIVE-ACCOUNT-02 凭据与用户身份认证
 
@@ -203,7 +202,7 @@ Agent Live 在保留真实登录态的 Android App 上验证动态来源、系�
 
 ## 报告与门禁
 
-报告按能力 ID 与来源列出 Profile、场景、App flow / external data / 基础设施三轴状态、用户可见 oracle、证据位置、恢复结果与残留。确认功能失败始终阻断；受影响能力为 `BLOCKED_BY_ENV` 或 `NOT_VERIFIED` 时阻断，未受影响能力仅报风险。仅当场景不再依赖动态目标、模型判断或人工动作且能可靠恢复时，才迁入 `tests/device/`。
+报告按能力 ID 与来源列出 Profile、场景、App flow / external data / 基础设施三轴状态、用户可见 oracle、证据位置、恢复结果与残留。确认功能失败，以及受影响能力的 `BLOCKED_BY_ENV` 或 `NOT_VERIFIED`，均阻断相应验收结论。其余独立场景照常执行，未受影响能力的环境阻塞仅在报告中列为风险。仅当场景不再依赖动态目标、模型判断或人工动作且能可靠恢复时，才迁入 `tests/device/`。
 
 ## `LOCAL-UPDATE-01` 更新包复用与断点续传
 

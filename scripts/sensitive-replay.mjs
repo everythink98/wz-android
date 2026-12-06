@@ -34,6 +34,8 @@ const WAIT_TIMEOUT_REASONS = new Set(
   'wait_deadline_exceeded,wait_target_absent,wait_capture_stalled,wait_stable_timeout'.split(',')
 );
 const ABSENT_OR_HIDDEN_REASONS = new Set(['selector_not_found', 'predicate_failed']);
+const PANEL_CLEAR_TIMEOUT_MS = 30_000;
+const PANEL_POLL_MS = 500;
 
 export const canonicalPath = (targetPath) => {
   const resolved = path.resolve(targetPath);
@@ -201,7 +203,26 @@ export function probeVerificationPanel({ flags, options, deadlineAt, remaining, 
   return { kind: 'visible', panel: inlineClose.kind === 'visible' ? 'linuxdo-read-recovery' : 'login-webview-modal' };
 }
 
-export function runSensitiveReplay({
+// Only observe the App-owned panel. A missing panel still leaves the authored step to verify.
+async function waitForPanelToClose(panel, device) {
+  const deadlineAt = Math.min(device.deadlineAt, performance.now() + PANEL_CLEAR_TIMEOUT_MS);
+  while (panel.kind === 'visible') {
+    const remaining = Math.floor(deadlineAt - performance.now());
+    if (remaining <= 0) break;
+    await new Promise((resolve) => setTimeout(resolve, Math.min(PANEL_POLL_MS, remaining)));
+    if (performance.now() >= deadlineAt) break;
+    panel = probeVerificationPanel({ ...device, deadlineAt });
+  }
+  return panel;
+}
+
+function needsUncoveredInput([command, target]) {
+  // The logged-out journey explicitly accepts the App's close button as a target.
+  if (command === 'press') return !target.split(' || ').includes('label="关闭"');
+  return ['gesture', 'scroll', 'fill', 'find', 'back'].includes(command);
+}
+
+export async function runSensitiveReplay({
   replayFile,
   replaySession,
   deviceSerial,
@@ -251,39 +272,56 @@ export function runSensitiveReplay({
     plan = sensitiveReplayPlan(source, appPackage);
     failureVerdict = plan.steps.some(([command]) => command === 'gesture') ? '手势未验完' : '步骤未验完';
     const deadlineAt = started + plan.timeout;
+    const device = { flags, options, deadlineAt, runAgentDevice };
+    const execute = (args) => {
+      const remaining = Math.floor(deadlineAt - performance.now());
+      if (remaining <= 0) return { code: 'TIMEOUT', timeout: true };
+      if (args[0] === 'open') attemptedOpen = true;
+      try {
+        const command =
+          args[0] === 'wait' ? [...args.slice(0, -1), String(Math.min(Number(args.at(-1)), remaining))] : args;
+        const result = JSON.parse(runAgentDevice([...command, ...flags], { ...options, timeout: remaining }));
+        if (result?.success !== true) return parseReplayError(result);
+        if (args[0] === 'is' && result.data?.pass !== true)
+          return { code: 'COMMAND_FAILED', absent: result.data?.pass === false };
+      } catch (cause) {
+        return parseReplayError(cause);
+      }
+    };
     for (const [index, args] of plan.steps.entries()) {
       const before = performance.now();
-      let code;
+      let stepError;
       let stepPanel = 'none';
-      let panelResolved = false;
-      let timeoutFailure = false;
-      if (args[0] === 'gesture' || args[0] === 'scroll') {
-        const probe = probeVerificationPanel({ flags, options, deadlineAt, runAgentDevice });
-        if (probe.kind !== 'none') {
-          code = probe.kind === 'visible' ? 'BLOCKED_BY_ENV' : probe.code;
-          stepPanel = probe.kind === 'visible' ? `${probe.panel}-intercepting` : 'unknown';
-          panelResolved = true;
+      if (needsUncoveredInput(args)) {
+        const initial = probeVerificationPanel(device);
+        const panel = initial.kind === 'visible' ? await waitForPanelToClose(initial, device) : initial;
+        if (panel.kind !== 'none') {
+          stepError = { code: panel.kind === 'visible' ? 'BLOCKED_BY_ENV' : panel.code };
+          stepPanel = panel.kind === 'visible' ? `${panel.panel}-intercepting` : 'unknown';
+        } else if (initial.kind === 'visible') {
+          stepPanel = `${initial.panel}-cleared`;
         }
       }
-      const remaining = Math.floor(deadlineAt - performance.now());
-      if (!code && remaining <= 0) [code, timeoutFailure] = ['TIMEOUT', true];
-      else if (!code) {
-        if (args[0] === 'open') attemptedOpen = true;
-        try {
-          const command =
-            args[0] === 'wait' ? [...args.slice(0, -1), String(Math.min(Number(args.at(-1)), remaining))] : args;
-          const result = JSON.parse(runAgentDevice([...command, ...flags], { ...options, timeout: remaining }));
-          if (result?.success !== true) ({ code, timeout: timeoutFailure } = parseReplayError(result));
-          else if (args[0] === 'is' && result.data?.pass !== true) code = 'COMMAND_FAILED';
-        } catch (cause) {
-          ({ code, timeout: timeoutFailure } = parseReplayError(cause));
+      if (!stepError) {
+        stepError = execute(args);
+        if (stepError && attemptedOpen && args[0] !== 'open') {
+          let panel = probeVerificationPanel(device);
+          const observation = (args[0] === 'wait' && args.length > 2) || args[0] === 'is';
+          if (panel.kind === 'visible' && observation && (stepError.timeout || stepError.absent)) {
+            const coveredBy = panel.panel;
+            panel = await waitForPanelToClose(panel, device);
+            if (panel.kind === 'none') {
+              stepPanel = `${coveredBy}-cleared`;
+              stepError = execute(args);
+              if (stepError) panel = probeVerificationPanel(device);
+            }
+          }
+          if (stepError && panel.kind === 'visible')
+            stepPanel = `${panel.panel}-${stepError.timeout ? 'after-timeout' : 'after-failure'}`;
+          else if (stepError && panel.kind === 'unknown') stepPanel = 'unknown';
         }
       }
-      if (code && !panelResolved && attemptedOpen && args[0] !== 'open') {
-        const post = probeVerificationPanel({ flags, options, deadlineAt, runAgentDevice });
-        if (post.kind === 'visible') stepPanel = `${post.panel}-${timeoutFailure ? 'after-timeout' : 'after-failure'}`;
-        else if (post.kind === 'unknown') stepPanel = 'unknown';
-      }
+      const code = stepError?.code;
       const seconds = (performance.now() - before) / 1000;
       cases.push({ step: index + 1, command: args[0], code, panelState: stepPanel, seconds });
       if (code) {
