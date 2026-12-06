@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, test } from 'node:test';
-import { analyzeArchitecture, ROOT_MODULES } from '../../scripts/check-architecture.mjs';
+import { analyzeArchitecture, findReverseImpact, ROOT_MODULES } from '../../scripts/check-architecture.mjs';
 
 const temporaryRoots = [];
 
@@ -59,9 +59,10 @@ test('accepts the dependency direction and same-feature imports', () => {
     'platform/storage.ts': "import type { Model } from '@/domain/model'; export type Stored = Model;",
     'sources/discourse/client.ts': "import type { Stored } from '@/platform/storage'; export type Client = Stored;",
     'sources/linuxdo/reader.ts': "import type { Client } from '@/sources/discourse/client'; export type Read = Client;",
+    'sources/readGateway.ts': "import type { Read } from '@/sources/linuxdo/reader'; export type GatewayRead = Read;",
     'ui/card.ts': "import type { Model } from '@/domain/model'; export type Card = Model;",
     'features/feed/screen.ts':
-      "import type { Read } from '@/sources/linuxdo/reader'; import type { Card } from '@/ui/card'; export type Feed = Read & Card;",
+      "import type { GatewayRead } from '@/sources/readGateway'; import type { Card } from '@/ui/card'; export type Feed = GatewayRead & Card;",
     'features/feed/controller.ts': "import type { Feed } from './screen'; export type Controller = Feed;",
     'app/root.ts': "import type { Controller } from '@/features/feed/controller'; export type Root = Controller;"
   });
@@ -396,19 +397,15 @@ test('keeps source-string contracts in tooling instead of behavior suites', () =
   assert.match(issues[0].message, /tests\/integration\/source-contract\.test\.ts/);
 });
 
-test('allows only the catalog owner to read product-map metadata, never production source', () => {
+test('rejects fs.readFileSync in all UI tests including visual-scenario-contract', () => {
   const owner = 'tests/ui/visual/visual-scenario-contract.test.tsx';
   const read =
     "import { readFileSync } from 'node:fs'; import path from 'node:path'; const map = readFileSync(path.resolve(__dirname, '../../../docs/product-map.md'), 'utf8');";
-  for (const [file, source, count] of [
-    [owner, read, 0],
-    [owner, `${read} readFileSync('src/App.tsx', 'utf8');`, 1],
-    ['tests/ui/other.test.tsx', read, 1]
-  ]) {
-    const srcDir = architectureFixture({}, { [file]: source });
+  for (const file of [owner, 'tests/ui/other.test.tsx']) {
+    const srcDir = architectureFixture({}, { [file]: read });
     assert.equal(
       analyzeArchitecture(srcDir).issues.filter((issue) => issue.code === 'behavior-test-source-read').length,
-      count
+      1
     );
   }
 });
@@ -435,4 +432,199 @@ test('rejects route entries that reach into another feature', () => {
   });
 
   assert.equal(analyzeArchitecture(srcDir).issues.filter((issue) => issue.code === 'cross-feature').length, 1);
+});
+
+test('rejects UI/platform external imports in domain and UI runtime imports in sources', () => {
+  const srcDir = architectureFixture({
+    'domain/model.ts':
+      "import { useState } from 'react'; import { View } from 'react-native'; export const x = [useState, View];",
+    'sources/v2ex/reader.ts': "import { WebView } from 'react-native-webview'; export const y = WebView;"
+  });
+  const codes = analyzeArchitecture(srcDir).issues.map((issue) => issue.code);
+
+  assert.ok(codes.includes('domain-external-boundary'));
+  assert.ok(codes.includes('sources-no-ui-runtime'));
+});
+
+test('enforces single QueryClient, single NavigationContainer, cookie-clear owner, and no secret env in src', () => {
+  const srcDir = architectureFixture({
+    'platform/query/serverState.ts': 'export const ok = new QueryClient();',
+    'features/feed/badQuery.ts': 'export const bad = new QueryClient();',
+    'features/feed/badCookie.ts': 'export const bad = (fn: any) => clearManagedLoginCookies("linuxdo");',
+    'features/feed/badNav.tsx': 'export const bad = () => <NavigationContainer />;',
+    'features/feed/badSecret.ts': "export const bad = process.env.WZ_ANDROID_KEYSTORE_PATH || '.env.release.local';"
+  });
+  const issues = analyzeArchitecture(srcDir).issues;
+  const byCode = (code) => issues.filter((issue) => issue.code === code).map((issue) => issue.message);
+
+  assert.equal(byCode('single-query-client').length, 1);
+  assert.match(byCode('single-query-client')[0], /features\/feed\/badQuery\.ts/);
+  assert.equal(byCode('cookie-clear-owner').length, 1);
+  assert.match(byCode('cookie-clear-owner')[0], /features\/feed\/badCookie\.ts/);
+  assert.equal(byCode('single-navigation-container').length, 1);
+  assert.match(byCode('single-navigation-container')[0], /features\/feed\/badNav\.tsx/);
+  assert.equal(byCode('no-secret-env-in-src').length, 1);
+  assert.match(byCode('no-secret-env-in-src')[0], /features\/feed\/badSecret\.ts/);
+});
+
+test('enforces webview-host, glass, storage, paper-primitive, theme-hex, untyped-domain, and retired-terms rules', () => {
+  const srcDir = architectureFixture({
+    'ui/navigation/NavigationGlass.tsx': "import { BlurView } from 'expo-blur'; export const Glass = BlurView;",
+    'ui/theme/tokens.ts': "export const primary = '#1677FF';",
+    'features/feed/badOwners.tsx': [
+      "import { WebView } from 'react-native-webview';",
+      "import { BlurView } from 'expo-blur';",
+      "import * as SQLite from 'expo-sqlite';",
+      "import * as SecureStore from 'expo-secure-store';",
+      "import AsyncStorage from '@react-native-async-storage/async-storage';",
+      "import { Button, ActivityIndicator } from 'react-native-paper';",
+      "export const color = '#1677ff';",
+      "export const retired = '生物认证';",
+      'export const items = [WebView, BlurView, SQLite, SecureStore, AsyncStorage, Button, ActivityIndicator];'
+    ].join('\n'),
+    'domain/forum/models.ts': 'export type BadModel = { extra: Record<string, unknown> };'
+  });
+  const codes = analyzeArchitecture(srcDir).issues.map((issue) => issue.code);
+
+  assert.ok(codes.includes('webview-host-owner'));
+  assert.ok(codes.includes('glass-owner'));
+  assert.equal(codes.filter((code) => code === 'storage-owner-boundary').length, 3);
+  assert.ok(codes.includes('paper-primitive-owner'));
+  assert.ok(codes.includes('no-theme-hex-literals'));
+  assert.ok(codes.includes('no-untyped-domain-models'));
+  assert.ok(codes.includes('retired-user-facing-terms'));
+});
+
+test('allows unit test files in src/ to instantiate test QueryClient and mock external packages', () => {
+  const srcDir = architectureFixture({
+    'features/feed/sample.test.ts': [
+      "import * as SecureStore from 'expo-secure-store';",
+      "import { Button } from 'react-native-paper';",
+      "export const color = '#1677FF';",
+      'export const client = new QueryClient();',
+      'export const deps = [SecureStore, Button];'
+    ].join('\n')
+  });
+
+  assert.deepEqual(analyzeArchitecture(srcDir).issues, []);
+});
+
+test('computes direct and transitive reverse impact via API and --impact CLI', () => {
+  const srcDir = architectureFixture({
+    'domain/base.ts': 'export const base = 1;',
+    'platform/mid.ts': "import { base } from '@/domain/base'; export const mid = base;",
+    'features/feed/top.ts': "import { mid } from '@/platform/mid'; export const top = mid;",
+    'features/search/other.ts': 'export const other = 2;'
+  });
+  const { graph } = analyzeArchitecture(srcDir);
+  const impact = findReverseImpact(graph, ['src/domain/base.ts']);
+
+  assert.deepEqual(impact, {
+    targets: ['domain/base.ts'],
+    missing: [],
+    direct: ['platform/mid.ts'],
+    transitive: ['features/feed/top.ts', 'platform/mid.ts']
+  });
+
+  const project = path.dirname(srcDir);
+  const cli = spawnSync(
+    process.execPath,
+    [path.resolve(import.meta.dirname, '../../scripts/check-architecture.mjs'), '--impact', '--json', 'domain/base.ts'],
+    { cwd: project, encoding: 'utf8' }
+  );
+  assert.equal(cli.status, 0, cli.stderr);
+  assert.deepEqual(JSON.parse(cli.stdout), impact);
+});
+
+test('blocks subpath, default/require, alias, template-chunk, icon/portal, and index-signature bypasses', () => {
+  const srcDir = architectureFixture({
+    'domain/forum/models.ts':
+      "import { Bell } from 'lucide-react-native'; import { Portal } from '@gorhom/portal'; export type Loose = { [k: string]: unknown }; export const ui = [Bell, Portal];",
+    'sources/v2ex/badUi.ts':
+      "import { Image } from 'expo-image'; import { Bell } from 'lucide-react-native'; export const x = [Image, Bell];",
+    'features/feed/subpathBypass.tsx': [
+      "import WebView from 'react-native-webview/lib/WebView';",
+      "import Blur from 'expo-blur/build/BlurView';",
+      "import SQLite from 'expo-sqlite/next';",
+      "import SecureStore from 'expo-secure-store/build/SecureStore';",
+      "import Storage from '@react-native-async-storage/async-storage/lib/index';",
+      "import Paper from 'react-native-paper';",
+      "import PaperBtn from 'react-native-paper/lib/commonjs/components/Button';",
+      "import { QueryClient as QC } from '@tanstack/react-query';",
+      'const dir = "root";',
+      'export const leak1 = `${dir}/.env.release.local`;',
+      'export const leak2 = process.env.WZ_ANDROID_KEY_ALIAS;',
+      "const dyn = require('react-native-paper');",
+      'export const items = [WebView, Blur, SQLite, SecureStore, Storage, Paper, PaperBtn, new QC(), dyn];'
+    ].join('\n'),
+    'features/feed/aliasSecret.ts': 'export const alias = process.env.WZ_ANDROID_KEY_ALIAS;'
+  });
+  const issues = analyzeArchitecture(srcDir).issues;
+  const count = (code) => issues.filter((issue) => issue.code === code).length;
+
+  assert.equal(count('domain-external-boundary'), 2);
+  assert.equal(count('sources-no-ui-runtime'), 2);
+  assert.equal(count('no-untyped-domain-models'), 1);
+  assert.equal(count('webview-host-owner'), 1);
+  assert.equal(count('glass-owner'), 1);
+  assert.equal(count('storage-owner-boundary'), 3);
+  assert.equal(count('paper-primitive-owner'), 3);
+  assert.equal(count('single-query-client'), 1);
+  assert.equal(count('no-secret-env-in-src'), 2);
+});
+
+test('enforces proxy-credential-boundary for .password ownership and JSX key / JSON.stringify serialization', () => {
+  const srcDir = architectureFixture({
+    'domain/network/proxyScope.ts':
+      'export const fingerprint = (profile: { password?: string }) => String(Boolean(profile.password));',
+    'sources/v2ex/protocol.ts':
+      'export const checkUrl = (href: string) => { const { password } = new URL(href); const url = new URL(href); return !password && !url.password; };',
+    'features/more/NetworkSettingsRoute.tsx':
+      'export const leakProp = (profile: { password: string }) => profile.password;',
+    'features/more/BracketLeak.tsx':
+      "export const leakBracket = (profile: Record<string, string>) => profile['password'];",
+    'features/more/DestructureLeak.tsx':
+      'export const leakBind = (profile: { password: string }) => { const { password } = profile; return password; };',
+    'features/more/components/NetworkProxyScreen.tsx': [
+      'export const BadKey = ({ profile }: { profile: { password: string } }) => <div key={profile.password} />;',
+      'export const GoodInput = ({ profile }: { profile: { password: string } }) => <input value={profile.password} key="password" />;'
+    ].join('\n'),
+    'platform/network/useNetworkProxyRuntime.ts':
+      'export const badSerialize = (profile: { password: string }) => { const secret = profile.password; return JSON.stringify([secret]); };'
+  });
+
+  const issues = analyzeArchitecture(srcDir).issues.filter((issue) => issue.code === 'proxy-credential-boundary');
+  const flaggedFiles = issues.map((issue) => issue.message.split(' ')[0]).sort();
+
+  assert.deepEqual(flaggedFiles, [
+    'features/more/BracketLeak.tsx',
+    'features/more/DestructureLeak.tsx',
+    'features/more/NetworkSettingsRoute.tsx',
+    'features/more/components/NetworkProxyScreen.tsx',
+    'platform/network/useNetworkProxyRuntime.ts'
+  ]);
+});
+
+test('enforces features-no-source-internals while allowing root source gateways and domain contracts', () => {
+  const srcDir = architectureFixture({
+    'domain/forum/contentTags.ts': "export const FORUM_NODESEEK_STARDUST_TAG = 'forum-nodeseek-stardust';",
+    'sources/nodeseek/stardustMarkup.ts':
+      "export { FORUM_NODESEEK_STARDUST_TAG as NODESEEK_STARDUST_PLACEHOLDER_TAG } from '@/domain/forum/contentTags';",
+    'sources/readGateway.ts': 'export const readTopic = () => true;',
+    'features/topic/allowed.ts': [
+      "import { FORUM_NODESEEK_STARDUST_TAG } from '@/domain/forum/contentTags';",
+      "import { readTopic } from '@/sources/readGateway';",
+      'export const ok = () => ({ tag: FORUM_NODESEEK_STARDUST_TAG, read: readTopic() });'
+    ].join('\n'),
+    'features/topic/forbidden.ts':
+      "import { NODESEEK_STARDUST_PLACEHOLDER_TAG } from '@/sources/nodeseek/stardustMarkup'; export const bad = NODESEEK_STARDUST_PLACEHOLDER_TAG;"
+  });
+
+  const issues = analyzeArchitecture(srcDir).issues;
+  assert.deepEqual(
+    issues.map((issue) => issue.code),
+    ['features-no-source-internals']
+  );
+  assert.match(issues[0].message, /features\/topic\/forbidden\.ts/);
+  assert.match(issues[0].message, /sources\/nodeseek\/stardustMarkup\.ts/);
 });

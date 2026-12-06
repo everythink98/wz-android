@@ -70,10 +70,8 @@ import type { ReplyFilter } from '../model/types';
 import { formatDateTime, forumAccessRequirementText } from '@/domain/forum/presentation';
 import { contentBoundaryForContinuation } from '../rendering/htmlStyles';
 import { HTML_ALLOWED_INLINE_STYLES, useForumHtmlFonts } from '@/ui/content/forumHtmlStyles';
-import {
-  NODESEEK_STARDUST_PLACEHOLDER_TAG,
-  nodeSeekStardustReceiveFromAttributes
-} from '@/sources/nodeseek/stardustMarkup';
+import { FORUM_NODESEEK_STARDUST_TAG as NODESEEK_STARDUST_PLACEHOLDER_TAG } from '@/domain/forum/contentTags';
+import { nodeSeekStardustReceiveFromAttributes } from '@/domain/forum/structuredComposer';
 import {
   topicStatusBadgeColorStyle,
   topicStatusBadgeTextColorStyle,

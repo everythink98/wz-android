@@ -1,23 +1,28 @@
 import { decodeHTMLAttribute } from 'entities';
 import { DecodingMode, EntityDecoder, htmlDecodeTree } from 'entities/decode';
 import { parse, HTMLElement, TextNode, type Node } from 'node-html-parser';
+import {
+  FORUM_AUDIO_TAG,
+  FORUM_LINK_CARD_TAG,
+  FORUM_MATH_BLOCK_TAG,
+  FORUM_MATH_INLINE_TAG,
+  FORUM_TERMINAL_REPORT_TAG,
+  FORUM_TERMINAL_TAB_TAG,
+  FORUM_VIDEO_STICKER_TAG,
+  FORUM_VIDEO_TAG
+} from './contentTags';
 import { canonicalForumMarkupTag, htmlTagAttribute, transformHtmlSegments } from './htmlSegments';
 
-export const FORUM_AUDIO_TAG = 'forum-audio';
-
-export const FORUM_VIDEO_TAG = 'forum-video';
-
-export const FORUM_VIDEO_STICKER_TAG = 'forum-video-sticker';
-
-export const FORUM_LINK_CARD_TAG = 'forum-link-card';
-
-export const FORUM_MATH_BLOCK_TAG = 'forum-math-block';
-
-export const FORUM_MATH_INLINE_TAG = 'forum-math-inline';
-
-export const FORUM_TERMINAL_REPORT_TAG = 'forum-terminal-report';
-
-export const FORUM_TERMINAL_TAB_TAG = 'forum-terminal-tab';
+export {
+  FORUM_AUDIO_TAG,
+  FORUM_LINK_CARD_TAG,
+  FORUM_MATH_BLOCK_TAG,
+  FORUM_MATH_INLINE_TAG,
+  FORUM_TERMINAL_REPORT_TAG,
+  FORUM_TERMINAL_TAB_TAG,
+  FORUM_VIDEO_STICKER_TAG,
+  FORUM_VIDEO_TAG
+};
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));

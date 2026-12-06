@@ -1,10 +1,10 @@
 // @vitest-environment node
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { Server } from 'node:net';
+import { createServer, Server } from 'node:net';
 import { execFileSync, spawn } from 'node:child_process';
 import {
   PRIVATE_PROOF_DATABASE_FILES,
@@ -20,6 +20,24 @@ vi.mock('node:child_process', async (importOriginal) => ({
 }));
 
 const directories: string[] = [];
+let testLeasePort = 0;
+
+beforeAll(async () => {
+  const probe = createServer();
+  await new Promise<void>((resolve, reject) => {
+    probe.once('error', reject);
+    probe.listen({ host: '127.0.0.1', port: 0, exclusive: true }, () => {
+      const address = probe.address();
+      if (!address || typeof address === 'string') {
+        reject(new Error('Failed to allocate ephemeral test lease port'));
+        return;
+      }
+      testLeasePort = address.port;
+      probe.close((error) => (error ? reject(error) : resolve()));
+    });
+  });
+});
+
 afterEach(() => {
   for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
 });
@@ -119,6 +137,7 @@ function fixture() {
   };
   return {
     directory: path.join(root, 'checkpoint'),
+    leasePort: testLeasePort,
     remote,
     device,
     identity,
@@ -855,7 +874,7 @@ describe('isolated device proof checkpoint', () => {
       [
         '--input-type=module',
         '-e',
-        "import { createServer } from 'node:net'; const server = createServer(); server.listen({host:'127.0.0.1', port:42187, exclusive:true}, () => process.send('ready'));"
+        `import { createServer } from 'node:net'; const server = createServer(); server.listen({host:'127.0.0.1', port:${context.leasePort}, exclusive:true}, () => process.send('ready'));`
       ],
       { stdio: ['ignore', 'ignore', 'pipe', 'ipc'] }
     );

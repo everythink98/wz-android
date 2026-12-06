@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Platform } from 'react-native';
+import { buildProxyApplyFingerprint } from '@/domain/network/proxyScope';
 import { createKeyedSerialRunner } from '@/platform/concurrency/keyedSerialRunner';
 import { setDefaultAvatarFetcher } from '@/platform/media/avatarImages';
 import { withNativeForumReadIntent } from './browserFetchIntent';
@@ -91,10 +92,7 @@ function sameNetworkProxyProfile(left: NetworkProxyProfile, right: NetworkProxyP
 }
 
 function networkProxyApplyKey(state: NetworkProxyState) {
-  const profile = enabledNetworkProxyProfile(state);
-  return profile
-    ? JSON.stringify([profile.protocol, profile.host, profile.port, profile.username, profile.password])
-    : '';
+  return buildProxyApplyFingerprint(enabledNetworkProxyProfile(state));
 }
 
 export function useNetworkProxyRuntime({

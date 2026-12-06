@@ -1,5 +1,6 @@
 import type { ReactElement } from 'react';
 import type { ReaderSettings } from '@/domain/reader/readerData';
+import type { AppCapabilityId } from '../../contracts/capabilities';
 
 export type VisualAppearance = Partial<
   Pick<
@@ -9,7 +10,7 @@ export type VisualAppearance = Partial<
 >;
 
 type VisualScenarioBase = {
-  capabilityIds: readonly string[];
+  capabilityIds: readonly AppCapabilityId[];
   id: string;
   note?: string;
   tags: readonly string[];

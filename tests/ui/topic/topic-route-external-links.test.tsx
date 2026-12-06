@@ -157,7 +157,7 @@ function setup(topicDetail: TopicDetail | null = null, routeTopic = topic) {
     addListener: jest.fn(() => jest.fn()),
     dispatch: jest.fn(),
     goBack: jest.fn(),
-    isFocused: () => true,
+    isFocused: jest.fn(() => true),
     push: jest.fn(),
     setParams: jest.fn()
   } as unknown as NativeStackScreenProps<RootStackParamList, 'Topic'>['navigation'];
@@ -173,7 +173,7 @@ function setup(topicDetail: TopicDetail | null = null, routeTopic = topic) {
       </TopicRouteRuntimeProvider>
     </ForumSessionEpochProvider>
   );
-  return { controller, element, notify, runtime };
+  return { controller, element, navigation, notify, runtime };
 }
 
 async function renderWarmTopic(
@@ -332,6 +332,7 @@ describe('Topic Route external links', () => {
         });
         expect(share).not.toHaveBeenCalled();
         expect(copy).not.toHaveBeenCalled();
+        expect(view.queryByText('链接已复制', { includeHiddenElements: true })).toBeNull();
 
         await act(() => navigationRef.goBack());
         await fireEvent.press(view.getByRole('button', { name: '打开分享' }));
@@ -816,6 +817,26 @@ describe('Topic Route sharing', () => {
     await act(() => latestScreen().chrome.share!());
     await fireEvent.press(view.getAllByRole('button', { name: '关闭分享' })[0]);
     expect(view.queryByRole('header', { name: '分享帖子' })).toBeNull();
+  });
+
+  it('skips copying without false confirmation when the route loses focus before blur unmounts the sheet, then allows retrying', async () => {
+    const { element, navigation } = setup(detail);
+    const copy = jest.spyOn(Clipboard, 'setStringAsync').mockResolvedValue(true);
+    const view = await render(element());
+
+    await act(() => latestScreen().chrome.share!());
+    jest.mocked(navigation.isFocused).mockReturnValue(false);
+    await fireEvent.press(view.getByRole('button', { name: '复制链接' }));
+
+    expect(copy).not.toHaveBeenCalled();
+    expect(view.queryByText('链接已复制')).toBeNull();
+    expect(view.queryByRole('alert')).toBeNull();
+    expect(view.getByRole('button', { name: '复制链接' })).toBeEnabled();
+
+    jest.mocked(navigation.isFocused).mockReturnValue(true);
+    await fireEvent.press(view.getByRole('button', { name: '复制链接' }));
+    expect(copy).toHaveBeenCalledWith(detail.url);
+    expect(view.getByText('链接已复制')).toBeTruthy();
   });
 
   it.each<{ state: string; current: TopicDetail }>([

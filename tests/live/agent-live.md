@@ -1,53 +1,26 @@
 # Agent Live 验收
 
-## 场景导航
+## 定位与执行顺序
 
-先选择[验收范围（Profile）](#profile)并核对[全局边界](#全局边界)，然后按受影响入口执行：
-
-- [本机导航](#本机导航)、[动态读取与返回](#动态读取与返回)。
-- [账号与验证](#账号验证与签到)、[本机与系统能力](#本机与系统能力)。
-- [站点互动与上传](#站点互动与上传)须满足本文的[逐次授权门禁](#逐次授权门禁)。
-- 更新下载的本机受控入口见 [LOCAL-UPDATE-01](#local-update-01-更新包复用与断点续传)，证据与[报告门禁](#报告与门禁)分别结算。
-
-## 定位
-
-Agent Live 使用当前任务已连接的 agent-device MCP，在保留真实登录态的 Android App 上验证动态来源、系统能力和本次明确获准的写操作。非远端写入场景默认允许无人值守运行；登录、账号授权、交互式 CAPTCHA 和远端写入仍需人工参与。Agent Live 不属于确定性 CI，也不替代 Vitest、Jest/RNTL、Device Replay 或 APK 安装与启动检查。
+Agent Live 在保留真实登录态的 Android App 上验证动态来源、系统能力与当次明确获准的写操作，不替代确定性单测、UI 测试、Device Replay 或安装启动检查。规则与安全边界见 [AGENTS.md](../../AGENTS.md) 与[领域契约](../../docs/domain-contracts.md)，能力清单见 `tests/contracts/capabilities.json`。
 
 按以下顺序执行：
 
-1. 选择能力 ID。
-2. 按[维护手册的验证与测试规则](../../docs/operator-runbook.md#验证与测试规则)完成自动门禁。`full` 先运行 `npm run verify`；`targeted` 按受影响入口选择最低可靠层的自动验证。
-3. 执行相关 `.ad` Replay。
-4. 执行 Agent Live 中不涉及远端写入的场景。
-5. 汇报已完成结果，并请求本次远端写入授权。
-6. 只执行用户明确同意的写入场景。
+1. 按 `tests/contracts/capabilities.json` 与改动影响选定能力 ID 与 Profile（`targeted` 仅跑直接受影响能力与共享边界；`full` 跑本文全部适用场景，先运行 `npm run verify`）。
+2. 执行覆盖安装启动检查（`npm run smoke:android` / `scripts/smoke-android.mjs`）与相关自动化回放（`npm run test:device` / `scripts/run-device-replay.mjs` 经 `scripts/sensitive-replay.mjs` 跑 `tests/device/*.ad`；未登录用独立 AVD 跑 `npm run test:device:logged-out` / `scripts/run-logged-out-device-replay.mjs` 对应 `tests/device-logged-out/logged-out-readonly.ad`）。
+3. 执行本文不涉及远端写入的适用场景并汇报结果。
+4. 列出拟执行的远端写操作（站点、具体对象、是否可逆及恢复方式），**仅执行用户当次明确同意的写入场景**。
 
-前一层失败时，先记录失败。除非继续操作会造成数据、安全或状态污染，否则仍可收集其他独立场景的证据。
+启动时记录 Profile、Git 修订号、App 版本、APK SHA-256、设备与能力 ID；凭据、Cookie、密码、token 与代理地址不得写入报告。
 
-## Profile
+## 全局边界与授权门禁
 
-Profile 指本次验收范围。表中的 `targeted` 和 `full` 是固定标识。
-
-| Profile | 何时运行 | 范围 |
-| --- | --- | --- |
-| `targeted` | 普通改动完成后 | 只运行产品地图中直接受影响能力及共享 seam 展开的场景。 |
-| `full` | 集中修复结束、里程碑或发布前 | 运行本文全部适用场景；没有动态目标的场景记 `NOT_VERIFIED`，环境阻塞记 `BLOCKED_BY_ENV`。 |
-
-启动 Agent 时必须给出验收范围、Git 修订号、App 版本、APK SHA-256、设备和能力 ID。不得把账号、Cookie、密码、token 或代理地址写入报告。
-
-`FEED-02/MORE-05` 来源重排使用 targeted flow `tests/live/feed-source-reorder.ad`：先确认 V2EX、linux.do 已启用且为前两项，再运行双向重排。返回首页后一级选中、二级阅读筛选与聚合结果必须全部属于「全部」；仅检查来源名称顺序不合格。该 flow 不加入默认只读 Replay 批次；成功时还原顺序，中断时按已记录的偏好恢复。Native Pager 的 ComposeView 必须有独立 ID，避免新 Feed 会话恢复旧实例的数字页码。
-
-## 全局边界
-
-- 每个场景从可确认的根状态开始，先确认入口和前置状态；只有冷启动或重启本身是 oracle 时才 relaunch。可复用同一请求证据，但不得依赖未确认的页面、选项或草稿。
-- 不卸载 App，不清 App 数据、Cookie、登录态，不退出账号，不重置模拟器；MCP、ADB 和共享模拟器保持运行。
-- 优先使用可见文案、accessibility role/label 和稳定 `testID`；除明确要求验证物理触控几何的 `LIVE-NAV-01` 等受监督场景外，禁止坐标点击和固定长等待替代状态断言。物理几何坐标必须从当前匹配设备的 UI hierarchy 推导、只点击 App 本机只读控件并在场景结束后恢复根状态，不得写入 tracked Replay。
+- **设备与根状态**：每个场景从可确认根状态开始；仅冷启动/重启本身是 oracle 时才 relaunch。严禁卸载、清 App 数据/Cookie/登录态、退出账号或重置模拟器；保留数据设备仅允许覆盖安装并核对 `firstInstallTime` 不变。
+- **语义定位**：优先用可见文案、accessibility role/label 与稳定 `testID`；仅明确要求物理触控几何的场景（如 `LIVE-NAV-01`、`LIVE-READ-06` 慢横拖）允许从当前匹配设备 hierarchy 推导坐标并在结束恢复根状态，坐标步骤不得录成 tracked `.ad`。
 - App 内原站 WebView 出现普通 Cloudflare checkbox 时按下文自动恢复协议处理，不暂停整轮，也不在运行中等待用户。登录表单、账号授权、一次性验证码、选图/文字题或其他交互式 CAPTCHA 仍是人工边界；只阻塞对应来源，随后继续其他独立场景。
-- 动态目标按场景规定的关键词和控件查找；没有合格目标记 `NOT_VERIFIED`，不能拿搜索结果页、普通主题或一次空结果冒充成功。
-- 用户给出 NodeSeek、linux.do、V2EX 或妖火主题 URL 时，该 URL 是验收目标：先按来源和主题 ID 直达 App 内详情，不得用搜索路径、相似主题或桌面浏览器替代。搜索只用于没有给定目标，或在给定目标已完成只读检查后寻找额外未投只读样本。
-- 可逆操作先记录初始状态，完成后恢复并通过刷新或重新进入确认。恢复失败时停止该来源后续写操作，记录残留，但继续其他独立来源。
-- 投票前必须记录明确的未投/已投状态和准确选项；不可逆操作按具体对象逐次授权且只提交一次。结果不明确时不得重试，记录可见状态和 `NOT_VERIFIED` 或失败，防止重复投票、签到或写入；提交后通过刷新/重进 App，并从 App 内原站同类页面核对。
-- 普通页面失败时保存截图、UI hierarchy 和操作摘要；成功只保留足以证明 oracle 的最小证据，不提交这些运行产物。凭据、登录/认证、代理配置及其他可能显示账号、密码、Cookie、token、代理地址的页面禁止截图和导出 UI hierarchy，只写不含值的脱敏状态摘要；若普通页面意外显示敏感值，立即停止取证并删除本任务产生的相关运行产物。
+- **目标与取证**：用户提供主题 URL 时，以 `exp+wz-android://open-topic?url=<encoded>` 直达 App 详情，不得用搜索或相似帖子替代；无合格动态目标记 `NOT_VERIFIED`。凭据、登录/认证、代理配置页禁止截图与导出 UI hierarchy，仅记脱敏状态摘要；普通页若意外暴露敏感值立即停止并删除相关运行产物。
+- **永久排除**：编辑或删除已有历史内容/他人内容/无法清理的临时内容；NodeSeek「反对」；备份上云；真实发送含图草稿；清除登录、卸载、清数据或重置设备；未经当次授权的正式更新确认安装（只读/取消与受控验证见 `LOCAL-UPDATE-01`）。
+- **逐次授权门禁**：先完成并汇报全部非远端写入场景，再逐项请求本次授权。`LIVE-ACCOUNT-03`、`LIVE-WRITE-01` 至 `LIVE-WRITE-03` 与 `LIVE-WRITE-05`（含三站图片上传草稿，即使不发送亦按远端写入处理）仅对当次同意的对象与动作有效，不跨任务延续；未回复/拒绝/未列入项记 `NOT_VERIFIED`。可逆写操作须记录初态、恢复并刷新核对；不可逆操作只提交一次，结果不明确时不得重试。NodeSeek 获准发帖/回复/编删优先在 App 内原站确认并使用「沙盒」测试分区（不硬编码 category ID），使用唯一中文标识并在结束清理确认；本机收藏/关注、图片保存、备份导入导出、代理和外观变更不属于远端写入，有初态者须恢复。
 
 ### Cloudflare checkbox 自动恢复协议
 
@@ -57,283 +30,186 @@ Profile 指本次验收范围。表中的 `targeted` 和 `full` 是固定标识�
 4. checkbox 不唯一、没有语义节点、30 秒内未通过、canonical 检测仍返回 `verification-required`，或页面升级为登录、授权、一次性验证码及其他交互式挑战时，不继续猜测或重复点击。保存不含凭据的最小证据，将对应来源的数据轴记 `BLOCKED_BY_ENV`，跳过该来源后续依赖场景并继续其余场景；只在整轮汇报中说明需要用户恢复会话，不在中途等待回复。
 5. 全程不得清 Cookie、退出账号、卸载、重置设备或自动提交登录表单。远端写操作仍受逐次授权门禁约束，验证恢复不得让既有写请求自动重放。
 
-### 永久排除
+## 结算三轴与唯一 Probe Owner
 
-- 编辑或删除已有历史内容、他人内容，以及任何不能安全清理的临时内容。
-- NodeSeek「反对」。
-- 把备份上传到云端、真实发送含图片草稿、清除登录、卸载、清数据或重置设备。
-- 未经当次明确授权的正式更新确认安装；只读/取消安装验证与本机 fixture 流程见 `LOCAL-UPDATE-01`。
+动态读取按三轴独立结算，避免来源波动掩盖应用错误或错误 UI 掩盖读取缺陷：
 
-### 逐次授权门禁
-
-- 先完成本次所有不需要真实远端写入的适用场景，再汇报这些场景的结果；不得提前请求授权来打断非远端写入验收。
-- 随后列出拟执行的站点、具体操作、是否可逆及恢复方式并询问用户。只有用户对本次所列操作明确同意后，才能执行 `LIVE-ACCOUNT-03`、`LIVE-WRITE-01` 至 `LIVE-WRITE-03` 和 `LIVE-WRITE-05`；未回复、拒绝或只同意部分操作时，其余操作不执行并记 `NOT_VERIFIED`。
-- 授权只适用于当前任务和本次列出的操作，不跨任务、不扩展到同站点其他写操作，也不得写入本文作为永久授权。
-- 回复、楼层回复、编辑和删除只使用 Agent 本轮逐项获准创建且能安全清理的临时内容；只在 `targeted` 场景执行，`full` 不默认执行。
-- NodeSeek 的发帖、回复、编辑和删除在本轮获准后，优先从 App 内原站确认并使用当前名为「沙盒」的官方测试分区；不得硬编码 category ID。若受测版本尚无发帖入口，只测试已实现且获准的写能力。测试内容使用唯一中文标识，结束后清理并刷新确认；沙盒本身不授权互动、投票、上传或其他未列出的写操作。
-- 受门禁操作包括 NodeSeek 签到、点赞、鸡腿、原站收藏和投票，linux.do 点赞、书签和投票，妖火原站收藏和投票，以及三站上传图片到回复草稿。上传即使不发送也可能产生远端文件，仍按远端写入处理。
-- 本机收藏/关注、图片保存、备份导入导出、代理和外观设置不属于远端写入；有初始状态的必须恢复。
-
-## 场景格式
-
-每个场景按以下顺序执行和报告。下文的 oracle 指判断行为是否符合预期的可观察结果，具体规则见[维护手册](../../docs/operator-runbook.md#验证与测试规则)。
-
-1. 能力 ID 与前置状态。
-2. 动态目标查找规则和停止条件。
-3. 操作前可见状态。
-4. 最小操作步骤。
-5. 用户可见的结果，以及刷新或重新进入后结果是否保持。
-6. 恢复动作、最终状态和残留。
-7. `LIVE_PASS`、`NOT_VERIFIED`、`BLOCKED_BY_ENV` 或明确失败；涉及动态服务时，应用流程与数据读取结果分别报告，不能用来源波动覆盖正确错误流程，也不能用正确错误 UI 掩盖 App 的数据读取缺陷。
-
-动态读取统一按三轴结算：
-
-| 证据轴 | 通过或阻碍 | 明确失败 |
+| 证据轴 | 通过或受阻 | 明确失败 |
 | --- | --- | --- |
-| App 流程 | 当前请求进入正确终态，成功/空态/错误分支与恢复入口一致，记 `LIVE_PASS` | 永久 Loading、旧请求冒充当前结果、错误不可见、无恢复入口或来源串扰 |
-| 外部数据 | 真实数据出现记 `LIVE_PASS`；有诊断证据的限流、CF 或外部故障记 `BLOCKED_BY_ENV`；证据不足记 `NOT_VERIFIED` | 诊断指向 App 请求构造、鉴权、凭据路由或解析契约 |
-| 基础设施 | revision、version/versionCode、APK SHA、设备和证据采集身份完整 | 身份或证据不完整记 `BLOCKED_BY_ENV`，不得借用旧基线 |
+| App 流程 | 请求进入正确终态（成功/空态/错误分支与恢复入口一致），记 `LIVE_PASS` | 永久 Loading、旧请求冒充当前结果、错误不可见、无恢复入口或来源串扰 |
+| 外部数据 | 真实数据出现记 `LIVE_PASS`；有诊断证据的限流/CF/外部故障记 `BLOCKED_BY_ENV`；证据不足记 `NOT_VERIFIED` | 诊断指向 App 请求构造、鉴权、凭据路由或解析契约 |
+| 基础设施 | revision、version/versionCode、APK SHA、设备与采集身份完整 | 身份或证据不完整记 `BLOCKED_BY_ENV`，不得借用旧基线 |
 
-真实 probe 只由下表 owner 发起；同一次真实请求已经提供可用证据时，后续场景直接复用，不重复请求：
-
-| 来源 × 能力 | 唯一 probe owner |
-| --- | --- |
-| 四站 × Feed / Feed → Topic | `LIVE-READ-01` |
-| 四站 × Search / Search → Topic | `LIVE-READ-02` |
-| V2EX × Topic 筛选 / Topic → User → Topic | `LIVE-READ-03` |
-| NodeSeek × Topic 用户链接 → User → Topic | `LIVE-READ-04` |
-| 四站 × Topic 回复顺序 | `LIVE-READ-05` |
-| NodeSeek/V2EX × 表格；linux.do × 长图／轮播 | `LIVE-READ-06` |
-| NodeSeek × 1381 图预览首次/重开延迟 | `LIVE-READ-08` |
-| linux.do × 阅读统计、已读与跨端续读 | `LIVE-READ-09` |
-| NodeSeek、linux.do、妖火 × 账号状态 | `LIVE-ACCOUNT-01` |
-| linux.do × 等级与活跃数据 | `LIVE-ACCOUNT-04` |
+同一次真实请求已提供可用证据时后续场景直接复用，唯一 probe owner 如下：四站 Feed/Feed→Topic (`LIVE-READ-01`)；四站 Search/Search→Topic (`LIVE-READ-02`)；V2EX Topic 筛选/Topic→User→Topic (`LIVE-READ-03`)；NodeSeek 用户名→User→Topic (`LIVE-READ-04`)；四站回复顺序 (`LIVE-READ-05`)；四站复杂排版/长图/轮播 (`LIVE-READ-06`)；NodeSeek 千图预览延迟 (`LIVE-READ-08`)；linux.do 阅读统计与续读 (`LIVE-READ-09`)；三站账号状态 (`LIVE-ACCOUNT-01`)；linux.do 等级与活跃 (`LIVE-ACCOUNT-04`)。
 
 ## 本机导航
 
 ### LIVE-NAV-01 底部导航整格点击
 
-- 能力：`NAV-01`；保持 `NOTIFY-03` 的消息与更新提示分离及无障碍文案。
-- 前置：使用身份匹配的当前 APK、竖屏主 AVD 和无弹层的首页；只读记录 `firstInstallTime`，从 UI hierarchy 读取底栏与 `main-tab-feed/search/notifications/more` 的实际 bounds，并保存首页选中态的底栏截图。
-- 点击 oracle：四个按钮在保留既有外层 padding 的底栏内容区内首尾相接、互不重叠且高度保持现有 `48dp`。每个按钮分别从另一个 tab 开始，在其上、下、左、右边缘内侧 2 px 点击；相邻边界两侧各点一次，均必须只选中坐标所属 tab，并显示对应首页、搜索、消息或我的页面。坐标每次从当前 hierarchy 推导，不复用其他设备或分辨率的固定值。
-- 视觉 oracle：恢复首页后对比修复前后底栏截图，底栏高度、外层留白、安全区、四个图标与文字的位置/尺寸/颜色、选中态保持原规格；第三格「消息」使用铃铛图标 `Bell`，第四格「我的」使用 `UserRound`；未读只点亮消息，更新只点亮我的。
-- 结束：恢复首页，确认 `firstInstallTime` 未变化且无 crash、ANR、RedBox 或意外 PID 重启；本场景不发搜索、不打开动态内容、不执行任何本机或远端写操作。坐标步骤不得录成 `.ad`。
+- **能力与前置**：`NAV-01`（保持 `NOTIFY-03` 未读与更新提示分离及无障碍文案）。匹配 APK、竖屏主 AVD、无弹层首页；只读记录 `firstInstallTime`，读取 `main-tab-feed/search/notifications/more` 实际 bounds 并保存首页底栏截图。
+- **步骤与 oracle**：四按钮在保留外层 padding 的内容区内首尾相接、互不重叠、高 `48dp`。从另一 tab 出发，分别在每格上下左右边缘内侧 2 px 及相邻边界两侧各点一次（坐标每次由当前 hierarchy 推导，不录成 `.ad`），均只选中坐标所属 tab 并显示对应页面。视觉保持原规格：第三格「消息」为 `Bell`、第四格「我的」为 `UserRound`；未读只点亮消息，更新只点亮我的。
+- **恢复与边界**：恢复首页，确认 `firstInstallTime` 未变且无 crash/ANR/RedBox/意外重启；全程零搜索、零动态打开、零写入。
 
 ### LIVE-NAV-02 四站内部楼层 deep link
 
-- 能力：`NAV-02/03`；共享 `TOPIC-03`。只使用当前仍存在且无需写入的四站楼层 URL；每站先在 warm App 发送一次 `exp+wz-android://open-topic?url=<encoded>`，再 force-stop App 后从 process-cold 发送同一链接。force-stop 不清数据、不改登录态。
-- oracle：两种启动态都只 push 一层 Topic，进入正确来源与主题并定位目标楼层；Android Back 一次回到原页面或 Launcher。NodeSeek 的 hash、linux.do 的 path、V2EX `#r_回复ID`、妖火 `tofloor` 分别报告；V2EX `?p=` 仅作页码提示，`#replyN` 只打开普通主题、不制造楼层目标。目标被删、权限不足或公网不可达时仅该站记 `NOT_VERIFIED/BLOCKED_BY_ENV`，不得搜索相似帖子替代。
-- 全程不发送回复、不打开未读消息、不清 App 数据/Cookie/登录态；普通无楼层 Topic URL 另作负向控制，必须进入主题但不产生伪目标高亮。
+- **能力与前置**：`NAV-02/03`（共享 `TOPIC-03`）。选用四站现存且无需写入的真实楼层 URL（另加普通无楼层 Topic URL 作负向控制）。
+- **步骤与 oracle**：每站先在 warm App 发送 `exp+wz-android://open-topic?url=<encoded>`，再 `force-stop`（不清数据、不改登录态）后从 process-cold 发送同一链接。两种启动态均只 push 一层 Topic、进入正确来源/主题并定位目标楼层；Android Back 一次返回原页或 Launcher。分别报告 NodeSeek hash、linux.do path、V2EX `#r_回复ID`、妖火 `tofloor`（V2EX `?p=` 仅页码提示，`#replyN` 只进普通主题不造伪目标）；无楼层负向控制不得产生伪目标高亮。目标被删/无权/不可达时仅该站记 `NOT_VERIFIED`/`BLOCKED_BY_ENV`。全程只读。
 
 ## 动态读取与返回
 
 ### LIVE-READ-01 四站 Feed 与 Topic
 
-- 能力：`FEED-01`、`FEED-02`、`TOPIC-01`、`NAV-02`、`NAV-03`。
-- 逐站切换 V2EX、linux.do、NodeSeek、妖火，等待当前请求进入明确 outcome；有数据时尝试各打开一个真实主题，同一次 Feed 证据不在其他场景重复请求。
-- 流程 oracle：来源与所选来源一致，成功、空态或错误分支正确结算且可恢复；打开 Topic 后显示来源、标题、作者、正文或明确错误态，返回后仍是原来源和列表状态。
-- 数据轴逐站报告；无结果、CF、限流或外部错误只影响该来源，不阻止其他来源，也不能冒充真实数据成功。
-- NodeSeek security 恢复另覆盖 `TOPIC-01/02`，共享 `ACCOUNT-01/02`：使用与当前源码匹配的普通 APK，依次直达 `https://www.nodeseek.com/post-832584-1` 和 `https://www.nodeseek.com/post-863650-1`。每帖核对 App 内真实标题与正文、读取明确结算及返回可用；千图帖正文可读后不得继续等待所有图片资源。若自然出现 `NodeSeek | security check`，以原请求最终正文恢复为 oracle，不能用登录 WebView 已打开或 HTTP 200 代替；没有自然出现时，该校验分支单独记 `NOT_VERIFIED`。保留原身份、Cookie 与设备数据，不为制造校验清理缓存或登录态；超时、403 和取消分别记录。此处通过只证明主题读取，不替代 `LIVE-READ-06/08` 的媒体、内存与预览验收。
+- **能力与自动化基线**：`FEED-01/02`、`TOPIC-01`、`NAV-02/03`（NodeSeek security 恢复另覆盖 `TOPIC-01/02`、共享 `ACCOUNT-01/02`）。静态控件与终态由 `tests/device/feed-source-controls.ad` 覆盖，本场景负责真实四站数据与正文。
+- **步骤与 oracle**：逐站切换 V2EX、linux.do、NodeSeek、妖火等待明确 outcome，有数据时各打开一帖验证来源/标题/作者/正文或明确错误态，返回保持原来源与列表态；数据轴逐站报告。NodeSeek security 恢复另用匹配普通 APK 直达 `https://www.nodeseek.com/post-832584-1` 与 `https://www.nodeseek.com/post-863650-1`，核对真实标题/正文/结算与返回（千图帖正文可读后不等全部图片）；自然出现 `NodeSeek | security check` 时按人工接手流程验收。以原请求读到目标正文为通过，打开 WebView 或收到 HTTP 200 均不足以通过。分别记录超时、403 和用户取消。未自然触发时只将该分支记为 `NOT_VERIFIED`，保留缓存与登录态。
 
 ### LIVE-FEED-01 来源导航连续反馈
 
-- 能力：`FEED-01/02/03/04`，共享 `MORE-05`；选择 `targeted`，先记录来源顺序、启停与字号。
-- 在真实 Feed 录屏执行慢拖、快甩、途中回拖取消、连续反向、相邻和跨页点选。逐帧核对蓝标位置/宽度和文字颜色在手势中连续变化，二级栏随所属 scene 横移且分类/排序属于该站；结束无第二次跳换。点选立即切换，无额外点击动画；取消保持原来源和列表，完成切换只读取最终来源一次并从首项开始。
-  - 将列表滚到中部，向右短横滑后在页面尚未归位时立即纵滚，再反向重复；不能等待横向动画结束后才开始下一次拖动。结束时必须呈现一个完整页面，纵向列表确实移动，下一次快甩仍有惯性。用 runbook 的连续触摸矩阵覆盖快中慢、双向和取消；不要用普通单次横滑或外部注入 CANCEL 的通过结果代替自然交接。
-  - 分别在静止、纵向惯性刚开始、短横滑接纵滚松手后执行同样的短快滑，左右都必须切换来源；另核对短慢拖自然结算、轻点只停止惯性而不打开帖子。大幅拖动通过不能代替短快滑，完整页面不能代替实际切页断言。
-- 尾部手势固定在首页「全部 → 已读」的有限列表验证，确认「已经到底了」后再做双向斜滑；不在未筛选的来源里持续触发无限加载，也不通过打开未读帖增加测试数据。中段与惯性仍用有足够条目的长列表。
-- 交叉手势另验：刷新中横滑切来源、下拉中转为横向移动、短拉松手、超长下拉及回拉松手、系统 CANCEL 后下一次刷新；快甩刚松手立即点远端 Tab、首尾页向外滑、二级分类栏横滑、刷新时切底栏再返回。每次核对最终来源、二级栏与结果归属，取消不能残留圆圈或让迟到事件在下一次手势才提交；二级分类通过点击选择，横滑必须露出隐藏分类并能反向滚回，在分类首尾继续横滑也不得切换一级来源；露出的分类必须可实际点击，正文横滑仍切来源。共享 RN RefreshControl 的通知列表需独立核对取消分发和再次刷新，不打开未读消息或执行标已读。
-- 核对三站排序、分类与排序的显示规则、「全部」的阅读筛选、滚动后的切站和 Topic 返回；非当前 scene 不得提交筛选。预铺来源进入 active 后，二级按钮的原生无障碍状态必须恢复 `enabled=true`，并能实际选择分类。菜单打开后开始滑动应关闭菜单，切回来源保留该站排序。
-- 来源双向重排按上方 `feed-source-reorder.ad` 前置条件执行；另核对单站停用、全部停用和恢复启用后，一级选中、二级栏、Loading/结果均属于「全部」。以大字号再次确认标签无裁切、重影和蓝标错位。完成后恢复原偏好。
+- **能力与自动化脚本**：`FEED-01/02/03/04`（共享 `MORE-05`），`targeted` 执行。可自动化验证的手势与刷新矩阵直接运行对应脚本：
+  - 基础手势优先：`tests/device/feed-gesture-priority.ad`（`npm run test:device`）
+  - 横滑 CANCEL/UP：`scripts/check-feed-pager-cancel.mjs`
+  - 72 组连续触摸与短快滑/斜滑/惯性轻点：`scripts/check-feed-gestures.mjs`（依赖 `tests/device/TouchTrace.java`）
+  - 独立惯性：`scripts/check-feed-fling.mjs`
+  - 下拉刷新及刷新中切站/底栏中断：`scripts/check-feed-refresh.mjs`（含 `interruptions` 模式）
+  - 首尾边界、顶部/尾部（「全部 → 已读」有限列表确认「已经到底了」）斜滑与四站分类栏横滑：`scripts/check-feed-boundaries.mjs`（含 `interactions`、`rail` 模式）
+  - 共享通知下拉取消：`scripts/check-notification-refresh-cancel.mjs`（不点未读/不标已读）
+  - 读屏/外观与分类栏滚动边界：`scripts/check-reader-scroll-boundaries.mjs`
+  - 来源双向重排：`tests/live/feed-source-reorder.ad`（先确认 V2EX、linux.do 启用且占前两位；不入默认只读 Replay；成功自恢复，中断按初始偏好恢复；Native Pager ComposeView 须有独立 ID 防恢复旧页码）
+- **真机/录屏补充 oracle**：先记录来源顺序、启停与字号。录屏核对慢拖/快甩/回拖取消/跨页点选时蓝标位置宽度与文字色连续跟随、二级栏随 scene 横移、结束无二次跳换；点选立即切换无多余动画、取消保原态、切换只请求最终来源一次。核对预铺来源激活后二级按钮 `enabled=true`、菜单打开滑动即关、切回保留该站排序、单站/全站停用后回「全部」、大字号无裁切重影。结束后恢复原偏好。
 
 ### LIVE-INLINE-01 行内附件像素边界
 
-- 能力：`TOPIC-01/02/03`，共享 `NAV-02/03`。先按 operator runbook 的 Native 测试和 Fabric 最小页面尺寸矩阵验收，再用相同源码 APK 直达 V2EX `https://www.v2ex.com/t/1229472`。
-- 在 `1264×2780 / 560dpi / font_scale=0.9、1.0` 下等待主楼两张图片自然加载，核对文字→图片→后文顺序、比例和左右边界；图片相对段落行首偏移与右侧越界均不得超过 `1px`。打开预览返回、连续下滚触发回收后回到主楼，重复测量，不得退回错位或挤压文字。
-- 共享入口再核对真实回复/展开引用与小图、Emoji/GIF：小图仍跟随文字，宽高和基线不受系统小字体错误缩放，不覆盖邻接文字。妖火原帖使用 `LIVE-READ-06` 的 `bbs-1577052.html`；其他来源选实际具有对应媒体的正文/回复/引用，记录目标及真实覆盖的角色，缺失角色不以主楼代替。
-- 最小页面只证明 Fabric 排版，不计为原帖 Live；外部图片未加载或来源不可达时分别报告。结束恢复原设备尺寸、密度与字体设置。
+- **能力与自动化脚本**：`TOPIC-01/02/03`（共享 `NAV-02/03`）。先运行 Native 尺寸单测（`TextLayoutManagerInlineViewSizeTest`、`CustomLineHeightSpanTest`）与独立 Fabric 布局入口 `dev/inline-layout-proof/index.tsx`（在 `1264×2780 / 560dpi`、`1265×2780 / 560dpi` 及原设备参数下覆盖 `font_scale=0.9/1.0`，五项全 PASS）。
+- **官方 App Live 步骤与 oracle**：用匹配 APK 直达 V2EX `https://www.v2ex.com/t/1229472`，在 `1264×2780 / 560dpi / font_scale=0.9、1.0` 下等待主楼两图自然加载，核对文字→图→后文顺序、比例及行首偏移/右侧越界均 `<=1px`；打开预览返回与下滚回收再回主楼后重测不回退。共享入口另核对真实回复/展开引用及小图/Emoji/GIF（妖火用 `https://www.yaohuo.me/bbs-1577052.html`），小图跟字且不受小字体错缩放。结束恢复 `wm size`/`wm density`/`font_scale`。
 
 ### LIVE-READ-02 搜索、筛选与投票目标
 
-- 能力：`SEARCH-01`、`SEARCH-02`、`SEARCH-03`、`SEARCH-04`、`TOPIC-01`。
-- 普通搜索按受影响来源执行，每个「来源 × Search」只发一次 probe；没有给定 URL 而需要投票目标时，必须在对应来源搜索准确关键词「投票」，打开实际显示投票选项和提交控件的 Topic。给定 URL 时先直达该 Topic，搜索不能替代。
-- 流程 oracle：提交后当前请求才暴露结果终态，来源和筛选保持隔离；有数据时打开结果并返回相同关键词、来源和筛选。空态或明确错误可证明流程但不能记数据成功；只看到搜索结果列表不算找到投票目标。
-- 筛选改动验收：通过 `search-filter-node` 打开 V2EX 节点，直接点选并确认，重开核对选中态、清除与取消。用可选的 `search-filter-node-query` 按中文名或英文简称查找完整目录中的节点。在真实系统输入法下用 `search-filter-input-v2ex-author` 检查作者输入，收起键盘后核对位置和草稿。登录来源打开其分类、标签、发帖人或范围子页，检查只有一个筛选面板，按返回保留草稿，关闭后不应用。沿同一面板核对左侧字段名、值列和尾部操作对齐，长列表可滚动且底部操作保持可用。
+- **能力与自动化基线**：`SEARCH-01/02/03/04`、`TOPIC-01`。静态多源与 V2EX 节点/时间/作者面板开合由 `tests/device/search-multi-source.ad` 覆盖。
+- **Live 步骤与 oracle**：受影响来源每「来源 × Search」仅发一次 probe；无给定 URL 而需投票目标时搜准确词「投票」并打开实际含选项与提交控件的 Topic（仅见结果页不算）。验证提交后暴露当前终态、来源/筛选隔离、打开帖子返回保关键词与筛选；通过 `search-filter-node` / `search-filter-node-query` / `search-filter-input-v2ex-author`（真实系统输入法收键盘后保位与草稿）及登录源分类/标签/发帖人/范围子页，核对单面板、返回保草稿、关闭不应用及长列表底部操作可用。
 
 ### LIVE-READ-03 Topic、User 与状态恢复
 
-- 能力：`TOPIC-03`、`USER-01`、`USER-02`、`NAV-03`。
-- 筛选目标固定从 V2EX 当前 Feed 自上而下检查前 5 个 Topic，选择第一个同时包含楼主与其他作者回复、至少一条带图回复，并能从可见回复中选出一个长度至少 3、只命中部分回复的 ASCII 查找词的 Topic；每个候选只读取一次，不满足即返回继续，5 个均不满足则本段记 `NOT_VERIFIED`。
-- 用户返回目标独立从同一 Feed 自上而下检查前 5 个 Topic，选择第一个作者 User 页至少有一个可打开主题的 Topic；执行 Topic → 作者 → User → 首个主题 → 逐层返回。5 个均不满足则本段记 `NOT_VERIFIED`，不得借用前一场景残留页面。
-- 在筛选目标依次检查全部、只看楼主、只看带图和既定 ASCII 评论查找词；每次同时核对可见列表与数量。再切换倒序，确认同一组内容筛选和查找仍可用且不会把当前片段本地反转；清空查找、恢复全部并切回正序。
-- V2EX 明确引用的实际入口使用 `https://www.v2ex.com/t/945124` 中已核实的 `@Pipecraft #6`：点击用户名进入用户页，返回后点 `#6` 精确定位；动态文本已改变则记 `NOT_VERIFIED`。中间窗口通过原站真实 `#r_回复ID` 补充 Live，正/倒序各向上、向下续读，前插、分页提示消失和后续图片行高变化不得顶走同一可见回复；失败保留位置并从原方向重试。确定性多页时序由 Replay/UI owner 独立证明，不能把人工构造的 floor deep link 冒充普通用户入口。
-- oracle：每层返回到正确页面，筛选后的列表和数量一致；另从筛选目标打开「阅读设置」并返回，必须仍是同一个 Topic、同一筛选和阅读位置。
+- **能力与目标查找**：`TOPIC-03`、`USER-01/02`、`NAV-03`。从 V2EX 当前 Feed 前 5 帖自上而下选首帖同时含楼主/他人回复、带图回复及长度 ≥3 的部分命中 ASCII 查找词（每候选只读一次，5 帖均不满足记 `NOT_VERIFIED`）；另独立从前 5 帖选首个作者 User 页含可开主题的帖子执行 Topic→作者→User→首帖→逐层返回。
+- **步骤与 oracle**：依次验全部/只看楼主/只看带图/ASCII 查找，核对可见列表与数量；切倒序确认筛选查找仍可用且不本地反转片段；复原全部与正序。验证 `https://www.v2ex.com/t/945124` 中 `@Pipecraft #6`（点用户名进 User，返回点 `#6` 定位；文案改变记 `NOT_VERIFIED`）及真实 `#r_回复ID` 中间窗口正/倒序上下续读（前插、提示消失与晚图高变不顶走当前楼，失败保位可原方向重试）。从筛选目标进「阅读设置」返回仍保持同帖、同筛选与位置。
 
 ### LIVE-READ-04 NodeSeek 用户名内导航与 UID 归一
 
-- 能力：`TOPIC-02`、`TOPIC-03`、`USER-01`、`NAV-02`；共享 `USER-02`、`LIBRARY-02`、`NAV-03`。仅当当前 revision、version/versionCode、APK SHA 匹配，NodeSeek Account Query 已确认登录，且目标链接仍存在对应可信 href 时执行；否则按证据轴记 `BLOCKED_BY_ENV` 或 `NOT_VERIFIED`，不改用搜索、相似主题或纯文本 `@name`。
-- 用 App 内主题链接直达 `https://www.nodeseek.com/post-832584-1`，依次检查正文 `@lcy0828`、正文 `@xy`、回复 `@Tokin`，以及 `/space/1414` 的 `@男朋友`。每个 username 最多触发一次真实 resolver probe；`/space/1414` 必须零 resolver。不得连点、预取全文用户或用重复请求制造 429。
-- 每次点击后 `com.wz.reader` 必须保持前台并进入 `user-screen-loaded`；不得启动 Chrome/Google。`@xy` 必须归一到 exact canonical 用户（UID `8052`），不能选择排在前面的模糊结果；Profile、主题/回复分页和可见关注目标只使用 canonical 数字 UID。解析中不显示关注；无匹配、非法响应、网络或 429 必须留在 App 并显示可刷新错误与显式「原站」，零自动重试、零自动外开。
-- 每个 User 检查完成后使用 Android 物理返回，必须回到同一 Topic 并保持原回复位置，再检查下一个目标。全程只读，不切换关注、不执行任何真实写操作；Cloudflare checkbox 按全局自动恢复协议处理，成功后只恢复原 User Query。
+- **能力与前置**：`TOPIC-02/03`、`USER-01`、`NAV-02`（共享 `USER-02`、`LIBRARY-02`、`NAV-03`）。须身份匹配、NodeSeek 已确认登录且目标链接存在有效 href，否则记 `BLOCKED_BY_ENV`/`NOT_VERIFIED`。
+- **步骤与 oracle**：直达 `https://www.nodeseek.com/post-832584-1`，依次点正文 `@lcy0828`、正文 `@xy`、回复 `@Tokin` 及 `/space/1414` 的 `@男朋友`（每 username 至多一次 resolver，`/space/1414` 零 resolver，禁连点预取）。每次均保持 `com.wz.reader` 前台进入 `user-screen-loaded`（不拉起外部浏览器）；`@xy` 归一到 exact canonical UID `8052`，Profile/分页/关注目标只用数字 UID；解析中不显关注，无匹配/网络/429 留 App 显可刷新错误与显式「原站」（零自动重试/外开）。每次 Android Back 回原帖原位。全程只读；遇 Cloudflare/交互挑战交由用户完成，完成后只恢复原 User Query 一次。
 
 ### LIVE-READ-05 四站真实回复顺序
 
-- 能力：`TOPIC-01/03/04`；共享 `NAV-02`、`NAV-03`、`NOTIFY-02`、`WRITE-01`。保留当前登录态；用户给出主题 URL 时先按来源和 ID 直达该目标，否则从 `LIVE-READ-01` 已读结果复用或逐站最多检查前 5 个 Topic。四站都选择一个原站明确多页的主题；V2EX 优先选择原站明确超过 100 条且带同主题 `p=N` 链接的主题。没有合格目标的单站记 `NOT_VERIFIED`，不发送回复制造尾页。
-- 每站先确认三种内容筛选位于左侧、当前正序位于右侧单选菜单，并记录头窗首条稳定楼层或评论身份；切换倒序时，部分集合必须先进入「正在读取最新回复」而不能瞬间显示旧头窗倒排。结算后首条必须与 App 内原站同类页面的最新回复一致；向下滚动一次只能追加相邻更早窗口，列表方向持续由新到旧。最后一个窗口结算后当次显示「已到最早回复」，继续触底不得新增请求；切回正序必须恢复原头窗和内容筛选/查找状态，正序尾端对应显示「已到最新回复」。离开并返回该 Topic 后恢复该 route 的顺序。
-- NodeSeek 五页样本的脱敏 diagnostics 必须显示首次 resolved page 5、下一窗 4，不能出现为构造倒序而读取 2、3；linux.do 按真实 stream 实体连续；妖火必须以主题页 `reply` / `tofloor` 链接中的最大真实楼层定位最新 page 1，下一窗只读 page 2，正序则以 `tofloor=1` 定位最早页后只读 page - 1，不能把「更多回帖(N)」当总数。V2EX 首屏必须显示正文、可信总数和第一页评论，静置时最高可见楼保持在 `#100` 且零 Reply transport；向下滚动后才以显式 `p=2` cursor 追加到当次最高楼。倒序建立末页窗口并向下加载显式前页，未加载楼层使用一个 target Query；仅刷新评论只重建 start 窗口。即使公共主题/回复 API 缓存数量暂时不同也要保留 HTML 有效行。边缘窗口无法确认、解析为空、重复 cursor 或来源自身的计数竞态时，应保留已解析有效行、回复级错误和重试入口，不得退回第一页上限或显示整页窗口错误。
-- 全程只读，不提交回复、编辑、删除、互动，不打开未读通知，不清 App 数据、Cookie 或登录态。每站分别报告 App 流程、外部数据和基础设施；CF 只阻塞对应来源。
+- **能力与前置**：`TOPIC-01/03/04`（共享 `NAV-02/03`、`NOTIFY-02`、`WRITE-01`）。保留登录态；优先用户 URL，否则复用 `LIVE-READ-01` 或每站至多查前 5 帖找明确多页帖（V2EX 优先 >100 回复带 `p=N`），无合格目标单站记 `NOT_VERIFIED`，禁发回复制造尾页。
+- **步骤与 oracle**：确认左侧三筛选、右侧排序单选；记正序头窗首条楼层，切倒序时部分集合须先显「正在读取最新回复」（不瞬间倒排旧头窗），结算后首条与 App 内原站最新一致；下滚仅追加相邻更早窗，末窗显「已到最早回复」且触底无新请求；切回正序复原头窗与筛选/查找（尾端显「已到最新回复」），离返保序。按站点核对：NodeSeek 5 页诊断首次 resolved page 5→4（不读 2/3）；linux.do 按真实 stream 连续；妖火凭 `reply`/`tofloor` 最大真实楼层定最新 page 1→2、正序凭 `tofloor=1` 递减页（不把「更多回帖(N)」当总数）；V2EX 首屏静置最高 `#100` 且零 Reply transport，下滚显式 `p=2` 追加，异常时保有效行与回复级重试。全程只读，四站分别结算三轴。
 
 ### LIVE-READ-06 逻辑节点连续性与长图像素稳定
 
-- 能力：`TOPIC-01/02/03`、`MORE-03`；共享 `NAV-02/03`。仅在 targeted 涉及下列专项能力或明确验收十图轮播目标时执行；只运行本次范围内的目标，均使用 `exp+wz-android://open-topic?url=<encoded URL>` 直达，不经过搜索或相似帖子。
-- linux.do 十图轮播直达 `https://linux.do/t/topic/2745312/1`（`TOPIC-02`，共享 `NAV-03`）：先确认主楼存在明确的十图轮播，图片自然显示且比例稳定；核对左右慢拖、快划、反向和首尾循环，箭头与横滑页码一致。纵拖只滚正文且页码不变，开始横向滚动后取消已有正文选区。点击当前图片进入对应预览，Android Back 后轮播页码、图片与正文位置保持。多指拖动不得误触图片预览：分别记录轮播激活前／后加入第二指，尤其核对起终点均在图片内时的抬手结果，并保留图外终点对照；随后新一轮单指点击仍须打开正确图片。再直达 `https://linux.do/t/topic/2556285/1`，核对带图片 href 外层链接的长图：图片 child 或链接宿主持有 responder 时均不得因多指抬手打开预览，后续正常单指点击及返回仍可用。图片外加入第二指与多指取消后的无障碍激活分别验收，不能用手势失败替代点击断言；多指触摸、滚离回收后的返回分别按实际执行记录，未执行记 `NOT_VERIFIED`。主楼成功不覆盖回复、展开引用、采纳答案或签名。动态图片数或轮播结构改变时记录目标身份不匹配并记 `NOT_VERIFIED`，不以普通多图帖替代。
-- NodeSeek 直达 `https://www.nodeseek.com/post-652056-1`：两张独立小表都铺满正文，表间有明确 `12dp` 间距，边框和长文字换行正确，页面纵向滚动不被横向容器截获。
-- V2EX 直达 `https://www.v2ex.com/t/1233470`：只验收正文「时间 / 发生的事」两列表；表头出现一次，18 行按原站顺序完整显示。该样本按当前硬预算应保持一个 typed table row；滚动时列宽、hairline 和横向位置稳定，无重复边框、空带或行跳动。返回再进入、修改阅读字号和切换主题后仍正确。`https://www.v2ex.com/t/1233404` 只属于 `LIVE-READ-05` 评论分页，不得替代表格目标。
-- linux.do 直达 `https://linux.do/t/topic/2556285`：通过「更多」进入原站对照第 9 层，确认 reply target 位于正文前，52 行代码完整有序且视觉上只有一个连续代码框。对代码执行慢速纯横拖、快速 fling、反向拖动及代码区域纵拖；横向位置必须稳定变化，纵拖只滚动主题且 x 不漂，静止长按仍可原生选择。停在「对比一下5.5」及各张长图进入/离开边界分别无触摸观察 60 秒，目标文字可见性转换必须为 0，普通 scroll settle 能结束；滚过主楼前三张长图和一张回复长图，已显示像素、比例和高度稳定，不出现「显示 → 空白 → 再显示」或请求波。滚离再返回、打开图片预览再返回后位置和高度保持；按要求 `adb am force-stop com.wz.reader` 后重启并重新进入，再重复第 9 层与长图边界核对。
-- linux.do `https://linux.do/t/topic/2835903` 与 `/2` 分别从 App deep link 直达：第一条回复必须显示原站「帖子已被作者删除」的占位，主题首屏、目标窗口与单条直达的楼层顺序一致；需要对照时只通过 App「更多」打开当前登录态原站，不用浏览器匿名结果替代。空作者删除项与真实 `deleted_at` 仍不得伪造为占位。
-- linux.do 直达 `https://linux.do/t/topic/2833212/4`：目标回复的两个明确公式必须显示为排版后的 SVG，不停留在原始 TeX，块级宽度不溢出，行内基线随正文；主题正文仍可上下滚动。失败样本必须保留可读原始 TeX 且不能触发网络、WebView 或循环重试；普通 `$...$` 正文不转换。
-- NodeSeek 直达 `https://www.nodeseek.com/post-812712-1`：逐个切换「💻基本信息 / 🎬IP质量 / 🌐网络质量 / 📍回程路由」，每个 Tab 的首末内容、ANSI 前景/背景色、图片与 report 外项目链接均存在；长图 Tab 首次显示后切到 code Tab，等待 viewability 结算但不滚动，再切回长图两轮，像素必须直接恢复且不得停在 `topic-image-idle`。在可见 terminal code 上录屏执行 `240px / 5s` 慢横拖、快速/反向/斜向/纵向拖动和途中加指；慢横拖必须移动代码且 UI hierarchy/逐帧画面均无放大镜、selection handles 或 `Copy / Share / Select all / Translate` ActionMode，纵拖只滚动主题，途中加指不继续改 x。静止长按作为正向控制必须出现原生选择，第一次 Back 只关闭选择并留在 Topic；干净横拖后第一次 Back 必须正常返回。复制得到当前完整 code owner，长行出现原生横向滚动条且切换/滚离/返回后 offset 与 active tab 不跳。组合评论查找把目标回复隐藏再恢复，并从详情内嵌套页面 Back，当前 route 的 active tab 必须保持；切到另一 Topic 后相同 semantic path 必须回到首 Tab。agent-device 的坐标 pan 只用于本监督式 Live，不保存为 tracked Replay；原站动态内容不匹配固定 fixture 时记录实际 tab/标题并记 `NOT_VERIFIED`，不得换相似帖子冒充。
-- NodeSeek `post-899272-1` 必须通过 App deep link `exp+wz-android://open-topic?url=https%3A%2F%2Fwww.nodeseek.com%2Fpost-899272-1` 直接进入，不从浏览器或「更多」中转。在可见代码区录屏执行 `240px / 5s` 慢横拖以及快速、反向、斜向和纵向拖动；代码应正常横移，且全过程不得出现放大镜、选择手柄、ActionMode 或 `LONG_PRESS` 触感，纵拖只滚动主题。静止长按仍须建立选区；拖动合法选择手柄时始终不得出现放大镜。
-- NodeSeek 直达 `https://www.nodeseek.com/post-863650-1`：确认海量图片正文仍按每 row `<=4` 的父 FlashList typed rows 有界挂载，可正常滚动和返回；自动原图只随当前 viewport/prefetch row window 挂载，离窗保留 base、真实比例和行高，回窗沿原 150 ms 过渡恢复；一次成功显示不得旋转同一 original lease；同一 PID 连续两轮执行相同滚动后，warm `<=8`、running `<=4`、原图 `<=1`，mounted media 与 PSS 不得持续增长，不得出现 ANR、OOM、Fatal 或 PID 意外重启。
-- 冷折叠引用与块图间距：只读直达 `https://www.nodeseek.com/post-889473-1`，定位第 12 楼「哼」；在 header 可见、未滚动的冷折叠态只展开一次，图片必须自行显示。随后收起/重开，并在同页主楼、回复或展开引用中核对普通块图上下间距与相邻文字节奏没有被放大；动态内容已改变时分别记 `NOT_VERIFIED`，不换相似帖子。
-- 正文排版与跨站 prose 边界：只读直达 `https://www.nodeseek.com/post-890382-1`，按 blockquote → 重复分隔线 → 两个标题 → paragraph → 普通代码块的原始顺序核对主楼与评论；整篇只出现一次顶部文章边界，连续语义 row 间不得出现重复 hairline、`16dp` 内缩或虚拟列表空带。再只读直达 linux.do `https://linux.do/t/topic/2556285`、V2EX `https://www.v2ex.com/t/1233470`、妖火 `https://www.yaohuo.me/bbs-1570569.html`，确认四站主楼、评论与展开引用沿同一 prose theme 且原有表格、媒体和评论结构不变。NodeSeek 样本依次核对浅/深色、紧凑/标准/宽松行距及 `130%` 字号，记录初始设置并在结束前恢复；固定尺度由自动测试承担，不按截图反推 dp。
-- NS 终端抓取回归另核对 `post-812712-1` 前两个 Tab 的完整代码，而不只确认容器存在：冷读/刷新后与同次可获得的评论 Markdown 比较首末行、全文和 ANSI；复制按钮的成功提示不能代替剪贴板全文对照。记录当前传输及匹配 APK，未自然出现空/部分 xterm 的设备输入时，仅将共享入口行为矩阵记为确定性证据。不要等待其他图片全部完成再验收正文，也不要把 App 重开恢复当作全部算法等价的证明。
-
-- inline 媒体 permit 稳定性：在 linux.do `t/topic/342888` 或同一场景的现存 inline 媒体上记录首次准入、短距离滚离/返回和跨 Tab/引用展开；普通 permit wave 不得让已见图片退回空白，旧事件不得造成错误成功/失败或 fatal。自然 error/retry 不出现时该设备分支记 `NOT_VERIFIED`，不得改 URL、清缓存或断网制造失败。
-- 妖火行内 GIF 与字体缩放：只读直达 `https://www.yaohuo.me/bbs-1577052.html`，不用评论搜索，按原帖顺序滚到第 2 楼和第 2 页 13 楼；第 2 楼同源 `/face/狂踩.gif` 保持自然比例且最长边不超过 100，第 13 楼外链 GIF 必须紧跟句尾、成功显示为自然 30×30，不得换行、居中、缩成 Emoji 或空白消失。保留 App 数据，由用户把系统字体切到小字体 `font_scale=0.9`，确认 #3249 的「你也一天一帖吗」和 #3247 的「我不服……」均完整显示且不被图片覆盖；恢复默认 `1.0` 后再验一次，尺寸、基线和文字流不得回归。再从 App「更多」进入妖火原站并打开同一链接，只读核对两处 HTML 锚点和原站显示；不以 `.ubbimg`、GIF 后缀、评论角色、设备或系统字体特判语义，不发帖、不回复、不互动。
-- 妖火旧式 `<font>` 语义与行距缩放：先从 App「更多 → 账号中心 → 妖火 → 检测或重新登录」进入保留登录态的原站 WebView，并在同一 WebView 直达 `https://www.yaohuo.me/bbs-5248.html` 作只读对照；不得用外部浏览器或匿名页面替代。关闭原站页后，不使用搜索，以 `exp+wz-android://open-topic?url=https%3A%2F%2Fwww.yaohuo.me%2Fbbs-5248.html` 进入 App 原生详情，按原站顺序核对「前言」「将严格控制灌水！」「论坛总规则」「一、免责条款」「二、注册ID昵称管理规则」「三、社区发帖规则」及末段最后一句均完整可见且无空白正文或复杂内容降级；「前言」和三个分节标题保持 `size=5` 的同级放大，「论坛总规则」保持更大的 `size=6`，「将严格控制灌水！」及其后两段分别保持 magenta、darkgreen、darkred。依次切换紧凑/标准/宽松行距并在 `130%` 字号下核对放大文字无上下裁字，字号继续相对 App 阅读字号缩放，来源背景与 `line-height` 不进入 App。分别静止长按「论坛总规则」和普通规则正文，均须出现 ActionMode 与选择手柄并可复制对应文字；结束前取消选区并恢复初始阅读设置。
-- 全程只读，不回复、不互动、不保存图片；每轮确认无 ANR、OOM、Fatal 或非预期 PID 重启，脱敏媒体诊断保持未完成 warm `<=8`、running `<=4`、原图 `<=1`。记录 mounted media 与 PSS，连续两轮相同滚动后不得持续增长。动态内容变化只影响数据轴；固定数量由自动测试承担，不创建依赖远端数量的 tracked Replay。
+- **能力与自动化脚本**：`TOPIC-01/02/03`、`MORE-03`（共享 `NAV-02/03`），按 `targeted` 受影响专项选择执行，所有帖子用 `exp+wz-android://open-topic?url=<encoded>` 直达。隔离 fixture 由以下脚本覆盖：`npm run test:native:forum-selection`、`npm run test:instrumented:forum-selection`、`dev/forum-selection-proof/index.tsx`、`scripts/check-topic-table-gestures.mjs`（加 `--code` 测代码块）、`scripts/check-topic-scroll-boundaries.mjs`、`scripts/run-topic-image-cache-proof.mjs`。
+- **官方 App Live 目标与 oracle**（动态内容变化记目标不匹配与 `NOT_VERIFIED`，不换相似帖）：
+  1. **linux.do 十图轮播与外层链接多指**：`https://linux.do/t/topic/2745312/1` 核对十图自然显示/比例、左右慢拖/快划/反向/首尾循环与页码一致、纵拖只滚正文、横滑取消选区、点击预览 Back 保页码与位置、轮播前后加第二指（含起终点都在图内）不误触预览且后续单指点击正常；再直达 `https://linux.do/t/topic/2556285/1` 核对带链接长图多指抬手不误开预览、单指可用及无障碍激活。
+  2. **NodeSeek / V2EX 表格**：`https://www.nodeseek.com/post-652056-1` 两小表铺满且间距 `12dp`、换行/纵滚正常；`https://www.v2ex.com/t/1233470`「时间/发生的事」两列表头一次、18 行有序、单 typed table row 滚动稳定，改字号/主题/重进不变（`t/1233404` 属 `LIVE-READ-05`）。
+  3. **linux.do 长代码与长图稳定**：`https://linux.do/t/topic/2556285` App 内「更多」对照原站第 9 层，52 行连续代码框慢/快/反向横拖与纵拖分离、静止长按可选；停在「对比一下5.5」与各长图边界无触摸 60 s 可见性翻转 0，滚过长图无「显→白→显」或请求波，预览/离返及 `adb shell am force-stop com.wz.reader` 冷启重进后复核一致。
+  4. **linux.do 删帖占位与公式**：`https://linux.do/t/topic/2835903` 与 `/2` 首条回复显「帖子已被作者删除」且首屏/目标窗/单条楼序一致（空作者删除与真 `deleted_at` 不伪造）；`https://linux.do/t/topic/2833212/4` 两公式排版为 SVG 无溢出、基线随正文、失败保原 TeX 且零网络/WebView 重试、普通 `$...$` 不转换。
+  5. **NodeSeek 终端四 Tab 与代码慢横拖**：`https://www.nodeseek.com/post-812712-1` 切换「💻基本信息 / 🎬IP质量 / 🌐网络质量 / 📍回程路由」核对首末行/全文/ANSI 与评论 Markdown 一致（复制提示不代剪贴板全文对照），长图↔code Tab 两轮切换不滞留 `topic-image-idle`；在 `post-812712-1` 与 `https://www.nodeseek.com/post-899272-1` 代码区录屏执行 `240px / 5s` 慢横拖及快/反/斜/纵拖/途中加指，代码横移且无放大镜、选择手柄、ActionMode 或 `LONG_PRESS` 触感，静止长按可选且拖动合法手柄无放大镜，选区首次 Back 只取消选区、干净横拖后首次 Back 正常返回；查找隐藏恢复与子页 Back 保 active tab，换帖回首 Tab。
+  6. **NodeSeek 千图有界挂载**：`https://www.nodeseek.com/post-863650-1` 每 row `<=4` 有界挂载，自动原图随 viewport/prefetch 挂载，离窗保 base/比例/行高、回窗 150 ms 恢复、不旋转已成功 lease；同 PID 两轮同滚动后 `warm <=8`、`running <=4`、`original <=1`，mounted media 与 PSS 不持续增长，无 ANR/OOM/Fatal/PID 重启。
+  7. **冷折叠引用与跨站 prose**：`https://www.nodeseek.com/post-889473-1` 第 12 楼「哼」冷折叠展开一次图片自行显示、块图间距未放大；`https://www.nodeseek.com/post-890382-1`、`https://linux.do/t/topic/2556285`、`https://www.v2ex.com/t/1233470`、`https://www.yaohuo.me/bbs-1570569.html` 核对同 prose theme、无重复 hairline、额外 16 dp 内缩或空带，NodeSeek 样本核对浅/深色、紧凑/标准/宽松行距与 `130%` 字号后恢复初设。
+  8. **inline permit、妖火 GIF 与旧式 `<font>`**：linux.do `t/topic/342888` inline 媒体普通 permit wave 不退白；`https://www.yaohuo.me/bbs-1577052.html` 第 2 楼 `/face/狂踩.gif`（最长边 `<=100`）与第 2 页 13 楼外链 GIF（紧跟句尾 30×30 不换行）在 `font_scale=0.9/1.0` 下文字 `#3249`/`#3247` 完整无遮挡并与原站核对；`https://www.yaohuo.me/bbs-5248.html` 先从 App 内登录态原站 WebView 只读对照，再 deep link 核对「前言」「将严格控制灌水！」「论坛总规则」及三章与末句完整、`size=5/6` 层级、三色语义、行距/`130%` 字号不裁字、静止长按可复制，结束恢复设置。
+- **边界**：全程只读，不回复、不互动、不保存图片。
 
 ### LIVE-READ-08 千图预览 ready catalog 与点击延迟
 
-- 能力：`TOPIC-02`；共享 `TOPIC-01/03`、`NAV-02/03`。仅在当前 revision、version/versionCode、APK SHA 与主 AVD 身份匹配时执行；用 `exp+wz-android://open-topic?url=https%3A%2F%2Fwww.nodeseek.com%2Fpost-863650-1` 直达，不搜索相似帖子。
-- 等正文首图可点击后记录 PID 与起始 PSS，只点击首图，要求页码第一次出现即为完整 `1/1381`；记录 press 到 chrome/页码、当前图 displayed 的单调时间，分别要求 `<=500ms` 与 disk-cached `<=800ms`。用 Android Back 关闭后再打开三次，每次使用同一首图和同一 PID，不滚动正文、不翻页、不保存；动态实时数量与坐标动作不进入 tracked Replay。
-- oracle：四次均无临时 `1/1`、两秒空档、ANR、OOM、Fatal、ResponseBody leak 或 PID 变化；关闭后回到同一正文位置。若动态帖子图片数不再是 1381，保留实际数量证据并记目标身份不匹配，不能把新数量冒充历史 `1/1381` 通过。
-- 本路径只验证 catalog readiness 和点击/Modal 首帧，不执行 25/100 页遍历；因此不能把结果记为完整 PSS/Native Heap `LIVE_PASS`。若 ready catalog 后仍超过 500 ms，转查 `bodyMediaPaused`、Native Modal 和 React commit，不恢复 HTML parser/cache/预热补丁。
+- **能力与前置**：`TOPIC-02`（共享 `TOPIC-01/03`、`NAV-02/03`）。身份匹配主 AVD，直达 `https://www.nodeseek.com/post-863650-1`。
+- **步骤与 oracle**：首图可点后记录 PID 与起始 PSS，点击首图要求首次页码即为完整 `1/1381`（无临时 `1/1`）；press 到 chrome/页码 `<=500ms`、disk-cached displayed `<=800ms`。Back 关闭再重开三次（同首图、同 PID，不滚不翻不存）。四次无两秒空档、ANR/OOM/Fatal、ResponseBody leak 或 PID 变化，关后回原位；动态图数变时记目标不匹配。本场景仅验 catalog readiness 与首帧，不代表完整 PSS/Native Heap `LIVE_PASS`。
 
 ### LIVE-READ-09 linux.do 阅读统计与自动续读
 
-- 能力：`TOPIC-01/03`、`NAV-02/03`、`FEED-03`，共享 Search、Library、User、通知话题入口及 `ACCOUNT-04`。使用当前候选 APK 和已确认登录的同一个模拟器；保留安装数据，不清历史、切号或打开未读私信制造样本。此场景包含原站阅读登记，按当次任务已授权的阅读验收范围执行。
-- 先通过现有账号等级入口取得同一账号官方 Connect 的阅读前周期指标，并记录来源、时间、指标标签、当前值和要求值；本机估算不能作为官方基线，界面「较上次」也不能替代本轮前后记录。基线之后只在 App 正常阅读选定的普通话题主楼和可见回复，不同时在网页看帖，不手工调用 timings 或额外 POST。返回普通列表后标题立即保持已读、列表位置不变，脱敏请求证据证明返回没有新增列表、详情或阅读状态 GET。重新进入只有一次访问登记；冷加载合并详情、缓存进入不重新加工全文。
-- 在与统计对照分开的续读验收轮，先读较高楼层，再向上回看并停留，返回重进须恢复较低楼层及有效内容块。通过 App 内原网页读到更远位置，再新进入 App，应在首次决策窗口采用新进度；通知/明确楼层目标优先于续读，「回到主楼」复用原页面。窗口上下加载、删除隐式目标、同一 route 返回独立核对；没有动态样本的分支不冒充通过。
-- 分别从 Search、Library 收藏与历史、User 主题列表进入并返回，核对已读投影、关键词/标签/分页与位置保留，不反查或返回重试批读；聚合「未读」条目点开后退出结果，不请求补页。通知指定楼层优先，不猜测全局未读数；缺少合适通知或收藏样本时单列未验证。
-- 通知返回触发刷新属于既有链路，普通列表返回请求预算不将其判为失败；通知指定楼层仍必须核对目标身份与定位优先级。
-- 核对真实可见楼层、图片预览、编辑遮挡及转后台的采集边界；客户端不累计后台时间或跳过的楼层。按 `requestId` 关联 timings 的表单摘要、逐楼毫秒、Native HTTP 状态与单次消费响应后的空体/字节数；话题 GET 核对三项访问参数布尔。缺少对应诊断字段时只能报告已取得的证据，HTTP 成功不能替代字段、空体或统计验收。
-- 阅读尾批结算后，回到「我的 → linux.do 等级」，点击「刷新等级」，在「等级要求」记录「浏览话题」和「浏览帖子」的最新周期值。周期长度按原站明确显示的口径记录，短窗口无变化时记该轴 `NOT_VERIFIED`。明确限流时按 `LIVE-ACCOUNT-04` 处理。网页跨端续读另起一轮，保留独立的 App 阅读统计观测窗口。
-- 累计用户详情或 summary 作为独立统计轴，记录端点类型、前后值和新鲜度证据，不能拿 Connect 的周期值与其相减。原站用户总阅读时长还按相邻 timings 抵达间隔计算，不能要求它精确等于前台秒数；只进行必要的统计读取，不在原网页打开话题制造增量。
-- 上游用户统计汇总接口按用户、查看者与语言等在服务端缓存一小时，缓存键不含阅读进度或请求 query；重复刷新或加时间戳不能证明统计新鲜。短窗口总量不变既不判上报失败，也不判统计通过；优先独立核对逐楼 `read`、`last_read_post_number` 和交互，总量新鲜度未确认时该轴记 `NOT_VERIFIED`。重复阅读旧楼不要求已读帖子数增加；总量比较与网页跨端续读分轮进行，避免网页阅读混入 App 增量。依据为 [UsersController](https://github.com/discourse/discourse/blob/c89b1a0506a3ec0a249b7f23ac86763b358dc177/app/controllers/users_controller.rb) 与 [UserStat](https://github.com/discourse/discourse/blob/c89b1a0506a3ec0a249b7f23ac86763b358dc177/app/models/user_stat.rb)。
-- 缺少阅读字段的列表本次加载只按最多 50 个 ID 批量补充，显式带 `per_page`，核实当前部署按 ID 返回；缺失 ID 保持未知。部署不支持、限流或验证失败分别报告，不逐帖补请求、不在返回时重试。老帖再次出现时标题已读与新回复提示分别核对。
-- 结束恢复首页、原顺序/筛选与前台状态；阅读事实本身不回滚。统计、续读、各入口反馈、请求预算及后台暂停分别报告 `LIVE_PASS`、`NOT_VERIFIED` 或 `BLOCKED_BY_ENV`，不扩大到未测账号切换或私信。
+- **能力与授权边界**：`TOPIC-01/03`、`NAV-02/03`、`FEED-03`（共享 Search/Library/User/通知与 `ACCOUNT-04`）。保留数据登录模拟器，含原站阅读登记，按当次获准阅读范围执行；不清历史、不切号、不点未读私信。
+- **步骤与 oracle**：
+  1. 先经「我的 → linux.do 等级」记录官方 Connect 阅读前周期值（时间、标签、当前/要求值，不用本机估算替代）。仅在 App 阅读选定普通帖（不同时网页看帖、不手调 timings）。返回普通列表后标题即已读、位置不变且脱敏诊断无新增列表/详情/阅读态 GET；重进仅一次访问登记。
+  2. 分轮验证续读：读高层后上滑回看并停留，重进须复原低层；App 内原网页读更远后新进 App 首次决策窗口采用新进度；通知/明确楼层优先于续读，「回到主楼」复用原页。分别从 Search、Library 收藏/历史、User 进返核对投影与位置（聚合「未读」点开退出且不补页；通知返回刷新属既有链路不判超预算）。
+  3. 核对真实可见楼层、图片预览、编辑遮挡与退后台暂停采集边界，按 `requestId` 对齐 timings 表单、逐楼毫秒、HTTP 状态与消费后空体/字节数；缺阅读字段的列表每批最多 50 个 ID，显式传 `per_page`。核对返回 ID，缺项保留未知。区分部署不支持、限流和验证失败，不逐帖补查或在返回时重试。
+  4. 尾批结算后刷新 Connect「等级要求」核对周期值；用户累计 summary 按 [UsersController](https://github.com/discourse/discourse/blob/c89b1a0506a3ec0a249b7f23ac86763b358dc177/app/controllers/users_controller.rb) 与 [UserStat](https://github.com/discourse/discourse/blob/c89b1a0506a3ec0a249b7f23ac86763b358dc177/app/models/user_stat.rb) 服务端缓存 1 小时，短窗不变记该轴 `NOT_VERIFIED`（不以重复刷新破缓存），优先核逐楼 `read` 与 `last_read_post_number`。结束恢复首页与原筛选（阅读事实不回滚），分轴报告。
 
 ## 账号、验证与签到
 
 ### LIVE-ACCOUNT-01 三站账号状态
 
-- 能力：`ACCOUNT-01`、`ACCOUNT-02`、`SEARCH-04`。
-- 从更多 → 账号中心刷新三个可登录来源状态；NodeSeek、linux.do、妖火登录或验证页只能从 App 内打开。
-- 真实登录及确认由用户亲自操作；Agent 不读取、输入或截图账号凭据。回到 App 后核对账号身份，重启 App 再核对授权保持；取消、拒绝或过期必须返回明确状态。
-- oracle：登录、匿名、验证中、授权中、失效和失败不混淆；返回后账号中心仍可操作。三站不得用桌面浏览器状态代替。
-- 同轮若 Topic、Feed、Search 或 User 自然触发 linux.do Cloudflare，验证面板必须保持到 WebView 挂载并按全局 checkbox 协议完成 canonical 检查，随后只恢复原 Query 一次；后台 More 重渲染不得关闭它。没有自然 challenge 时本项记 `NOT_VERIFIED`，不得清 Cookie、退出账号或人为制造。
-- 执行 `LIVE-READ-01` 的 NodeSeek security 恢复前后核对账号中心的同一身份；正文可读不应把匿名或未知身份改成已登录，临时校验失败不应覆盖此前 confirmed 身份。只报告本轮实际身份状态，未具备匿名样本时不以已登录样本代替。
-- 另验 NodeSeek `ACCOUNT-01/04`、`NOTIFY-01`：在身份已确认、认证页面已关闭且允许操作的设备上，以匹配源码的普通 APK 展开 NodeSeek 账号概要，等待主题、回复、鸡腿和星辰分别结算，核对两项余额可见且属于当前身份；收起重开和只读刷新不能回到部分资料失败。登录页或 HTTP 200 不替代余额结果。再只读进入 NodeSeek 消息列表并刷新未读总数，核对明确结算和原账号归属，不点开未读消息、不标已读、不发送。API JSON 的正常与业务错误分流由自动 owner 证明；自然校验分支未出现时单列 `NOT_VERIFIED`，前台成功不覆盖 `NOTIFY-03` 的 Android 摘要或 headless。Native 交接和 hidden 排队失效由 `tests/ui/account/session-controller-browser-flow.test.tsx` 证明，本段不为设备验收主动换号、清理或制造认证异常；未决边界见 `docs/code-cleanup-map.md`。
+- **能力与自动化基线**：`ACCOUNT-01/02/04`、`SEARCH-04`、`NOTIFY-01`。未登录态基线由独立 AVD 运行 `npm run test:device:logged-out`（`tests/device-logged-out/logged-out-readonly.ad`）覆盖；Native 交接与 hidden 排队由 `tests/ui/account/session-controller-browser-flow.test.tsx` 覆盖；未决边界见 [docs/code-cleanup-map.md](../../docs/code-cleanup-map.md)。
+- **Live 步骤与 oracle**：在底栏「我的」的账号中心刷新三站状态（登录/验证页只能从 App 内打开）。真实登录、授权、验证码及交互式挑战交由用户完成，Agent 不读/输/截图凭据；回 App 与重启后核对身份保持，取消/拒绝/过期状态明确且不混淆，返回后账号中心仍可操作。若同轮自然触发 linux.do Cloudflare，验证面板须保持到 WebView 挂载并交由用户完成验证后执行 canonical 检测，随后仅恢复原 Query 一次（后台 More 重渲染不得关闭；无自然 challenge 记 `NOT_VERIFIED`）。配合 `LIVE-READ-01` 核对 NodeSeek security 恢复前后身份一致（正文可读不改匿名态，临时失败不覆盖 confirmed 身份）。在身份已确认设备上展开 NodeSeek 概要等待主题/回复/鸡腿/星辰分别结算并核对收起重开无回退，再只读刷新 NodeSeek 消息未读总数（不点未读/不标已读/不发送）。
 
 ### LIVE-ACCOUNT-02 凭据与用户身份认证
 
-- 能力：`ACCOUNT-03`、`ACCOUNT-05`。
-- 只验证可信登录 URL 上的填入入口、认证取消和提示；不读取、不截图、不报告密码，也不自动提交登录表单。
-- oracle：取消认证不损坏保存状态；不支持认证时必须出现明确降级确认。
+- **能力与边界**：`ACCOUNT-03`、`ACCOUNT-05`。仅验证可信登录 URL 上的填入入口、系统认证取消与降级提示；不读取、不截图、不报告密码，不自动提交登录表单。
+- **oracle**：取消认证不损坏已保存凭据；设备不支持认证时显示明确降级确认。
 
-### LIVE-ACCOUNT-03 NodeSeek 签到与站点服务
+### LIVE-ACCOUNT-03 NodeSeek 签到与站点服务（需逐次授权）
 
-- 能力：`ACCOUNT-04`。
-- 记录签到前按钮/状态后点击一次；立即捕获「签到成功」或「今天已签到」等快速提示，再关闭并重新进入 NodeSeek 服务区。
-- oracle：瞬时提示和重新进入后的稳定已签到状态至少有一个可观察证据；结果不明确不得再次点击。
-- linux.do 等级和 NodeImage 只验证当前 App 登录态可见数据与入口，不伪造授权成功。
+- **能力与授权**：`ACCOUNT-04`。执行签到前须满足逐次授权门禁。
+- **步骤与 oracle**：记录签到前状态后仅点击一次，立即捕获「签到成功」或「今天已签到」提示，关闭并重进 NodeSeek 服务区核对稳定已签到态（瞬时提示与稳定态至少一证据；结果不明确禁二次点击）。linux.do 等级与 NodeImage 只读核对当前 App 登录态可见数据与入口。
 
 ### LIVE-ACCOUNT-04 linux.do 等级动态读取
 
-- 能力：`ACCOUNT-04`。
-- 仅在账号中心已确认 linux.do 登录时执行。从「我的」进入 linux.do，展开「linux.do 等级」，核对折叠行和展开标题一致。LV2 显示升 3 级，LV3 显示「保持 3 级」，LV4 显示「人工授予」。切换「等级要求」和「活跃数据」，再点击「刷新等级」核对当前页签和读取结果。
-- LV2 和 LV3 在原生「等级要求」中读取 Connect 当前会话。在同一已登录会话的只读原站核对中，记录卡内实际条件数、名称、当前值、门槛和通过状态，覆盖普通进度、风险上限和零容忍项；数字随现场变化。菜单仅显示昵称时，核对来源标签「Connect 当前账号」。论坛与 Connect 的账号绑定单独核验，只有昵称时记 `NOT_VERIFIED`。
-- 分两轴判定。应用流程通过条件为显示原生数据，或明确显示错误和「重试等级」，且无自动请求突发，不阻断其他「我的」入口。永久加载、缺少错误或恢复入口、旧进度误报成功或影响其他入口均判失败。数据读取分别记录已确认的论坛等级与活跃统计，以及当次 Connect 条件核对结果。LV4 核对人工授予说明；只记录现场可见等级。
-- 首次错误时保存不含凭据的可见错误和脱敏诊断。明确限流时，应用流程仍可 `LIVE_PASS`，外部数据记 `BLOCKED_BY_ENV`。只有错误明确给出可执行的限流/冷却时间（时长或截止时刻）时，才换算并等待至窗口结束再加 2 秒，然后点击一次「刷新等级」；不得靠固定 sleep、连续点击或重跑整套 Replay 制造额外请求。
-- 单次复试成功将数据读取记 `LIVE_PASS`，并注明首次瞬态失败和复试次数；再次明确限流保持数据读取 `BLOCKED_BY_ENV`。其他错误不猜测为限流：有诊断证据证明外部故障时数据读取记 `BLOCKED_BY_ENV`，证据不足记 `NOT_VERIFIED`；若证据指向 App 的请求构造、凭据路由、鉴权头或解析契约，数据读取记明确失败，即使应用错误流程可记 `LIVE_PASS`；若 App 没有按错误 UI 契约结算，则应用流程也明确失败。不继续重试。
+- **能力与前置**：`ACCOUNT-04`。账号中心已确认 linux.do 登录。
+- **步骤与 oracle**：从「我的」展开「linux.do 等级」，核对折叠行与展开标题一致（LV2 升 3 级 / LV3 保持 3 级 / LV4 人工授予），切换「等级要求」「活跃数据」并点「刷新等级」。LV2/LV3 核对 Connect 当前会话条件数、名称、当前值、门槛与通过状态（普通/风险上限/零容忍；仅显昵称时核对来源标签「Connect 当前账号」，绑定关系记 `NOT_VERIFIED`）。两轴判定：应用流程须显原生数据或明确错误+「重试等级」且无请求突发、不阻断其他入口；明确限流时流程可 `LIVE_PASS`、数据记 `BLOCKED_BY_ENV`，仅错误明确给出冷却时长/截止时刻时等待窗口结束 +2 s 单次复试（禁固定 sleep 或连点），仍限流保 `BLOCKED_BY_ENV` 不再重试。
 
 ## 本机与系统能力
 
 ### LIVE-LOCAL-01 收藏、关注与历史
 
-- 能力：`FEED-03`、`USER-02`、`LIBRARY-01`、`LIBRARY-02`、`LIBRARY-03`、`DATA-01`。
-- 选择可重新找到的对象，记录初始收藏/关注状态，切换一次并在 Library/User 验证，然后恢复初始状态并重新进入确认。
-- 历史只验证读取和返回；删除及清空不执行。
+- **能力与自动化基线**：`FEED-03`、`USER-02`、`LIBRARY-01/02/03`、`DATA-01`。只读返回由 `tests/device/library-return.ad` 覆盖。
+- **Live 步骤与 oracle**：选可复寻对象记录初始收藏/关注态，切换一次并在 Library/User 核对，随后恢复初态并重进确认；历史仅验读取与返回，不执行删除或清空。
 
 ### LIVE-LOCAL-02 图片保存与备份
 
-- 能力：`TOPIC-02`、`DATA-03`、`MORE-02`。
-- 保存一张可识别图片并确认系统结果；备份执行本地导出、取消分享、选择受控备份导入并核对结果。
-- oracle：失败有明确提示；取消不改变数据；Cookie、密码、token 和代理不出现在备份。备份不得上传云端。
+- **能力与步骤**：`TOPIC-02`、`DATA-03`、`MORE-02`。保存一张可识别图片并确认系统媒体库结果；备份执行本地导出、取消系统分享、经系统文件选择器导入受控备份并核对结果。
+- **oracle**：失败有明确提示；取消不改变本机数据；Cookie、密码、token 与代理不出现在备份中；备份绝不上云。
 
 ### LIVE-LOCAL-03 代理与外观
 
-- 能力：`MORE-01`、`MORE-03`。
-- 记录代理启用状态和全部外观值；只使用已有配置进行延迟/读取验证，逐项改变一个外观值后检查 Feed/Topic，再恢复全部初始值。
-- oracle：代理失败不能静默直连；恢复后重新进入显示原设置。报告不得包含代理地址或凭据。
+- **能力与自动化基线**：`MORE-01`、`MORE-03`。只读入口由 `tests/device/more-readonly.ad` 覆盖。
+- **Live 步骤与 oracle**：记录代理开关与全部外观初值；仅用已有代理配置做延迟/读取验证（失败禁静默直连），逐项变更外观检查 Feed/Topic 后全部恢复并重进确认；报告不得含代理地址或凭据。
 
 ### LIVE-LOCAL-04 内容源管理往返
 
-- 能力：`MORE-05`；共享 `FEED-01/02/04`、`SEARCH-01..04`、`LIBRARY-01..03`、`ACCOUNT-01/02`、`NOTIFY-01..03`、`NAV-01/02`、`DATA-01..03`。
-- 先只读记录 `firstInstallTime`、四站精确顺序与开关状态，以及 Feed、Search、Library、Account、Notifications 当前投影。选择相邻两站，用排序手柄完成一次语义化长按拖拽；按各入口支持的来源子集核对相对顺序后立即做反向拖拽，并重新进入 More 确认恢复。普通滚动和开关不得触发排序。
-- 重排前先在 Feed 选中一个非 `全部` 来源；重排后返回 Feed，必须按最新顺序从 `全部` 开始，并最终显示列表或明确错误，不能永久 Loading。反向重排后再验证一次回到 `全部`。拖动同时覆盖慢速跟随、快速跨槽、首尾边界和取消；活动行应跟手，兄弟行只在跨槽时预览。另以 raw 高质量录屏逐帧检查抬手窗口，拖动态到最终顺序之间不得回弹、重叠、闪空白或重复文字。
-- TalkBack 排序验收只在独立验证 AVD 执行：记录原顺序并开启 TalkBack，重排后用读屏焦点逐项记录来源与「第 N 项」，遍历必须与视觉顺序一致；再执行手柄上移/下移，焦点连续且只持久化一次。关闭 TalkBack 并重启 App 后，普通视觉模式再做一次正反拖动。最终恢复原顺序；主 AVD 的 TalkBack/无障碍设置不得改变。ADB Tab/UI hierarchy 可证明 traversal 与 Native order，不能冒充真实用户主观语音体验。
-- 记录妖火初始状态；若初始停用，先启用并等待一次账号结算作为前置。随后只停用一次，重启并做一次前后台往返；Feed、Search、Library、Account、Notifications 不得再显示妖火，旧 Topic/User/Notification 入口必须 fail-closed 到明确管理或错误状态。只有当前会话确实捕获到 host 级请求时才判定妖火请求为零；没有网络事件的日志不能冒充零请求，网络轴记 `NOT_VERIFIED`，由既有 Gateway、Query、Account 和 worker 确定性测试承担自动 oracle。
-- 最后恢复妖火原始开关和四站原始顺序，重启后逐项复读，并确认 `firstInstallTime` 未变化。任一恢复步骤失败立即停止后续 App/AVD 变更并报告残留；不得卸载、清数据、清 Cookie、退出账号或用默认顺序覆盖用户设置。
-- oracle：排序和开关持久化，五入口投影一致，恢复后与初始记录逐项相同。应用流程、网络轴和恢复结果分别报告，不得用 UI 隐藏推断零请求。
+- **能力与自动化基线**：`MORE-05`（共享 `FEED-01/02/04`、`SEARCH-01..04`、`LIBRARY-01..03`、`ACCOUNT-01/02`、`NOTIFY-01..03`、`NAV-01/02`、`DATA-01..03`）。相邻重排基本流由 `tests/live/feed-source-reorder.ad` 覆盖。
+- **Live 步骤与 oracle**：
+  1. 只读记录 `firstInstallTime`、四站顺序/开关及五入口投影。从非「全部」Feed 切入 More，语义长按手柄拖动相邻站（覆盖慢跟、快跨槽、首尾与取消，普通滚/开关不触发排序），raw 录屏核对抬手无回弹/重叠/闪白/重影；回 Feed 须从「全部」按新序结算不卡 Loading，核对五入口相对序后反向拖回。
+  2. 独立验证 AVD（不改主 AVD 无障碍设置）开启 TalkBack，验证读屏焦点遍历与视觉顺序一致及手柄上/下移焦点连续且单次持久化，关闭 TalkBack 重启后再验视觉拖排并复原。
+  3. 记录妖火初态（若初停则先启并结算），停用一次并做重启与前后台往返：五入口隐藏妖火，旧 Topic/User/Notification 入口 fail-closed 到明确状态（仅捕获到 host 级请求证据时判妖火零请求，否则网络轴记 `NOT_VERIFIED`）。
+  4. 恢复妖火初态与四站原序，重启逐项复读且 `firstInstallTime` 不变；任一恢复失败立即停止后续变更并报告残留。
 
-## 站点互动与上传
+## 站点互动与上传（均须逐次授权）
+
+以下场景仅在用户完成前序只读验收汇报并明确逐项同意后执行：
 
 ### LIVE-WRITE-01 NodeSeek 互动
 
-- 能力：`WRITE-03`。
-- 在权限明确的 Topic 上分别验证点赞、鸡腿、原站收藏或投票；「反对」始终不操作。
-- 可逆互动记录初始状态并恢复。已投投票只读核对准确所选项、动态计数、禁用状态、卡片位于原始正文标记位置且正文底部没有重复卡片，并确认原始标记已消失；绝不再次提交。
-- 未投投票先记录准确选项和未投状态，点击提交后必须出现「提交后不可修改」确认；非写入验收只取消并确认选项保留。真正提交前重新按该主题和准确选项逐次授权，确认后只提交一次；结果不明确不得重试。
-- 提交成功后刷新/重进 App 核对已投、所选项和服务端计数，再从 App 内 NodeSeek 原站同类页面核对。若 App 提示「提交成功但结果刷新失败」，记录 `partial` 证据并停止，不得再次投票；搜索只用于没有目标或另找未投只读样本。
+- **能力与授权**：`WRITE-03`。「反对」永久排除。
+- **步骤与 oracle**：权限明确 Topic 上验点赞、鸡腿、原站收藏或投票。可逆互动记录初态并恢复。已投投票仅只读核对所选项、动态计数、禁用态、原位卡片（底部无重复）与原标记消失，禁重投。未投投票先记初态，点提交须现「提交后不可修改」确认（非写入仅取消并保选）；获准真提交按对象与选项仅提交一次，刷新/重进及 App 内原站核对，提示「提交成功但结果刷新失败」记 `partial` 停止禁重投。
 
 ### LIVE-WRITE-02 linux.do 互动与投票
 
-- 能力：`WRITE-03`。
-- 点赞和书签按初始状态恢复。投票目标按「投票」搜索规则找到，记录参与人数、各选项票数和所选项后只提交一次。
-- oracle：刷新或重新进入后仍显示已投和所选项；参与人数及选项票数的变化必须与原站结果一致。参与人数未随首次投票更新时记录失败证据，不重投。
+- **能力与步骤**：`WRITE-03`。点赞/书签按初态恢复。投票按「投票」搜索规则定位（或用户 URL），记录参与人数、各选项票数与所选项后仅提交一次。
+- **oracle**：刷新/重进仍显已投及所选项，参与人数与选项票数变化与原站一致；参与人数未随首投更新记失败，不重投。
 
 ### LIVE-WRITE-03 妖火收藏与投票
 
-- 能力：`WRITE-03`。
-- 只在入口、全局保存的登录态和目标均明确时操作；收藏操作不得为每次请求重新读取 WebView Cookie。先记录目标初始收藏状态，每一步只点击一次，最后恢复初始状态。
-- 已收藏目标：在 App 点击「取消收藏」后，按钮必须恢复未选中样式，重新进入仍为未收藏，并在 App 内妖火原站「我的收藏」按同一标题或主题 ID 确认消失；随后重新收藏，按钮必须立即变为黄色选中并显示「取消收藏」，重新进入和原站收藏夹均恢复。未收藏目标按相反顺序验收。
-- 请求期间页面其余内容、滚动位置和其他操作按钮不得整体变灰或跳动；确认后只更新收藏按钮。必须在收藏按钮、正文图片和回复区同时可见的位置，以 30 fps 录制从点击前静置到确认后至少 1 秒的过程，并逐帧检查正文未切换楼层、图片未退回灰色 loading 占位、页面未出现大面积明暗跳变；单张操作前后截图不能替代该 oracle。收藏与取消两个方向都要覆盖。只看到客户端提示不能计为通过；按钮状态、重新进入状态和原站收藏夹三者必须一致。
-- 投票或收藏若被访问验证阻断、服务端状态未变化或返回含义不明确，记 `BLOCKED_BY_ENV`、明确失败或 `NOT_VERIFIED`，不能推断成功或重复提交。
+- **能力与步骤**：`WRITE-03`。入口/登录态/目标明确时执行（收藏不得每次重读 WebView Cookie），记录初态、每步只点一次并最终恢复。已收藏取消后按钮回未选中、重进未收藏且 App 内原站「我的收藏」消失，再收藏恢复黄色「取消收藏」且重进与原站一致（未收藏反向验证）。
+- **oracle**：在收藏按钮、正文图与回复同屏位以 30 fps 录制点击前静置至确认后 ≥1 s，逐帧核对无跳楼、图片未退灰占位、无大面积明暗跳变（单张前后截图不可替代）；客户端提示不代三方一致。被验证阻断或状态不明记 `BLOCKED_BY_ENV`/失败/`NOT_VERIFIED`，不重提。
 
 ### LIVE-WRITE-05 三站图片上传草稿
 
-- 能力：`WRITE-01`、`WRITE-04`。
-- NodeSeek、linux.do、妖火各选择一张测试图片并上传到回复草稿，只验证 Markdown/UBB 已插入和预览/提示正确。
-- NodeSeek、linux.do 的富文本另核对多张长图：进入图前、两图间和图后时能用普通文字光标输入；上传结束及图片晚到撑高后，光标仍在最后插入图片的紧邻下方并可见。正文中间插图不得跳过后续旧图；手动滚动或移动选区后，晚到图片不得把视口拉回。源码往返、撤销与同实例全屏不得吞图或累积空段落。已有图片回复可只进入本地编辑态检查光标，取消退出，不提交编辑；这部分不代替真实上传验收。
-- 长图回复取消再进入，以及退出帖子后重新进入编辑：正文和图片顺序完整。图片慢到时应显示加载占位而非整块空白，失败后可只重试该图；源码始终保留原图地址，重试不重置文字或产生可撤销的正文修改。仅针对当前编辑器图片请求的受控延迟/失败可以证明显示状态，不代表原站网络故障已消除；结束时移除干预，不清全局缓存。
-- 随后清空草稿并关闭编辑器，绝不发送。若远端产生无法删除的孤立文件，记录残留和来源，不再次上传。
+- **能力与步骤**：`WRITE-01`、`WRITE-04`。使用本次新建的空草稿，NodeSeek、linux.do、妖火各上传一张测试图，验证 Markdown/UBB 插入与预览/提示，**绝不发送**。若入口已有用户草稿，换用获准的空草稿目标。
+- **富文本与恢复 oracle**：NodeSeek/linux.do 另核对多张长图（图前/图间/图后普通输入，晚图撑高光标保持末图紧邻下方，手动滚/移选区不被晚图拉回，源码往返/撤销/全屏不吞图不积空段；取消重进与离返重编保正文与图序；慢图占位、单图重试保源码原地址且不产生可撤销正文改动，干预在结束移除不清全局缓存）。最后仅清理本次测试草稿并关闭编辑器。若远端产生无法清理的孤立文件，记录残留与来源，不再上传。
 
 ## 报告与门禁
 
-报告按能力 ID 和来源列出 Profile、场景、App flow status、external data status、基础设施状态、用户可见 oracle、证据位置、恢复结果和残留。确认的功能失败始终阻断；受影响能力为 `BLOCKED_BY_ENV` 或 `NOT_VERIFIED` 时阻断，未受影响能力只报告风险。
-
-只有场景不再需要动态目标、模型判断或人工动作，并且能够可靠恢复时，才把它迁入 `tests/device/`；否则继续保留在本文件，不增加自定义 runner 或 DSL。
-
+报告按能力 ID 与来源列出 Profile、场景、App flow / external data / 基础设施三轴状态、用户可见 oracle、证据位置、恢复结果与残留。确认功能失败始终阻断；受影响能力为 `BLOCKED_BY_ENV` 或 `NOT_VERIFIED` 时阻断，未受影响能力仅报风险。仅当场景不再依赖动态目标、模型判断或人工动作且能可靠恢复时，才迁入 `tests/device/`。
 
 ## `LOCAL-UPDATE-01` 更新包复用与断点续传
 
-- 能力：`MORE-04`；先记录 revision、APK SHA、设备与包名/版本/signer/firstInstallTime。测试入口、服务和命令只见 `docs/operator-runbook.md` 的「更新下载证据」。测试 fixture 不得更改生产下载地址或内置 signer。
-- 先按受控服务证明正确 206 只传剩余字节、200 覆盖、错误区间写入前拒绝、416 与断流保留文件。暂停完成后再次量取文件长度必须不变；结束进程、重开后 Range 起点必须等于实际文件长度，完整文件 SHA 必须与 fixture 一致。只记录字节数、Range 和 hash，不输出代理或账号凭据。
-- 生产面板场景：下载一部分 → 离开 More → 返回仍在下载 → 暂停 → 断网/代理未就绪时继续失败且保留断点 → 恢复网络后继续 → 结束进程 → 重开手动续传 → 完成校验。前台完成仅打开安装确认；后台完成不能自动打开，回到前台仍需手动安装。
-- UI 状态逐项检查：恢复与检查期间说明等待原因；下载显示暂停入口，暂停尚未结算时禁用继续；总大小未知时只显示已下载字节；校验和打开安装确认期间不得残留「正在下载」。TalkBack 可读取进度及按钮禁用状态；错误后保留可操作的继续/安装入口。不同新版与本地目标同时展示，替换说明与「下载新版」动作一致。浅色/深色画廊覆盖上述状态，真实交互由 `tests/ui/more/app-update-runtime.test.tsx` 固定。
-- 安装确认分别按返回和取消，再阻断网络点击安装；服务端 APK 新增传输必须为 0 字节。验证安装权限不足跳转后，允许权限并重试仍复用原包；没有获准执行实际更新时不点击最终安装确认。系统取消或安装失败都不得显示「安装成功」。检查失败或发现另一新版时，本地安装按钮仍存在，只有明确点击下载新版才替换目标。
-- 受控入口只能证明真实 Expo、文件、原生校验与系统确认边界；它不能替代生产 More runtime 的设备 wiring。当前没有签名/版本合格的新正式 APK 时，该生产入口的设备链路单列 `NOT_VERIFIED`，不得通过降级或修改 manifest/内置 signer 制造成功。
-- 完成后只清理本任务测试文件，关闭本任务服务，恢复被本任务临时改变的设置；设备只覆盖安装，firstInstallTime 不变。分开报告 native/JVM、UI、APK_SANITY、设备测试入口与生产 More 的实际证据。
+- **能力与自动化/受控组件**：`MORE-04`。Native 响应单测见 `patches/expo-file-system+58.0.16.patch`（`DownloadResponseTest`），UI 交互契约见 `tests/ui/more/app-update-runtime.test.tsx`，独立本机受控服务与开发入口见 `scripts/app-update-proof-server.mjs`（仅监听本机，提供 `/manifest`、`/stats`、`/apk`、`/200`、`/416`、`/wrong-range`、`/disconnect`）与 `dev/app-update-proof/index.tsx`（只写 `document/wz-update-proof`，不修改生产下载地址或内置 signer）。
+- **前置**：记录 revision、APK SHA、设备、包名/版本/signer/`firstInstallTime`；独立未登录 AVD 仅覆盖安装开发包，不改生产 manifest/signer。
+- **受控下载与续传步骤**：经 `scripts/app-update-proof-server.mjs` 验证 206 仅传剩余字节（`bodyBytes == fixture.size - diskOffset`）、200 覆盖、错误区间写入前拒绝、416 与断流保文件；暂停后复量文件长度不变；结束进程重开后 Range 起点等于实际文件长度，完整文件 SHA 与 fixture 一致（仅记字节数/Range/hash，不输出代理/凭据）。
+- **生产面板与系统安装步骤**：下载部分 → 离返 More 仍在下 → 暂停 → 断网/代理未就绪继续失败且保断点 → 恢复网络继续 → 杀进程重开手动续传 → 校验完成。核对前台完成仅唤起安装确认、后台完成不自动弹起回前台手动安装；恢复/检查说明等待原因，暂停未结算禁用继续，总大小未知仅显已下字节，校验/安装确认不残留「正在下载」，TalkBack 可读进度与禁用态，错误保操作入口，不同新版并发展示与「下载新版」语义一致。
+- **核心验收判据**：**取消系统安装后断网重试，复用已校验 APK，新增下载为零**（系统安装确认分别按返回与取消后阻断网络再点安装，`/stats` 服务端 APK 新增传输为 `0` 字节；安装权限不足跳转授权后重试同样复用原包）。未获准执行实际更新时不点最终安装确认；系统取消或失败不得显「安装成功」；检查失败或发现另一新版时本地安装按钮仍留存，仅显式点「下载新版」才替换目标。
+- **边界与收尾**：受控入口仅证明真实 Expo/文件/原生校验/系统确认边界，不替代生产 More runtime 设备 wiring；缺少签名与版本合格的新正式 APK 时，生产入口设备链路单列 `NOT_VERIFIED`（禁降级或改 signer 造成功）。结束仅清理本任务测试文件、reverse 映射与服务并恢复临时设置，设备仅覆盖安装且 `firstInstallTime` 不变；分开报告 native/JVM、UI、APK_SANITY、设备测试入口与生产 More 证据。

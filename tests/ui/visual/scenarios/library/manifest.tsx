@@ -133,7 +133,7 @@ function LibraryScenario({
 function rendered(
   id: string,
   title: string,
-  capabilityIds: readonly string[],
+  capabilityIds: VisualScenarioDefinition['capabilityIds'],
   tab: LibraryTab,
   tags: readonly string[],
   state: 'populated' | 'sources-disabled' = 'populated'

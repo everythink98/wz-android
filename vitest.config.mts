@@ -24,6 +24,8 @@ export default defineConfig({
     include: [
       'src/**/*.test.ts',
       'src/**/*.test.tsx',
+      'tests/contracts/**/*.test.ts',
+      'tests/contracts/**/*.test.tsx',
       'tests/integration/**/*.test.ts',
       'tests/integration/**/*.test.tsx',
       'tests/tooling/**/*.test.ts',

@@ -13,9 +13,10 @@ import {
 } from './html';
 import { htmlTagAttribute } from './htmlSegments';
 import { HTMLElement, TextNode, type Node } from 'node-html-parser';
+import { FORUM_REPLY_REFERENCE_TAG } from './contentTags';
 import { isNodeSeekHost, sourceCatalog } from './sourceCatalog';
 
-export const FORUM_REPLY_REFERENCE_TAG = 'forum-reply-reference';
+export { FORUM_REPLY_REFERENCE_TAG };
 const FORUM_USER_MENTION_CLASS = 'forum-user-mention';
 const REPLY_MENTION_CLASS = 'forum-mention-link';
 const REPLY_FLOOR_CLASS = 'forum-floor-link';

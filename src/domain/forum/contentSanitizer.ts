@@ -16,7 +16,6 @@ import {
   FORUM_VIDEO_STICKER_TAG,
   FORUM_VIDEO_TAG,
   htmlElementAttribute,
-  isAllowedDataImageUrl,
   normalizeForumMarkupForSanitization,
   parseForumContentHtml,
   setHtmlElementAttribute,
@@ -24,6 +23,7 @@ import {
   type ForumTextSegment,
   type ForumTextTape
 } from './html';
+import { parseUrl, resolveSafeHttpUrl, resolveSafeImageUrl, resolveSafeLinkUrl } from './safeUrls';
 import { isNodeSeekHost } from './sourceCatalog';
 import { bilibiliEmbedUrlFromUrl, nsEmbedFromUrl } from './videoEmbeds';
 import { normalizeMediaReferrerPolicy } from './mediaReferrer';
@@ -33,33 +33,12 @@ import {
   parseSrcsetCandidates
 } from './forumContentMedia';
 
-function parsedAbsoluteUrl(value: unknown, baseUrl?: string) {
-  const text = String(value || '').trim();
-  if (!text) return null;
-  try {
-    return new URL(text, baseUrl);
-  } catch {
-    return null;
-  }
-}
-
 function sanitizedUrlAttribute(name: 'href' | 'src', value: string, baseUrl?: string) {
-  const url = parsedAbsoluteUrl(value, baseUrl);
-  if (!url) return undefined;
-  const next = url.toString();
-  const protocol = url.protocol.toLowerCase();
-  if (name === 'href' && (protocol === 'http:' || protocol === 'https:' || protocol === 'mailto:')) {
-    return next;
-  }
-  if (name === 'src' && (protocol === 'http:' || protocol === 'https:' || isAllowedDataImageUrl(next))) return next;
-  return undefined;
+  return name === 'href' ? resolveSafeLinkUrl(value, baseUrl) : resolveSafeImageUrl(value, baseUrl);
 }
 
 function sanitizedHttpMediaUrl(value: unknown, baseUrl?: string) {
-  const url = parsedAbsoluteUrl(value, baseUrl);
-  if (!url) return '';
-  const protocol = url.protocol.toLowerCase();
-  return protocol === 'http:' || protocol === 'https:' ? url.toString() : '';
+  return resolveSafeHttpUrl(value, baseUrl) ?? '';
 }
 
 type PictureCandidate = { url: string; descriptor: string };
@@ -123,7 +102,7 @@ function decodedCloudflareEmail(value: string) {
 
 function restoreCloudflareEmails(root: HTMLElement, baseUrl: string) {
   for (const node of root.querySelectorAll('a[href*="/cdn-cgi/l/email-protection#"]')) {
-    const url = parsedAbsoluteUrl(htmlElementAttribute(node, 'href'), baseUrl);
+    const url = parseUrl(htmlElementAttribute(node, 'href'), baseUrl);
     if (!url || !['http:', 'https:'].includes(url.protocol) || url.pathname !== '/cdn-cgi/l/email-protection') continue;
     const email = decodedCloudflareEmail(url.hash.slice(1));
     if (email !== undefined) setHtmlElementAttribute(node, 'href', `mailto:${email}`);
@@ -592,7 +571,7 @@ function sanitizeNsVideoImages(root: HTMLElement, baseUrl: string) {
 }
 
 function nodeSeekStickerPngUrl(value: unknown, baseUrl: string) {
-  const url = parsedAbsoluteUrl(value, baseUrl);
+  const url = parseUrl(value, baseUrl);
   if (!url || !isNodeSeekHost(url.hostname) || !/^\/static\/image\/sticker\//i.test(url.pathname)) {
     return '';
   }
@@ -604,7 +583,7 @@ function nodeSeekStickerPngUrl(value: unknown, baseUrl: string) {
 }
 
 function nodeSeekStickerVideoUrl(value: unknown, baseUrl: string) {
-  const url = parsedAbsoluteUrl(value, baseUrl);
+  const url = parseUrl(value, baseUrl);
   if (!url || !isNodeSeekHost(url.hostname) || !/^\/static\/image\/sticker\//i.test(url.pathname)) {
     return '';
   }
@@ -1093,7 +1072,7 @@ export function sanitizeContentHtmlWithRoot(
   if (markup.includes('<aside')) sanitizeDiscourseOneboxes(root, baseUrl);
   if (markup.includes('<div')) removeForumImageMetadata(root);
   // Validate the base once; fully qualified HTTP URLs still use the standard URL parser.
-  const absoluteAttributeBase = parsedAbsoluteUrl(baseUrl, baseUrl) ? undefined : baseUrl;
+  const absoluteAttributeBase = parseUrl(baseUrl, baseUrl) ? undefined : baseUrl;
   root.querySelectorAll('*').forEach((node) => {
     const tagName = nodeTagName(node);
     for (const [name, rawValue] of Object.entries(node.rawAttributes)) {

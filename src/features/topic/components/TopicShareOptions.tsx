@@ -19,6 +19,8 @@ import {
 type ShareActivity =
   { phase: 'idle' } | { phase: 'acquiring-controller' } | { phase: 'in-flight'; controller: AbortController };
 
+export type TopicShareCopyResult = 'copied' | 'skipped';
+
 type ShareOwner = { lifetime: 'current' | 'retired'; activity: ShareActivity };
 type ShareFeedback = 'copied' | { error: string } | null;
 
@@ -32,7 +34,7 @@ export function TopicShareOptions({
   topic: Topic;
   onClose: () => void;
   onShareLink: (signal: AbortSignal) => Promise<unknown>;
-  onCopyLink: () => Promise<void>;
+  onCopyLink: () => Promise<TopicShareCopyResult> | TopicShareCopyResult;
   onShareImage?: () => void;
 }) {
   const { styles, theme } = useReaderThemeStyles(createStyles);
@@ -64,8 +66,8 @@ export function TopicShareOptions({
     try {
       if (action === 'link') await onShareLink(abort.signal);
       else {
-        await onCopyLink();
-        if (owner.current.lifetime === 'current') setFeedback('copied');
+        const result = await onCopyLink();
+        if (owner.current.lifetime === 'current') setFeedback(result === 'copied' ? 'copied' : null);
       }
     } catch (cause) {
       if (owner.current.lifetime === 'current') setFeedback({ error: errorMessage(cause) });

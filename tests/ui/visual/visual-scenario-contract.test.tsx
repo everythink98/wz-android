@@ -1,6 +1,4 @@
 import type { ForwardedRef } from 'react';
-import { readFileSync } from 'node:fs';
-import path from 'node:path';
 import { fireEvent, render, waitFor, within } from '@testing-library/react-native';
 import { StyleSheet } from 'react-native';
 import type { TestInstance } from 'test-renderer';
@@ -44,6 +42,8 @@ jest.mock('expo-video', () => ({
   useVideoPlayer: () => ({ pause: jest.fn(), play: jest.fn(), playing: false })
 }));
 
+import capabilitiesRegistry from '../../contracts/capabilities.json';
+import type { AppCapabilityId } from '../../contracts/capabilities';
 import { visualScenarioCatalog, VisualScenarioView } from './catalog';
 import { dataVisualScenarios } from './scenarios/data/manifest';
 import { feedVisualScenarios } from './scenarios/feed/manifest';
@@ -128,11 +128,8 @@ describe('visual scenario catalog', () => {
     await view.unmount();
   });
 
-  it('classifies exactly the App capabilities declared in the product map', () => {
-    const productMap = readFileSync(path.resolve(__dirname, '../../../docs/product-map.md'), 'utf8');
-    const expected = [...new Set(Array.from(productMap.matchAll(/`([A-Z]+-\d{2})`/g), (match) => match[1]))]
-      .filter((id) => !id.startsWith('RELEASE-'))
-      .sort();
+  it('classifies exactly the App capabilities declared in the capability registry', () => {
+    const expected = [...(capabilitiesRegistry.app as readonly AppCapabilityId[])].sort();
     expect(expected.length).toBeGreaterThan(0);
     expect([...new Set(visualScenarioCatalog.flatMap((scenario) => scenario.capabilityIds))].sort()).toEqual(expected);
   });

@@ -1,6 +1,14 @@
 node_modules/
 modules/*/android/build/
 .env*.local
+*.keystore
+*.jks
+*.apk
+*.aab
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.mp4
 .expo/
 .expo-shared/
 .agent-device/
@@ -9,13 +17,13 @@ modules/*/android/build/
 /android/
 /dev/android-baseline-profile/build/
 **/__pycache__/
-AGENTS.md
 memory/
 # 稳定、脱敏文档进入版本控制；模拟器基线等运行态资料继续只留本机。
 docs/*
 !docs/product-map.md
 !docs/architecture.md
 !docs/operator-runbook.md
+!docs/domain-contracts.md
 !docs/code-cleanup-map.md
 !docs/performance/
 docs/performance/*

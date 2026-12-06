@@ -29,7 +29,7 @@ import { useHtmlRenderingController } from './rendering/useHtmlRenderingControll
 import { shareTopicWithClipboardFallback } from './shareTopic';
 import { TopicScreen } from './TopicScreen';
 import { TopicShareSheet } from './components/TopicShareSheet';
-import { TopicShareOptions } from './components/TopicShareOptions';
+import { TopicShareOptions, type TopicShareCopyResult } from './components/TopicShareOptions';
 import type { TopicListItem } from './model/topicListModel';
 import { isTopicAccessNotice } from './model/topicOpeningPresentation';
 import { readerTopicForEntry } from './model/topicEntryVisit';
@@ -371,8 +371,10 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
     });
   }, [isReadRecoveryCurrent, refreshWholeTopic, runtime.account, topic.source, topicError?.message, topicQueryKey]);
   const copyLink = useCallback(
-    async (current: Topic) => {
-      if (navigation.isFocused()) await copyTopicLink(current.url);
+    async (current: Topic): Promise<TopicShareCopyResult> => {
+      if (!navigation.isFocused()) return 'skipped';
+      await copyTopicLink(current.url);
+      return 'copied';
     },
     [navigation]
   );
@@ -381,7 +383,9 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
     async (current: Topic, signal: AbortSignal) => {
       if (!navigation.isFocused()) return;
       await shareTopicWithClipboardFallback({
-        copy: () => copyLink(current),
+        copy: async () => {
+          await copyLink(current);
+        },
         notify: (message) => {
           if (navigation.isFocused()) notify(message);
         },

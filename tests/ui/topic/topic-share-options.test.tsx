@@ -1,6 +1,6 @@
 import { describe, expect, it, jest } from '@jest/globals';
 import type { Topic } from '@/domain/forum/models';
-import { TopicShareOptions } from '@/features/topic/components/TopicShareOptions';
+import { TopicShareOptions, type TopicShareCopyResult } from '@/features/topic/components/TopicShareOptions';
 import { act, fireEvent, render } from '../render';
 
 const topic: Topic = {
@@ -16,7 +16,7 @@ function callbacks() {
   return {
     onClose: jest.fn(),
     onShareLink: jest.fn<(signal: AbortSignal) => Promise<unknown>>().mockResolvedValue(undefined),
-    onCopyLink: jest.fn<() => Promise<void>>().mockResolvedValue(undefined),
+    onCopyLink: jest.fn<() => Promise<TopicShareCopyResult> | TopicShareCopyResult>().mockResolvedValue('copied'),
     onShareImage: jest.fn()
   };
 }
@@ -42,10 +42,10 @@ describe('Topic share options', () => {
   });
 
   it('keeps the copy confirmation visible while a second copy is pending', async () => {
-    const repeat = Promise.withResolvers<void>();
+    const repeat = Promise.withResolvers<TopicShareCopyResult>();
     const actions = callbacks();
     actions.onCopyLink
-      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce('copied')
       .mockReturnValueOnce(repeat.promise)
       .mockRejectedValueOnce(new Error('无法复制链接，请重试。'));
     const view = await render(<TopicShareOptions topic={topic} {...actions} />);
@@ -62,7 +62,7 @@ describe('Topic share options', () => {
       expect(view.getByRole('button', { name: '分享链接' })).not.toHaveStyle({ opacity: 0.45 });
       expect(view.getByRole('button', { name: '复制链接' })).toBeDisabled();
     } finally {
-      await act(async () => repeat.resolve());
+      await act(async () => repeat.resolve('copied'));
     }
 
     expect(view.getByText('链接已复制')).toBeTruthy();
@@ -96,7 +96,7 @@ describe('Topic share options', () => {
   it.each(['分享链接', '复制链接'])(
     'blocks duplicate actions during %s but permits closing without late feedback',
     async (name) => {
-      const pending = Promise.withResolvers<void>();
+      const pending = Promise.withResolvers<TopicShareCopyResult>();
       const actions = callbacks();
       const operation = name === '分享链接' ? actions.onShareLink : actions.onCopyLink;
       operation.mockReturnValueOnce(pending.promise);
@@ -122,7 +122,7 @@ describe('Topic share options', () => {
 
       await act(async () => {
         if (name === '分享链接') pending.reject(new Error('late sharing failure'));
-        else pending.resolve();
+        else pending.resolve('copied');
         await pending.promise.catch(() => undefined);
       });
       expect(actions.onClose).toHaveBeenCalledTimes(1);
@@ -149,7 +149,7 @@ describe('Topic share options', () => {
   });
 
   it('leaves a newly opened panel untouched when an unmounted panel finishes copying', async () => {
-    const pending = Promise.withResolvers<void>();
+    const pending = Promise.withResolvers<TopicShareCopyResult>();
     const oldActions = callbacks();
     oldActions.onCopyLink.mockReturnValueOnce(pending.promise);
     const oldView = await render(<TopicShareOptions topic={topic} {...oldActions} />);
@@ -159,7 +159,7 @@ describe('Topic share options', () => {
     const newActions = callbacks();
     const view = await render(<TopicShareOptions topic={{ ...topic, id: 'new-topic' }} {...newActions} />);
     await act(async () => {
-      pending.resolve();
+      pending.resolve('copied');
       await pending.promise;
     });
     expect(view.queryByText('链接已复制')).toBeNull();
@@ -168,5 +168,34 @@ describe('Topic share options', () => {
     expect(newActions.onClose).not.toHaveBeenCalled();
     expect(newActions.onCopyLink).not.toHaveBeenCalled();
     expect(view.getByRole('button', { name: '复制链接' })).toBeEnabled();
+  });
+
+  it('returns to idle without confirmation when copying is skipped and allows retrying', async () => {
+    const actions = callbacks();
+    actions.onCopyLink
+      .mockResolvedValueOnce('skipped')
+      .mockReturnValueOnce('skipped')
+      .mockResolvedValueOnce('copied')
+      .mockResolvedValueOnce('skipped');
+    const view = await render(<TopicShareOptions topic={topic} {...actions} />);
+    const copy = () => fireEvent.press(view.getByRole('button', { name: '复制链接' }));
+
+    await copy();
+    expect(view.queryByText('链接已复制')).toBeNull();
+    expect(view.queryByRole('alert')).toBeNull();
+    expect(view.getByRole('button', { name: '复制链接' })).toBeEnabled();
+
+    await copy();
+    expect(view.queryByText('链接已复制')).toBeNull();
+    expect(view.getByRole('button', { name: '复制链接' })).toBeEnabled();
+
+    await copy();
+    expect(view.getByText('链接已复制')).toBeTruthy();
+
+    await copy();
+    expect(view.queryByText('链接已复制')).toBeNull();
+    expect(view.queryByRole('alert')).toBeNull();
+    expect(view.getByRole('button', { name: '复制链接' })).toBeEnabled();
+    expect(actions.onCopyLink).toHaveBeenCalledTimes(4);
   });
 });

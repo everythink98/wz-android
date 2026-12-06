@@ -131,7 +131,7 @@ function scenario(
   id: string,
   title: string,
   state: UserScenarioState,
-  capabilityIds: readonly string[],
+  capabilityIds: VisualScenarioDefinition['capabilityIds'],
   tags: readonly string[],
   source: UserProfile['source'] = 'linuxdo'
 ): VisualScenarioDefinition {

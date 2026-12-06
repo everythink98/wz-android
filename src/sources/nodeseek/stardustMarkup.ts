@@ -1,8 +1,14 @@
 import type { HTMLElement, Node } from 'node-html-parser';
+import { FORUM_NODESEEK_STARDUST_TAG } from '@/domain/forum/contentTags';
 import { escapeHtmlAttribute, escapeHtmlText, forumNodeText, parseHtml } from '@/domain/forum/html';
-import { nodeSeekStardustMarkerRanges, type NodeSeekStardustReceive } from '@/domain/forum/structuredComposer';
+import {
+  nodeSeekStardustMarkerRanges,
+  nodeSeekStardustReceiveFromAttributes,
+  type NodeSeekStardustReceive
+} from '@/domain/forum/structuredComposer';
 
-export const NODESEEK_STARDUST_PLACEHOLDER_TAG = 'forum-nodeseek-stardust';
+export const NODESEEK_STARDUST_PLACEHOLDER_TAG = FORUM_NODESEEK_STARDUST_TAG;
+export { nodeSeekStardustReceiveFromAttributes };
 
 function nodeSeekStardustPlaceholderHtml(receive: NodeSeekStardustReceive) {
   return `<${NODESEEK_STARDUST_PLACEHOLDER_TAG} member-id="${escapeHtmlAttribute(
@@ -73,20 +79,4 @@ export function normalizeNodeSeekStardustMarkers(root: HTMLElement) {
     }
     if (replaced) parent.childNodes = replaced;
   }
-}
-
-export function nodeSeekStardustReceiveFromAttributes(attributes: Record<string, string>) {
-  const receiverMemberId = String(attributes['member-id'] || '').trim();
-  const amount = Number(attributes.amount);
-  const refId = Number(attributes['ref-id']);
-  const oneTime = attributes['data-one-time'] === 'true';
-  let description: string;
-  try {
-    description = decodeURIComponent(attributes.description || '');
-  } catch {
-    return null;
-  }
-  if (!/^\d+$/.test(receiverMemberId) || !Number.isSafeInteger(amount) || amount <= 0) return null;
-  if (!Number.isSafeInteger(refId) || refId <= 0) return null;
-  return { receiverMemberId, amount, refId, description, oneTime } satisfies NodeSeekStardustReceive;
 }

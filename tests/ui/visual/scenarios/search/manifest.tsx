@@ -214,7 +214,7 @@ function scenario(
   id: string,
   title: string,
   state: SearchScenarioState,
-  capabilityIds: readonly string[],
+  capabilityIds: VisualScenarioDefinition['capabilityIds'],
   tags: readonly string[]
 ): VisualScenarioDefinition {
   return {

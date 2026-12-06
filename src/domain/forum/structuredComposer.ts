@@ -300,3 +300,19 @@ export function replacePendingNodeSeekPollToken(markdown: string, localId: strin
   if (!/^\d+$/.test(remoteId)) throw new Error('NodeSeek 投票 id 不正确');
   return markdown.split(nodeSeekPendingPollToken(localId)).join(`nsapp://vote?id=${remoteId}`);
 }
+
+export function nodeSeekStardustReceiveFromAttributes(attributes: Record<string, string>) {
+  const receiverMemberId = String(attributes['member-id'] || '').trim();
+  const amount = Number(attributes.amount);
+  const refId = Number(attributes['ref-id']);
+  const oneTime = attributes['data-one-time'] === 'true';
+  let description: string;
+  try {
+    description = decodeURIComponent(attributes.description || '');
+  } catch {
+    return null;
+  }
+  if (!/^\d+$/.test(receiverMemberId) || !Number.isSafeInteger(amount) || amount <= 0) return null;
+  if (!Number.isSafeInteger(refId) || refId <= 0) return null;
+  return { receiverMemberId, amount, refId, description, oneTime } satisfies NodeSeekStardustReceive;
+}

@@ -417,4 +417,30 @@ describe('Android release packaging guards', () => {
 
     expect(app.expo.plugins).toContainEqual(['expo-dev-client', { toolsButton: false }]);
   });
+
+  it('rejects largeHeap, GeckoView, and JS-level Cronet dependencies across app config, plugins, and manifests', () => {
+    const pkg = JSON.parse(readProjectFile('package.json'));
+    const allJsDependencies = [...Object.keys(pkg.dependencies ?? {}), ...Object.keys(pkg.devDependencies ?? {})];
+    expect(allJsDependencies.filter((name) => /geckoview|cronet/iu.test(name))).toEqual([]);
+
+    const appJsonText = readProjectFile('app.json');
+    expect(appJsonText).not.toMatch(/largeHeap|geckoview/iu);
+
+    const pluginFiles = readdirSync(path.join(rootDir, 'plugins'), { recursive: true, encoding: 'utf8' }).filter(
+      (entry) => /\.(?:js|cjs|mjs)$/u.test(entry)
+    );
+    for (const file of pluginFiles) {
+      expect(readProjectFile('plugins', file), `plugins/${file}`).not.toMatch(/largeHeap|geckoview/iu);
+    }
+
+    const moduleDirs = readdirSync(path.join(rootDir, 'modules'), { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name);
+    for (const moduleName of moduleDirs) {
+      const manifest = path.join('modules', moduleName, 'android', 'src', 'main', 'AndroidManifest.xml');
+      expect(readProjectFile(manifest), manifest).not.toMatch(/largeHeap|geckoview/iu);
+      const gradle = path.join('modules', moduleName, 'android', 'build.gradle');
+      expect(readProjectFile(gradle), gradle).not.toMatch(/geckoview/iu);
+    }
+  });
 });

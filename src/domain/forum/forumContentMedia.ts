@@ -16,13 +16,17 @@ import {
 } from './html';
 import { transformHtmlSegments } from './htmlSegments';
 import { HTMLElement, TextNode, type Node } from 'node-html-parser';
+import {
+  FORUM_INLINE_IMAGE_TAG,
+  FORUM_INLINE_MEDIA_LINE_TAG,
+  FORUM_STICKER_ROW_TAG,
+  FORUM_STICKER_TAG
+} from './contentTags';
 import { isNodeSeekHost } from './sourceCatalog';
 import { normalizeMediaReferrerPolicy, type MediaReferrerPolicy } from './mediaReferrer';
 
-export const FORUM_STICKER_TAG = 'forum-sticker';
-export const FORUM_STICKER_ROW_TAG = 'forum-sticker-row';
-export const FORUM_INLINE_MEDIA_LINE_TAG = 'forum-inline-media-line';
-export const INLINE_FORUM_IMAGE_TAG = 'forum-inline-image';
+export { FORUM_INLINE_MEDIA_LINE_TAG, FORUM_STICKER_ROW_TAG, FORUM_STICKER_TAG };
+export const INLINE_FORUM_IMAGE_TAG = FORUM_INLINE_IMAGE_TAG;
 export const DISPLAY_CANDIDATE_KIND_ATTR = 'data-forum-display-candidate-kind';
 export const ORIGINAL_IMAGE_SOURCE_ATTR = 'data-forum-original-src';
 export const FORUM_BOUNDED_INLINE_IMAGE_ATTRIBUTE = 'data-forum-bounded-inline-image';

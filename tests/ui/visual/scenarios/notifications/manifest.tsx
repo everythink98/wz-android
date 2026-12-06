@@ -195,22 +195,32 @@ function NotificationSettingsScenario({ state }: { state: NotificationSettingsSt
   );
 }
 
-function listScenario(id: string, title: string, state: NotificationListState, tags: readonly string[]) {
+function listScenario(
+  id: string,
+  title: string,
+  state: NotificationListState,
+  tags: readonly string[]
+): VisualScenarioDefinition {
   return {
     capabilityIds: ['NOTIFY-01'],
     id,
-    kind: 'rendered' as const,
+    kind: 'rendered',
     tags: ['notifications', 'list', ...tags],
     title,
     render: () => <NotificationListScenario state={state} />
   };
 }
 
-function detailScenario(id: string, title: string, state: NotificationDetailState, tags: readonly string[]) {
+function detailScenario(
+  id: string,
+  title: string,
+  state: NotificationDetailState,
+  tags: readonly string[]
+): VisualScenarioDefinition {
   return {
     capabilityIds: ['NOTIFY-02'],
     id,
-    kind: 'rendered' as const,
+    kind: 'rendered',
     tags: ['notifications', 'detail', ...tags],
     title,
     render: () => <NotificationDetailScenario state={state} />

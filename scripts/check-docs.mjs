@@ -2,20 +2,9 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { ALL_CAPABILITY_IDS } from '../tests/contracts/capabilities.mjs';
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const stableMarkdownFiles = [
-  'AGENTS.md',
-  'README.md',
-  'DESIGN.md',
-  'docs/product-map.md',
-  'docs/architecture.md',
-  'docs/operator-runbook.md',
-  'docs/code-cleanup-map.md',
-  'docs/performance/README.md',
-  'modules/forum-platform/assets/README.md',
-  'tests/live/agent-live.md'
-];
 const optionalRepositoryPaths = new Set([
   'docs/emulator-baseline.md',
   'android/app/build/generated/res/react/release/raw',
@@ -25,6 +14,23 @@ const optionalRepositoryPaths = new Set([
   'node_modules/expo-file-system/android/build/test-results/testDebugUnitTest',
   'node_modules/react-native/ReactAndroid/build/test-results/testDebugUnitTest',
   'release-manifest.json'
+]);
+const ignoredWalkDirectories = new Set([
+  '.claude',
+  '.codex-tmp',
+  '.expo',
+  '.expo-shared',
+  '.git',
+  'android',
+  'build',
+  'coverage',
+  'diagnostic-symbols',
+  'dist',
+  'dogfood-output',
+  'ios',
+  'memory',
+  'node_modules',
+  'tmp'
 ]);
 const retiredUserFacingTerms = ['生物凭证', '生物认证', '身份识别保护', '身份安全识别'];
 
@@ -84,10 +90,19 @@ function isRepositoryPath(root, value) {
   return topLevel === 'docs' || existsSync(path.join(root, topLevel));
 }
 
+function isOptionalGeneratedPath(relativeTarget) {
+  return (
+    optionalRepositoryPaths.has(relativeTarget) ||
+    relativeTarget === '.codex-tmp' ||
+    relativeTarget.startsWith('.codex-tmp/') ||
+    /^modules\/[^/]+\/android\/build(?:\/|$)/.test(relativeTarget) ||
+    /^src\/ui\/composer\/generated(?:\/|$)/.test(relativeTarget)
+  );
+}
+
 function addMissingReference(errors, root, markdownFile, text, index, reference, targetPath) {
   const relativeTarget = repositoryRelativePath(root, targetPath);
-  if (relativeTarget && (optionalRepositoryPaths.has(relativeTarget) || relativeTarget.startsWith('.codex-tmp/')))
-    return;
+  if (relativeTarget && isOptionalGeneratedPath(relativeTarget)) return;
   if (!relativeTarget || !existsSync(targetPath)) {
     errors.push(`${markdownFile.replaceAll('\\', '/')}:${lineNumberAt(text, index)} 引用不存在：${reference}`);
   }
@@ -145,54 +160,94 @@ export function findBrokenDocReferences(root, markdownFiles) {
   return errors;
 }
 
-function filesBelow(directory) {
-  if (!existsSync(directory)) return [];
-  return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
-    const absolutePath = path.join(directory, entry.name);
-    return entry.isDirectory() ? filesBelow(absolutePath) : [absolutePath];
-  });
+function walkMarkdownFiles(root, currentDirectory = root) {
+  if (!existsSync(currentDirectory)) return [];
+  const results = [];
+  for (const entry of readdirSync(currentDirectory, { withFileTypes: true })) {
+    if (entry.isDirectory()) {
+      if (ignoredWalkDirectories.has(entry.name) || entry.name.startsWith('tmp-')) continue;
+      results.push(...walkMarkdownFiles(root, path.join(currentDirectory, entry.name)));
+      continue;
+    }
+    if (entry.isFile() && entry.name.endsWith('.md')) {
+      const relative = repositoryRelativePath(root, path.join(currentDirectory, entry.name));
+      if (relative) results.push(relative);
+    }
+  }
+  return results.sort();
 }
 
-export function findKnowledgeContractErrors(root, markdownFiles = stableMarkdownFiles) {
+export function discoverMarkdownFiles(root) {
+  if (existsSync(path.join(root, '.git'))) {
+    try {
+      const discovered = execFileSync(
+        'git',
+        ['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', '*.md'],
+        { cwd: root, encoding: 'utf8' }
+      )
+        .split('\0')
+        .map((file) => file.replaceAll('\\', '/'))
+        .filter(Boolean)
+        .filter((file) => existsSync(path.join(root, file)));
+      const files = new Set(discovered);
+      if (existsSync(path.join(root, 'AGENTS.md'))) files.add('AGENTS.md');
+      return [...files].sort();
+    } catch {
+      // Fall back to filesystem discovery if git is unavailable.
+    }
+  }
+  return walkMarkdownFiles(root);
+}
+
+export function findKnowledgeContractErrors(
+  root,
+  markdownFiles = discoverMarkdownFiles(root),
+  { capabilityIds = ALL_CAPABILITY_IDS } = {}
+) {
   const errors = [];
   const checkedMarkdown = markdownFiles
     .filter((file) => existsSync(path.join(root, file)))
-    .map((file) => ({ file, text: readFileSync(path.join(root, file), 'utf8') }));
+    .map((file) => ({ file: file.replaceAll('\\', '/'), text: readFileSync(path.join(root, file), 'utf8') }));
 
-  const productMapPath = path.join(root, 'docs', 'product-map.md');
-  if (existsSync(productMapPath)) {
-    const productMap = readFileSync(productMapPath, 'utf8');
-    const capabilitySection = productMap.match(/## 能力清单([\s\S]*?)(?=\r?\n## (?:四|五)站能力矩阵)/)?.[1] ?? '';
-    const capabilityIds = [...capabilitySection.matchAll(/^\|\s*`([A-Z]+-\d+)`\s*\|/gm)].map((match) => match[1]);
-    const knownCapabilities = new Set(capabilityIds);
-    for (const capabilityId of knownCapabilities) {
-      if (capabilityIds.filter((value) => value === capabilityId).length > 1) {
+  const knownCapabilities = new Set(capabilityIds);
+  for (const capabilityId of knownCapabilities) {
+    if (capabilityIds.filter((value) => value === capabilityId).length > 1) {
+      errors.push(`tests/contracts/capabilities.mjs：${capabilityId} 重复定义`);
+    }
+  }
+
+  const productMapEntry = checkedMarkdown.find(({ file }) => file === 'docs/product-map.md');
+  if (productMapEntry) {
+    const capabilitySection =
+      productMapEntry.text.match(/## 能力清单([\s\S]*?)(?=\r?\n## (?:四|五)站能力矩阵)/)?.[1] ?? '';
+    const declaredIds = [...capabilitySection.matchAll(/^\|\s*`([A-Z]+-\d+)`\s*\|/gm)].map((match) => match[1]);
+    const uniqueDeclaredIds = new Set(declaredIds);
+    for (const capabilityId of uniqueDeclaredIds) {
+      if (declaredIds.filter((value) => value === capabilityId).length > 1) {
         errors.push(`docs/product-map.md：${capabilityId} 重复定义`);
       }
     }
+  }
 
-    if (capabilityIds.length) {
-      const capabilityFamilies = [...new Set(capabilityIds.map((id) => id.slice(0, id.lastIndexOf('-'))))];
-      const capabilityFamilyPattern = capabilityFamilies.join('|');
-      const capabilityPattern = new RegExp(
-        `(?<![A-Z/-])(${capabilityFamilyPattern})-(\\d+)((?:/(?:(?:${capabilityFamilyPattern})-)?\\d+)*)\\b`,
-        'g'
-      );
-      for (const { file, text } of checkedMarkdown) {
-        for (const match of text.matchAll(capabilityPattern)) {
-          let family = match[1];
-          const references = [`${family}-${match[2]}`];
-          for (const suffix of match[3].split('/').filter(Boolean)) {
-            const parsedSuffix = /^(?:([A-Z]+)-)?(\d+)$/.exec(suffix);
-            family = parsedSuffix?.[1] ?? family;
-            references.push(`${family}-${parsedSuffix?.[2]}`);
-          }
-          for (const capabilityId of references) {
-            if (!knownCapabilities.has(capabilityId)) {
-              errors.push(
-                `${file.replaceAll('\\', '/')}:${lineNumberAt(text, match.index ?? 0)} 引用的能力 ${capabilityId} 不存在`
-              );
-            }
+  if (capabilityIds.length) {
+    const capabilityFamilies = [...new Set(capabilityIds.map((id) => id.slice(0, id.lastIndexOf('-'))))];
+    const capabilityFamilyPattern = capabilityFamilies.join('|');
+    const capabilityPattern = new RegExp(
+      `(?<![A-Z/-])(${capabilityFamilyPattern})-(\\d+)((?:/(?:(?:${capabilityFamilyPattern})-)?\\d+)*)\\b`,
+      'g'
+    );
+    for (const { file, text } of checkedMarkdown) {
+      for (const match of text.matchAll(capabilityPattern)) {
+        let family = match[1];
+        const references = [`${family}-${match[2]}`];
+        for (const suffix of match[3].split('/').filter(Boolean)) {
+          const parsedSuffix = /^(?:([A-Z]+)-)?(\d+)$/.exec(suffix);
+          family = parsedSuffix?.[1] ?? family;
+          references.push(`${family}-${parsedSuffix?.[2]}`);
+        }
+        for (const capabilityId of references) {
+          if (!knownCapabilities.has(capabilityId)) {
+            errors.push(`${file}:${lineNumberAt(text, match.index ?? 0)} 引用的能力 ${capabilityId} 不存在`);
           }
         }
       }
@@ -207,43 +262,25 @@ export function findKnowledgeContractErrors(root, markdownFiles = stableMarkdown
       for (const match of text.matchAll(npmScriptPattern)) {
         const script = packageScripts.has(match[1]) ? match[1] : match[1].replace(/[.!?;:]+$/, '');
         if (!packageScripts.has(script)) {
-          errors.push(
-            `${file.replaceAll('\\', '/')}:${lineNumberAt(text, match.index ?? 0)} 引用的 npm script ${script} 不存在`
-          );
+          errors.push(`${file}:${lineNumberAt(text, match.index ?? 0)} 引用的 npm script ${script} 不存在`);
         }
       }
     }
   }
 
-  const sourceFiles = filesBelow(path.join(root, 'src')).filter((file) => /\.[cm]?[jt]sx?$/.test(file));
-  const stableDocs = stableMarkdownFiles.map((file) => path.join(root, file)).filter(existsSync);
-  for (const file of [...sourceFiles, ...stableDocs]) {
-    const text = readFileSync(file, 'utf8');
+  for (const { file, text } of checkedMarkdown) {
     for (const term of retiredUserFacingTerms) {
       const index = text.indexOf(term);
       if (index >= 0) {
-        errors.push(
-          `${path.relative(root, file).replaceAll('\\', '/')}:${lineNumberAt(text, index)} 禁止旧用户可见术语：${term}`
-        );
+        errors.push(`${file}:${lineNumberAt(text, index)} 禁止旧用户可见术语：${term}`);
       }
     }
   }
   return errors;
 }
 
-function trackedMarkdownFiles(root) {
-  try {
-    return execFileSync('git', ['ls-files', '--', '*.md'], { cwd: root, encoding: 'utf8' })
-      .split(/\r?\n/)
-      .filter(Boolean)
-      .filter((file) => existsSync(path.join(root, file)));
-  } catch {
-    return [];
-  }
-}
-
 function main() {
-  const markdownFiles = [...new Set([...trackedMarkdownFiles(rootDir), ...stableMarkdownFiles])];
+  const markdownFiles = discoverMarkdownFiles(rootDir);
   const errors = [
     ...findBrokenDocReferences(rootDir, markdownFiles),
     ...findKnowledgeContractErrors(rootDir, markdownFiles)

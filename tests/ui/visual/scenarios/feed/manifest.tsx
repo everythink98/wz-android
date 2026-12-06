@@ -100,7 +100,7 @@ function scenario(
   id: string,
   title: string,
   state: FeedScenarioState,
-  capabilityIds: readonly string[],
+  capabilityIds: VisualScenarioDefinition['capabilityIds'],
   tags: readonly string[]
 ): VisualScenarioDefinition {
   return {
