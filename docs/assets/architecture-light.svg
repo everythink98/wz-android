@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 256" width="560" height="256" role="img" aria-label="阅坛 Android 本地优先与按站隔离架构图">
+  <title>阅坛 Android 本地优先与按站隔离架构图</title>
+  <rect x="0.5" y="0.5" width="559" height="255" rx="14" fill="#F9F9FB" stroke="#E8E8EC" stroke-width="1"/>
+
+  <g font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif'>
+    <!-- Top row: 4 isolated site cards -->
+    <g>
+      <rect x="16" y="16" width="123" height="56" rx="10" fill="#FFFFFF" stroke="#E8E8EC" stroke-width="1"/>
+      <circle cx="39" cy="34" r="4" fill="#1677FF"/>
+      <text x="49" y="34" text-anchor="start" dominant-baseline="central" fill="#1C2024" font-size="14" font-weight="600">NodeSeek</text>
+      <text x="77.5" y="54" text-anchor="middle" dominant-baseline="central" fill="#60646C" font-size="12" font-weight="400">独立会话</text>
+
+      <rect x="151" y="16" width="123" height="56" rx="10" fill="#FFFFFF" stroke="#E8E8EC" stroke-width="1"/>
+      <circle cx="182" cy="34" r="4" fill="#B08A5E"/>
+      <text x="192" y="34" text-anchor="start" dominant-baseline="central" fill="#1C2024" font-size="14" font-weight="600">linux.do</text>
+      <text x="212.5" y="54" text-anchor="middle" dominant-baseline="central" fill="#60646C" font-size="12" font-weight="400">独立会话</text>
+
+      <rect x="286" y="16" width="123" height="56" rx="10" fill="#FFFFFF" stroke="#E8E8EC" stroke-width="1"/>
+      <circle cx="325" cy="34" r="4" fill="#6D8AA8"/>
+      <text x="335" y="34" text-anchor="start" dominant-baseline="central" fill="#1C2024" font-size="14" font-weight="600">V2EX</text>
+      <text x="347.5" y="54" text-anchor="middle" dominant-baseline="central" fill="#60646C" font-size="12" font-weight="400">公开只读</text>
+
+      <rect x="421" y="16" width="123" height="56" rx="10" fill="#FFFFFF" stroke="#E8E8EC" stroke-width="1"/>
+      <circle cx="463" cy="34" r="4" fill="#A8788E"/>
+      <text x="473" y="34" text-anchor="start" dominant-baseline="central" fill="#1C2024" font-size="14" font-weight="600">妖火</text>
+      <text x="482.5" y="54" text-anchor="middle" dominant-baseline="central" fill="#60646C" font-size="12" font-weight="400">独立会话</text>
+    </g>
+
+    <!-- Vertical connectors: top -> middle -->
+    <g stroke="#CDCED6" stroke-width="1.25">
+      <line x1="77.5" y1="72" x2="77.5" y2="90"/>
+      <line x1="212.5" y1="72" x2="212.5" y2="90"/>
+      <line x1="347.5" y1="72" x2="347.5" y2="90"/>
+      <line x1="482.5" y1="72" x2="482.5" y2="90"/>
+    </g>
+
+    <!-- Middle row: unified client bar -->
+    <g>
+      <rect x="16" y="90" width="528" height="58" rx="10" fill="#EFF5FF" stroke="#BFD8FF" stroke-width="1"/>
+      <text x="280" y="109" text-anchor="middle" dominant-baseline="central" fill="#1C2024" font-size="14.5" font-weight="600">阅坛 Android · 按站隔离协议与统一阅读层</text>
+      <text x="280" y="130" text-anchor="middle" dominant-baseline="central" fill="#60646C" font-size="12" font-weight="400">WebView / CookieManager 按站隔离 · 离线编辑 · 可选代理</text>
+    </g>
+
+    <!-- Vertical connectors: middle -> bottom -->
+    <g stroke="#CDCED6" stroke-width="1.25">
+      <line x1="145" y1="148" x2="145" y2="166"/>
+      <line x1="415" y1="148" x2="415" y2="166"/>
+    </g>
+
+    <!-- Bottom row: 2 on-device storage cards -->
+    <g>
+      <rect x="16" y="166" width="258" height="56" rx="10" fill="#FFFFFF" stroke="#E8E8EC" stroke-width="1"/>
+      <text x="145" y="184" text-anchor="middle" dominant-baseline="central" fill="#1C2024" font-size="14" font-weight="600">SQLite 本机资料库</text>
+      <text x="145" y="204" text-anchor="middle" dominant-baseline="central" fill="#60646C" font-size="12" font-weight="400">收藏 · 关注 · 历史 · 分账号草稿</text>
+
+      <rect x="286" y="166" width="258" height="56" rx="10" fill="#FFFFFF" stroke="#E8E8EC" stroke-width="1"/>
+      <text x="415" y="184" text-anchor="middle" dominant-baseline="central" fill="#1C2024" font-size="14" font-weight="600">Android SecureStore</text>
+      <text x="415" y="204" text-anchor="middle" dominant-baseline="central" fill="#60646C" font-size="12" font-weight="400">凭据 · API Key · 代理配置</text>
+    </g>
+
+    <!-- Footer caption -->
+    <text x="280" y="239" text-anchor="middle" dominant-baseline="central" fill="#60646C" font-size="12" font-weight="400">全流程直连原站 · 无自建后端或云端账号 · 单站异常互不影响</text>
+  </g>
+</svg>

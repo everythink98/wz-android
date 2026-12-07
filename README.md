@@ -1,19 +1,25 @@
 <div align="center">
-  <img src="assets/adaptive-icon.png" width="100" alt="阅坛 Android">
-  <h1>阅坛 Android</h1>
-  <p>本地优先的 Android 多论坛客户端，聚合 NodeSeek、linux.do、V2EX 与妖火，无自建后端或云端账号。</p>
   <p>
-    <a href="https://github.com/everythink98/wz-android/releases"><img src="https://img.shields.io/github/v/release/everythink98/wz-android?style=flat-square&label=Release&color=1677FF&labelColor=475569" alt="GitHub Release"></a>
-    <img src="https://img.shields.io/badge/Android-10%2B-334155?style=flat-square&labelColor=475569" alt="Android 10+">
-    <img src="https://img.shields.io/badge/ABI-arm64--v8a-334155?style=flat-square&labelColor=475569" alt="ABI arm64-v8a">
+    <img src="docs/assets/app-icon.png" width="84" alt="阅坛 Android"><br>
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-wordmark-dark.svg">
+      <source media="(prefers-color-scheme: light)" srcset="docs/assets/hero-wordmark-light.svg">
+      <img src="docs/assets/hero-wordmark-light.svg" height="38" alt="阅坛 Android">
+    </picture>
+  </p>
+  <p>本地优先的 Android 多论坛客户端，支持 NodeSeek、linux.do、V2EX 与妖火。</p>
+  <p>
+    <a href="https://github.com/everythink98/wz-android/releases"><img src="https://img.shields.io/github/v/release/everythink98/wz-android?style=flat&logo=github&logoColor=white&label=Release&color=1677FF&labelColor=2D3840" alt="GitHub Release"></a>
+    <img src="https://img.shields.io/badge/Android-10%2B-4A6D77?style=flat&logo=android&logoColor=white&labelColor=2D3840" alt="Android 10+">
+    <img src="https://img.shields.io/badge/arm64--v8a-43484E?style=flat" alt="arm64-v8a">
   </p>
   <p>
-    <a href="https://github.com/everythink98/wz-android/releases/latest/download/app-arm64-v8a-release.apk"><strong>下载最新 APK（arm64-v8a）</strong></a>
-    &nbsp;·&nbsp;
-    <a href="https://github.com/everythink98/wz-android/releases">全部版本</a>
+    <a href="https://github.com/everythink98/wz-android/releases/latest/download/app-arm64-v8a-release.apk"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/cta-download-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/cta-download-light.svg"><img src="docs/assets/cta-download-light.svg" width="184" height="40" alt="下载最新 APK"></picture></a>&nbsp;&nbsp;<a href="https://github.com/everythink98/wz-android/releases"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/cta-releases-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/cta-releases-light.svg"><img src="docs/assets/cta-releases-light.svg" width="116" height="40" alt="全部版本"></picture></a>
   </p>
   <p>
     <a href="#站点支持">站点支持</a>
+    &nbsp;·&nbsp;
+    <a href="#核心能力">核心能力</a>
     &nbsp;·&nbsp;
     <a href="#隐私与第三方接收方">隐私说明</a>
     &nbsp;·&nbsp;
@@ -21,49 +27,49 @@
   </p>
 </div>
 
-## 下载与安装
+<br>
 
-- **[直接下载最新版 APK（arm64-v8a）](https://github.com/everythink98/wz-android/releases/latest/download/app-arm64-v8a-release.apk)**
-- **[全部历史版本与更新说明](https://github.com/everythink98/wz-android/releases)**
-
-系统要求 Android 10（API 29）及以上，正式安装包为 `arm64-v8a` 架构。当前版本号与 Android `versionCode` 以 `package.json` 和 `app.json` 为准。
-
-> [!NOTE]
-> 安装后可在「我的 → 关于阅坛」检查 GitHub Releases 更新并断点续传下载。唤起系统安装前会校验文件 SHA-256、包名 `com.wz.reader`、版本与内置签名证书；取消安装后可离线复用已校验的安装包。
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.svg">
+    <img src="docs/assets/architecture-light.svg" width="600" alt="阅坛 Android 按站隔离与本地存储架构">
+  </picture>
+</div>
 
 ## 站点支持
 
-| 站点 | 账号模式 | 能力概况 |
+| 站点 | 权&#8288;限 | 主要支持 |
 | --- | --- | --- |
-| **NodeSeek** | 登录与游客 | 读写、签到、私信 |
-| **linux.do** | 支持登录 | 读写、进度同步、消息 |
-| **V2EX** | **公开只读** | 浏览与 SOV2EX 搜索 |
-| **妖火** | 支持登录 | 读写、UBB、消息 |
+| **NodeSeek** | 读&#8288;写 | 游客与登录浏览，发帖与编辑回复，签到、私信、星尘收款卡，NodeImage 传图 |
+| **linux.do** | 读&#8288;写 | 分类筛选与阅读进度同步，高级搜索，发帖与回复编辑删除，通知与已有私信/聊天回复 |
+| **V2EX** | 只&#8288;读 | 公开只读浏览，节点与分类筛选，经第三方 SOV2EX 搜索，无登录与写操作 |
+| **妖火** | 读&#8288;写 | 分类浏览与登录后搜索，专用 UBB 发帖与回复删除，投票、收藏与已有消息回复 |
 
 <details>
-<summary><strong>展开四站具体能力与限制</strong></summary>
+<summary><strong>展开四站完整能力与边界明细</strong></summary>
 
 **NodeSeek**
 
-- 浏览与搜索：分类筛选与 `新帖子`/`新评论` 排序；登录后原站搜索，未登录经受控 Custom Tab 走 Google 站内搜索。
-- 互动与编辑：发帖、编辑本人主帖、回复与编辑回复（不支持删回复）、点赞/鸡腿/反对、原站收藏、投票与锁定投票；离线 Tiptap 富文本与 CodeMirror Markdown，经 NodeImage API Key 传图。
-- 消息与扩展：`@我`、`回复主题`、已有私信查看与回复；每日签到、鸡腿/星尘概览、星尘收款卡、应用内 Cloudflare 验证恢复。
+- 浏览与搜索：游客与登录态均可浏览，支持分类筛选与 `新帖子`/`新评论` 排序；登录后原站搜索，未登录经受控 Custom Tab 走站点限定 Google 搜索。
+- 互动与编辑：发帖（版块、阅读权限、内嵌投票）、编辑本人主帖、回复与编辑回复（不支持删回复）、点赞/鸡腿/反对（原站不支持取消）、原站收藏、投票与锁定投票；离线 Tiptap 富文本与 CodeMirror Markdown 双模式，经 NodeImage API Key 传图。
+- 消息与扩展：`@我`、`回复主题`、已有私信查看与回复；每日普通/随机签到、鸡腿与星尘概览、星尘收款卡、应用内 Cloudflare 验证恢复。
 
 **linux.do**
 
-- 浏览与搜索：分类筛选、`最新`/`热门`/`新·所有`/`新·话题`/`新·回复` 排序与原站阅读进度同步；登录后原站高级搜索，未登录经受控 Custom Tab 走 Google 站内搜索。
-- 互动与编辑：发帖、编辑本人主帖、回复/编辑/删回复、点赞/表情回应/Boost、原站书签、投票；离线 Tiptap 富文本与 CodeMirror Markdown，站内传图与附件上传。
+- 浏览与搜索：分类筛选、`最新`/`热门`/`新·所有`/`新·话题`/`新·回复` 排序与原站阅读进度自动同步；登录后原站高级搜索，未登录经受控 Custom Tab 走站点限定 Google 搜索。
+- 互动与编辑：发帖（版块模板、标签、投票）、编辑本人主帖、回复/编辑/删除回复、点赞、表情回应、Boost、原站书签、投票；离线 Tiptap 富文本与 CodeMirror Markdown 双模式，站内图片与附件上传。
 - 消息与扩展：通知、回复、赞与已有私信/聊天回复（不支持新建私信）；Connect 等级、积分、帖内红包页、应用内 Cloudflare 验证恢复。
 
 **V2EX**
 
-- 浏览与搜索：公开只读（无登录与写操作）；支持节点/分类筛选与 `全部`/`最新`/`最热` 排序，经第三方 SOV2EX 搜索（深度上限 1,000）。
+- 浏览与搜索：公开只读（无登录、无通知、无写操作）；支持节点与分类筛选及 `全部`/`最新`/`最热` 排序，经第三方 SOV2EX 搜索（支持排序、时间范围、节点、作者与 AND/OR 关键词，深度上限 1,000）。
 
 **妖火**
 
-- 浏览与搜索：分类浏览，登录后支持原站分类搜索。
-- 互动与编辑：普通/悬赏/派币/投票等发帖、编辑本人主帖、回复与删回复（不支持编辑回复）、原站收藏、投票；专用 UBB 与表情编辑器，经第三方图床传图插入 UBB。
-- 消息与扩展：收件箱、系统、聊天（查看与回复已有消息，不支持新建私信与私信附件）。
+- 浏览与搜索：分类浏览（浏览与发帖分类独立映射），登录后支持原站分类搜索。
+- 互动与编辑：普通、悬赏、派币、投票、本地文件与外部资源等发帖，编辑本人主帖（含按权限追加悬赏），回复与删回复（不支持编辑回复），原站收藏与投票；专用 UBB 与表情编辑器，经第三方图床传图插入 UBB。
+- 消息与扩展：收件箱、系统、聊天（支持查看与回复已有消息，不支持新建私信与私信附件）。
 
 </details>
 
@@ -71,39 +77,58 @@
 - **贴合原站能力**：四站按原站接口与当前账号权限提供互动，不伪造原站不存在的能力。
 - **明确非目标**：不强求四站功能一致，不建云同步或服务端内容镜像，不以未登录页或外部浏览器作登录态依据，不做无行为收益的目录整理重构。
 
-## 主要功能
+## 核心能力
 
-- **统一阅读工具**：四站正文统一排版，支持楼层筛选（全部、只看楼主、只看带图）、帖内查找、正倒序真实分页与楼层直达。
-- **多格式正文渲染**：按站兼容表格、代码与终端多 Tab、ANSI 着色、MathJax SVG 公式、折叠引用、十图轮播与有界大图预览。
-- **外观与字体**：浅深主题，界面与阅读字号独立调节（85% 至 140%），可调行距、宽度、密度与未读红点；内置思源黑体，支持校验下载 4 款可选官方字体或导入本地字体。
-- **本机 SQLite 资料库**：本地收藏、关注用户与浏览历史（上限 5,000 条）存于本机 SQLite，与原站解耦；支持启用、停用与拖拽排序内容源，停用仅隐藏不删本地资料。
-- **草稿隔离与写保护**：发帖草稿按站点与账号隔离保存；写操作结果不明确时按 fail-closed 原则保留草稿，不盲目重试。
-- **应用内代理与本地备份**：支持多套 HTTP / SOCKS5 代理配置，应用失败 fail-closed 不静默直连；支持不超过 5 MiB 的脱敏 JSON 导出与合并恢复。
+| 模&#8288;块 | 说明 |
+| --- | --- |
+| **阅读工具** | 四站正文统一排版，支持楼层筛选（全部、只看楼主、只看带图）、帖内查找、正倒序真实分页与楼层直达。 |
+| **正文渲染** | 按站兼容表格、代码与终端多 Tab、ANSI 着色、MathJax SVG 公式、折叠引用、十图轮播与有界大图预览。 |
+| **外观字体** | 浅深主题，界面与阅读字号独立调节（85% 至 140%），可调行距、宽度、密度与未读红点；内置思源黑体，支持校验下载 4 款官方字体或导入本地字体。 |
+| **本地资料** | 本地收藏、关注用户与浏览历史（上限 5,000 条）存于本机 SQLite；支持启停与拖拽排序内容源，停用仅隐藏不删本地资料。 |
+| **草稿保护** | 发帖草稿按站点与账号隔离保存；写操作结果不明确时按 fail-closed 原则保留草稿，不盲目重试。 |
+| **代理备份** | 支持多套 HTTP / SOCKS5 代理配置，应用失败 fail-closed 不静默直连；支持不超过 5 MiB 的脱敏 JSON 导出与合并恢复。 |
+
+## 安装与更新
+
+| 项&#8288;目 | 说明 |
+| --- | --- |
+| **系统要求** | Android 10（API 29）及以上，正式安装包为 `arm64-v8a` 架构。 |
+| **版本来源** | 以 `package.json` 与 `app.json`（含 Android `versionCode`）为准。 |
+| **应用更新** | 在「我的 → 关于阅坛」检查 GitHub Releases 并断点续传下载；取消安装后可离线复用已校验安装包。 |
+| **历史版本** | 全部安装包与更新说明见 [GitHub Releases](https://github.com/everythink98/wz-android/releases)。 |
+
+> [!NOTE]
+> 应用内更新唤起系统安装前会校验文件 SHA-256、包名 `com.wz.reader`、版本与内置签名证书。
 
 ## 隐私与第三方接收方
 
-### 本地存储与脱敏
+| 项&#8288;目 | 策略 |
+| --- | --- |
+| **本地优先** | 无自建后端或云端账号，不提供云同步或服务端内容镜像。 |
+| **登录会话** | NodeSeek、linux.do、妖火的登录 Cookie 由 WebView 与 Android `CookieManager` 按站持有；App 仅在用户从账号中心主动按站清除时删除，原站亦可使会话过期。 |
+| **敏感配置** | NodeImage API Key、可选保存的账号凭据（支持时受 Android 用户身份认证保护）与代理配置存于 Android SecureStore。 |
+| **本机资料** | 本地收藏、关注、浏览历史与发帖草稿存于本机 SQLite。 |
+| **备份脱敏** | JSON 备份导出与恢复过滤 `Cookie`、`token`、`password`、`session`、`sid`、`csrf`、`proxy` 等敏感字段及私信记录。 |
+| **日志脱敏** | 诊断日志与网络日志采用白名单脱敏。 |
+| **后台通知** | 可选的 Android 后台摘要通知不包含帖子标题、正文或私信内容。 |
 
-- **无自建后端**：无自建后端或云端账号，不提供云同步或服务端内容镜像。
-- **登录 Cookie 按站持有**：NodeSeek、linux.do、妖火的登录 Cookie 由 WebView 与 Android `CookieManager` 按站持有；App 只在用户从账号中心主动发起按站清除时删除，原站亦可使会话过期。
-- **敏感配置存于 SecureStore**：NodeImage API Key、可选保存的账号凭据（支持时受 Android 用户身份认证保护）与代理配置存于 Android SecureStore。
-- **本机资料存于 SQLite**：本地收藏、关注、浏览历史与发帖草稿存于 SQLite。
-- **备份自动脱敏**：JSON 备份导出与恢复过滤 `Cookie`、`token`、`password`、`session`、`sid`、`csrf`、`proxy` 等敏感字段及私信记录。
-- **日志白名单脱敏**：诊断日志与网络日志采用白名单脱敏。
-- **后台摘要通知不含正文**：可选的 Android 后台摘要通知不包含帖子标题、正文或私信内容。
-
-### 第三方数据接收方
+<details>
+<summary><strong>展开第三方数据接收方明细（除四个原站外，共 8 项）</strong></summary>
 
 除 NodeSeek、linux.do、V2EX、妖火四个原站外，以下第三方服务会在对应功能触发时接收数据：
 
-- **SOV2EX**（`www.sov2ex.com`）：V2EX 搜索将查询关键词和所选筛选条件发送给 SOV2EX。
-- **妖火第三方图床**（`aapi.helioho.st/upload.php`）：妖火上传的图片发送给该第三方图床（单张上限 20 MiB），并在正文中插入返回的 UBB 链接。
-- **NodeImage**（`api.nodeimage.com`、`www.nodeimage.com`）：NodeSeek 图片上传使用用户授权的 NodeImage API Key 将所选图片发送至 NodeImage。
-- **Google 搜索**（`www.google.com/search`）：未登录 NodeSeek / linux.do 时，用户触发匿名搜索会在受控 Custom Tab 中将站点限定搜索词发送给 Google。
-- **Cloudflare**（`challenges.cloudflare.com`）：NodeSeek、linux.do 或 NodeImage 网页要求验证时，App 内 WebView 可加载 `challenges.cloudflare.com`。
-- **LINUX DO 生态服务**：linux.do 账号中心可读取等级（`connect.linux.do`）和积分（`credit.linux.do`）；站点验证页可能访问 `cdk.linux.do`，帖内红包页使用 `hb.lafi.sh`；认证材料按对应站点使用。
-- **GitHub**（`api.github.com`、`github.com`、`raw.githubusercontent.com`）：App 启动后首次前台就绪时向 `api.github.com` 检查新版本；「关于阅坛」手动检查和下载 APK，或在「外观」下载可选官方字体时访问 `github.com` 或 `raw.githubusercontent.com`。
-- **用户配置的代理**：仅在用户主动启用应用内 HTTP / SOCKS5 代理时将网络请求经用户指定的代理服务器转发；应用失败 fail-closed，不静默直连。
+| 接收方 | 触发场景与发送数据 |
+| --- | --- |
+| **SOV2EX** | 访问 `www.sov2ex.com`。V2EX 搜索将查询关键词和所选筛选条件发送给 SOV2EX。 |
+| **妖火图床** | 访问 `aapi.helioho.st/upload.php`。妖火上传的图片发送给该第三方图床（单张上限 20 MiB），并在正文中插入返回的 UBB 链接。 |
+| **NodeImage** | 访问 `api.nodeimage.com`、`www.nodeimage.com`。NodeSeek 图片上传使用用户授权的 NodeImage API Key 将所选图片发送至 NodeImage。 |
+| **Google 搜索** | 访问 `www.google.com/search`。未登录 NodeSeek / linux.do 时，用户触发匿名搜索会在受控 Custom Tab 中将站点限定搜索词发送给 Google。 |
+| **Cloudflare** | 访问 `challenges.cloudflare.com`。NodeSeek、linux.do 或 NodeImage 网页要求验证时，App 内 WebView 可加载 `challenges.cloudflare.com`。 |
+| **LINUX DO 生态** | linux.do 账号中心可读取等级（`connect.linux.do`）和积分（`credit.linux.do`）；站点验证页可能访问 `cdk.linux.do`，帖内红包页使用 `hb.lafi.sh`；认证材料按对应站点使用。 |
+| **GitHub** | 访问 `api.github.com`、`github.com`、`raw.githubusercontent.com`。App 启动后首次前台就绪时向 `api.github.com` 检查新版本；「关于阅坛」手动检查和下载 APK，或在「外观」下载可选官方字体时访问 `github.com` 或 `raw.githubusercontent.com`。 |
+| **用户代理** | 仅在用户主动启用应用内 HTTP / SOCKS5 代理时将网络请求经用户指定的代理服务器转发；应用失败 fail-closed，不静默直连。 |
+
+</details>
 
 ## 本地开发
 

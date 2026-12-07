@@ -28,6 +28,10 @@ docs/*
 !docs/performance/
 docs/performance/*
 !docs/performance/*.md
+!docs/assets/
+docs/assets/*
+!docs/assets/*.png
+!docs/assets/*.svg
 .idea/
 tmp/*
 代码审查报告-*.md
