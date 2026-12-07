@@ -41,3 +41,8 @@ export function safeV2exNodePath(category?: string) {
   }
   return /^[a-zA-Z0-9_-]+$/.test(category) ? `/go/${category}` : null;
 }
+
+export function v2exPageHrefFromOnclick(onclick?: string | null) {
+  const match = String(onclick || '').match(/(?:window\.)?location\.href\s*=\s*(['"])([^'"]+)\1/i);
+  return match?.[2]?.trim() || '';
+}

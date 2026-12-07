@@ -1,5 +1,6 @@
 import type { UserProfile, UserReplyActivity } from '@/domain/forum/models';
 import {
+  absoluteUrl,
   elementText,
   forumNodeText,
   parseHtml,
@@ -35,6 +36,7 @@ export function parseYaohuoUserProfileDocument(
     username ||
     id;
   const levelLabel = yaohuoProfileLevelLabel(visibleText);
+  const avatar = absoluteUrl(root.querySelector('img.uinfo-avatar-img')?.getAttribute('src'), BASE_URL);
   const stats = profileStats(root, visibleText);
   const seen = new Set<string>();
   const rows = root.querySelectorAll(
@@ -73,6 +75,7 @@ export function parseYaohuoUserProfileDocument(
     id,
     username: displayName,
     displayName,
+    ...(avatar ? { avatar } : {}),
     ...(levelLabel ? { levelLabel } : {}),
     url: userUrl(id),
     ...stats,
@@ -105,15 +108,87 @@ export function parseYaohuoUserRepliesDocument(
     `^(?:${escapedAuthor}|${escapedId})(?=\\s|\\(|#|$)\\s*(?:\\(${escapedId}\\)\\s*)?`,
     'i'
   );
-  const legacyRows = root.querySelectorAll('div.listdata, div.line1, div.line2');
-  const rows = (legacyRows.length ? legacyRows : root.querySelectorAll('div')).filter(
-    (row) =>
-      !row.closest('.recommend, .recommended, .related-topics, .bbscontent, blockquote') &&
-      (legacyRows.length || row.children.some((child) => child.matches('a[href]')))
+  const modernHeaderAuthorPrefix = new RegExp(
+    `^(?:(?:${escapedAuthor}|${escapedId})(?=\\s|\\(|#|$)\\s*(?:\\(${escapedId}\\)\\s*)?|(?:[^#]+?\\s+)?\\(${escapedId}\\)\\s*)`,
+    'i'
   );
+  const modernRows = root
+    .querySelectorAll('div.reply-item')
+    .filter(
+      (row) =>
+        !row.closest('.recommend, .recommended, .related-topics, .bbscontent, .reply-content, .retext, blockquote')
+    );
+  const legacyRows = modernRows.length ? [] : root.querySelectorAll('div.listdata, div.line1, div.line2');
+  const rows = modernRows.length
+    ? modernRows
+    : (legacyRows.length ? legacyRows : root.querySelectorAll('div')).filter(
+        (row) =>
+          !row.closest('.recommend, .recommended, .related-topics, .bbscontent, blockquote') &&
+          (legacyRows.length || row.children.some((child) => child.matches('a[href]')))
+      );
   let candidateCount = 0;
   const replies = rows
     .map((row, index) => {
+      if (modernRows.length) {
+        const meta = row.children.find((child) => child.matches('.reply-meta'));
+        const viewLinks = (meta ?? row)
+          .querySelectorAll('a[href*="/bbs-"], a[href*="book_view"]')
+          .filter((link) => !link.closest('.reply-content, .retext, blockquote'));
+        const viewLink = viewLinks.length === 1 ? viewLinks[0] : undefined;
+        if (!viewLink) return null;
+        candidateCount++;
+        const { id: topicId, classId, url: topicUrl } = extractTopicParts(viewLink.getAttribute('href'));
+        if (!topicId) return null;
+        const header = row.children.find((child) => child.matches('.reply-item-header'));
+        const headerText = elementText(header);
+        const explicitUid = headerText.match(/\((\d+)\)/)?.[1];
+        if (explicitUid && explicitUid !== id) return null;
+        const authorMatch = headerText.match(modernHeaderAuthorPrefix);
+        if (!authorMatch) return null;
+        const floorMatch = headerText.slice(authorMatch[0].length).match(/^#\s*(\d+)\b/);
+        const floorNumber = Number(floorMatch?.[1]);
+        const floor = Number.isSafeInteger(floorNumber) && floorNumber > 0 ? floorNumber : undefined;
+        const contentNode = row.children.find((child) => child.matches('.reply-content, .retext'));
+        const contentText = elementText(contentNode);
+        const excerpt = textExcerptFromPlainText(contentText);
+        const dateNode = meta?.querySelector('.reply-date');
+        const dateText =
+          elementText(dateNode) ||
+          yaohuoTrailingTimeText(
+            forumNodeText(meta ?? row, new Set([viewLink]))
+              .replace(/\s+/g, ' ')
+              .trim()
+          );
+        const createdAt = parseYaohuoDate(dateText, now);
+        const linkText = elementText(viewLink);
+        const topicTitle = !linkText || linkText === '查看' ? '查看原帖' : linkText;
+        const replyIdentity = floor
+          ? `${topicId}:${floor}`
+          : contentText
+            ? [topicId, contentText].join(':')
+            : `${topicId}:row:${index}`;
+        if (seen.has(replyIdentity)) {
+          return null;
+        }
+        seen.add(replyIdentity);
+        return {
+          source: 'yaohuo' as const,
+          id: replyIdentity,
+          topicId,
+          topicTitle,
+          topicUrl: topicUrl || `${BASE_URL}/bbs-${topicId}.html`,
+          url: topicUrl || `${BASE_URL}/bbs-${topicId}.html`,
+          author,
+          authorId: id,
+          authorUrl: userUrl(id),
+          categoryId: classId,
+          category: classId ? categoryNames.get(classId) : undefined,
+          ...(createdAt ? { createdAt } : {}),
+          ...(dateText ? { displayTimeText: dateText } : {}),
+          ...(floor ? { floor } : {}),
+          ...(excerpt ? { excerpt } : {})
+        };
+      }
       const viewLinks = row.querySelectorAll('a[href*="/bbs-"], a[href*="book_view"]');
       const viewLink = viewLinks.length === 1 ? viewLinks[0] : undefined;
       if (!viewLink) return null;

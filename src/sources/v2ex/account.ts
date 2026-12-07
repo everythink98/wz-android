@@ -19,9 +19,17 @@ import {
   V2EX_BASE_URL as BASE_URL,
   safeV2exTopicUrl as safeTopicUrl,
   v2exMemberUrl as memberUrl,
-  v2exNodeIdFromHref as nodeIdFromHref
+  v2exNodeIdFromHref as nodeIdFromHref,
+  v2exPageHrefFromOnclick as pageHrefFromOnclick
 } from './protocol';
-import { fetchJson, fetchText, normalizeHtmlTopic, v2exMemberLevelLabel, type V2exOptions } from './reader';
+import {
+  fetchJson,
+  fetchText,
+  normalizeHtmlTopic,
+  v2exMemberLevelLabel,
+  v2exStructuredCount,
+  type V2exOptions
+} from './reader';
 
 const atomParser = new XMLParser({
   ignoreAttributes: false,
@@ -61,8 +69,17 @@ function v2exMemberActivityDate(value: string | undefined) {
   return toIsoString(`${date}${tail || ' 00:00:00'}`, '+08:00');
 }
 
-function v2exMemberActivityDisplayTime(text: string) {
-  return text.match(/^\s*(.+?)\s*回复了/)?.[1]?.trim() || '';
+function v2exMemberActivityDisplayTime(
+  element: ReturnType<ReturnType<typeof parseHtml>['querySelectorAll']>[number],
+  text: string
+) {
+  const fadeTime = element
+    .querySelectorAll('.fr .fade, .fade, .ago, time')
+    .filter((node) => !node.closest('a[href*="/t/"]'))
+    .map((node) => elementText(node))
+    .find((candidate) => Boolean(candidate) && !/回复了|replied to/i.test(candidate) && !/^[›»·•]+$/.test(candidate));
+  if (fadeTime) return fadeTime;
+  return text.match(/^\s*(.+?)\s*(?:回复了|replied to)/i)?.[1]?.trim() || '';
 }
 
 function v2exActivityContentFingerprint(value: string) {
@@ -79,10 +96,15 @@ function v2exActivityContentFingerprint(value: string) {
 function nextV2exMemberPageCursor(root: ReturnType<typeof parseHtml>, page: number, activityUrl: string) {
   const expected = new URL(activityUrl);
   let nextPage: number | undefined;
-  for (const link of root.querySelectorAll('.ps_container a[href]')) {
-    if (link.closest('.reply_content, .dock_area, .item')) continue;
+  for (const control of root.querySelectorAll('.ps_container a[href], input[onclick], button[onclick]')) {
+    if (control.closest('.reply_content, .dock_area, .item')) continue;
+    const rawHref =
+      control.rawTagName.toLowerCase() === 'a'
+        ? control.getAttribute('href') || ''
+        : pageHrefFromOnclick(control.getAttribute('onclick'));
+    if (!rawHref) continue;
     try {
-      const url = new URL(link.getAttribute('href') || '', expected);
+      const url = new URL(rawHref, expected);
       const values = url.searchParams.getAll('p');
       if (
         url.origin !== expected.origin ||
@@ -127,9 +149,14 @@ function parseV2exMemberReplies(
         .split('›')
         .map((part) => part.trim())
         .filter(Boolean);
-      const category = elementText(categoryLink) || (parts.length >= 2 ? parts[parts.length - 2] : undefined);
-      const displayTimeText = v2exMemberActivityDisplayTime(text);
-      const dateElement = element.querySelector('time[datetime], .ago[title]');
+      const fallbackCategory = parts.length >= 3 ? parts[parts.length - 2] : undefined;
+      const category =
+        elementText(categoryLink) ||
+        (fallbackCategory && !/回复了|创建的主题|replied to|created by/i.test(fallbackCategory)
+          ? fallbackCategory
+          : undefined);
+      const displayTimeText = v2exMemberActivityDisplayTime(element, text);
+      const dateElement = element.querySelector('time[datetime], .ago[title], .fade[title], span[title]');
       const createdAt =
         v2exMemberActivityDate(dateElement?.getAttribute('datetime') || dateElement?.getAttribute('title')) ||
         v2exMemberActivityDate(displayTimeText);
@@ -216,6 +243,7 @@ function parseV2exAtomFeed(xml: string, username: string, avatar?: string) {
       const content = contentRecord
         ? String(contentRecord['#cdata'] || contentRecord['#text'] || '')
         : String(entry.content || '');
+      const replyCount = v2exStructuredCount(href.match(/#reply(\d+)/)?.[1]);
       return {
         source: 'v2ex' as const,
         id,
@@ -228,7 +256,7 @@ function parseV2exAtomFeed(xml: string, username: string, avatar?: string) {
         url: safeTopicUrl(id, href),
         createdAt,
         lastReplyAt: updatedAt || createdAt || undefined,
-        replyCount: Number.parseInt(href.match(/#reply(\d+)/)?.[1] || '0', 10) || 0,
+        ...(replyCount !== undefined ? { replyCount } : {}),
         excerpt: isPlainTextContent ? textExcerptFromPlainText(content) : textExcerpt(content)
       };
     })
@@ -240,7 +268,7 @@ async function fetchV2exMemberTopics(username: string, avatar: string | undefine
 
   const html = await fetchText(`${memberUrl(username)}/topics${pageQuery}`, options);
   const root = parseHtml(html);
-  const items = parseV2exMemberTopics(root, username, avatar).slice(0, 30);
+  const items = parseV2exMemberTopics(root, username, avatar);
   const candidateCount = Math.max(
     (html.match(/class=["'][^"']*\bitem\b/gi) || []).length,
     (html.match(/<a\b[^>]*href=["'][^"']*\/t\//gi) || []).length
@@ -269,7 +297,7 @@ async function fetchV2exMemberReplies(username: string, avatar: string | undefin
 
 async function fetchV2exMemberFeedTopics(username: string, avatar: string | undefined, options: V2exOptions) {
   const xml = await fetchText(`${BASE_URL}/feed/member/${encodeURIComponent(username)}.xml`, options);
-  const topics = xml ? parseV2exAtomFeed(xml, username, avatar).slice(0, 30) : [];
+  const topics = xml ? parseV2exAtomFeed(xml, username, avatar) : [];
   return annotateSourceDiagnosticSummary(topics, {
     parserVariant: 'atom-user-topics',
     candidateCount: topics.length,
@@ -286,15 +314,31 @@ export async function getV2exUserDetails(
 ): Promise<UserDetails> {
   const key = (username || id).trim();
   if (!key) throw new Error('V2EX 用户信息不完整');
-  const data = await fetchJson<Record<string, unknown>>(
-    `${BASE_URL}/api/members/show.json?username=${encodeURIComponent(key)}`,
-    options
-  );
+  let data: Record<string, unknown>;
+  try {
+    data = await fetchJson<Record<string, unknown>>(
+      `${BASE_URL}/api/members/show.json?username=${encodeURIComponent(key)}`,
+      options
+    );
+  } catch (error) {
+    const status = isRecord(error) ? error.status : undefined;
+    const apiMessage = isRecord(error) && typeof error.apiMessage === 'string' ? error.apiMessage : '';
+    if (status === 404 && (!apiMessage || /object not found|not\s*found/i.test(apiMessage))) {
+      throw Object.assign(new Error('V2EX 用户不存在'), { status: 404 });
+    }
+    throw error;
+  }
   if (!isRecord(data))
     throw Object.assign(new Error('V2EX 用户资料返回内容无法解析，请重试'), { reason: 'parse_empty' });
-  if (data.status === 'notfound') throw new Error('V2EX 用户不存在');
+  if (
+    data.status === 'notfound' ||
+    (data.status === 'error' && /object not found|not\s*found/i.test(String(data.message || '')))
+  ) {
+    throw new Error('V2EX 用户不存在');
+  }
   const name = String(data.username || key);
   const levelLabel = v2exMemberLevelLabel(data);
+  const joinedAt = toIsoString(data.created) || undefined;
   const hasIdentity = Boolean(data.username || data.id);
   return annotateSourceDiagnosticSummary(
     {
@@ -305,6 +349,7 @@ export async function getV2exUserDetails(
       url: memberUrl(name),
       avatar: absoluteUrl(data.avatar_large || data.avatar_normal || data.avatar_mini, BASE_URL),
       bio: typeof data.tagline === 'string' ? data.tagline : undefined,
+      ...(joinedAt ? { joinedAt } : {}),
       ...(levelLabel ? { levelLabel } : {})
     },
     { parserVariant: 'api-user', candidateCount: 1, validCount: hasIdentity ? 1 : 0, isParseEmpty: !hasIdentity }
@@ -336,13 +381,13 @@ export async function getV2exUserTopics(profile: UserDetails, options: V2exOptio
   }
   const topics = read.kind === 'html' ? read.result.items : read.items;
   const nextCursor = read.kind === 'html' ? read.result.nextCursor : read.nextCursor;
+  const orderedTopics =
+    read.kind === 'feed' || topics.every((topic) => Boolean(topic.createdAt)) ? sortTopicsByCreatedAt(topics) : topics;
   return copySourceDiagnosticSummary(
     {
-      topics: sortTopicsByCreatedAt(topics)
-        .slice(0, 30)
-        .map((topic) =>
-          profile.levelLabel ? { ...topic, authorLevelLabel: topic.authorLevelLabel || profile.levelLabel } : topic
-        ),
+      topics: orderedTopics.map((topic) =>
+        profile.levelLabel ? { ...topic, authorLevelLabel: topic.authorLevelLabel || profile.levelLabel } : topic
+      ),
       hasMoreTopics: Boolean(nextCursor),
       nextTopicsCursor: nextCursor
     },

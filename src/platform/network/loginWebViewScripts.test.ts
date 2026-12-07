@@ -735,6 +735,7 @@ describe('NodeImage existing-session probe script', () => {
       nonce: NODEIMAGE_AUTH_NONCE
     });
     expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledWith('https://api.nodeimage.com/api/user/api-key', expect.anything());
   });
 
   it.each([
@@ -1031,5 +1032,152 @@ describe('NodeImage API key WebView probe script', () => {
       nonce: NODEIMAGE_AUTH_NONCE
     });
     expect(storageWrite).not.toHaveBeenCalled();
+  });
+
+  it('refuses unattributed session reuse when /api/user/api-key omits nodeseek_id (#9)', async () => {
+    const fetchMock = vi.fn(async (input) => {
+      const url = String(input);
+      if (url === 'https://api.nodeimage.com/api/user/api-key') {
+        return Response.json({ api_key: ' live-secret ', created_at: '2026-12-01', last_used: null });
+      }
+      if (url === 'https://api.nodeimage.com/api/user/status') {
+        return Response.json({
+          isAuthenticated: true,
+          isAdmin: false,
+          userId: 999,
+          username: ' Alice ',
+          rank: 3
+        });
+      }
+      throw new Error(`Unexpected fetch ${url}`);
+    }) as unknown as typeof fetch;
+
+    const postMessage = runNodeImageSessionProbe('', fetchMock);
+    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(1));
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(postMessage.mock.calls[0]?.[0] || '{}')).toEqual({
+      type: 'nodeimage-session-owner-unconfirmed',
+      documentUrl: 'https://www.nodeimage.com/',
+      nonce: NODEIMAGE_AUTH_NONCE
+    });
+  });
+
+  it('brackets /api/user/status around /api/user/api-key in verified phase when nodeseek_id is omitted (#9)', async () => {
+    const sequence: string[] = [];
+    const fetchMock = vi.fn(async (input) => {
+      const url = String(input);
+      sequence.push(url);
+      if (url === 'https://api.nodeimage.com/api/auth/verify') {
+        return Response.json({ success: true });
+      }
+      if (url === 'https://api.nodeimage.com/api/user/api-key') {
+        return Response.json({ api_key: ' live-secret ', created_at: '2026-12-01', last_used: null });
+      }
+      if (url === 'https://api.nodeimage.com/api/user/status') {
+        return Response.json({
+          isAuthenticated: true,
+          isAdmin: false,
+          userId: 999,
+          username: ' Alice ',
+          rank: 3
+        });
+      }
+      throw new Error(`Unexpected fetch ${url}`);
+    }) as unknown as typeof fetch;
+
+    const postMessage = runNodeImageApiKeyProbe('', fetchMock);
+    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(1));
+
+    expect(sequence).toEqual([
+      'https://api.nodeimage.com/api/auth/verify',
+      'https://api.nodeimage.com/api/user/api-key',
+      'https://api.nodeimage.com/api/user/status',
+      'https://api.nodeimage.com/api/user/api-key',
+      'https://api.nodeimage.com/api/user/status'
+    ]);
+    expect(JSON.parse(postMessage.mock.calls[0]?.[0] || '{}')).toEqual({
+      type: 'nodeimage-api-key',
+      documentUrl: 'https://www.nodeimage.com/',
+      nonce: NODEIMAGE_AUTH_NONCE,
+      apiKey: 'live-secret',
+      nodeSeekUsername: 'Alice'
+    });
+  });
+
+  it.each([
+    [
+      'userId drifts between status reads',
+      [
+        { isAuthenticated: true, userId: 999, username: 'Alice' },
+        { isAuthenticated: true, userId: 1000, username: 'Alice' }
+      ],
+      ['live-secret', 'live-secret']
+    ],
+    [
+      'username drifts between status reads',
+      [
+        { isAuthenticated: true, userId: 999, username: 'Alice' },
+        { isAuthenticated: true, userId: 999, username: 'Bob' }
+      ],
+      ['live-secret', 'live-secret']
+    ],
+    [
+      'api_key changes during bracketed read',
+      [
+        { isAuthenticated: true, userId: 999, username: 'Alice' },
+        { isAuthenticated: true, userId: 999, username: 'Alice' }
+      ],
+      ['live-secret-a', 'live-secret-b']
+    ],
+    [
+      'unauthenticated status',
+      [{ isAuthenticated: false, userId: 42, username: 'alice' }],
+      ['live-secret', 'live-secret']
+    ],
+    ['userId without username', [{ isAuthenticated: true, userId: 42 }], ['live-secret', 'live-secret']],
+    [
+      'both status reads omit userId',
+      [
+        { isAuthenticated: true, username: 'Alice' },
+        { isAuthenticated: true, username: 'Alice' }
+      ],
+      ['live-secret', 'live-secret']
+    ],
+    [
+      'both status reads have whitespace userId',
+      [
+        { isAuthenticated: true, userId: '   ', username: 'Alice' },
+        { isAuthenticated: true, userId: '   ', username: 'Alice' }
+      ],
+      ['live-secret', 'live-secret']
+    ],
+    [
+      'status error payload',
+      [{ isAuthenticated: true, userId: 42, username: 'alice', error: 'banned' }],
+      ['live-secret', 'live-secret']
+    ]
+  ] as const)('fails closed during verified attribution when %s (#9)', async (_label, statusBodies, apiKeys) => {
+    let statusIndex = 0;
+    let keyIndex = 0;
+    const fetchMock = vi.fn(async (input) => {
+      const url = String(input);
+      if (url === 'https://api.nodeimage.com/api/auth/verify') return Response.json({ success: true });
+      if (url === 'https://api.nodeimage.com/api/user/api-key') {
+        const apiKey = apiKeys[Math.min(keyIndex++, apiKeys.length - 1)];
+        return Response.json({ api_key: apiKey });
+      }
+      if (url === 'https://api.nodeimage.com/api/user/status') {
+        const statusBody = statusBodies[Math.min(statusIndex++, statusBodies.length - 1)];
+        return Response.json(statusBody);
+      }
+      throw new Error(`Unexpected fetch ${url}`);
+    }) as unknown as typeof fetch;
+
+    const postVerify = runNodeImageApiKeyProbe('', fetchMock);
+    await vi.waitFor(() => expect(postVerify).toHaveBeenCalledTimes(1));
+    const verifyEvent = JSON.parse(postVerify.mock.calls[0]?.[0] || '{}');
+    expect(verifyEvent).toMatchObject({ type: 'nodeimage-api-key', error: expect.any(String) });
+    expect(verifyEvent).not.toHaveProperty('apiKey');
   });
 });

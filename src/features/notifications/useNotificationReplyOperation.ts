@@ -153,6 +153,7 @@ export function useNotificationReplyOperation(getScope: () => Scope & { canAcces
   }, [cancelConfirmation, publish]);
   return {
     busy: snapshot.phase !== 'idle',
+    uploading: snapshot.phase === 'uploading',
     hasOperation,
     isSending,
     owns,

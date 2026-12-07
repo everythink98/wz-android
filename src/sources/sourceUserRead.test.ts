@@ -864,7 +864,7 @@ describe('source user read', () => {
       }
       if (input.includes('v2ex.com/member/neo/topics')) {
         return new Response(
-          '<div class="cell item"><a class="topic-link" href="/t/121">V2EX topic</a><a class="node" href="/go/create">分享创造</a><span title="2026-05-20 10:00:00"></span></div>'
+          '<div class="cell item"><a class="topic-link" href="/t/121#reply0">V2EX topic</a><a class="node" href="/go/create">分享创造</a><span title="2026-05-20 10:00:00"></span></div>'
         );
       }
       if (input.includes('v2ex.com/member/neo/replies')) {
@@ -1297,7 +1297,7 @@ describe('source user read', () => {
     });
     expect(v2ex.topics[0]).toMatchObject({
       id: '121',
-      createdAt: '2026-05-20T02:00:00.000Z',
+      createdAt: '',
       lastReplyAt: '2026-05-20T02:00:00.000Z'
     });
     expect(yaohuo.topics[0]).toMatchObject({
@@ -1567,7 +1567,7 @@ describe('source user read', () => {
     expect(fetcher).not.toHaveBeenCalled();
   });
 
-  it('reads V2EX user topics from the public member page and orders them newest first', async () => {
+  it('reads V2EX user topics from the public member page and preserves origin creation order over last reply time', async () => {
     const fetcher = vi.fn(async (input: string) => {
       if (input.includes('v2ex.com/api/members/show.json')) {
         return new Response(
@@ -1593,7 +1593,9 @@ describe('source user read', () => {
 
     const profile = await readProfileTopics({ source: 'v2ex', id: 'haonanaaaaaa', username: 'haonanaaaaaa', fetcher });
 
-    expect(profile.topics.map((topic) => topic.id)).toEqual(['1212849', '1214608']);
+    expect(profile.topics.map((topic) => topic.id)).toEqual(['1214608', '1212849']);
+    expect(profile.topics[0]).toMatchObject({ createdAt: '', lastReplyAt: '2026-05-24T18:10:57.000Z' });
+    expect(profile.topics[1]).toMatchObject({ createdAt: '', lastReplyAt: '2026-05-25T04:28:22.000Z' });
   });
 
   it('falls back to the V2EX member Atom feed when the public member page has no topic links', async () => {
@@ -1725,11 +1727,11 @@ describe('source user read', () => {
       if (input === 'https://www.v2ex.com/member/neo/topics') {
         return new Response(`
           <div class="cell item">
-            <span class="item_title"><a class="topic-link" href="/t/121#reply4">V2EX older</a></span>
+            <span class="item_title"><a class="topic-link" href="/t/121#reply0">V2EX older</a></span>
             <span class="topic_info"><a class="node" href="/go/create">分享创造</a> · <strong><a href="/member/neo">neo</a></strong> · <span title="2026-05-20 10:00:00 +08:00">older</span></span>
           </div>
           <div class="cell item">
-            <span class="item_title"><a class="topic-link" href="/t/122#reply4">V2EX newer</a></span>
+            <span class="item_title"><a class="topic-link" href="/t/122#reply0">V2EX newer</a></span>
             <span class="topic_info"><a class="node" href="/go/create">分享创造</a> · <strong><a href="/member/neo">neo</a></strong> · <span title="2026-05-22 10:00:00 +08:00">newer</span></span>
           </div>
         `);

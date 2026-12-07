@@ -2,7 +2,7 @@ import { jsonResponse } from '../../helpers/jsonResponse';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getCategories, getFeed } from '@/sources/feedRead';
 import { searchTopics } from '@/sources/searchRead';
-import { getReplies, getTopic } from '@/sources/sourceRead';
+import { getReplies, getTopic, getUserDetails, getUserReplies, getUserTopics } from '@/sources/sourceRead';
 import { sourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 
@@ -2130,10 +2130,16 @@ describe('Android local sources', () => {
       source: 'v2ex',
       fetcher: async () =>
         html(
-          '<div class="cell item"><a class="topic-link" href="/t/13">Topic</a><span class="topic_info"><time>2025-02-01T00:00:00Z</time></span></div>'
+          '<div class="cell item"><a class="topic-link" href="/t/13">Topic</a><span class="topic_info"><time>2025-02-01T00:00:00Z</time></span></div>' +
+            '<div class="cell item"><a class="topic-link" href="/t/14#reply0">Zero Topic</a><span class="topic_info"><time>2025-02-01T00:00:00Z</time></span></div>'
         )
     });
-    expect(dated.items[0].createdAt).toBe('2025-02-01T00:00:00.000Z');
+    expect(dated.items[0]).toMatchObject({ createdAt: '', lastReplyAt: '2025-02-01T00:00:00.000Z' });
+    expect(dated.items[1]).toMatchObject({
+      createdAt: '2025-02-01T00:00:00.000Z',
+      lastReplyAt: '2025-02-01T00:00:00.000Z',
+      replyCount: 0
+    });
     const detail = await getTopic({
       source: 'v2ex',
       id: '12',
@@ -2278,5 +2284,379 @@ describe('Android local sources', () => {
     expect(url.searchParams.get('username')).toBe('neo');
     expect(url.searchParams.get('operator')).toBe('and');
     expect(url.searchParams.get('gte')).toBe(String(Math.floor(new Date('2026-06-04T02:00:00.000Z').getTime() / 1000)));
+  });
+
+  it('keeps createdAt unknown on replied V2EX HTML rows while preserving 0-reply createdAt and user-topic order (#29)', async () => {
+    const fetcher = routeFetcher([
+      [
+        { exact: 'https://www.v2ex.com/?tab=all' },
+        html(`
+          <div class="cell item">
+            <span class="item_title"><a class="topic-link" href="/t/1262664#reply55">Replied desktop row</a></span>
+            <span class="topic_info">
+              <a class="node" href="/go/qna">问与答</a> •
+              <strong><a href="/member/alice">alice</a></strong> •
+              <span title="2026-12-07 18:37:43 +08:00">Just Now</span> •
+              最后回复来自 <strong><a href="/member/huage">huage</a></strong>
+            </span>
+            <td align="right"><a href="/t/1262664#reply55" class="count_livid">55</a></td>
+          </div>
+          <div class="cell item">
+            <span class="item_title"><a class="topic-link" href="/t/1262856#reply0">Zero-reply row</a></span>
+            <span class="topic_info">
+              <a class="node" href="/go/qna">问与答</a> •
+              <strong><a href="/member/bob">bob</a></strong> •
+              <span title="2026-12-07 18:34:27 +08:00">3 mins ago</span>
+            </span>
+          </div>
+        `)
+      ],
+      [
+        { exact: 'https://www.v2ex.com/member/danbai/topics' },
+        html(`
+          <div class="cell item">
+            <span class="item_title"><a class="topic-link" href="/t/1214608#reply177">Newer created topic</a></span>
+            <span class="topic_info"><a class="node" href="/go/survey">调查</a> • <strong><a href="/member/danbai">danbai</a></strong> • <span title="2026-05-25 02:10:57 +08:00">10h ago</span> • 最后回复来自 <strong><a href="/member/x">x</a></strong></span>
+            <a href="/t/1214608#reply177" class="count_livid">177</a>
+          </div>
+          <div class="cell item">
+            <span class="item_title"><a class="topic-link" href="/t/1212849#reply55">Older created but recently replied</a></span>
+            <span class="topic_info"><a class="node" href="/go/programmer">程序员</a> • <strong><a href="/member/danbai">danbai</a></strong> • <span title="2026-05-25 12:28:22 +08:00">31 mins ago</span> • 最后回复来自 <strong><a href="/member/y">y</a></strong></span>
+            <a href="/t/1212849#reply55" class="count_livid">55</a>
+          </div>
+          <div class="cell item">
+            <span class="item_title"><a class="topic-link" href="/t/1210000#reply0">Oldest zero-reply topic</a></span>
+            <span class="topic_info"><a class="node" href="/go/qna">问与答</a> • <strong><a href="/member/danbai">danbai</a></strong> • <span title="2026-05-01 08:00:00 +08:00">34 days ago</span></span>
+          </div>
+        `)
+      ]
+    ]);
+
+    const feed = await getFeed({ source: 'v2ex', feedFilter: 'all', limit: 30, fetcher });
+    expect(feed.items[0]).toMatchObject({
+      id: '1262664',
+      createdAt: '',
+      lastReplyAt: '2026-12-07T10:37:43.000Z',
+      replyCount: 55
+    });
+    expect(feed.items[1]).toMatchObject({
+      id: '1262856',
+      createdAt: '2026-12-07T10:34:27.000Z',
+      lastReplyAt: '2026-12-07T10:34:27.000Z',
+      replyCount: 0
+    });
+
+    const userTopics = await getUserTopics({
+      source: 'v2ex',
+      profile: { source: 'v2ex', id: 'danbai', username: 'danbai', url: 'https://www.v2ex.com/member/danbai' },
+      fetcher
+    });
+    // Must preserve V2EX origin creation order instead of letting last_touched or 0-reply createdAt reorder items
+    expect(userTopics.topics.map((item) => item.id)).toEqual(['1214608', '1212849', '1210000']);
+    expect(userTopics.topics[0]).toMatchObject({ createdAt: '', lastReplyAt: '2026-05-24T18:10:57.000Z' });
+    expect(userTopics.topics[1]).toMatchObject({ createdAt: '', lastReplyAt: '2026-05-25T04:28:22.000Z' });
+    expect(userTopics.topics[2]).toMatchObject({
+      createdAt: '2026-05-01T00:00:00.000Z',
+      lastReplyAt: '2026-05-01T00:00:00.000Z'
+    });
+  });
+
+  it('parses trailing date in live V2EX .dock_area and avoids polluting category when node link is absent (#30, P3-VX-1)', async () => {
+    const fetcher = routeFetcher([
+      [
+        { exact: 'https://www.v2ex.com/member/danbai/replies' },
+        html(`
+          <div class="dock_area">
+            <table><tr><td class="flex-one-row">
+              <span class="gray">回复了 qmjcxm 创建的主题 <span class="chevron">›</span> <a href="/t/1259869#reply20">真实回复标题</a></span>
+              <span class="fade">11 月 26 日</span>
+            </td></tr></table>
+          </div>
+          <div class="inner"><div class="reply_content">具体回复正文</div></div>
+          <input type="button" value="下一页 ›" onclick="location.href = '/member/danbai/replies?p=2';" />
+        `)
+      ]
+    ]);
+
+    const result = await getUserReplies({
+      source: 'v2ex',
+      profile: { source: 'v2ex', id: 'danbai', username: 'danbai', url: 'https://www.v2ex.com/member/danbai' },
+      fetcher
+    });
+
+    expect(result.replies?.[0]).toMatchObject({
+      topicId: '1259869',
+      topicTitle: '真实回复标题',
+      displayTimeText: '11 月 26 日',
+      excerpt: '具体回复正文'
+    });
+    expect(result.replies?.[0]?.createdAt).toBeUndefined();
+    expect(result.replies?.[0]?.category).toBeUndefined();
+    expect(result.hasMoreReplies).toBe(true);
+    expect(result.nextRepliesCursor).toBe('2');
+  });
+
+  it('recognizes V2EX HTTP 404 Object Not Found for missing users and populates joinedAt from created (#31, P3-VX-3)', async () => {
+    await expect(
+      getUserDetails({
+        source: 'v2ex',
+        id: 'zzqwx99887766_nope',
+        fetcher: async () =>
+          Response.json(
+            { status: 'error', message: 'Object Not Found', rate_limit: { used: 8, quota: 600 } },
+            { status: 404 }
+          )
+      })
+    ).rejects.toThrow('V2EX 用户不存在');
+
+    const profile = await getUserDetails({
+      source: 'v2ex',
+      id: 'danbai',
+      fetcher: async () =>
+        jsonResponse({
+          id: 12345,
+          username: 'danbai',
+          tagline: 'dev',
+          created: 1700000000,
+          pro: 1
+        })
+    });
+    expect(profile).toMatchObject({
+      id: 'danbai',
+      username: 'danbai',
+      joinedAt: new Date(1700000000 * 1000).toISOString(),
+      levelLabel: 'Pro'
+    });
+  });
+
+  it('keeps V2EX HTML and Atom replyCount undefined when absent instead of coercing to 0 (#32)', async () => {
+    const htmlFeed = await getFeed({
+      source: 'v2ex',
+      feedFilter: 'hot',
+      fetcher: async () =>
+        html(`
+          <div class="cell item"><a class="topic-link" href="/t/821">No count row</a></div>
+          <div class="cell item"><a class="topic-link" href="/t/822#reply0">Explicit zero row</a></div>
+        `)
+    });
+    expect(htmlFeed.items[0]?.replyCount).toBeUndefined();
+    expect(htmlFeed.items[1]?.replyCount).toBe(0);
+
+    const atomTopics = await getUserTopics({
+      source: 'v2ex',
+      profile: { source: 'v2ex', id: 'neo', username: 'neo', url: 'https://www.v2ex.com/member/neo' },
+      fetcher: async (url) => {
+        if (url.endsWith('/member/neo/topics')) throw new Error('HTML down');
+        return new Response(
+          '<feed xmlns="http://www.w3.org/2005/Atom">' +
+            '<entry><title>No hash</title><link href="https://www.v2ex.com/t/101"/></entry>' +
+            '<entry><title>Zero hash</title><link href="https://www.v2ex.com/t/102#reply0"/></entry>' +
+            '</feed>'
+        );
+      }
+    });
+    expect(atomTopics.topics.find((t) => t.id === '101')?.replyCount).toBeUndefined();
+    expect(atomTopics.topics.find((t) => t.id === '102')?.replyCount).toBe(0);
+  });
+
+  it('delivers all remaining local /?tab=all items without advancing to /recent when hasRecentLink is false (#34)', async () => {
+    const ids = Array.from({ length: 35 }, (_, index) => String(900 - index));
+    const rows = ids
+      .map((id) => `<div class="cell item"><a class="topic-link" href="/t/${id}#reply0">主题 ${id}</a></div>`)
+      .join('');
+    const fetcher = routeFetcher([
+      [{ exact: 'https://www.v2ex.com/?tab=all' }, html(`<div id="Main"><div class="box">${rows}</div></div>`)],
+      [
+        /.*/,
+        (url) => {
+          throw new Error(`unexpected ${url}`);
+        }
+      ]
+    ]);
+
+    const first = await getFeed({ source: 'v2ex', feedFilter: 'all', limit: 30, fetcher });
+    expect(first.items.map((item) => item.id)).toEqual(ids.slice(0, 30));
+    expect(first.hasMore).toBe(true);
+    expect(first.nextPage).toBe(1);
+
+    const tail = await getFeed({
+      source: 'v2ex',
+      feedFilter: 'all',
+      limit: 30,
+      fetcher,
+      page: first.nextPage ?? undefined,
+      cursor: first.nextCursor ?? undefined
+    });
+    expect(tail.items.map((item) => item.id)).toEqual(ids.slice(30));
+    expect(tail.hasMore).toBe(false);
+    expect(tail.nextPage).toBeNull();
+    expect(tail.nextCursor).toBeNull();
+    expect(fetcher).toHaveBeenCalledTimes(1);
+
+    // Also verify aggregate 'all' feed drains the local buffer and never fetches /recent
+    const aggFetcher = routeFetcher([
+      [{ exact: 'https://www.v2ex.com/?tab=all' }, html(`<div id="Main"><div class="box">${rows}</div></div>`)],
+      [
+        /.*/,
+        (url) => {
+          throw new Error(`unexpected ${url}`);
+        }
+      ]
+    ]);
+    const agg1 = await getFeed({ source: 'all', includedSources: ['v2ex'], limit: 30, fetcher: aggFetcher });
+    expect(agg1.items).toHaveLength(30);
+    expect(agg1.hasMore).toBe(true);
+    const agg2 = await getFeed({
+      source: 'all',
+      includedSources: ['v2ex'],
+      limit: 30,
+      page: agg1.nextPage ?? 2,
+      cursor: agg1.nextCursor ?? undefined,
+      fetcher: aggFetcher
+    });
+    expect(agg2.items).toHaveLength(5);
+    expect(agg2.hasMore).toBe(false);
+    expect(aggFetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not skip rows across /go/<node> pages when page 1 has pinned rows (!=20) and does not slice >30 member topics (#35)', async () => {
+    const page1Ids = Array.from({ length: 21 }, (_, i) => String(1000 - i));
+    const page2Ids = Array.from({ length: 20 }, (_, i) => String(979 - i));
+    const page3Ids = Array.from({ length: 5 }, (_, i) => String(959 - i));
+    const makeRows = (ids: string[]) =>
+      ids.map((id) => `<div class="cell"><a class="topic-link" href="/t/${id}#reply0">Node ${id}</a></div>`).join('');
+    const nodeFetcher = routeFetcher([
+      [{ exact: 'https://www.v2ex.com/go/create?p=1' }, html(`${makeRows(page1Ids)}<a href="/go/create?p=2">2</a>`)],
+      [{ exact: 'https://www.v2ex.com/go/create?p=2' }, html(`${makeRows(page2Ids)}<a href="/go/create?p=3">3</a>`)],
+      [{ exact: 'https://www.v2ex.com/go/create?p=3' }, html(makeRows(page3Ids))]
+    ]);
+
+    const first = await getFeed({ source: 'v2ex', category: 'create', limit: 30, fetcher: nodeFetcher });
+    expect(first.items.map((item) => item.id)).toEqual([...page1Ids, ...page2Ids].slice(0, 30));
+    expect(first.hasMore).toBe(true);
+    const second = await getFeed({
+      source: 'v2ex',
+      category: 'create',
+      limit: 30,
+      page: first.nextPage ?? 2,
+      cursor: first.nextCursor ?? undefined,
+      fetcher: nodeFetcher
+    });
+    expect([...first.items, ...second.items].map((item) => item.id)).toEqual([...page1Ids, ...page2Ids, ...page3Ids]);
+    expect(second.hasMore).toBe(false);
+
+    const memberIds = Array.from({ length: 35 }, (_, i) => String(500 - i));
+    const htmlTopics = await getUserTopics({
+      source: 'v2ex',
+      profile: { source: 'v2ex', id: 'neo', username: 'neo', url: 'https://www.v2ex.com/member/neo' },
+      fetcher: async () =>
+        html(
+          memberIds
+            .map((id) => `<div class="cell item"><a class="topic-link" href="/t/${id}#reply0">T ${id}</a></div>`)
+            .join('') + '<div class="ps_container"><a href="/member/neo/topics?p=2">2</a></div>'
+        )
+    });
+    expect(htmlTopics.topics).toHaveLength(35);
+    expect(htmlTopics.nextTopicsCursor).toBe('2');
+
+    const atomTopics = await getUserTopics({
+      source: 'v2ex',
+      profile: { source: 'v2ex', id: 'neo', username: 'neo', url: 'https://www.v2ex.com/member/neo' },
+      fetcher: async (url) => {
+        if (url.endsWith('/member/neo/topics')) throw new Error('HTML down');
+        return new Response(
+          '<feed xmlns="http://www.w3.org/2005/Atom">' +
+            memberIds
+              .map(
+                (id, idx) =>
+                  `<entry><title>Atom ${id}</title><link href="https://www.v2ex.com/t/${id}#reply0"/>` +
+                  `<published>2026-05-${String(31 - Math.floor(idx / 2)).padStart(2, '0')}T0${idx % 2}:00:00Z</published></entry>`
+              )
+              .join('') +
+            '</feed>'
+        );
+      }
+    });
+    expect(atomTopics.topics).toHaveLength(35);
+  });
+
+  it('handles V2EX mobile HTML pagination, timestamps, appends, and node metadata cleanly (P3-VX-1)', async () => {
+    const mobileFetcher = routeFetcher([
+      [
+        { exact: 'https://www.v2ex.com/recent?p=1' },
+        html(`
+          <div class="cell item">
+            <span class="item_title"><a class="topic-link" href="/t/1262664#reply55">Mobile replied</a></span>
+            <span class="small fade">Just Now • Lastly replied by <strong><a href="/member/huage">huage</a></strong></span>
+            <a href="/t/1262664#reply55" class="count_livid">55</a>
+          </div>
+          <div class="cell item">
+            <span class="item_title"><a class="topic-link" href="/t/1262856#reply0">Mobile zero</a></span>
+            <span class="small fade">3 mins ago</span>
+          </div>
+          <input type="button" value="下一页 ›" onclick="location.href = '/recent?p=2';" />
+        `)
+      ],
+      [
+        { exact: 'https://www.v2ex.com/go/programmer?p=1' },
+        html(`
+          <div class="cell">
+            <span class="item_title"><a class="topic-link" href="/t/1262900#reply0">Mobile node row</a></span>
+            <span class="small fade"><strong>WooooW</strong> • 233 characters • 2964 views</span>
+          </div>
+          <input type="button" value="Next Page ›" onclick="location.href = '/go/programmer?p=2';" />
+        `)
+      ],
+      [
+        { exact: 'https://www.v2ex.com/api/topics/show.json?id=1262643' },
+        jsonResponse([
+          {
+            id: 1262643,
+            title: 'Mobile append topic',
+            url: 'https://www.v2ex.com/t/1262643',
+            created: 1796610506,
+            replies: 1,
+            member: { username: 'alice' },
+            content_rendered: '<p>body</p>'
+          }
+        ])
+      ],
+      [
+        { exact: 'https://www.v2ex.com/t/1262643' },
+        html(`
+          <script type="application/ld+json">{"commentCount":1}</script>
+          <div class="subtle">
+            <span class="fade">Supplement 1 · 1 小时 45 分钟前</span>
+            <div class="topic_content"><div class="markdown_body"><p>mobile supplement</p></div></div>
+          </div>
+          <div id="r_18361983" class="cell" data-reply-id="18361983">
+            <span class="no">1</span>
+            <strong><a href="/member/bob">bob</a></strong>
+            <span class="fade small">8h 2m ago</span>
+            <div class="reply_content">mobile reply</div>
+          </div>
+        `)
+      ]
+    ]);
+
+    const recent = await getFeed({ source: 'v2ex', feedFilter: 'latest', limit: 30, fetcher: mobileFetcher });
+    expect(recent.hasMore).toBe(true);
+    expect(recent.items[0]).toMatchObject({
+      id: '1262664',
+      displayTimeText: 'Just Now',
+      createdAt: '',
+      replyCount: 55
+    });
+    expect(recent.items[1]).toMatchObject({ id: '1262856', displayTimeText: '3 mins ago', replyCount: 0 });
+
+    const nodeFeed = await getFeed({ source: 'v2ex', category: 'programmer', limit: 1, fetcher: mobileFetcher });
+    expect(nodeFeed.hasMore).toBe(true);
+    expect(nodeFeed.items[0]).toMatchObject({ id: '1262900', author: 'WooooW', createdAt: '', replyCount: 0 });
+    expect(nodeFeed.items[0]?.displayTimeText).toBeUndefined();
+
+    const topic = await getTopic({ source: 'v2ex', id: '1262643', fetcher: mobileFetcher });
+    expect(topic.contentHtml).toContain('补充 1 · 1 小时 45 分钟前');
+    expect(topic.contentHtml).toContain('mobile supplement');
+    expect(topic.replies[0]).toMatchObject({ commentId: 18361983, floor: 1, createdAt: '8h 2m ago' });
   });
 });

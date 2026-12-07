@@ -259,6 +259,7 @@ describe('notification gateway', () => {
               '<form action="/bbs/messagelist_add.aspx" method="post">' +
                 '<input type="hidden" name="action" value="add" />' +
                 '<input type="hidden" name="toid" value="9" />' +
+                '<input type="hidden" name="touseridlist" value="9" />' +
                 '<textarea name="content"></textarea></form>'
             )
           : Response.json({ csrf: 'fixture' });
@@ -340,6 +341,7 @@ describe('notification gateway', () => {
                 '<form action="/bbs/messagelist_add.aspx" method="post">' +
                   '<input type="hidden" name="action" value="add" />' +
                   '<input type="hidden" name="toid" value="9" />' +
+                  '<input type="hidden" name="touseridlist" value="9" />' +
                   '<textarea name="content"></textarea></form>'
               )
             : Response.json({ csrf: 'fixture' });
@@ -1352,6 +1354,48 @@ describe('notification gateway', () => {
       'https://linux.do/session/csrf',
       'https://linux.do/uploads.json'
     ]);
+
+    const yaohuoSessionExpired = vi.fn();
+    const yaohuoFetcher = vi.fn(
+      async () =>
+        new Response(JSON.stringify({ code: 200, data: { url: 'https://img.meituan.net/yaohuo-pm.jpg' } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        })
+    );
+    const yaohuoGateway = createNotificationGateway({
+      onSessionExpired: yaohuoSessionExpired,
+      readAccess: async () => ({
+        fetcher: yaohuoFetcher,
+        identityKey: 'yaohuo:7',
+        userId: '7'
+      })
+    });
+    const yaohuoFile = { ...file, size: 512 };
+    await expect(
+      yaohuoGateway.uploadReplyImage('yaohuo', {
+        expectedIdentityKey: 'yaohuo:7',
+        file: yaohuoFile
+      })
+    ).resolves.toEqual({ markup: '[img]https://img.meituan.net/yaohuo-pm.jpg[/img]' });
+    expect(yaohuoFetcher).toHaveBeenCalledWith(
+      'https://aapi.helioho.st/upload.php',
+      expect.objectContaining({ method: 'POST' })
+    );
+
+    yaohuoFetcher.mockResolvedValueOnce(
+      new Response(JSON.stringify({ code: 401, msg: 'unauthorized' }), {
+        status: 401,
+        headers: { 'content-type': 'application/json' }
+      })
+    );
+    await expect(
+      yaohuoGateway.uploadReplyImage('yaohuo', {
+        expectedIdentityKey: 'yaohuo:7',
+        file: yaohuoFile
+      })
+    ).rejects.toThrow('图床上传失败');
+    expect(yaohuoSessionExpired).not.toHaveBeenCalled();
   });
 
   it('keeps LinuxDo composer requests on the captured identity and guards CSRF before POST', async () => {

@@ -44,6 +44,47 @@ describe('topic action decision', () => {
     }
     expect(decideTopicAction({ account: loggedIn, action: 'bookmark', topic: ended }).allowed).toBe(true);
   });
+
+  it('blocks non-admin reply edits on locked NodeSeek topics while preserving reactions and collection (#23)', () => {
+    const nsLoggedIn = createSiteSessionViewModel({
+      ...createSiteSessionStates().nodeseek,
+      status: 'logged-in',
+      currentUser: {
+        source: 'nodeseek',
+        id: '42',
+        username: 'alice',
+        url: 'https://www.nodeseek.com/space/42'
+      }
+    });
+    const lockedNs: TopicDetail = {
+      source: 'nodeseek',
+      id: '601',
+      title: 'Locked',
+      author: 'alice',
+      url: 'https://www.nodeseek.com/post-601-1',
+      createdAt: '',
+      contentHtml: '<p>body</p>',
+      closed: true,
+      replies: []
+    };
+    const editDecision = decideTopicAction({
+      account: nsLoggedIn,
+      action: 'edit',
+      topic: lockedNs,
+      reply: { author: 'alice', contentHtml: '<p>r</p>', createdAt: '', commentId: 10 }
+    });
+    expect(editDecision.allowed).toBe(false);
+    expect(decideTopicAction({ account: nsLoggedIn, action: 'like', topic: lockedNs }).allowed).toBe(true);
+    expect(decideTopicAction({ account: nsLoggedIn, action: 'bookmark', topic: lockedNs }).allowed).toBe(true);
+    expect(
+      decideTopicAction({
+        account: nsLoggedIn,
+        action: 'edit',
+        topic: lockedNs,
+        reply: { author: 'alice', contentHtml: '<p>r</p>', createdAt: '', commentId: 10, canEdit: true }
+      }).allowed
+    ).toBe(true);
+  });
   it.each([
     ['unsupported', { topic: { ...topic, source: 'v2ex' } }],
     ['login-required', { account: createSiteSessionViewModel(createSiteSessionStates().linuxdo) }],

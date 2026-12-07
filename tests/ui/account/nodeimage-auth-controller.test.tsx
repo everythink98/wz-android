@@ -2022,4 +2022,131 @@ describe('NodeImage auth controller', () => {
     expect(harness.reconcileAccountStatus).toHaveBeenCalledTimes(1);
     expect(harness.finishSurface).toHaveBeenCalledTimes(1);
   });
+
+  it('accepts /api/user/status username ownership through the controller while blocking mismatched usernames (#9)', async () => {
+    const store = useRealNodeImageCredentials();
+    const harness = await createControllerHarness();
+    const { hook } = harness;
+    hook.result.current.panel.webViewRef.current = { postMessage: jest.fn(), stopLoading: jest.fn() } as never;
+
+    await act(async () => {
+      hook.result.current.key.authorize();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(hook.result.current.panel.document?.key).toBe('7:nodeimage-session'));
+
+    await sendBridgeMessage(
+      hook,
+      'https://www.nodeimage.com',
+      'https://www.nodeimage.com/',
+      'nodeimage-session-expired',
+      { status: 401 }
+    );
+    await sendBridgeMessage(
+      hook,
+      'https://www.nodeseek.com',
+      'https://www.nodeseek.com/connect?target=NodeImage',
+      'nodeimage-connect-ready'
+    );
+    await sendBridgeMessage(
+      hook,
+      'https://www.nodeseek.com',
+      'https://www.nodeseek.com/connect?target=NodeImage',
+      'nodeimage-auth-data',
+      { data: 'auth-data', sign: 'auth-sign', wtf: 'auth-wtf' }
+    );
+    await sendBridgeMessage(hook, 'https://www.nodeimage.com', 'https://www.nodeimage.com/', 'nodeimage-api-key', {
+      apiKey: 'status-verified-key',
+      nodeSeekUsername: 'Alice'
+    });
+
+    await waitFor(() => expect(harness.notify).toHaveBeenCalledWith('NodeImage API Key 已保存'));
+    expect(JSON.parse(store.values.get(store.storageKey) || '{}')).toEqual({
+      apiKey: 'status-verified-key',
+      ownership: { kind: 'verified', identityKey: 'nodeseek:42' },
+      version: 1
+    });
+
+    const mismatchStore = useRealNodeImageCredentials();
+    const mismatchHarness = await createControllerHarness();
+    const mismatchHook = mismatchHarness.hook;
+    mismatchHook.result.current.panel.webViewRef.current = { postMessage: jest.fn(), stopLoading: jest.fn() } as never;
+
+    await act(async () => {
+      mismatchHook.result.current.key.authorize();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(mismatchHook.result.current.panel.document?.key).toBe('7:nodeimage-session'));
+    await sendBridgeMessage(
+      mismatchHook,
+      'https://www.nodeimage.com',
+      'https://www.nodeimage.com/',
+      'nodeimage-session-expired',
+      { status: 401 }
+    );
+    await sendBridgeMessage(
+      mismatchHook,
+      'https://www.nodeseek.com',
+      'https://www.nodeseek.com/connect?target=NodeImage',
+      'nodeimage-connect-ready'
+    );
+    await sendBridgeMessage(
+      mismatchHook,
+      'https://www.nodeseek.com',
+      'https://www.nodeseek.com/connect?target=NodeImage',
+      'nodeimage-auth-data',
+      { data: 'auth-data', sign: 'auth-sign', wtf: 'auth-wtf' }
+    );
+    await sendBridgeMessage(
+      mismatchHook,
+      'https://www.nodeimage.com',
+      'https://www.nodeimage.com/',
+      'nodeimage-api-key',
+      { apiKey: 'other-account-key', nodeSeekUsername: 'bob' }
+    );
+
+    await waitFor(() =>
+      expect(mismatchHook.result.current.panel.error).toContain('无法核对 NodeImage API Key 的账号归属')
+    );
+    expect(mismatchStore.values.get(mismatchStore.storageKey)).toBeUndefined();
+  });
+
+  it('ignores blank failure strings without terminating an active document while still reporting real errors (#9)', async () => {
+    const { hook } = await openController();
+
+    await act(async () => {
+      hook.result.current.panel.fail('');
+      hook.result.current.panel.fail('   ');
+    });
+
+    expect(hook.result.current.panel.document?.key).toBe('7:nodeimage-session');
+    expect(hook.result.current.panel.error).toBe('');
+
+    await act(async () => {
+      hook.result.current.panel.fail('NodeImage 页面加载失败：net::ERR_FAILED');
+    });
+
+    expect(hook.result.current.panel.document).toBeNull();
+    expect(hook.result.current.panel.error).toBe('NodeImage 页面加载失败：net::ERR_FAILED');
+  });
+
+  it('requires reconnect confirmation when session reuse carries only username without explicit nodeseek_id (#9)', async () => {
+    const store = useRealNodeImageCredentials();
+    const alert = jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => {
+      buttons?.find((button) => button.style === 'cancel')?.onPress?.();
+    });
+    const { hook } = await openController();
+
+    await sendBridgeMessage(hook, 'https://www.nodeimage.com', 'https://www.nodeimage.com/', 'nodeimage-session-key', {
+      apiKey: 'unattributed-session-key',
+      nodeSeekUserId: undefined,
+      nodeSeekUsername: 'Alice'
+    });
+
+    await waitFor(() => expect(alert).toHaveBeenCalledTimes(1));
+    expect(hook.result.current.panel.error).toContain('无法核对当前 NodeImage 会话所属的 NodeSeek 账号');
+    expect(store.values.get(store.storageKey)).toBeUndefined();
+  });
 });

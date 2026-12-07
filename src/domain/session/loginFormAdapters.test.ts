@@ -27,7 +27,13 @@ function createPage(adapter: LoginFormAdapter, html: string, url = adapter.login
   const pageDocument = document.implementation.createHTMLDocument();
   pageDocument.body.innerHTML = html;
   const postMessage = vi.fn();
-  const pageWindow = { ReactNativeWebView: { postMessage } };
+  const events = new EventTarget();
+  const pageWindow = {
+    ReactNativeWebView: { postMessage },
+    addEventListener: events.addEventListener.bind(events),
+    removeEventListener: events.removeEventListener.bind(events),
+    dispatchEvent: events.dispatchEvent.bind(events)
+  };
   return { pageDocument, pageWindow, postMessage, url };
 }
 
@@ -201,6 +207,83 @@ describe('login form adapters', () => {
       ok: false,
       reason: 'untrusted-page'
     });
+  });
+
+  it('observes async Vue hydration of NodeSeek /signIn.html inputs and fills once mounted (#24)', async () => {
+    vi.useFakeTimers();
+    try {
+      const adapter = LOGIN_FORM_ADAPTERS.nodeseek;
+      const page = createPage(adapter, '<div id="nsk-body-left-block"></div>');
+      evaluateScript(page, adapter.probeScript(1));
+      expect(page.postMessage).not.toHaveBeenCalled();
+
+      const mount = page.pageDocument.getElementById('nsk-body-left-block')!;
+      mount.innerHTML =
+        '<form class="pure-form pure-form-stacked"><input id="stacked-email" type="text"><input id="stacked-password" type="password"></form>';
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(page.postMessage).toHaveBeenCalledTimes(1);
+      expect(parseLoginFormMessage(page.postMessage.mock.calls[0]?.[0])).toEqual({
+        type: 'login-form-probe',
+        site: 'nodeseek',
+        attempt: 1,
+        ok: true,
+        url: adapter.loginUrl
+      });
+
+      evaluateScript(page, adapter.fillScript({ account: 'u', password: 'p' }, 1));
+      expect((page.pageDocument.getElementById('stacked-email') as HTMLInputElement).value).toBe('u');
+      expect((page.pageDocument.getElementById('stacked-password') as HTMLInputElement).value).toBe('p');
+      expect(parseLoginFormMessage(page.postMessage.mock.lastCall?.[0])).toMatchObject({
+        type: 'login-form-fill',
+        ok: true
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('reports missing-fields after bounded deadline and tears down cleanly on supersede or pagehide (#24)', async () => {
+    vi.useFakeTimers();
+    try {
+      const adapter = LOGIN_FORM_ADAPTERS.nodeseek;
+      const timeoutPage = createPage(adapter, '<div id="nsk-body-left-block"></div>');
+      evaluateScript(timeoutPage, adapter.probeScript(1));
+      expect(timeoutPage.postMessage).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(6000);
+      expect(timeoutPage.postMessage).toHaveBeenCalledTimes(1);
+      expect(parseLoginFormMessage(timeoutPage.postMessage.mock.calls[0]?.[0])).toMatchObject({
+        type: 'login-form-probe',
+        ok: false,
+        reason: 'missing-fields'
+      });
+
+      const supersededPage = createPage(adapter, '<div id="nsk-body-left-block"></div>');
+      evaluateScript(supersededPage, adapter.probeScript(2));
+      evaluateScript(supersededPage, adapter.probeScript(3));
+      supersededPage.pageDocument.getElementById('nsk-body-left-block')!.innerHTML =
+        '<form><input id="stacked-email"><input id="stacked-password" type="password"></form>';
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(supersededPage.postMessage).toHaveBeenCalledTimes(1);
+      expect(parseLoginFormMessage(supersededPage.postMessage.mock.calls[0]?.[0])).toMatchObject({
+        type: 'login-form-probe',
+        attempt: 3,
+        ok: true
+      });
+
+      const navigatedPage = createPage(adapter, '<div id="nsk-body-left-block"></div>');
+      evaluateScript(navigatedPage, adapter.probeScript(4));
+      navigatedPage.pageWindow.dispatchEvent(new Event('pagehide'));
+      navigatedPage.pageDocument.getElementById('nsk-body-left-block')!.innerHTML =
+        '<form><input id="stacked-email"><input id="stacked-password" type="password"></form>';
+      await Promise.resolve();
+      vi.advanceTimersByTime(6000);
+      expect(navigatedPage.postMessage).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

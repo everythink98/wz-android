@@ -144,13 +144,28 @@ function sameForumAccount(card: HTMLElement, username: string) {
   return owners.length > 0;
 }
 
+function parseConnectMenuMeta(text: string): { username?: string; level?: string } {
+  const withUsername = /^@([^\s·/@?#]+)\s*·\s*信任级别\s*(\d+)$/.exec(text);
+  if (withUsername) {
+    return { username: withUsername[1], level: withUsername[2] };
+  }
+  const levelOnly = /^信任级别\s*(\d+)$/.exec(text);
+  if (levelOnly) {
+    return { level: levelOnly[1] };
+  }
+  return {};
+}
+
 export function parseLinuxDoConnectProgress(html: string, forum: { username: string; currentLevel: number }) {
   const document = parse(html);
   const menus = document.querySelectorAll('#userMenuDropdown .user-menu-info');
   const menu = menus[0];
-  const level = /信任级别\s*(\d+)/.exec(elementText(menu?.children[1]))?.[1];
+  const { username: menuUsername, level } = parseConnectMenuMeta(elementText(menu?.children[1]));
   if (menus.length !== 1 || !elementText(menu?.children[0]) || level === undefined) {
     throw new ConnectLevelError('Connect 当前登录会话不可用，请重试等级。');
+  }
+  if (menuUsername && (!forum.username.trim() || menuUsername.toLowerCase() !== forum.username.toLowerCase())) {
+    throw new ConnectLevelError('Connect 与论坛账号资料不一致，请重试等级。');
   }
   if (Number(level) !== forum.currentLevel) {
     throw new ConnectLevelError('Connect 与论坛等级不一致，请重试等级。');
@@ -161,7 +176,8 @@ export function parseLinuxDoConnectProgress(html: string, forum: { username: str
   const heading = headings[0];
   const card = heading?.closest('div.card');
   if (headings.length !== 1 || !card) incompleteCard();
-  const sameAccount = sameForumAccount(card, forum.username);
+  const cardSameAccount = sameForumAccount(card, forum.username);
+  const sameAccount = Boolean(menuUsername) || cardSameAccount;
   const aggregate = elementText(heading.closest('.card-header')?.querySelector('.badge'));
   if (aggregate !== '已达到' && aggregate !== '未达到') incompleteCard();
   const requirements = conditionGroups.flatMap(({ selector, parse: parseCondition }) => {

@@ -384,19 +384,46 @@ describe('linux.do own opening edits', () => {
   );
 
   it.each([
-    ['metadata PUT', '/t/-/123.json', { errors: ['未知冲突'] }],
-    ['body PUT with unrelated error type', '/posts/789.json', { errors: ['未知冲突'], error_type: 'other' }],
-    ['body PUT with malformed errors', '/posts/789.json', { errors: [{ message: '未知冲突' }] }],
-    ['body PUT with blank errors', '/posts/789.json', { errors: [' '] }],
-    ['body PUT with a timeout', '/posts/789.json', null]
-  ])('keeps an unverified result for %s unknown', async (_case, path, payload) => {
+    ['title', { title: '新的主帖标题' }],
+    ['tags', { tags: [] }]
+  ])('classifies deployed TopicsController#update HTTP 409 conflict on %s as conflict (#7)', async (_field, change) => {
     const transport = createTopicEditTransport('linuxdo');
     const options = { ...transport, topicId: '123', identityKey: 'linuxdo:42', userAgent: 'test' };
     const context = await loadLinuxDoTopicEditContext(options);
-    const draft = {
-      ...draftFromTopicEdit(context),
-      ...(path.startsWith('/t/') ? { title: '新的主帖标题' } : { body: '本机正文' })
-    };
+    const draft = { ...draftFromTopicEdit(context), ...change };
+    const message = '此主题已被其他用户编辑，请重新加载后再试。';
+    transport.respond((path) =>
+      path === '/t/-/123.json' ? Response.json({ errors: [message] }, { status: 409 }) : undefined
+    );
+    const result = await editLinuxDoTopic({ ...options, context, draft, checkpoint: async () => {} });
+    expect(result).toMatchObject({ status: 'conflict', message: expect.stringContaining(message) });
+    expect(transport.writes().map((request) => request.path)).toEqual(['/t/-/123.json']);
+  });
+
+  it.each([
+    ['category-only metadata PUT', '/t/-/123.json', { categoryId: '5' }, { errors: ['未知冲突'] }],
+    [
+      'metadata PUT with unrelated error type',
+      '/t/-/123.json',
+      { title: '新的主帖标题' },
+      { errors: ['未知冲突'], error_type: 'other' }
+    ],
+    ['metadata PUT with empty errors', '/t/-/123.json', { title: '新的主帖标题' }, { errors: [] }],
+    ['metadata PUT with multiple errors', '/t/-/123.json', { title: '新的主帖标题' }, { errors: ['a', 'b'] }],
+    [
+      'body PUT with unrelated error type',
+      '/posts/789.json',
+      { body: '本机正文' },
+      { errors: ['未知冲突'], error_type: 'other' }
+    ],
+    ['body PUT with malformed errors', '/posts/789.json', { body: '本机正文' }, { errors: [{ message: '未知冲突' }] }],
+    ['body PUT with blank errors', '/posts/789.json', { body: '本机正文' }, { errors: [' '] }],
+    ['body PUT with a timeout', '/posts/789.json', { body: '本机正文' }, null]
+  ])('keeps an unverified result for %s unknown', async (_case, path, change, payload) => {
+    const transport = createTopicEditTransport('linuxdo');
+    const options = { ...transport, topicId: '123', identityKey: 'linuxdo:42', userAgent: 'test' };
+    const context = await loadLinuxDoTopicEditContext(options);
+    const draft = { ...draftFromTopicEdit(context), ...change };
     transport.respond((requestPath) => {
       if (requestPath !== path) return undefined;
       if (!payload) throw new RequestTimeoutError();
@@ -406,6 +433,22 @@ describe('linux.do own opening edits', () => {
       status: 'unknown'
     });
     expect(transport.writes().map((request) => request.path)).toEqual([path]);
+  });
+
+  it('keeps HTTP 409 on tag-only PUT /t/:id/tags fail-closed as unknown', async () => {
+    const transport = createTopicEditTransport('linuxdo');
+    transport.state.canEditTopic = false;
+    transport.state.canEditBody = false;
+    const options = { ...transport, topicId: '123', identityKey: 'linuxdo:42', userAgent: 'test' };
+    const context = await loadLinuxDoTopicEditContext(options);
+    const draft = { ...draftFromTopicEdit(context), tags: [] };
+    transport.respond((path) =>
+      path === '/t/123/tags' ? Response.json({ errors: ['编辑冲突'] }, { status: 409 }) : undefined
+    );
+    expect(await editLinuxDoTopic({ ...options, context, draft, checkpoint: async () => {} })).toMatchObject({
+      status: 'unknown'
+    });
+    expect(transport.writes().map((request) => request.path)).toEqual(['/t/123/tags']);
   });
 
   it.each(['csrf', 'body'] as const)(

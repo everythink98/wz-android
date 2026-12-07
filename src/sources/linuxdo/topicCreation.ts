@@ -55,10 +55,7 @@ export async function loadLinuxDoTopicCreationContext(options: Options): Promise
         ...(row.parent_category_id ? { parentId: String(row.parent_category_id) } : {}),
         template: typeof row.topic_template === 'string' ? row.topic_template : '',
         minimumTags: positive(row.minimum_required_tags, 0),
-        canCreate:
-          typeof row.can_create_topic === 'boolean'
-            ? row.can_create_topic
-            : !('permission' in row) || row.permission === 1,
+        canCreate: typeof row.can_create_topic === 'boolean' ? row.can_create_topic : row.permission === 1,
         requiredTagGroups: groupRows.filter(isRecord).map((group) => ({
           ...(typeof group.name === 'string' ? { name: group.name } : {}),
           minCount: positive(group.min_count, 1),
@@ -192,8 +189,7 @@ export async function createLinuxDoTopic({
           tags: draft.tags.map((tag) => ({ ...(positive(tag.id, 0) ? { id: tag.id } : {}), name: tag.name.trim() })),
           archetype: 'regular',
           nested_post: true,
-          create_as_post_voting: draft.postVoting,
-          only_post_voting_in_this_category: draft.onlyPostVoting === true
+          create_as_post_voting: draft.postVoting
         })
       }
     });

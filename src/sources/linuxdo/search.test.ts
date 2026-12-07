@@ -334,6 +334,8 @@ describe('linux.do search', () => {
       title: '€ \uFFFD 😀 ≪ ≫ &unknownref; &copy;',
       excerpt: '&copy; &lt;tag&gt; € 😀 ≪ ≫ &unknownref;'
     });
+    expect(result.items[0]?.viewCount).toBeUndefined();
+    expect(result.items[1]?.viewCount).toBeUndefined();
   });
 
   it('decodes data-preloaded attribute JSON once without double-decoding embedded HTML entity text', async () => {

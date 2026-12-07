@@ -23,6 +23,7 @@ export type ManagedCookieNativeModule = {
     }
   ) => Promise<void>;
   readManagedCookieHeader?: (exactUrl: string) => Promise<unknown>;
+  readConnectLevelSessionFingerprint?: () => Promise<unknown>;
   clearManagedLoginCookies?: (
     source: ManagedLoginCookieSource,
     diagnostics: { appSessionId?: string; traceId?: string }
@@ -71,6 +72,15 @@ export async function setLinuxDoMediaRecheck(owner: string, active: boolean) {
   await nativeManagedCookieModule()?.setLinuxDoMediaRecheck?.(owner, active);
 }
 
+export async function readConnectLevelSessionFingerprint(): Promise<string | null> {
+  try {
+    const fingerprint = await nativeManagedCookieModule()?.readConnectLevelSessionFingerprint?.();
+    return typeof fingerprint === 'string' && /^[0-9a-f]{64}$/.test(fingerprint) ? fingerprint : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function readManagedCookieHeader(
   exactUrl: string,
   module: ManagedCookieNativeModule | undefined = nativeManagedCookieModule()
@@ -113,6 +123,11 @@ export async function clearManagedLoginCookies(
   );
   if (!cleared) {
     throw new Error('登录 Cookie 删除未确认');
+  }
+  if (source === 'linuxdo') {
+    await import('@/platform/storage/connectLevelSnapshot')
+      .then((snapshot) => snapshot.clearConnectLevelSnapshot())
+      .catch(() => undefined);
   }
   return true;
 }

@@ -47,7 +47,7 @@ describe('Yaohuo own opening edits', () => {
     const draft = draftFromTopicEdit(await loadYaohuoTopicEditContext(options));
     const result = await editYaohuoTopic({ ...options, draft: { ...draft, title: '只修改标题' } });
     expect(result.status).toBe('saved');
-    expect(new URLSearchParams(transport.writes()[0]!.body).get('book_content')).toBe(body);
+    expect(new URLSearchParams(transport.writes()[0]!.body).get('book_content')).toBe(body.replace(/\n/g, '\r\n'));
   });
 
   it('decodes edit links and form actions exactly once', async () => {
@@ -93,7 +93,7 @@ describe('Yaohuo own opening edits', () => {
     expect(await editYaohuoTopic({ ...options, draft })).toHaveProperty('status', 'saved');
     const fields = new URLSearchParams(transport.writes()[0]!.body);
     expect(fields.get('token')).toBe('fixture-edit-token-2');
-    expect(fields.get('book_content')).toBe(context.original.body);
+    expect(fields.get('book_content')).toBe(context.original.body.replace(/\n/g, '\r\n'));
     expect(fields.get('additionalReward')).toBe('1000');
     expect(fields.get('id')).toBe('123');
   });
@@ -153,7 +153,9 @@ describe('Yaohuo own opening edits', () => {
           const fields = new URLSearchParams(body);
           transport.state.title = fields.get('book_title')!;
           transport.state.body =
-            readback === 'crlf' ? fields.get('book_content')!.replaceAll('\n', '\r\n') : fields.get('book_content')!;
+            readback === 'crlf'
+              ? fields.get('book_content')!.replace(/\r\n?/g, '\n').replaceAll('\n', '\r\n')
+              : fields.get('book_content')!;
         }
         return new Response('<html>正在跳转</html>');
       });
@@ -168,4 +170,123 @@ describe('Yaohuo own opening edits', () => {
       expect(reads).toBe(readback === 'unavailable' ? 5 : 6);
     }
   );
+
+  it.each(['login', 'verification'] as const)(
+    'returns unknown when a dispatched Yaohuo edit receives a post-dispatch %s page',
+    async (kind) => {
+      const transport = createTopicEditTransport('yaohuo');
+      const options = { ...transport, userAgent: 'test', topicId: '123', identityKey: 'yaohuo:42' };
+      const draft = { ...draftFromTopicEdit(await loadYaohuoTopicEditContext(options)), additionalReward: '1000' };
+      transport.respond(() => {
+        if (kind === 'verification')
+          return new Response('<title>访问验证</title><script>window.CAPTCHA_CONFIG={}</script>');
+        const response = new Response(
+          '<form name="login" method="post"><input id="logname" name="logname"><input id="password" name="logpass"></form>'
+        );
+        Object.defineProperty(response, 'url', { value: 'https://www.yaohuo.me/waplogin.aspx?siteid=1000' });
+        return response;
+      });
+      expect((await editYaohuoTopic({ ...options, draft })).status).toBe('unknown');
+      expect(transport.writes()).toHaveLength(1);
+    }
+  );
+
+  it('supports __CSRFToken, validates target edit link, normalizes CRLF, sends submit g and Referer, and maps board names', async () => {
+    const requests: { url: string; method: string; headers: Headers; body: string }[] = [];
+    const fetcher = async (input: string, init?: RequestInit) => {
+      const url = new URL(input);
+      const method = init?.method || 'GET';
+      const body = String(init?.body || '');
+      requests.push({ url: url.href, method, headers: new Headers(init?.headers), body });
+      if (url.pathname === '/bbs-123.html') {
+        return new Response(
+          '<div class="subtitle"><a href="/bbs/userinfo.aspx?touserid=42">本人</a></div>' +
+            '<a href="/bbs/book_list.aspx?classid=177">全局导航</a>' +
+            '<a href="/bbs/book_view_mod.aspx?action=go&id=999&classid=177&siteid=1000">他帖修改</a>' +
+            '<a href="/bbs/Book_View_Mod.aspx?action=go&id=123&classid=213&siteid=1000">修改本帖</a>'
+        );
+      }
+      if (url.pathname.toLowerCase() === '/bbs/book_view_mod.aspx' && method === 'GET') {
+        return new Response(
+          '<form method="post" action="/bbs/book_view_mod.aspx">' +
+            '<input type="hidden" name="action" value="gomod">' +
+            '<input type="hidden" name="id" value="123">' +
+            '<input type="hidden" name="classid" value="213">' +
+            '<input type="hidden" name="siteid" value="1000">' +
+            '<input type="hidden" name="__CSRFToken" value="csrf-edit-1">' +
+            '<input name="book_title" minlength="5" maxlength="50" value="原标题长度足够">' +
+            '<textarea name="book_content" minlength="15">第一行\n第二行超过十五个字符的原始内容</textarea>' +
+            '<button type="submit" name="g" value="确认修改">确认修改</button>' +
+            '</form>'
+        );
+      }
+      if (url.pathname.toLowerCase() === '/bbs/book_view_mod.aspx' && method === 'POST') {
+        return new Response('<div class="tip">修改成功！</div>');
+      }
+      throw new Error(`unexpected ${url.href}`);
+    };
+    const options = { fetcher, userAgent: 'test', topicId: '123', identityKey: 'yaohuo:42' };
+    const context = await loadYaohuoTopicEditContext(options);
+    expect(context.rules.categories).toEqual([{ id: '213', name: '悬赏问答' }]);
+    const draft = { ...draftFromTopicEdit(context), body: '更新第一行\n更新第二行超过十五个字符的正文' };
+    const result = await editYaohuoTopic({ ...options, draft });
+    expect(result.status).toBe('saved');
+    const post = requests.find((entry) => entry.method === 'POST')!;
+    const fields = new URLSearchParams(post.body);
+    expect(fields.get('__CSRFToken')).toBe('csrf-edit-1');
+    expect(fields.get('g')).toBe('确认修改');
+    expect(fields.get('book_content')).toBe('更新第一行\r\n更新第二行超过十五个字符的正文');
+    expect(post.headers.get('referer')).toContain('id=123');
+    expect(post.headers.get('referer')).toContain('classid=213');
+  });
+
+  it('normalizes CRLF from server textarea on read so consecutive edits do not false-conflict', async () => {
+    let serverBody = '第一行\r\n第二行超过十五个字符的原始内容';
+    const fetcher = async (input: string, init?: RequestInit) => {
+      const url = new URL(input);
+      const method = init?.method || 'GET';
+      if (url.pathname === '/bbs-123.html') {
+        return new Response(
+          '<div class="subtitle"><a href="/bbs/userinfo.aspx?userid=42">本人</a></div>' +
+            '<a href="/bbs/book_view_mod.aspx?action=go&id=123&classid=213&siteid=1000">修改本帖</a>'
+        );
+      }
+      if (url.pathname === '/bbs/book_view_mod.aspx' && method === 'GET') {
+        return new Response(
+          '<form method="post" action="/bbs/book_view_mod.aspx">' +
+            '<input type="hidden" name="action" value="gomod">' +
+            '<input type="hidden" name="id" value="123">' +
+            '<input type="hidden" name="classid" value="213">' +
+            '<input type="hidden" name="siteid" value="1000">' +
+            '<input type="hidden" name="__CSRFToken" value="csrf-crlf-1">' +
+            '<input name="book_title" maxlength="50" value="原标题长度足够">' +
+            `<textarea name="book_content">${serverBody}</textarea>` +
+            '<input name="additionalReward" type="number">' +
+            '</form>'
+        );
+      }
+      if (url.pathname === '/bbs/book_view_mod.aspx' && method === 'POST') {
+        const fields = new URLSearchParams(String(init?.body || ''));
+        serverBody = fields.get('book_content')!;
+        return new Response('<div class="tip">修改成功！</div>');
+      }
+      throw new Error(`unexpected ${url.href}`);
+    };
+    const options = { fetcher, userAgent: 'test', topicId: '123', identityKey: 'yaohuo:42' };
+    const firstContext = await loadYaohuoTopicEditContext(options);
+    expect(firstContext.original.body).toBe('第一行\n第二行超过十五个字符的原始内容');
+    const secondEditorDraft = {
+      ...draftFromTopicEdit(firstContext),
+      body: '另一个编辑器保留的新正文内容'
+    };
+    expect(
+      await editYaohuoTopic({
+        ...options,
+        draft: { ...draftFromTopicEdit(firstContext), additionalReward: '1000' }
+      })
+    ).toMatchObject({ status: 'saved' });
+    expect(serverBody).toBe('第一行\r\n第二行超过十五个字符的原始内容');
+    expect(await editYaohuoTopic({ ...options, draft: secondEditorDraft })).toMatchObject({ status: 'saved' });
+    expect(serverBody).toBe('另一个编辑器保留的新正文内容');
+  });
 });

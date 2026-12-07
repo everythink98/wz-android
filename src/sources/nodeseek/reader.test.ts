@@ -578,3 +578,249 @@ it('recognizes signed integers and ignores unrelated NodeSeek list page links', 
     nextNodeSeekListPage(parseNodeSeekPageDocument('<a href="https://example.org/page-850">其他网站</a>'))
   ).toBeNull();
 });
+
+describe('NodeSeek contract fixes (pre-fix regressions)', () => {
+  it('does not treat topic access rank as reply floor in user list-comments (#10)', async () => {
+    const { parseNodeSeekUserReplies } = await import('./userParser');
+    const { sourceDiagnosticSummary } = await import('@/platform/diagnostics/sourceDiagnosticSummary');
+    const profile = {
+      source: 'nodeseek' as const,
+      id: '42',
+      username: 'alice',
+      displayName: 'alice',
+      url: 'https://www.nodeseek.com/space/42'
+    };
+    const result = parseNodeSeekUserReplies(
+      profile,
+      [
+        { post_id: 901, title: 'Lv2 Topic', rank: 2, floor_id: 0, text: 'zero floor' },
+        { post_id: 902, title: 'Private Topic', rank: 255, text: 'missing floor' },
+        { post_id: 903, title: 'Normal Topic', rank: 1, floor_id: 18, text: 'real floor' }
+      ],
+      1
+    );
+    expect(result.replies?.[0]?.floor).toBeUndefined();
+    expect(result.replies?.[1]?.floor).toBeUndefined();
+    expect(result.replies?.[2]?.floor).toBe(18);
+    expect(sourceDiagnosticSummary(result)?.missingFloorCount).toBe(2);
+  });
+
+  it('defaults category feeds to replyTime and preserves explicit sortBy across pagination (#22)', async () => {
+    const { getNodeSeekFeed } = await import('./reader');
+    const urls: string[] = [];
+    const fetcher = vi.fn(async (input: string) => {
+      urls.push(input);
+      return new Response(
+        '<ul class="post-list"><li class="post-list-item"><div class="post-title"><a href="/post-501-1">Tech Post</a></div><a href="/categories/tech">技术</a></li></ul><a href="/categories/tech/page-2?sortBy=replyTime">2</a>'
+      );
+    });
+    const page1Default = await getNodeSeekFeed({ category: 'tech', fetcher });
+    await getNodeSeekFeed({ category: 'tech', page: 2, fetcher });
+    await getNodeSeekFeed({ category: 'tech', feedFilter: 'postTime', fetcher });
+    await getNodeSeekFeed({ category: 'tech', page: 2, feedFilter: 'postTime', fetcher });
+    await getNodeSeekFeed({ category: 'tech', page: 2, feedFilter: 'replyTime', fetcher });
+    expect(page1Default.nextPage).toBe(2);
+    expect(urls).toEqual([
+      'https://www.nodeseek.com/categories/tech?sortBy=replyTime',
+      'https://www.nodeseek.com/categories/tech/page-2?sortBy=replyTime',
+      'https://www.nodeseek.com/categories/tech?sortBy=postTime',
+      'https://www.nodeseek.com/categories/tech/page-2?sortBy=postTime',
+      'https://www.nodeseek.com/categories/tech/page-2?sortBy=replyTime'
+    ]);
+  });
+
+  it('gates own topic and reply canEdit on postData.locked unless current user is admin (#23)', async () => {
+    const { getNodeSeekTopic, getNodeSeekReplies } = await import('./reader');
+    const makeHtml = (isAdmin: number) => {
+      const payload = Buffer.from(
+        JSON.stringify({
+          user: { member_id: 42, member_name: 'alice', isAdmin },
+          postData: {
+            postId: 601,
+            postPage: 1,
+            postPageCount: 1,
+            title: 'Locked Topic',
+            locked: 1,
+            comments: [
+              { commentId: 1001, floorIndex: 0, poster: { uid: 42, name: 'alice', isMe: true }, markdown: 'op' },
+              { commentId: 1002, floorIndex: 1, poster: { uid: 42, name: 'alice', isMe: true }, markdown: 'reply' }
+            ]
+          }
+        })
+      ).toString('base64');
+      return `<script>decode('${payload}')</script>`;
+    };
+    const nonAdminTopic = await getNodeSeekTopic('601', { fetcher: async () => new Response(makeHtml(0)) });
+    expect(nonAdminTopic.closed).toBe(true);
+    expect(nonAdminTopic.canEdit).toBe(false);
+    expect(nonAdminTopic.replies[0]?.canEdit).toBe(false);
+    const nonAdminReplies = await getNodeSeekReplies('601', {
+      order: 'oldest',
+      position: { kind: 'start' },
+      fetcher: async () => new Response(makeHtml(0))
+    });
+    expect(nonAdminReplies.items[0]?.canEdit).toBe(false);
+
+    const adminTopic = await getNodeSeekTopic('601', { fetcher: async () => new Response(makeHtml(1)) });
+    expect(adminTopic.closed).toBe(true);
+    expect(adminTopic.canEdit).toBe(true);
+    expect(adminTopic.replies[0]?.canEdit).toBe(true);
+  });
+
+  it('preserves ISO createdAt on 0-reply rows in both NodeSeek feed and search (#21)', async () => {
+    const { getNodeSeekFeed, searchNodeSeek } = await import('./reader');
+    const html = `
+      <ul class="post-list">
+        <li class="post-list-item">
+          <div class="post-title"><a href="/post-1113218-1">Fresh 0-reply topic</a></div>
+          <span class="info-item info-comments-count" title="0 comments">0</span>
+          <a href="/post-1113218-1" class="info-item info-last-comment-time">
+            <time title="2026-12-07 19:31:22" datetime="2026-12-07T11:31:22.000Z">44s ago</time>
+          </a>
+        </li>
+        <li class="post-list-item">
+          <div class="post-title"><a href="/post-1113217-1">Replied topic</a></div>
+          <span class="info-item info-comments-count" title="3 comments">3</span>
+          <a href="/post-1113217-1#3" class="info-item info-last-comment-time">
+            <time title="2026-12-07 19:30:00" datetime="2026-12-07T11:30:00.000Z">2m ago</time>
+          </a>
+        </li>
+        <li class="post-list-item">
+          <div class="post-title"><a href="/post-1113216-1">Undated 0-reply topic</a></div>
+          <span class="info-item info-comments-count" title="0 comments">0</span>
+          <a href="/post-1113216-1" class="info-item info-last-comment-time"><time>3 分钟前</time></a>
+        </li>
+      </ul>
+    `;
+
+    const feed = await getNodeSeekFeed({ fetcher: async () => new Response(html) });
+    expect(feed.items[0]).toMatchObject({
+      id: '1113218',
+      replyCount: 0,
+      createdAt: '2026-12-07T11:31:22.000Z',
+      lastReplyAt: undefined,
+      displayTimeText: undefined
+    });
+    expect(feed.items[1]).toMatchObject({
+      id: '1113217',
+      replyCount: 3,
+      createdAt: '',
+      lastReplyAt: '2026-12-07T11:30:00.000Z',
+      displayTimeText: undefined
+    });
+    expect(feed.items[2]).toMatchObject({
+      id: '1113216',
+      replyCount: 0,
+      createdAt: '',
+      lastReplyAt: undefined,
+      displayTimeText: '3 分钟前'
+    });
+
+    const search = await searchNodeSeek('fresh', {
+      authenticated: true,
+      nodeSeekUserAgent: 'search-test',
+      fetcher: async () => new Response(html)
+    });
+    expect(search.items[0]).toMatchObject({
+      id: '1113218',
+      replyCount: 0,
+      createdAt: '2026-12-07T11:31:22.000Z',
+      lastReplyAt: undefined,
+      displayTimeText: undefined
+    });
+    expect(search.items[1]).toMatchObject({
+      id: '1113217',
+      replyCount: 3,
+      createdAt: '',
+      lastReplyAt: '2026-12-07T11:30:00.000Z',
+      displayTimeText: undefined
+    });
+  });
+
+  it('prefers explicit embedded createdAt over a 0-reply row activity timestamp in both feed and search (#21)', async () => {
+    const { getNodeSeekFeed, searchNodeSeek } = await import('./reader');
+    const embeddedPayload = Buffer.from(
+      JSON.stringify({
+        posts: [
+          {
+            postId: 2001,
+            titleText: 'Explicit createdAt topic',
+            titleLink: '/post-2001-1',
+            comments: 0,
+            time: { createdDate: '2026-12-06T00:00:00.000Z' }
+          },
+          {
+            postId: 2002,
+            titleText: 'Missing embedded createdAt topic',
+            titleLink: '/post-2002-1',
+            comments: 0
+          },
+          {
+            postId: 2099,
+            titleText: 'Unrelated carousel topic not in search results',
+            titleLink: '/post-2099-1',
+            comments: 0,
+            time: { createdDate: '2026-12-05T00:00:00.000Z' }
+          }
+        ]
+      })
+    ).toString('base64');
+    const html = `
+      <script>decode('${embeddedPayload}')</script>
+      <ul class="post-list">
+        <li class="post-list-item">
+          <div class="post-title"><a href="/post-2002-1">Missing embedded createdAt topic</a></div>
+          <span class="info-item info-comments-count" title="0 comments">0</span>
+          <a href="/post-2002-1" class="info-item info-last-comment-time">
+            <time datetime="2026-12-07T11:31:22.000Z">44s ago</time>
+          </a>
+        </li>
+        <li class="post-list-item">
+          <div class="post-title"><a href="/post-2001-1">Explicit createdAt topic</a></div>
+          <span class="info-item info-comments-count" title="0 comments">0</span>
+          <a href="/post-2001-1" class="info-item info-last-comment-time">
+            <time datetime="2026-12-07T11:31:22.000Z">44s ago</time>
+          </a>
+        </li>
+      </ul>
+    `;
+
+    const feed = await getNodeSeekFeed({ fetcher: async () => new Response(html) });
+    expect(feed.items.map((item) => item.id)).toEqual(['2002', '2001']);
+    expect(feed.items[0]).toMatchObject({
+      id: '2002',
+      replyCount: 0,
+      createdAt: '2026-12-07T11:31:22.000Z',
+      lastReplyAt: undefined,
+      displayTimeText: undefined
+    });
+    expect(feed.items[1]).toMatchObject({
+      id: '2001',
+      replyCount: 0,
+      createdAt: '2026-12-06T00:00:00.000Z',
+      lastReplyAt: undefined,
+      displayTimeText: undefined
+    });
+
+    const search = await searchNodeSeek('explicit', {
+      authenticated: true,
+      nodeSeekUserAgent: 'search-test',
+      fetcher: async () => new Response(html)
+    });
+    expect(search.items.map((item) => item.id)).toEqual(['2002', '2001']);
+    expect(search.items[0]).toMatchObject({
+      id: '2002',
+      replyCount: 0,
+      createdAt: '2026-12-07T11:31:22.000Z',
+      lastReplyAt: undefined,
+      displayTimeText: undefined
+    });
+    expect(search.items[1]).toMatchObject({
+      id: '2001',
+      replyCount: 0,
+      createdAt: '2026-12-06T00:00:00.000Z',
+      lastReplyAt: undefined,
+      displayTimeText: undefined
+    });
+  });
+});

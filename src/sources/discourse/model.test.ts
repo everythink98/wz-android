@@ -512,6 +512,24 @@ describe('portable Discourse fields', () => {
         needs_category_expert_approval: true
       })
     ).not.toHaveProperty('needsApproval');
+    expect(
+      discoursePostFields({
+        id: 24,
+        post_number: 3,
+        username: 'bob',
+        cooked: '<p>undoable like</p>',
+        actions_summary: [{ id: 2, acted: true, can_undo: true }]
+      })
+    ).toMatchObject({ liked: true, canLike: true });
+    expect(
+      discoursePostFields({
+        id: 25,
+        post_number: 4,
+        username: 'bob',
+        cooked: '<p>expired undo like</p>',
+        actions_summary: [{ id: 2, acted: true }]
+      })
+    ).toMatchObject({ liked: true, canLike: false });
     expect(discoursePostFields({ id: 23, deleted_at: '2026-01-02T03:04:05Z' })).toBeNull();
     expect(
       discoursePostFields({

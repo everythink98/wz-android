@@ -517,4 +517,115 @@ describe('NodeImage authorization flow', () => {
     expect(effects.complete).not.toHaveBeenCalled();
     expect(flow.state.phase).toBe('terminal');
   });
+
+  it('requires explicit UID on session reuse and verifies case-insensitive username after fresh Connect (#9)', async () => {
+    const runtime = { identityKey: 'nodeseek:42', identityTrust: 'confirmed', sessionEpoch: 3 };
+    const makeEffects = () => ({
+      complete: vi.fn(async () => undefined),
+      connectTarget: null,
+      fail: vi.fn(),
+      mark: vi.fn(),
+      mountCurrentPhase: vi.fn(),
+      requestReconnect: vi.fn(async () => false)
+    });
+
+    const sessionFlow: NodeImageAuthFlow = {
+      ...createFlow(),
+      owner: { identityKey: 'nodeseek:42', sessionEpoch: 3, username: 'alice' }
+    };
+    const sessionEffects = makeEffects();
+    await processNodeImageAuthMessage(
+      sessionFlow,
+      {
+        sourceUrl: 'https://www.nodeimage.com',
+        data: JSON.stringify({
+          type: 'nodeimage-session-key',
+          documentUrl: 'https://www.nodeimage.com/',
+          nonce: sessionFlow.nonce,
+          apiKey: 'status-session-key',
+          nodeSeekUsername: 'Alice'
+        })
+      },
+      runtime,
+      7,
+      sessionEffects
+    );
+    expect(sessionEffects.complete).not.toHaveBeenCalled();
+    expect(sessionEffects.requestReconnect).toHaveBeenCalledTimes(1);
+    expect(sessionEffects.fail).toHaveBeenCalledTimes(1);
+
+    const verifyFlow: NodeImageAuthFlow = {
+      ...createFlow({ phase: 'nodeimage-verify', payload: { data: 'd', sign: 's', wtf: 'w' } }),
+      owner: { identityKey: 'nodeseek:42', sessionEpoch: 3, username: 'alice' }
+    };
+    const verifyEffects = makeEffects();
+    await processNodeImageAuthMessage(
+      verifyFlow,
+      {
+        sourceUrl: 'https://www.nodeimage.com',
+        data: JSON.stringify({
+          type: 'nodeimage-api-key',
+          documentUrl: 'https://www.nodeimage.com/',
+          nonce: verifyFlow.nonce,
+          apiKey: 'status-verified-key',
+          nodeSeekUsername: 'ALICE'
+        })
+      },
+      runtime,
+      7,
+      verifyEffects
+    );
+    expect(verifyEffects.complete).toHaveBeenCalledWith('status-verified-key');
+    expect(verifyEffects.fail).not.toHaveBeenCalled();
+
+    for (const badPayload of [
+      { apiKey: 'other-user-key', nodeSeekUsername: 'bob' },
+      { apiKey: 'conflict-uid-key', nodeSeekUserId: '99', nodeSeekUsername: 'alice' },
+      { apiKey: 'conflict-name-key', nodeSeekUserId: '42', nodeSeekUsername: 'bob' }
+    ]) {
+      const badFlow: NodeImageAuthFlow = {
+        ...createFlow({ phase: 'nodeimage-verify', payload: { data: 'd', sign: 's', wtf: 'w' } }),
+        owner: { identityKey: 'nodeseek:42', sessionEpoch: 3, username: 'alice' }
+      };
+      const badEffects = makeEffects();
+      await processNodeImageAuthMessage(
+        badFlow,
+        {
+          sourceUrl: 'https://www.nodeimage.com',
+          data: JSON.stringify({
+            type: 'nodeimage-api-key',
+            documentUrl: 'https://www.nodeimage.com/',
+            nonce: badFlow.nonce,
+            ...badPayload
+          })
+        },
+        runtime,
+        7,
+        badEffects
+      );
+      expect(badEffects.complete).not.toHaveBeenCalled();
+      expect(badEffects.fail).toHaveBeenCalledTimes(1);
+    }
+
+    const noOwnerNameFlow = createFlow({ phase: 'nodeimage-verify', payload: { data: 'd', sign: 's', wtf: 'w' } });
+    const noOwnerNameEffects = makeEffects();
+    await processNodeImageAuthMessage(
+      noOwnerNameFlow,
+      {
+        sourceUrl: 'https://www.nodeimage.com',
+        data: JSON.stringify({
+          type: 'nodeimage-api-key',
+          documentUrl: 'https://www.nodeimage.com/',
+          nonce: noOwnerNameFlow.nonce,
+          apiKey: 'missing-owner-username-key',
+          nodeSeekUsername: 'alice'
+        })
+      },
+      runtime,
+      7,
+      noOwnerNameEffects
+    );
+    expect(noOwnerNameEffects.complete).not.toHaveBeenCalled();
+    expect(noOwnerNameEffects.fail).toHaveBeenCalledTimes(1);
+  });
 });

@@ -38,7 +38,7 @@ describe('Android feed category rail', () => {
 
   it('shows only real list filters for sources that support them', () => {
     expect(shouldUseFeedFilter('nodeseek', '')).toBe(true);
-    expect(shouldUseFeedFilter('nodeseek', 'daily')).toBe(false);
+    expect(shouldUseFeedFilter('nodeseek', 'daily')).toBe(true);
     expect(feedFilterItems('nodeseek')).toEqual([
       { value: 'postTime', label: '新帖子' },
       { value: 'replyTime', label: '新评论' }

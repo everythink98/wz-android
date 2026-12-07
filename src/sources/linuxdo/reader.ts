@@ -448,7 +448,13 @@ type LinuxDoEmojiCache = { kind: 'empty' } | { kind: 'ready'; urls: DiscourseEmo
 let emojiUrlCache: LinuxDoEmojiCache = { kind: 'empty' };
 type LinuxDoCategoryMap = Map<
   string,
-  { name: string; slug?: string; parentId?: string; accessRequirement?: Topic['accessRequirement'] }
+  {
+    name: string;
+    slug?: string;
+    parentId?: string;
+    minPostLength?: number;
+    accessRequirement?: Topic['accessRequirement'];
+  }
 >;
 type LinuxDoCategoryCache =
   | { scope: null }
@@ -620,10 +626,13 @@ export function categoryMapFromData(data: unknown) {
       if (!isRecord(category) || !category.id || !category.name) {
         continue;
       }
+      const customFields = isRecord(category.custom_fields) ? category.custom_fields : undefined;
+      const minPostLength = positiveNumber(customFields?.warden_min_post_length);
       map.set(String(category.id), {
         name: String(category.name),
         ...(typeof category.slug === 'string' ? { slug: category.slug } : {}),
         ...(category.parent_category_id ? { parentId: String(category.parent_category_id) } : {}),
+        ...(minPostLength ? { minPostLength } : {}),
         accessRequirement: accessRequirementFromObject(category)
       });
     }
@@ -732,6 +741,13 @@ export async function categoryMapForTopics(
   return nextCategoryMap;
 }
 
+export function cachedLinuxDoCategoryMinPostLength(categoryId?: string, categoryCacheScope?: string) {
+  if (!categoryId || !/^\d+$/.test(categoryId)) return undefined;
+  if (categoryCache.scope === null || categoryCache.state.kind !== 'ready') return undefined;
+  if (categoryCacheScope && categoryCache.scope !== categoryCacheScope.trim()) return undefined;
+  return categoryCache.state.map.get(categoryId)?.minPostLength;
+}
+
 export function linuxDoLevelLabel(raw?: Record<string, unknown>) {
   const value = raw?.trust_level ?? raw?.trustLevel;
   const level =
@@ -782,7 +798,6 @@ export function normalizeTopic(
     url: BASE_URL + discourseTopicPath(fields.id, raw.slug),
     createdAt,
     lastReplyAt,
-    viewCount: fields.viewCount ?? 0,
     ...(authorLevelLabel ? { authorLevelLabel } : {}),
     ...(accessRequirement ? { accessRequirement } : {})
   };
@@ -1857,7 +1872,6 @@ export async function getLinuxDoTopic(
         author: '',
         url: `${BASE_URL}/t/${id}`,
         createdAt: '',
-        replyCount: 0,
         contentHtml,
         replies: [],
         replyCompleteness: 'complete',
@@ -1956,11 +1970,27 @@ export async function getLinuxDoTopic(
           }
         }
       : {}),
-    ...(positiveNumber(data.bookmark_id)
-      ? { bookmarkId: positiveNumber(data.bookmark_id), bookmarked: true }
-      : typeof data.bookmarked === 'boolean'
-        ? { bookmarked: data.bookmarked }
-        : {})
+    ...(() => {
+      if (Array.isArray(data.bookmarks)) {
+        const topicBookmarks = data.bookmarks.filter(
+          (entry): entry is Record<string, unknown> =>
+            isRecord(entry) && entry.bookmarkable_type === 'Topic' && String(entry.bookmarkable_id) === topic.id
+        );
+        if (!topicBookmarks.length) {
+          return { bookmarked: false };
+        }
+        const bookmarkId = topicBookmarks
+          .map((entry) => positiveNumber(entry.id))
+          .find((id): id is number => id !== undefined);
+        return bookmarkId ? { bookmarkId, bookmarked: true } : { bookmarked: true };
+      }
+      const legacyId = positiveNumber(data.bookmark_id);
+      return legacyId
+        ? { bookmarkId: legacyId, bookmarked: true }
+        : typeof data.bookmarked === 'boolean'
+          ? { bookmarked: data.bookmarked }
+          : {};
+    })()
   };
   return annotateSourceDiagnosticSummary(result, {
     parserVariant: 'discourse-topic',

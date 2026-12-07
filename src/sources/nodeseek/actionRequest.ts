@@ -267,7 +267,10 @@ export function buildNodeSeekStardustPrepareRequest({
   return {
     path: '/api/stardust/payment-prepare',
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: {
+      'content-type': 'application/json',
+      'x-dynamic-sign': NODESEEK_VOTE_API_HEADERS['x-dynamic-sign']
+    },
     body: JSON.stringify({ receiver_id: cleanPositiveInteger(receiverId, '收款人 id'), origin: NODESEEK_BASE_URL }),
     fallbackErrorMessage: '获取支付基础信息失败'
   };
@@ -283,7 +286,10 @@ export function buildNodeSeekStardustSendRequest({
   return {
     path: '/api/stardust/send',
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: {
+      'content-type': 'application/json',
+      'x-dynamic-sign': NODESEEK_VOTE_API_HEADERS['x-dynamic-sign']
+    },
     body: JSON.stringify({
       member_id: cleanPositiveInteger(receive.receiverMemberId, '收款人 id'),
       diff: cleanPositiveInteger(receive.amount, 'Stardust 数额'),

@@ -31,6 +31,7 @@ import { discourseDisplayName } from '@/sources/discourse/model';
 import {
   LINUXDO_BASE_URL as BASE_URL,
   linuxDoAvatarUrl as avatarUrl,
+  linuxDoRequestError,
   linuxDoSessionLogoutEvidence,
   linuxDoUserUrl as userUrl
 } from './protocol';
@@ -267,7 +268,9 @@ export class LinuxDoLoggedOutError extends Error {
   }
 }
 
-export async function getLinuxDoCurrentUserIdentity(options: LinuxDoCurrentUserOptions = {}): Promise<UserIdentity> {
+export async function fetchLinuxDoCurrentUser(
+  options: LinuxDoCurrentUserOptions = {}
+): Promise<Record<string, unknown> & { username: string }> {
   options = withDefaultBrowserFetchIntent(options, 'account', 'background');
   const currentSessionUrl = `${BASE_URL}/session/current.json`;
   const response = await fetchWithTimeout(
@@ -324,7 +327,7 @@ export async function getLinuxDoCurrentUserIdentity(options: LinuxDoCurrentUserO
       const evidence = linuxDoSessionLogoutEvidence(response, text, parsed);
       if (evidence) throw noUser(evidence);
       accountEvidence('http-error');
-      throw new Error(linuxDoErrorText(parsed, `HTTP ${response.status}`));
+      throw linuxDoRequestError(linuxDoErrorText(parsed, `HTTP ${response.status}`), response.status, parsed);
     }
     return parsed;
   });
@@ -339,14 +342,20 @@ export async function getLinuxDoCurrentUserIdentity(options: LinuxDoCurrentUserO
     throw new Error('无法读取当前 linux.do 用户名，请重新检测 linux.do 登录状态。');
   }
   accountEvidence('current-user');
-  const displayName = discourseDisplayName(merged) || username;
-  const levelLabel = linuxDoLevelLabel(merged);
+  return { ...merged, username };
+}
+
+export async function getLinuxDoCurrentUserIdentity(options: LinuxDoCurrentUserOptions = {}): Promise<UserIdentity> {
+  const user = await fetchLinuxDoCurrentUser(options);
+  const { username } = user;
+  const displayName = discourseDisplayName(user) || username;
+  const levelLabel = linuxDoLevelLabel(user);
   return {
     source: 'linuxdo',
     id: username,
     username,
     displayName,
-    avatar: avatarUrl(merged.avatar_template),
+    avatar: avatarUrl(user.avatar_template),
     url: userUrl(username),
     ...(levelLabel ? { levelLabel } : {})
   };

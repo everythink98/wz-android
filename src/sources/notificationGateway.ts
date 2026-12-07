@@ -35,6 +35,7 @@ import { notificationAdapters } from './notificationAdapters';
 import type { NormalizedReplyImageAsset } from './imageUpload';
 import { replyImageMarkupForSource } from './imageUpload';
 import { uploadNodeSeekReplyImage } from '@/sources/nodeimage/upload';
+import { uploadYaohuoReplyImage } from '@/sources/yaohuo/imageUpload';
 import { readLinuxDoReplyTarget } from '@/sources/linuxdo/reader';
 import { buildDiscourseActionRequest, discourseImageUrlFromUploadResponse } from '@/sources/discourse/actionRequest';
 import { runLinuxDoAction } from '@/sources/linuxdo/actionClient';
@@ -535,13 +536,19 @@ export function createNotificationGateway({
       }
     ) {
       return runWithAccess(source, 'notification-upload', options, async (access) => {
-        if (source === 'yaohuo') throw new Error('妖火私信仅支持纯文本');
         assertNotAborted(options.signal);
         const fetcher = options.beforeSend ? withRequestBeforeSend(access.fetcher, options.beforeSend) : access.fetcher;
         let imageUrl: string;
         if (source === 'nodeseek') {
           imageUrl = await uploadNodeSeekReplyImage({
             apiKey: options.nodeImageApiKey || '',
+            file: options.file,
+            fetcher,
+            signal: options.signal,
+            timeoutMs: access.timeoutMs
+          });
+        } else if (source === 'yaohuo') {
+          imageUrl = await uploadYaohuoReplyImage({
             file: options.file,
             fetcher,
             signal: options.signal,

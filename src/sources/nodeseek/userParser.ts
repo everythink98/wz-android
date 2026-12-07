@@ -90,7 +90,7 @@ function normalizeNodeSeekUserReply(
   if (!topicId || !topicTitle) {
     return null;
   }
-  const floor = parsePositiveInteger(raw.floor_id || raw.floor || raw.rank);
+  const floor = parsePositiveInteger(raw.floor_id || raw.floor);
   const excerpt = textExcerptFromPlainText(raw.text || raw.content || raw.markdown || raw.comment || '');
   const topicUrl = safeNodeSeekTopicUrl(topicId, raw.url || `/post-${topicId}-1`);
   return {
@@ -369,7 +369,7 @@ export function parseNodeSeekUserReplies(
       droppedCount: Math.max(0, comments.length - replies.length),
       isExpectedEmpty: comments.length === 0,
       missingFloorCount: comments.filter(
-        (comment) => isRecord(comment) && !parsePositiveInteger(comment.floor_id || comment.floor || comment.rank)
+        (comment) => isRecord(comment) && !parsePositiveInteger(comment.floor_id || comment.floor)
       ).length
     }
   );

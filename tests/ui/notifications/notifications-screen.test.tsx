@@ -68,6 +68,7 @@ jest.mock('lucide-react-native', () => {
     ChevronDown: Icon,
     ChevronRight: Icon,
     CodeXml: Icon,
+    ImagePlus: Icon,
     Maximize2: Icon,
     Minimize2: Icon,
     Redo2: Icon,
@@ -1975,7 +1976,7 @@ describe('notification screens', () => {
     );
     expect(yaohuoView.getByLabelText('私信回复内容')).toBeTruthy();
     expect(yaohuoView.queryByLabelText('表情')).toBeNull();
-    expect(yaohuoView.queryByLabelText('图片')).toBeNull();
+    expect(yaohuoView.getByLabelText('图片')).toBeTruthy();
     scrollToEnd.mockRestore();
   });
 

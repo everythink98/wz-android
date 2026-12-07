@@ -168,6 +168,7 @@ const officialRiskProfile: LinuxDoLevelProfile = {
   targetLevel: 3,
   source: 'connect',
   estimate: false,
+  connectAccountVerified: true,
   note: '官方 Connect 页面读取到的当前状态。',
   requirements: [
     {
@@ -512,6 +513,28 @@ describe('Account site panels', () => {
     expect(onContinue).toHaveBeenCalledTimes(1);
   });
 
+  it('shows level requirements without comparison text when all values are unchanged', async () => {
+    const view = await render(
+      <LinuxDoLevelPanel
+        active
+        busy={false}
+        error=""
+        siteSession={session('linuxdo', 'logged-in')}
+        profile={{
+          ...officialRiskProfile,
+          requirements: officialRiskProfile.requirements.map((item) => ({ ...item, change: 0, displayChange: '' }))
+        }}
+        styles={styles}
+        theme={theme}
+        onOpenLogin={jest.fn()}
+        onRefresh={jest.fn()}
+      />
+    );
+
+    expect(view.getByText('被举报帖子')).toBeTruthy();
+    expect(view.queryByText(/较上次/)).toBeNull();
+  });
+
   it('guides anonymous users and retains loaded level controls through refresh visibility changes', async () => {
     const onOpenLogin = jest.fn();
     const onRefresh = jest.fn();
@@ -666,6 +689,26 @@ describe('Account site panels', () => {
     expect(view.getByText('较上次 +2 · 变差').parent).not.toBe(vetoLabel.parent);
   });
 
+  it('labels unverified Connect sessions as Connect 当前会话 instead of Connect 当前账号 (#8)', async () => {
+    for (const connectAccountVerified of [false, undefined] as const) {
+      const view = await render(
+        <LinuxDoLevelPanel
+          active
+          busy={false}
+          error=""
+          siteSession={session('linuxdo', 'logged-in')}
+          profile={{ ...officialRiskProfile, connectAccountVerified }}
+          styles={styles}
+          theme={theme}
+          onOpenLogin={jest.fn()}
+          onRefresh={jest.fn()}
+        />
+      );
+      expect(view.getByText('Connect 当前会话')).toBeTruthy();
+      expect(view.queryByText('Connect 当前账号')).toBeNull();
+    }
+  });
+
   it('announces an achieved minimum requirement with its actual value and bounded progress', async () => {
     const view = await render(
       <LinuxDoLevelPanel
@@ -695,6 +738,7 @@ describe('Account site panels', () => {
 
     const progress = view.getByRole('progressbar', { name: '访问天数，当前 12，要求 10，已通过' });
     expect(progress.props.accessibilityValue).toEqual({ min: 0, max: 10, now: 10, text: '12 / 10，已通过' });
+    expect(view.getByText('较上次 +1')).toBeTruthy();
   });
 
   it('bounds visual segments for a customized remote risk limit without changing its exact values', async () => {

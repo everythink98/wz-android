@@ -272,11 +272,14 @@ describe('NodeSeek action request builders', () => {
     });
   });
 
-  it('uses the real Stardust origin, onetime field, and error fallback', () => {
+  it('uses the real Stardust origin, x-dynamic-sign, onetime field, and error fallback (#4)', () => {
     expect(buildNodeSeekStardustPrepareRequest({ receiverId: '42' })).toEqual({
       path: '/api/stardust/payment-prepare',
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: {
+        'content-type': 'application/json',
+        'x-dynamic-sign': 'a'.repeat(40)
+      },
       body: JSON.stringify({ receiver_id: 42, origin: 'https://www.nodeseek.com' }),
       fallbackErrorMessage: '获取支付基础信息失败'
     });
@@ -287,7 +290,10 @@ describe('NodeSeek action request builders', () => {
     ).toEqual({
       path: '/api/stardust/send',
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: {
+        'content-type': 'application/json',
+        'x-dynamic-sign': 'a'.repeat(40)
+      },
       body: JSON.stringify({ member_id: 42, diff: 5, ref_id: 100, onetime: true }),
       fallbackErrorMessage: '转账失败'
     });

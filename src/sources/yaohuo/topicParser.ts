@@ -25,6 +25,7 @@ import {
   extractYaohuoUserIdFromHref as extractUserIdFromHref,
   nextYaohuoPage,
   yaohuoBoardFromListLink,
+  yaohuoReportedTotalPages,
   yaohuoReplyForm,
   yaohuoUserUrl as userUrl
 } from './protocol';
@@ -409,7 +410,7 @@ function normalizeYaohuoTopicContent(root: HTMLElement) {
   trimYaohuoArticleBoundaries(root);
 }
 
-function markYaohuoFaceImages(root: HTMLElement) {
+export function markYaohuoFaceImages(root: HTMLElement) {
   root.querySelectorAll('img').forEach((image) => {
     const src = image.getAttribute('src');
     if (!src) return;
@@ -547,6 +548,7 @@ function parseVotePolls(
       voted: options.some((option) => option.selected) || /已投票|已经投票|您已投/i.test(text),
       closed: /投票(?:已)?(?:结束|关闭|截止)|已结束投票/i.test(text),
       multiple,
+      readonly: true,
       ...(min !== undefined ? { min } : {}),
       ...(max !== undefined ? { max } : {}),
       options
@@ -573,20 +575,31 @@ export function parseYaohuoFavoriteRecordId(html: string, topicId: string | numb
   const rows = parseHtml(html)
     .querySelectorAll('.modern-list-item')
     .filter((item) => !item.closest('.bbscontent, .recontent, blockquote'))
-    .map((item) => ({
-      topics: new Set(
-        item
-          .querySelectorAll('a[href]')
-          .map((link) => extractTopicParts(link.getAttribute('href')).id)
-          .filter(Boolean)
-      ),
-      records: item.querySelectorAll('[data-fav-id]').map((control) => yaohuoCount(control.getAttribute('data-fav-id')))
-    }));
+    .map((item) => {
+      const rawRecords = [
+        ...(item.hasAttribute('data-fav-id') ? [item.getAttribute('data-fav-id')] : []),
+        ...item.querySelectorAll('[data-fav-id]').map((control) => control.getAttribute('data-fav-id'))
+      ];
+      const parsedRecords = rawRecords.map((value) => yaohuoCount(value));
+      const hasInvalidRecord = parsedRecords.some((value) => !value);
+      const uniqueRecords = hasInvalidRecord ? [] : [...new Set(parsedRecords as number[])];
+      return {
+        topics: new Set(
+          item
+            .querySelectorAll('a[href]')
+            .map((link) => extractTopicParts(link.getAttribute('href')).id)
+            .filter(Boolean)
+        ),
+        hasInvalidRecord,
+        records: uniqueRecords
+      };
+    });
   const matches = rows.filter((row) => row.topics.has(expectedTopicId));
   const match = matches[0];
   const record = match?.records[0];
   return matches.length === 1 &&
     match?.topics.size === 1 &&
+    !match.hasInvalidRecord &&
     match.records.length === 1 &&
     record &&
     !rows.some((row) => row !== match && row.records.includes(record))
@@ -727,7 +740,6 @@ export function parseYaohuoTopicHtml(html: string, { id, url }: { id: string; ur
     category: classId ? categoryNames.get(classId) : undefined,
     url: url || `${BASE_URL}/bbs-${id}.html`,
     createdAt,
-    lastReplyAt: createdAt || undefined,
     closed,
     canEdit: root
       .querySelectorAll('a[href]')
@@ -967,14 +979,15 @@ export function parseYaohuoRepliesDocument(
   const items = normalized
     .map((reply) => (reply.floor === undefined ? reply : (ordered.shift() ?? reply)))
     .slice(0, limit);
-  const linkedPage = nextYaohuoPage(
-    root,
-    page,
-    normalized.length,
-    21,
-    (href) => (!acceptsNextPage || acceptsNextPage(href)) && Number(href.match(/[?&]page=(\d+)/i)?.[1]) >= page
-  );
-  const nextPage = linkedPage && linkedPage > page ? linkedPage : null;
+  const reportedTotalPages = yaohuoReportedTotalPages(root, page);
+  const linkedPage =
+    reportedTotalPages !== undefined && page >= reportedTotalPages
+      ? null
+      : nextYaohuoPage(root, page, normalized.length, 30, acceptsNextPage);
+  const nextPage =
+    linkedPage && linkedPage > page && (reportedTotalPages === undefined || linkedPage <= reportedTotalPages)
+      ? linkedPage
+      : null;
   const result = {
     items,
     confirmedFloors,

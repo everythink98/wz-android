@@ -1340,7 +1340,7 @@ describe('notification runtime', () => {
         JSON.stringify(
           url.includes('nodeseek')
             ? { atMe: 0, reply: 1, message: 0 }
-            : { total_rows_notifications: 2, notifications: [] }
+            : { current_user: { username: 'bob', grouped_unread_notifications: { 2: 2 } } }
         ),
         { status: 200, headers: { 'content-type': 'application/json' } }
       );
@@ -3769,7 +3769,7 @@ describe('notification runtime', () => {
           JSON.stringify(
             String(input).includes('nodeseek')
               ? { atMe: 0, reply: 1, message: 0 }
-              : { total_rows_notifications: 1, notifications: [] }
+              : { current_user: { username: 'bob', grouped_unread_notifications: { 2: 1 } } }
           ),
           { status: 200, headers: { 'content-type': 'application/json' } }
         )

@@ -110,6 +110,7 @@ function ChatReplyEditor({
 
 export function MessageReplyComposerSheet({
   busy,
+  uploadingImage = false,
   closeRequestRef,
   content,
   conversationId,
@@ -119,8 +120,10 @@ export function MessageReplyComposerSheet({
   discourseEmojiUrls,
   error,
   format,
+  maxLength,
   nodeSeekMemberId,
   pendingNodeSeekPolls = [],
+  pendingImageMarkup,
   routeActive = true,
   source,
   status,
@@ -128,6 +131,8 @@ export function MessageReplyComposerSheet({
   onBackAfterClose,
   onChangeContent,
   onClose,
+  onDismissPendingImage,
+  onInsertPendingImage,
   onLoadLinuxDoPollCapabilities,
   onResolveLinuxDoUpload,
   onLoadLinuxDoTemplates,
@@ -137,6 +142,7 @@ export function MessageReplyComposerSheet({
   onUseLinuxDoTemplate
 }: {
   busy: boolean;
+  uploadingImage?: boolean;
   closeRequestRef?: Ref<ComposerCloseRequest>;
   content: string;
   conversationId: string;
@@ -146,8 +152,10 @@ export function MessageReplyComposerSheet({
   discourseEmojiUrls?: DiscourseEmojiUrlMap;
   error?: string;
   format: 'markdown' | 'plain-text';
+  maxLength?: number;
   nodeSeekMemberId?: string;
   pendingNodeSeekPolls?: PendingNodeSeekPoll[];
+  pendingImageMarkup?: string | null;
   routeActive?: boolean;
   source: Source;
   status?: string;
@@ -155,9 +163,11 @@ export function MessageReplyComposerSheet({
   onBackAfterClose?: () => void;
   onChangeContent: (content: string) => void;
   onClose: () => void;
+  onDismissPendingImage?: () => void;
+  onInsertPendingImage?: (selection?: { start: number; end: number }) => unknown;
   onSubmit: (snapshot?: ComposerSnapshot, settleSubmission?: ComposerSubmissionSettlement) => unknown;
   onSnapshot?: (snapshot: ComposerSnapshot) => void;
-  onUploadImage?: () => unknown;
+  onUploadImage?: (selection?: { start: number; end: number }) => unknown;
   onLoadLinuxDoPollCapabilities?: () => Promise<LinuxDoPollCapabilities>;
   onResolveLinuxDoUpload?: (shortUrl: string) => Promise<string>;
   onLoadLinuxDoTemplates?: () => Promise<LinuxDoTemplate[]>;
@@ -239,7 +249,7 @@ export function MessageReplyComposerSheet({
               onSnapshot?.(snapshot);
             }}
             onSubmit={onSubmit}
-            onUploadImage={onUploadImage}
+            onUploadImage={onUploadImage ? () => onUploadImage() : undefined}
             awaitKeyboardSettled={awaitKeyboardSettled}
             onUseLinuxDoTemplate={onUseLinuxDoTemplate}
           />
@@ -260,18 +270,24 @@ export function MessageReplyComposerSheet({
           <YaohuoReplyComposer
             key={editorEpoch}
             actionBusy={busy}
+            uploadingImage={uploadingImage}
             closeLabel="取消"
             content={content}
             disabledReason={disabledReason}
             error={error}
             focusSignal={focusSignal}
             format="plain-text"
+            insertUploadedMarkup={!onInsertPendingImage}
+            maxLength={maxLength}
+            pendingImageMarkup={pendingImageMarkup}
             inputAccessibilityLabel="私信回复内容"
             placeholder="输入回复内容"
             status={status}
             submitLabel="发送回复"
             title="回复私信"
             onContentChange={onChangeContent}
+            onDismissPendingImage={onDismissPendingImage}
+            onInsertPendingImage={onInsertPendingImage}
             onOpenChange={(open) => {
               if (!open) close();
             }}

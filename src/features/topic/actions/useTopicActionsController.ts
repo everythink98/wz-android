@@ -60,6 +60,7 @@ import {
 } from '@/sources/replyReceipt';
 import { loadLinuxDoReplyEditSource, runLinuxDoAction } from '@/sources/linuxdo/actionClient';
 import {
+  cachedLinuxDoCategoryMinPostLength,
   linuxDoEditedReplyFromAction,
   readLinuxDoReplyEditTarget,
   readLinuxDoReplyTarget
@@ -2132,8 +2133,14 @@ export function useTopicActionsController({
                     action: actionTopic.source === 'nodeseek' ? 'collection' : 'bookmark'
                   })
               : undefined);
+      const discourseBookmarkIncomplete =
+        request.action === 'bookmark' &&
+        isDiscourseSource(actionTopic?.source) &&
+        (actionTopic as TopicDetail).bookmarked === true &&
+        !(actionTopic as TopicDetail).bookmarkId;
       const verify =
         Boolean(actionKey && needsActionCheck(actionKey)) ||
+        discourseBookmarkIncomplete ||
         (request.action === 'bookmark' &&
           actionTopic?.source === 'yaohuo' &&
           (actionTopic as TopicDetail).bookmarked === undefined);
@@ -2531,9 +2538,8 @@ export function useTopicActionsController({
             const target = new URL(input);
             const favoriteCommit =
               favoriteDelivery &&
-              ((init?.method === 'GET' &&
-                target.pathname.toLowerCase() === '/bbs/share.aspx' &&
-                target.searchParams.get('action') === 'fav') ||
+              ((target.pathname.toLowerCase() === '/bbs/share.aspx' &&
+                (init?.method === 'POST' || (init?.method === 'GET' && target.searchParams.get('action') === 'fav'))) ||
                 (init?.method === 'POST' && target.pathname.toLowerCase() === '/bbs/favlist.aspx'));
             const delivery = favoriteCommit
               ? favoriteDelivery
@@ -2611,7 +2617,24 @@ export function useTopicActionsController({
             expectPrivateMessage: editedReply?.isPrivateMessage ?? replyTopic.isPrivateMessage
           };
           if (editedReply) await readLinuxDoReplyEditTarget(replyTopic.id, editedReply, options);
-          else await readLinuxDoReplyTarget(replyTopic.id, options);
+          else {
+            const targetTopic = await readLinuxDoReplyTarget(replyTopic.id, options);
+            if (action.type === 'reply' && replyTopic.isPrivateMessage !== true) {
+              const targetCategoryId =
+                targetTopic.category_id === undefined || targetTopic.category_id === null
+                  ? replyTopic.categoryId
+                  : String(targetTopic.category_id);
+              const minPostLength = cachedLinuxDoCategoryMinPostLength(
+                targetCategoryId,
+                `authenticated:${ticket.sessionEpoch}`
+              );
+              if (minPostLength && action.content.trim().length < minPostLength) {
+                const message = `此版块回复至少需要 ${minPostLength} 个字符`;
+                notify(message);
+                throw new HandledMutationError(message, 'blocked', 'not_ready');
+              }
+            }
+          }
           assertBeforeSend();
         }
         const result = await runLinuxDoAction({
@@ -3694,14 +3717,35 @@ export function useTopicActionsController({
     }
     const actionDetail = actionTopic as TopicDetail;
     const bookmarked = Boolean(actionDetail.bookmarked);
+    const checking = bookmarked && !actionDetail.bookmarkId;
     await executeMutation(actionDetail, {
       actionKey: topicActionStateKey({ topicKey: topicKey(actionTopic), targetId: actionTopic.id, action: 'bookmark' }),
       busy: false,
-      decision: { action: 'bookmark' },
+      decision: { action: 'bookmark', targetPresent: checking || !bookmarked || Boolean(actionDetail.bookmarkId) },
       trace,
-      applyOptimistic: ({ detailKey }) =>
-        toggleBookmarkOptimistically(queryClient, detailKey, bookmarked, actionDetail),
+      applyOptimistic: checking
+        ? undefined
+        : ({ detailKey }) => toggleBookmarkOptimistically(queryClient, detailKey, bookmarked, actionDetail),
       task: async (ticket) => {
+        if (checking) {
+          const current = await readGateway.getTopic({
+            source: actionTopic.source,
+            id: actionTopic.id,
+            topic: actionTopic
+          });
+          if (
+            current.id !== actionTopic.id ||
+            current.bookmarked === undefined ||
+            (current.bookmarked && current.bookmarkId === undefined)
+          ) {
+            throw new Error('当前收藏记录不完整，请稍后刷新主题后再试。');
+          }
+          return {
+            applyResult: ({ detailKey }) =>
+              updateBookmarkCache(queryClient, detailKey, current.bookmarked === true, current.bookmarkId),
+            successMessage: '已核对原站收藏状态'
+          };
+        }
         const result = await runLinuxDoRequest(
           {
             type: 'set-bookmark',
@@ -3725,7 +3769,7 @@ export function useTopicActionsController({
         };
       }
     });
-  }, [executeMutation, queryClient, runLinuxDoRequest, selectedTopic, topicDetail]);
+  }, [executeMutation, queryClient, readGateway, runLinuxDoRequest, selectedTopic, topicDetail]);
 
   const runStardustRead = useCallback(
     async <Result>(

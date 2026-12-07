@@ -16,6 +16,7 @@ import {
   nodeSeekEmbeddedUserId,
   nodeSeekEditableUserRank,
   nodeSeekTopicUrl,
+  optionalBoolean,
   throwIfNodeSeekChallenge
 } from './protocol';
 import { acceptForumReadResponse } from '@/sources/forumSourceReadAttempt';
@@ -61,6 +62,8 @@ export async function loadNodeSeekTopicEditContext(
     nodeSeekEmbeddedUserId(poster) !== nodeSeekEmbeddedUserId(user)
   )
     throw new Error('原站未确认本人主帖编辑权限');
+  if (optionalBoolean(post.locked) === true && optionalBoolean(user.isAdmin) !== true)
+    throw new Error('当前主题已锁定，无法编辑');
   if (
     typeof first.markdown !== 'string' ||
     typeof post.title !== 'string' ||

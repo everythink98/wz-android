@@ -159,7 +159,10 @@ export async function editLinuxDoTopic(
       }
       const result = await request({
         path: context.permissions.title ? `/t/-/${draft.edit.topicId}.json` : `/t/${draft.edit.topicId}/tags`,
-        payload
+        payload,
+        ...(context.permissions.title && (metadata.title !== undefined || metadata.tags !== undefined)
+          ? { openingPostEdit: true as const }
+          : {})
       });
       const topic = isRecord(result) && isRecord(result.basic_topic) ? result.basic_topic : result;
       if (!isRecord(result) || !isRecord(topic) || String(topic.id) !== draft.edit.topicId)

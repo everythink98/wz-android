@@ -13,11 +13,13 @@ import {
 const YAOHUO_CATEGORY_NAMES: Record<string, string> = {
   '177': '妖火茶馆',
   '213': '悬赏问答',
-  '201': '资源分享',
+  '201': '资源共享',
   '197': '综合技术',
-  '204': '有奖活动',
-  '203': '免流分享',
-  '240': '贴图晒照',
+  '204': '活动线报',
+  '203': '免流讨论',
+  '240': '贴图视频',
+  '299': '拼团互助',
+  '221': '站内活动',
   '198': '投诉建议',
   '199': '站务处理',
   '288': '网站公告'
@@ -33,7 +35,7 @@ function forumLinkUrl(value: string, baseUrl?: string) {
 }
 
 function discourseProfileUsername(pathname: string) {
-  return pathname.match(/^\/u\/([^/]+)(?:\/(?:summary|activity))?\/?$/i)?.[1] || '';
+  return pathname.match(/^\/(?:u|users)\/([^/]+)(?:\/(?:summary|activity(?:\/[^/]+)?))?\/?$/i)?.[1] || '';
 }
 
 function internalTopic(source: Source, id: string, title: string, url: string, extra: Partial<Topic> = {}): Topic {
@@ -176,23 +178,42 @@ export function parseForumUserLink(
         };
   }
   if (isYaohuoContentHost(url.hostname)) {
-    if (!/^\/(?:bbs\/)?userinfo\.aspx$/i.test(url.pathname)) {
+    const profile = url.pathname.match(/^\/(?:bbs\/)?(?:userinfo\.aspx|userinfo(?:\/([^/]+))?)\/?$/i);
+    if (!profile) {
       return null;
     }
-    const id = [...url.searchParams.entries()].find(([key]) => /^(touserid|userid)$/i.test(key))?.[1].trim() || '';
-    return /^\d+$/.test(id)
-      ? {
-          source: 'yaohuo',
-          id,
-          username: id,
-          url: `${YAOHUO_BASE_URL}/bbs/userinfo.aspx?touserid=${encodeURIComponent(id)}`
-        }
-      : null;
+    const ids = new Set<string>();
+    if (profile[1] !== undefined) {
+      if (!/^[1-9]\d*$/.test(profile[1])) {
+        return null;
+      }
+      ids.add(profile[1]);
+    }
+    for (const [key, rawValue] of url.searchParams.entries()) {
+      if (!/^(?:touserid|userid)$/i.test(key)) {
+        continue;
+      }
+      const value = rawValue.trim();
+      if (!/^[1-9]\d*$/.test(value)) {
+        return null;
+      }
+      ids.add(value);
+    }
+    if (ids.size !== 1) {
+      return null;
+    }
+    const [id] = ids;
+    return {
+      source: 'yaohuo',
+      id,
+      username: id,
+      url: `${YAOHUO_BASE_URL}/bbs/userinfo.aspx?touserid=${encodeURIComponent(id)}`
+    };
   }
   if (!isForumHost(url.hostname, 'v2ex.com')) {
     return null;
   }
-  const rawUsername = url.pathname.match(/^\/member\/([^/]+)\/?$/i)?.[1];
+  const rawUsername = url.pathname.match(/^\/member\/([^/]+)(?:\/(?:topics|replies))?\/?$/i)?.[1];
   if (!rawUsername) {
     return null;
   }

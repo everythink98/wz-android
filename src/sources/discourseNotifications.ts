@@ -61,6 +61,7 @@ import {
   readLinuxDoReplyTarget
 } from '@/sources/linuxdo/reader';
 import { LINUXDO_BASE_URL } from '@/sources/linuxdo/protocol';
+import { fetchLinuxDoCurrentUser } from '@/sources/linuxdo/account';
 import { runLinuxDoAction } from '@/sources/linuxdo/actionClient';
 import { sanitizeLinuxDoContentHtml } from '@/sources/linuxdo/parser';
 import { buildDiscourseActionRequest, type DiscourseActionRequest } from '@/sources/discourse/actionRequest';
@@ -87,7 +88,7 @@ const typeKinds = new Map<number, ForumNotification['kind']>([
 
 const knownSystemTypes = new Set([
   4, 8, 9, 10, 11, 12, 13, 14, 17, 18, 20, 21, 22, 23, 24, 26, 27, 28, 30, 31, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43,
-  44, 45, 800, 801, 802, 900
+  44, 45, 800, 801, 802, 900, 1000
 ]);
 const chatMessageNotificationTypes = new Set([29, 30, 32, 33, 40]);
 
@@ -122,8 +123,7 @@ const discourseExcludedFromOtherTypeNames = new Set([
   ...discourseCategoryTypeNames.likes,
   ...discourseCategoryTypeNames.chat,
   'private_message',
-  'group_message_summary',
-  'bookmark_reminder'
+  'group_message_summary'
 ]);
 
 function boolean(value: unknown) {
@@ -189,6 +189,11 @@ function discourseNotificationTitle(value: Record<string, unknown>, data: Record
 }
 
 const discourseTimestamp = z.iso.datetime({ offset: true });
+const notificationHistoryCursor = z.object({
+  before_created_at: discourseTimestamp,
+  before_id: z.string().regex(/^[1-9]\d{0,18}$/)
+});
+const groupedUnreadNotifications = z.record(z.string().regex(/^\d+$/), z.number().int().nonnegative());
 
 function discourseCreatedAtMs(value: unknown) {
   const parsed = discourseTimestamp.safeParse(typeof value === 'string' ? value.trim() : value);
@@ -232,7 +237,9 @@ function parseNotification(value: unknown, ownUsername?: string): ForumNotificat
     (chatChannelId && text(data, 'chat_channel_title')) ||
     text(data, 'message', 'badge_name') ||
     '站内消息';
-  const previewText = textContentFromHtml(text(data, 'excerpt', 'post_excerpt', 'description'));
+  const previewText =
+    textContentFromHtml(text(data, 'excerpt', 'post_excerpt', 'description')) ||
+    (type === 43 ? text(data, 'boost_raw') : '');
   const preview =
     !isChatNotification && Number(value.post_type ?? data.post_type) === 4
       ? previewText
@@ -285,15 +292,51 @@ function parseNotification(value: unknown, ownUsername?: string): ForumNotificat
   );
 }
 
-async function fetchNotifications(options: NotificationListOptions, offset: number, limit: number, types?: string) {
+function decodeNotificationCursor(params: URLSearchParams) {
+  if (params.has('before_created_at') || params.has('before_id')) {
+    if (params.has('offset')) return null;
+    const parsed = notificationHistoryCursor.safeParse({
+      before_created_at: params.get('before_created_at'),
+      before_id: params.get('before_id')
+    });
+    return parsed.success ? parsed.data : null;
+  }
+  const offset = positiveInteger(params.get('offset'));
+  return offset ? { offset } : null;
+}
+
+function notificationLinkCursor(value: string) {
+  try {
+    const url = new URL(value, LINUXDO_BASE_URL);
+    if (
+      url.origin !== LINUXDO_BASE_URL ||
+      url.username ||
+      url.password ||
+      !/^\/notifications(?:\.json)?$/.test(url.pathname)
+    )
+      return null;
+    const params = decodeNotificationCursor(url.searchParams);
+    if (!params) return null;
+    return 'offset' in params ? String(params.offset) : new URLSearchParams(params).toString();
+  } catch {
+    return null;
+  }
+}
+
+async function fetchNotifications(
+  options: NotificationListOptions,
+  limit: number,
+  position: ReturnType<typeof decodeNotificationCursor>,
+  types?: string
+) {
   const categoryId = options.categoryId || 'all';
   if (!['all', 'replies', 'likes', 'messages', 'chat', 'other'].includes(categoryId)) {
     throw new Error('linux.do 消息分类不正确');
   }
   const params: Record<string, string | number | (string | number)[]> = {
-    offset,
+    ...position,
     limit,
-    filter: options.unreadOnly ? 'unread' : 'all',
+    ...(options.unreadOnly ? { filter: 'unread' } : {}),
     ...(types ? { filter_by_types: types } : {})
   };
   return fetchLinuxDoJsonWithMeta<Record<string, unknown>>(
@@ -517,10 +560,12 @@ function privateMessageItems(data: Record<string, unknown>, ownUsername: string,
         return user && username && username !== ownUsername.toLowerCase() ? [[username, user] as const] : [];
       })
     );
-    const actor =
+    const participantActor =
       peers.size === 1 && participantUsers.every((user) => user && text(user, 'username'))
         ? peers.values().next().value
         : undefined;
+    const actor =
+      participantActor ?? (!participants.length && isRecord(value.last_poster) ? value.last_poster : undefined);
     const actorUsername = actor ? text(actor, 'username') : '';
     const actorName = discourseDisplayName(actor) || actorUsername || '私信会话';
     const avatarTemplate = actor ? text(actor, 'avatar_template') : '';
@@ -531,22 +576,25 @@ function privateMessageItems(data: Record<string, unknown>, ownUsername: string,
     }
     const createdValue = text(value, 'bumped_at', 'last_posted_at', 'created_at');
     return [
-      {
-        source: 'linuxdo',
-        id: `private-topic:${id}`,
-        kind: 'private-message',
-        actor: {
-          ...(actorUsername ? { id: actorUsername } : {}),
-          name: actorName,
-          ...(avatarTemplate ? { avatarUrl: discourseAvatarUrl(avatarTemplate, LINUXDO_BASE_URL) } : {})
-        },
-        title: discourseNotificationTitle(value) || '个人信息',
-        createdAt: toIsoString(createdValue) || null,
-        ...(!toIsoString(createdValue) && createdValue ? { displayTime: createdValue } : {}),
-        unread,
-        target: { type: 'private-conversation', conversationId: id },
-        remoteGroup: 'private-message-topic'
-      } satisfies ForumNotification
+      withoutOwnConversationActor(
+        {
+          source: 'linuxdo',
+          id: `private-topic:${id}`,
+          kind: 'private-message',
+          actor: {
+            ...(actorUsername ? { id: actorUsername } : {}),
+            name: actorName,
+            ...(avatarTemplate ? { avatarUrl: discourseAvatarUrl(avatarTemplate, LINUXDO_BASE_URL) } : {})
+          },
+          title: discourseNotificationTitle(value) || '个人信息',
+          createdAt: toIsoString(createdValue) || null,
+          ...(!toIsoString(createdValue) && createdValue ? { displayTime: createdValue } : {}),
+          unread,
+          target: { type: 'private-conversation', conversationId: id },
+          remoteGroup: 'private-message-topic'
+        } satisfies ForumNotification,
+        ownUsername
+      )
     ];
   });
   const items = [...notifications, ...topics];
@@ -1008,7 +1056,6 @@ export const linuxDoNotificationAdapter = {
 
   async listPage(options: NotificationListOptions): Promise<NotificationPage> {
     if (options.categoryId === discourseChatConversationsCategory.id) return listChatConversations(options);
-    const offset = Math.max(0, Number(options.cursor) || 0);
     const limit = Math.max(1, Math.min(60, options.limit || 30));
     if (options.categoryId === 'messages') {
       const data = await fetchPrivateMessageTopics(options);
@@ -1032,13 +1079,17 @@ export const linuxDoNotificationAdapter = {
           isExpectedEmpty: true
         }
       );
-    const serverTypes =
-      options.categoryId === discourseChatCategory.id && selectedTypes
-        ? [...selectedTypes.values()].join(',')
-        : undefined;
+    const position = options.cursor
+      ? decodeNotificationCursor(
+          new URLSearchParams(/^\d+$/.test(options.cursor) ? { offset: options.cursor } : options.cursor)
+        )
+      : null;
+    if (options.cursor && !position) throw notificationPageError('partial');
+    const offset = position && 'offset' in position ? position.offset : 0;
+    const serverTypes = selectedTypes && [...selectedTypes.values()].join(',');
     const [{ data, responseDateMs }, chatDirectory] = await Promise.all([
-      fetchNotifications(options, offset, limit, serverTypes),
-      options.categoryId === 'all' && offset === 0
+      fetchNotifications(options, limit, position, serverTypes),
+      options.categoryId === 'all' && !position
         ? listChatConversations(options).catch((error: unknown) => {
             if (options.signal?.aborted || isCanceledRequest(error)) throw error;
             return null;
@@ -1058,38 +1109,35 @@ export const linuxDoNotificationAdapter = {
     });
     const candidateCount = rawRows.length;
     const validCount = items.length + filteredCount;
-    let serverOffset: number | undefined;
-    if (typeof data.load_more_notifications === 'string') {
-      try {
-        const link = new URL(data.load_more_notifications, LINUXDO_BASE_URL);
-        const next = positiveInteger(link.searchParams.get('offset'));
-        if (
-          link.origin === LINUXDO_BASE_URL &&
-          /^\/notifications(?:\.json)?$/.test(link.pathname) &&
-          next &&
-          next > offset
-        )
-          serverOffset = next;
-      } catch {
-        /* A malformed optional link leaves the row-count cursor in place. */
-      }
-    }
-    const nextOffset = serverOffset ?? offset + rawRows.length;
+    const link = data.load_more_notifications;
+    const serverCursor = typeof link === 'string' ? notificationLinkCursor(link) : null;
+    const serverOffset = positiveInteger(serverCursor);
+    const nextOffset = serverOffset && serverOffset > offset ? serverOffset : offset + rawRows.length;
     const total = Number(data.total_rows_notifications ?? data.total_rows ?? NaN);
-    const hasMore =
+    const hasLegacyPage =
       nextOffset > offset &&
       (Number.isSafeInteger(total) && total >= 0
         ? total > nextOffset
-        : rawRows.length > 0 && (serverOffset !== undefined || data.load_more_notifications === true));
+        : rawRows.length > 0 && (serverOffset !== undefined || link === true));
+    const repeatedCursor = serverCursor !== null && serverCursor === options.cursor;
+    const cursor = repeatedCursor
+      ? null
+      : serverCursor && !serverOffset
+        ? serverCursor
+        : hasLegacyPage
+          ? String(nextOffset)
+          : null;
     const quality =
-      Number.isSafeInteger(total) && total > offset && rawRows.length === 0
+      repeatedCursor ||
+      (typeof link === 'string' && !serverCursor) ||
+      (rawRows.length === 0 && (cursor !== null || (Number.isSafeInteger(total) && total > offset)))
         ? 'partial'
         : notificationPageQuality(candidateCount, validCount);
     const page = annotateSourceDiagnosticSummary(
       {
         items,
-        cursor: hasMore ? String(nextOffset) : null,
-        hasMore,
+        cursor,
+        hasMore: cursor !== null,
         quality,
         ...(quality === 'complete' && responseDateMs !== undefined ? { responseDateMs } : {})
       },
@@ -1099,7 +1147,7 @@ export const linuxDoNotificationAdapter = {
         validCount,
         filteredCount,
         isExpectedEmpty: candidateCount === filteredCount,
-        hasDegradation: candidateCount > validCount
+        hasDegradation: quality !== 'complete'
       }
     );
     if (chatDirectory === undefined) return page;
@@ -1120,18 +1168,27 @@ export const linuxDoNotificationAdapter = {
   },
 
   async readUnreadSnapshot(options: NotificationAdapterAccess) {
-    const { data } = await fetchNotifications({ ...options, unreadOnly: true, limit: 60 }, 0, 60);
-    notificationRows(data);
-    const rawTotal = data.total_rows_notifications ?? data.total_rows;
-    const total = Number(rawTotal);
-    if (
-      !['number', 'string'].includes(typeof rawTotal) ||
-      rawTotal === '' ||
-      !Number.isSafeInteger(total) ||
-      total < 0
-    ) {
+    const user = await fetchLinuxDoCurrentUser({
+      fetcher: options.fetcher,
+      linuxDoUserAgent: options.userAgent,
+      signal: options.signal,
+      timeoutMs: options.timeoutMs
+    });
+    const expectedUsername = (options.username?.trim() || options.userId).toLowerCase();
+    if (user.username.toLowerCase() !== expectedUsername) {
+      throw Object.assign(new Error('需要重新核对当前 L 站账号'), {
+        source: 'linuxdo',
+        kind: 'login-required',
+        reason: 'account-recheck-required',
+        loginRequired: true
+      });
+    }
+    const counts = groupedUnreadNotifications.safeParse(user.grouped_unread_notifications);
+    if (!counts.success) {
       throw new Error('linux.do 未读数量格式不正确');
     }
+    const total = Object.values(counts.data).reduce((sum, count) => sum + count, 0);
+    if (!Number.isSafeInteger(total)) throw new Error('linux.do 未读数量格式不正确');
     if (total > 0) return { total, checkedAt: new Date().toISOString() };
 
     const chat = await listChatConversations({ ...options, unreadOnly: true }).catch((error: unknown) => {
@@ -1253,7 +1310,6 @@ export const linuxDoNotificationAdapter = {
         author,
         url: item.target.url,
         createdAt,
-        replyCount: 0,
         isSummaryPlaceholder: true
       }
     };

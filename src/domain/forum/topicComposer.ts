@@ -191,8 +191,11 @@ function validAmount(value: string, min: number, max = Number.MAX_SAFE_INTEGER) 
   );
 }
 
+const YAOHUO_MAX_SENDMONEY = 99_999_999;
+const YAOHUO_MAX_FREEMONEY = 999_999_999;
+
 function giftError(total: string, perPerson: string) {
-  if (!validAmount(total, 2000)) return '派币总额至少为 2000，且必须为整数';
+  if (!validAmount(total, 2000, YAOHUO_MAX_FREEMONEY)) return '派币总额必须为 2000–999999999 的整数';
   if (!validAmount(perPerson, 200, 10000)) return '每人妖晶必须为 200–10000 的整数';
   return Number(perPerson) > Number(total) ? '每人妖晶不能超过派币总额' : '';
 }
@@ -286,8 +289,8 @@ export function validateTopicDraft(
   }
   if (draft.source === 'yaohuo' && context.source === 'yaohuo') {
     if (!context.kinds.includes(draft.kind)) errors.categoryId = '当前版块未开放这种发帖类型';
-    if (draft.kind === 'normal' && draft.reward.trim() && !validAmount(draft.reward, 1000))
-      errors.reward = '悬赏至少为 1000 妖晶，且必须为整数';
+    if (draft.kind === 'normal' && draft.reward.trim() && !validAmount(draft.reward, 1000, YAOHUO_MAX_SENDMONEY))
+      errors.reward = '悬赏必须为 1000–99999999 的整数';
     if (draft.kind === 'gift') {
       const message = giftError(draft.gift.total, draft.gift.perPerson);
       if (message) errors.gift = message;

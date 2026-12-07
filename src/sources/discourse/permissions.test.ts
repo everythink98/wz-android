@@ -17,7 +17,9 @@ describe('portable Discourse permissions', () => {
     expect(canToggleDiscourseLike({ canLike: true })).toBe(true);
   });
 
-  it('allows removing an observed current-user like', () => {
-    expect(canToggleDiscourseLike({ liked: true, canLike: false })).toBe(true);
+  it('respects core like undo permission when currentUserReaction is absent (P3-LD-1)', () => {
+    expect(canToggleDiscourseLike({ liked: true, canLike: true })).toBe(true);
+    expect(canToggleDiscourseLike({ liked: true, canLike: false })).toBe(false);
+    expect(canToggleDiscourseLike({ liked: true })).toBe(false);
   });
 });

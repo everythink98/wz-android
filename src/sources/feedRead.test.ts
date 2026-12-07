@@ -138,7 +138,7 @@ describe('feed read', () => {
                   (id) => `<div class="cell item" style="background-image: url(/corner_star.png)">
                   <a class="topic-link" href="/t/${id}">Pinned topic ${id}</a></div>`
                 )
-                .join('')
+                .join('') + '<a href="/recent">更多新主题</a>'
         )
     );
     const options = { source: 'all', includedSources: ['v2ex'], limit: 1, fetcher } satisfies Parameters<
@@ -487,8 +487,8 @@ describe('feed read', () => {
     await getCategories({ source: 'all', fetcher });
 
     const calls = fetcher.mock.calls.map((call) => call[0]).join('\n');
-    expect(calls).toContain('https://www.nodeseek.com/categories/tech/page-2?sortBy=postTime');
-    expect(calls).not.toContain('https://www.nodeseek.com/categories/tech/page-2?sortBy=replyTime');
+    expect(calls).toContain('https://www.nodeseek.com/categories/tech/page-2?sortBy=replyTime');
+    expect(calls).not.toContain('https://www.nodeseek.com/categories/tech/page-2?sortBy=postTime');
     expect(calls).not.toMatch(/127\.0\.0\.1:3000|10\.0\.2\.2|\/api\/feed|\/api\/categories/);
     const nodeSeekFeedCall = (fetcher.mock.calls as unknown as [string, RequestInit?][]).find(([input]) =>
       input.includes('nodeseek.com/categories/tech/page-2')
@@ -622,7 +622,7 @@ describe('feed read', () => {
     ).join('');
     const fetcher = vi.fn(async (input: string) => {
       if (input.endsWith('/bbs/')) return new Response('<a href="/bbs/book_list.aspx?classid=299">拼团互助</a>');
-      if (input.includes('book_list.aspx')) return new Response(list);
+      if (input.includes('book_list.aspx') || input.includes('book_list_search.aspx')) return new Response(list);
       if (input.includes('favlist.aspx')) return new Response('');
       if (input.includes('book_re.aspx'))
         return new Response('<title>查看回复</title><div>您查看的楼层不存在。</div><a href="/bbs-1.html">返回主题</a>');
@@ -644,7 +644,9 @@ describe('feed read', () => {
       filter: { source: 'yaohuo', category: '177' },
       fetcher
     });
-    expect(new URL(fetcher.mock.calls[2][0]).searchParams.get('key')).toBe('test');
+    const searchUrl = new URL(fetcher.mock.calls[2][0]);
+    expect(searchUrl.pathname).toBe('/bbs/book_list_search.aspx');
+    expect(searchUrl.searchParams.get('key')).toBe('test');
     expect(search.items.map((item) => item.title)).toEqual(Array.from({ length: 29 }, (_, i) => `test ${i + 1}`));
     expect(search.items[0]).toMatchObject({ categoryId: '177' });
     await expect(getTopic({ source: 'yaohuo', id: '1', topic: feed.items[0], fetcher })).resolves.toMatchObject({
@@ -2589,5 +2591,54 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
     expect((await getFeed(opts)).validSources).toEqual(['v2ex']);
     emptySite = 'v2ex';
     expect((await getFeed(opts)).validSources).toEqual(['linuxdo']);
+  });
+
+  it('orders 0-reply NodeSeek topics accurately in aggregate feed using preserved ISO createdAt (#21)', async () => {
+    const fetcher = vi.fn(async (input: string) => {
+      const { hostname } = new URL(input);
+      if (hostname === 'www.nodeseek.com') {
+        return new Response(`
+          <ul class="post-list">
+            <li class="post-list-item">
+              <div class="post-title"><a href="/post-9001-1">Newer NodeSeek 0-reply</a></div>
+              <span class="info-item info-comments-count" title="0 comments">0</span>
+              <a href="/post-9001-1" class="info-item info-last-comment-time">
+                <time title="2026-12-07 19:31:22" datetime="2026-12-07T11:31:22.000Z">44s ago</time>
+              </a>
+            </li>
+          </ul>
+        `);
+      }
+      if (hostname === 'www.v2ex.com') {
+        return new Response(`
+          <div class="cell item">
+            <span class="item_title"><a class="topic-link" href="/t/8001#reply0">Older V2EX topic</a></span>
+            <span class="topic_info">
+              <a class="node" href="/go/create">分享创造</a> &nbsp;•&nbsp;
+              <strong><a href="/member/neo">neo</a></strong> &nbsp;•&nbsp;
+              <span title="2026-12-07 18:00:00 +08:00"></span>
+            </span>
+          </div>
+        `);
+      }
+      throw new Error(`unexpected ${input}`);
+    });
+
+    const result = await getFeed({
+      source: 'all',
+      includedSources: ['nodeseek', 'v2ex'],
+      limit: 10,
+      fetcher
+    });
+
+    expect(result.items.map((item) => `${item.source}:${item.id}`)).toEqual(['nodeseek:9001', 'v2ex:8001']);
+    expect(result.items[0]).toMatchObject({
+      source: 'nodeseek',
+      id: '9001',
+      replyCount: 0,
+      createdAt: '2026-12-07T11:31:22.000Z',
+      lastReplyAt: undefined,
+      displayTimeText: undefined
+    });
   });
 });

@@ -51,6 +51,13 @@ function defaultFeedFilter(source: FeedFilterSource): SourceFeedFilter {
   }
 }
 
+export function defaultFeedFilterFor(source: FeedFilterSource, category = ''): SourceFeedFilter {
+  if (sourceCatalog[source].feedFilter === 'nodeseek' && category) {
+    return 'replyTime';
+  }
+  return defaultFeedFilter(source);
+}
+
 export const defaultFeedFilters = Object.fromEntries(
   registeredSources
     .filter((source): source is FeedFilterSource => sourceCatalog[source].feedFilter !== 'none')
@@ -128,7 +135,7 @@ export function shouldUseFeedFilter(source: FeedSource, category = '') {
     return false;
   }
   const filterKind = sourceCatalog[source].feedFilter;
-  return filterKind === 'discourse' || ((filterKind === 'nodeseek' || filterKind === 'v2ex') && !category);
+  return filterKind === 'discourse' || filterKind === 'nodeseek' || (filterKind === 'v2ex' && !category);
 }
 
 export function shouldUseReadingFilter(source: FeedSource) {

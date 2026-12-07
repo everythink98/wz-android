@@ -62,7 +62,7 @@ describe('Yaohuo account status', () => {
       }
       if (input === 'https://www.yaohuo.me/bbs/userinfo.aspx?touserid=7&siteid=1000') {
         return new Response(
-          '<div class="content">昵称:火友 <a href="/bbs/book_list.aspx?action=search&siteid=1000&classid=0&key=7&type=pub">贴子(1)</a><a href="/bbs/book_re_my.aspx?action=class&siteid=1000&classid=0&touserid=7">回复(1)</a></div>'
+          '<div class="content"><img class="uinfo-avatar-img" src="/album/upload/7.jpg">昵称:火友 <a href="/bbs/book_list.aspx?action=search&siteid=1000&classid=0&key=7&type=pub">贴子(1)</a><a href="/bbs/book_re_my.aspx?action=class&siteid=1000&classid=0&touserid=7">回复(1)</a></div>'
         );
       }
       throw new Error(`unexpected ${input}`);
@@ -76,7 +76,14 @@ describe('Yaohuo account status', () => {
 
     expect(result).toMatchObject({
       failed: false,
-      session: { currentUser: { id: '7', username: '火友', displayName: '火友' } }
+      session: {
+        currentUser: {
+          id: '7',
+          username: '火友',
+          displayName: '火友',
+          avatar: 'https://www.yaohuo.me/album/upload/7.jpg'
+        }
+      }
     });
     expect(fetcher.mock.calls.map(([input]) => input)).toEqual([
       'https://www.yaohuo.me/wapindex.aspx?sid=-2',

@@ -20,6 +20,7 @@ import {
   YAOHUO_BASE_URL,
   YAOHUO_BBS_REFERER,
   YAOHUO_LOGIN_URL,
+  isYaohuoRequestUrl,
   requireYaohuoRequestUrl,
   extractYaohuoTopicParts,
   matchesYaohuoParameter,
@@ -222,7 +223,7 @@ function canonicalYaohuoListUrl(list: YaohuoListScope, page: number, path: strin
 }
 
 function matchYaohuoListUrl(url: URL, list: YaohuoListScope) {
-  if (url.origin !== YAOHUO_BASE_URL || url.username || url.password) return false;
+  if (!isYaohuoRequestUrl(url.href)) return false;
   const path = url.pathname.toLowerCase();
   if (path !== '/bbs/book_list.aspx' && !(list.kind === 'search' && path === '/bbs/book_list_search.aspx'))
     return false;
@@ -259,7 +260,7 @@ function originYaohuoListUrl(list: YaohuoListScope, page: number, cursor?: strin
   return canonicalYaohuoListUrl(
     list,
     page,
-    list.kind === 'search' && page > 1 ? '/bbs/book_list_search.aspx' : '/bbs/book_list.aspx'
+    list.kind === 'search' ? '/bbs/book_list_search.aspx' : '/bbs/book_list.aspx'
   );
 }
 
@@ -422,7 +423,7 @@ export async function getYaohuoFavoriteState({
         const ownPage =
           /收藏夹|我的收藏/.test(elementText(root.querySelector('title'))) &&
           Boolean(
-            root.querySelector('.modern-list-item, .empty, .empty-state') ||
+            root.querySelector('.modern-list-item, .modern-empty, .empty, .empty-state') ||
             /暂无收藏|没有收藏|没有符合条件|未找到.*收藏/.test(elementText(root))
           );
         if (
@@ -489,30 +490,31 @@ export async function getYaohuoRepliesDirect({
   if (targetFloor !== undefined && (!Number.isSafeInteger(targetFloor) || targetFloor <= 0)) {
     throw new Error('妖火目标楼层不正确');
   }
+  const normalizedId = topicIdValue(id);
   if (!categoryId) {
-    const current = await fetchYaohuoDocument(`${YAOHUO_BASE_URL}/bbs-${topicIdValue(id)}.html`, yaohuoFetcher, {
+    const current = await fetchYaohuoDocument(`${YAOHUO_BASE_URL}/bbs-${normalizedId}.html`, yaohuoFetcher, {
       signal,
       timeoutMs
     });
-    assertYaohuoTopicIdentity(current.page.url, id);
+    assertYaohuoTopicIdentity(current.page.url, normalizedId);
     categoryId =
-      yaohuoReplyForm(current.root, id, current.page.url)?.fields.get('classid') ||
-      parseYaohuoTopicHtml(current.page.html, { id, url: current.page.url }).categoryId;
+      yaohuoReplyForm(current.root, normalizedId, current.page.url)?.fields.get('classid') ||
+      parseYaohuoTopicHtml(current.page.html, { id: normalizedId, url: current.page.url }).categoryId;
   }
   if (!categoryId || !/^[1-9]\d*$/.test(categoryId)) throw new Error('原站未确认妖火主题版块');
   const { page: pageResult, root: pageRoot } = await fetchYaohuoDocument(
     yaohuoUrl('/bbs/book_re.aspx', {
-      id: topicIdValue(id),
+      id: normalizedId,
       classid: categoryId,
       ...(targetFloor ? { tofloor: targetFloor } : { page })
     }),
     yaohuoFetcher,
     { signal, timeoutMs }
   );
-  assertYaohuoTopicIdentity(pageResult.url, id);
+  assertYaohuoTopicIdentity(pageResult.url, normalizedId);
   const pageUrl = new URL(pageResult.url);
   const pageClassId = queryValue(pageUrl, 'classid');
-  if (pageUrl.pathname.toLowerCase() !== '/bbs/book_re.aspx' || (pageClassId && pageClassId !== categoryId))
+  if (!/^\/(?:bbs\/)?book_re\.aspx$/i.test(pageUrl.pathname) || (pageClassId && pageClassId !== categoryId))
     throw new Error('妖火未确认请求的回复版块');
 
   const urlPage = pageResult.returnedUrl ? Number(new URL(pageResult.returnedUrl).searchParams.get('page')) : undefined;
@@ -534,8 +536,8 @@ export async function getYaohuoRepliesDirect({
         const targetId = queryValue(candidate, 'id');
         const targetClassId = queryValue(candidate, 'classid');
         return (
-          candidate.pathname.toLowerCase() === '/bbs/book_re.aspx' &&
-          (targetId === id || (href.startsWith('?') && !targetId)) &&
+          /^\/(?:bbs\/)?book_re\.aspx$/i.test(candidate.pathname) &&
+          (targetId === normalizedId || (href.startsWith('?') && !targetId)) &&
           (targetClassId === categoryId || (href.startsWith('?') && !targetClassId))
         );
       } catch {
@@ -551,7 +553,7 @@ export async function getYaohuoRepliesDirect({
       .some(
         (link) =>
           forumNodeText(link).trim() === '返回主题' &&
-          extractYaohuoTopicParts(link.getAttribute('href'))?.id === topicIdValue(id)
+          extractYaohuoTopicParts(link.getAttribute('href'))?.id === normalizedId
       );
   const hasPageField =
     parsePositiveInteger(

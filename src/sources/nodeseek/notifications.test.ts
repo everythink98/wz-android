@@ -1319,5 +1319,10 @@ describe('NodeSeek notifications', () => {
       '/api/notification/reply-to-me/markViewed?all=true',
       '/api/notification/message/markViewed?all=true'
     ]);
+    for (const call of calls.filter(({ init }) => init?.method === 'POST')) {
+      expect(call.init?.body).toBeUndefined();
+      expect(call.init?.headers).not.toHaveProperty('content-type');
+      expect(call.init?.headers).not.toHaveProperty('x-csrf-challenge');
+    }
   });
 });

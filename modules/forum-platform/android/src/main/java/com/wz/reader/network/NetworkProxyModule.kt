@@ -25,6 +25,7 @@ import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
 import com.facebook.react.bridge.ReadableMap
 import java.net.IDN
+import java.security.MessageDigest
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.Executor
@@ -386,6 +387,23 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
         promise.reject("proxy_apply_failed", error.message ?: "代理启动失败", error)
       }
     }
+  }
+
+  @ReactMethod
+  fun readConnectLevelSessionFingerprint(promise: Promise) {
+    val fingerprint = runCatching {
+      val token = NetworkProxyRuntime.managedCookieHeaderForUrl("https://connect.linux.do/").orEmpty()
+        .split(';')
+        .map(String::trim)
+        .filter { it.substringBefore('=') == "auth.session-token" }
+        .map { it.substringAfter('=', "").trim() }
+        .filter(String::isNotEmpty)
+        .distinct()
+        .singleOrNull() ?: return@runCatching null
+      MessageDigest.getInstance("SHA-256").digest("connect-level\u0000$token".toByteArray())
+        .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+    }.getOrNull()
+    promise.resolve(fingerprint)
   }
 
   @ReactMethod

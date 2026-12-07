@@ -964,7 +964,7 @@ describe('创建主题发布控制器', () => {
         await test.result.current.submit();
       });
       expect(test.editTransport.writes()).toHaveLength(1);
-      expect(test.result.current.attempt?.status).toBe('rejected');
+      expect(test.result.current.attempt?.status).toBe(source === 'yaohuo' ? 'unknown' : 'rejected');
       expect(
         await loadTopicDraft(source, siteSessionIdentityKey(test.runtime.sessions[source]), 'edit:123')
       ).toMatchObject({ title: '需要保留的编辑标题' });

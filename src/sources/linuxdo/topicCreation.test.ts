@@ -136,7 +136,10 @@ describe('linux.do topic creation', () => {
                 can_create_tag: true,
                 categories: [
                   { id: 4, name: '技术', permission: 1, topic_template: '模板', minimum_required_tags: 1 },
-                  { id: 49, name: '公告', permission: null }
+                  { id: 49, name: '公告', permission: null },
+                  { id: 50, name: '仅回帖', permission: 2 },
+                  { id: 51, name: '只读', permission: 3 },
+                  { id: 52, name: '省略权限' }
                 ],
                 groups: [
                   { id: 1, name: 'everyone' },
@@ -158,7 +161,10 @@ describe('linux.do topic creation', () => {
       postVotingEnabled: true,
       categories: [
         { id: '4', template: '模板', canCreate: true },
-        { id: '49', canCreate: false }
+        { id: '49', canCreate: false },
+        { id: '50', canCreate: false },
+        { id: '51', canCreate: false },
+        { id: '52', canCreate: false }
       ],
       pollCapabilities: { maxOptions: 20, canCreate: true, defaultPublic: true, groups: [{ name: 'trust_level_1' }] }
     });
@@ -216,12 +222,14 @@ describe('linux.do topic creation', () => {
     expect(url).toBe('https://linux.do/posts');
     expect(new Headers(init?.headers).get('X-CSRF-Token')).toBe('fresh');
     expect(new Headers(init?.headers).get('Content-Type')).toBe('application/json');
-    expect(JSON.parse(String(init?.body))).toMatchObject({
+    const body = JSON.parse(String(init?.body));
+    expect(body).toMatchObject({
       nested_post: true,
       category: 4,
       tags: [{ id: 12, name: '技术' }, { name: '新标签' }],
       create_as_post_voting: true
     });
+    expect(body).not.toHaveProperty('only_post_voting_in_this_category');
   });
 
   it.each([

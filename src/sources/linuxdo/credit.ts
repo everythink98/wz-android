@@ -128,12 +128,14 @@ async function readForumIdentity(options: LinuxDoCreditOptions): Promise<{ userI
   if (typeof currentUser.id === 'number' && !Number.isSafeInteger(currentUser.id)) return invalidResponse();
   const userId = readId(typeof currentUser.id === 'number' ? String(currentUser.id) : currentUser.id);
   const username = readText(currentUser.username);
+  const normalizedUsername = username.toLowerCase();
+  const expectedUsername = options.username?.trim().toLowerCase();
   const matchesIdentity =
-    options.username && options.userId === options.username
-      ? username === options.username
+    expectedUsername && options.userId.toLowerCase() === expectedUsername
+      ? normalizedUsername === expectedUsername
       : /^[1-9]\d*$/.test(options.userId) &&
         userId === options.userId &&
-        (!options.username || username === options.username);
+        (!expectedUsername || normalizedUsername === expectedUsername);
   if (!/^[1-9]\d*$/.test(userId) || !matchesIdentity) {
     throw new LinuxDoCreditError('identity-mismatch', '当前 L 站登录账号已变化，请先核对账号');
   }
@@ -148,7 +150,7 @@ export async function getLinuxDoCreditAccount(options: LinuxDoCreditOptions): Pr
   const userId = readId(data.id);
   const username = readText(data.username);
   // Credit stores the Connect/Discourse user ID; usernames can be reassigned.
-  if (userId !== forumIdentity.userId || username !== forumIdentity.username) {
+  if (userId !== forumIdentity.userId || username.toLowerCase() !== forumIdentity.username.toLowerCase()) {
     throw new LinuxDoCreditError('identity-mismatch', 'LDC 登录的账号与当前 L 站账号不一致，请前往官网核对');
   }
   const account = {

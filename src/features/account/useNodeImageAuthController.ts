@@ -605,9 +605,14 @@ export function useNodeImageAuthController({
               return;
             }
             const runtime = readRuntime();
+            const ownerUsername = result.session.currentUser.username?.trim() || undefined;
             const active: ActiveNodeImageAuthFlow = {
               ...flow,
-              owner: { identityKey: siteSessionIdentityKey(result.session), sessionEpoch: runtime.sessionEpoch },
+              owner: {
+                identityKey: siteSessionIdentityKey(result.session),
+                sessionEpoch: runtime.sessionEpoch,
+                ...(ownerUsername ? { username: ownerUsername } : {})
+              },
               state: { phase: 'nodeimage-session' }
             };
             if (!nodeImageAuthOwnerIsCurrent(active, runtime, currentNodeImageApiKeyGeneration())) {
@@ -729,13 +734,15 @@ export function useNodeImageAuthController({
   const documentCommands = useMemo(
     () => ({
       fail: (message: string) => {
+        const reason = message.trim();
+        if (!reason) return;
         const current = hostRef.current;
         if (mountPermittedRef.current && current.phase === 'document' && current.document === mountedDocument) {
           failFlow(
             current.flow,
             current.flow.state.phase !== 'terminal' && nodeImageAuthFlowHasUncertainOutcome(current.flow.state)
               ? nodeImageAuthInterruptedMessage(current.flow.state)
-              : message
+              : reason
           );
         }
       },

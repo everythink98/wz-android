@@ -392,7 +392,7 @@ describe('Android reader data helpers', () => {
       }
     });
 
-    expect(data.followedUsers['nodeseek:48872']?.user).toMatchObject({ replyCount: 2 });
+    expect(data.followedUsers['nodeseek:48872']?.user.replyCount).toBeUndefined();
     expect(data.followedUsers['nodeseek:48872']?.user.topicCount).toBeUndefined();
     expect(data.followedUsers['nodeseek:48872']?.user.postCount).toBeUndefined();
     expect(data.followedUsers['yaohuo:7']?.user.postCount).toBe(4);

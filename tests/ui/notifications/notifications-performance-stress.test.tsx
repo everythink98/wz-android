@@ -232,6 +232,11 @@ describe('notification runtime repeated lifecycle pressure', () => {
       const fetcher = jest.fn<ReturnType<Fetcher>, Parameters<Fetcher>>(async (input, init) => {
         const url = new URL(input);
         if (source === 'linuxdo') {
+          if (url.pathname === '/session/current.json') {
+            expect(url.origin).toBe('https://linux.do');
+            expect(init?.method ?? 'GET').toBe('GET');
+            return response({ current_user: { username: 'alice', grouped_unread_notifications: { 2: 50 + id } } });
+          }
           if (url.pathname === '/chat/api/me/channels') {
             expect(url.origin).toBe('https://linux.do');
             expect(init?.method ?? 'GET').toBe('GET');
@@ -239,14 +244,10 @@ describe('notification runtime repeated lifecycle pressure', () => {
             return response({ direct_message_channels: [], public_channels: [] });
           }
           expect(url.origin + url.pathname).toBe('https://linux.do/notifications');
-          expect(url.searchParams.get('offset')).toBe('0');
+          expect(url.searchParams.has('offset')).toBe(false);
           expect(url.searchParams.get('limit')).toBe('60');
-          if (url.searchParams.get('filter') === 'unread') {
-            return response({ notifications: [], total_rows_notifications: 50 + id });
-          }
-          expect(url.searchParams.get('filter')).toBe('all');
+          expect(url.searchParams.has('filter')).toBe(false);
           const payload = {
-            total_rows_notifications: 4,
             notifications: [
               { id: id * 10 + 1, notification_type: 2, read: false, acting_user_name: `actor-${id}` },
               { id: id * 10 + 2, notification_type: 6, read: false, acting_user_name: `actor-${id}` },

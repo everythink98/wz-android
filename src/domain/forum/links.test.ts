@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { parseForumTopicDestination, parseInternalTopicOpenLink } from './links';
+import {
+  parseForumTopicDestination,
+  parseForumTopicLink,
+  parseForumUserLink,
+  parseInternalTopicOpenLink
+} from './links';
 
 describe('forum links', () => {
   it('locates numeric Discourse slugs and case-insensitive Yaohuo reply routes', () => {
@@ -105,4 +110,87 @@ describe('forum links', () => {
       expect(parseForumTopicDestination(`https://www.v2ex.com/t/789${hash}`)?.location).toBeUndefined();
     }
   );
+
+  it('maps all 12 live Yaohuo browse board names in topic links (#16)', () => {
+    const liveBoards = [
+      ['177', '妖火茶馆'],
+      ['213', '悬赏问答'],
+      ['201', '资源共享'],
+      ['197', '综合技术'],
+      ['204', '活动线报'],
+      ['203', '免流讨论'],
+      ['240', '贴图视频'],
+      ['299', '拼团互助'],
+      ['221', '站内活动'],
+      ['198', '投诉建议'],
+      ['199', '站务处理'],
+      ['288', '网站公告']
+    ] as const;
+    for (const [id, name] of liveBoards) {
+      expect(parseForumTopicLink(`https://www.yaohuo.me/bbs/book_view.aspx?id=42&classid=${id}`)).toMatchObject({
+        source: 'yaohuo',
+        id: '42',
+        categoryId: id,
+        category: name
+      });
+    }
+  });
+
+  it('hardens Yaohuo user links against id=0, conflicting params, and supports /userinfo/<id> (#28)', () => {
+    expect(parseForumUserLink('https://www.yaohuo.me/userinfo/30878')).toMatchObject({
+      source: 'yaohuo',
+      id: '30878',
+      url: 'https://www.yaohuo.me/bbs/userinfo.aspx?touserid=30878'
+    });
+    expect(parseForumUserLink('https://yaohuo.me/bbs/userinfo/30878')).toMatchObject({
+      source: 'yaohuo',
+      id: '30878',
+      url: 'https://www.yaohuo.me/bbs/userinfo.aspx?touserid=30878'
+    });
+    expect(parseForumUserLink('https://www.yaohuo.me/bbs/userinfo.aspx?touserid=30878&userid=30878')).toMatchObject({
+      source: 'yaohuo',
+      id: '30878'
+    });
+    expect(parseForumUserLink('https://www.yaohuo.me/bbs/userinfo.aspx?touserid=0')).toBeNull();
+    expect(parseForumUserLink('https://www.yaohuo.me/userinfo/0')).toBeNull();
+    expect(parseForumUserLink('https://www.yaohuo.me/bbs/userinfo.aspx?touserid=1&userid=2')).toBeNull();
+    expect(parseForumUserLink('https://www.yaohuo.me/bbs/userinfo.aspx?touserid=1&touserid=2')).toBeNull();
+    expect(parseForumUserLink('https://www.yaohuo.me/bbs/userinfo.aspx?touserid=1&userid=0')).toBeNull();
+    expect(parseForumUserLink('https://www.yaohuo.me/userinfo/1?touserid=2')).toBeNull();
+  });
+
+  it('recognizes Discourse /users and activity sub-routes plus V2EX member topics/replies links (P3-VX-4)', () => {
+    expect(parseForumUserLink('https://linux.do/users/alice')).toMatchObject({
+      source: 'linuxdo',
+      id: 'alice',
+      url: 'https://linux.do/u/alice'
+    });
+    expect(parseForumUserLink('https://linux.do/users/alice/summary')).toMatchObject({
+      source: 'linuxdo',
+      id: 'alice',
+      url: 'https://linux.do/u/alice'
+    });
+    expect(parseForumUserLink('https://linux.do/u/alice/activity/topics')).toMatchObject({
+      source: 'linuxdo',
+      id: 'alice',
+      url: 'https://linux.do/u/alice'
+    });
+    expect(parseForumUserLink('https://linux.do/users/alice/activity/replies')).toMatchObject({
+      source: 'linuxdo',
+      id: 'alice',
+      url: 'https://linux.do/u/alice'
+    });
+    expect(parseForumUserLink('https://linux.do/users/alice/preferences')).toBeNull();
+    expect(parseForumUserLink('https://www.v2ex.com/member/danbai/topics')).toMatchObject({
+      source: 'v2ex',
+      id: 'danbai',
+      url: 'https://www.v2ex.com/member/danbai'
+    });
+    expect(parseForumUserLink('https://www.v2ex.com/member/danbai/replies')).toMatchObject({
+      source: 'v2ex',
+      id: 'danbai',
+      url: 'https://www.v2ex.com/member/danbai'
+    });
+    expect(parseForumUserLink('https://www.v2ex.com/member/danbai/unknown')).toBeNull();
+  });
 });

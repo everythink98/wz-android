@@ -8911,4 +8911,58 @@ describe('Topic reply filters', () => {
     expect(view.getAllByText(/^reply-/)).toHaveLength(1);
     expect(view.getByText('1 条')).toBeTruthy();
   });
+
+  it('distinguishes incomplete linux.do Topic bookmarks (收藏待核对) from unbookmarked and valid bookmarks (#5)', async () => {
+    const onDiscourseBookmark = jest.fn();
+    const incompleteTopic: TopicDetail = {
+      ...topic,
+      source: 'linuxdo',
+      url: 'https://linux.do/t/900',
+      commentId: 1001,
+      bookmarked: true,
+      bookmarkId: undefined
+    };
+    const view = await render(
+      <TopicFilterHarness
+        canUseLinuxDoActions
+        selectedTopic={incompleteTopic}
+        topicDetail={incompleteTopic}
+        onDiscourseBookmark={onDiscourseBookmark}
+        decisionForOverride={(request) =>
+          request.action === 'bookmark' ? { allowed: true, reason: 'verify' } : { allowed: true, reason: 'allowed' }
+        }
+      />
+    );
+    expect(view.getByText('收藏待核对')).toBeTruthy();
+    expect(view.queryByText('收藏')).toBeNull();
+    const verifyButton = view.getByLabelText('核对收藏状态');
+    await fireEvent.press(verifyButton);
+    expect(onDiscourseBookmark).toHaveBeenCalledTimes(1);
+
+    const unbookmarkedTopic: TopicDetail = { ...incompleteTopic, bookmarked: false, bookmarkId: undefined };
+    await view.rerender(
+      <TopicFilterHarness
+        canUseLinuxDoActions
+        selectedTopic={unbookmarkedTopic}
+        topicDetail={unbookmarkedTopic}
+        onDiscourseBookmark={onDiscourseBookmark}
+        decisionForOverride={() => ({ allowed: true, reason: 'allowed' })}
+      />
+    );
+    expect(view.getByLabelText('收藏')).toBeTruthy();
+    expect(view.queryByText('收藏待核对')).toBeNull();
+
+    const validTopic: TopicDetail = { ...incompleteTopic, bookmarked: true, bookmarkId: 777 };
+    await view.rerender(
+      <TopicFilterHarness
+        canUseLinuxDoActions
+        selectedTopic={validTopic}
+        topicDetail={validTopic}
+        onDiscourseBookmark={onDiscourseBookmark}
+        decisionForOverride={() => ({ allowed: true, reason: 'allowed' })}
+      />
+    );
+    expect(view.getByLabelText('取消收藏')).toBeTruthy();
+    expect(view.queryByText('收藏待核对')).toBeNull();
+  });
 });

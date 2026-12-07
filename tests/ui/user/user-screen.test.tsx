@@ -6,6 +6,7 @@ import type { Topic, UserProfile, UserReference } from '@/domain/forum/models';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { UserScreen } from '@/features/user/UserScreen';
 import { createTopicListItemStateIndex } from '@/domain/forum/topicListItemState';
+import { getV2exUserReplies } from '@/sources/v2ex/account';
 
 const mockListRender = jest.fn<(props: Pick<FlatListProps<unknown>, 'data' | 'ListHeaderComponent'>) => void>();
 let mockListOffset = 0;
@@ -589,5 +590,38 @@ describe('User screen behavior', () => {
     expect(view.getByText('暂时无法刷新，请稍后重试。')).toBeTruthy();
     expect(view.getByLabelText('刷新').props.accessibilityState).toMatchObject({ busy: false, disabled: false });
     expect(view.queryByRole('status')).toBeNull();
+  });
+
+  it('displays trailing date parsed from live V2EX .dock_area replies without polluted category (#30, P3-VX-1)', async () => {
+    const v2exProfile: UserProfile = {
+      source: 'v2ex',
+      id: 'danbai',
+      username: 'danbai',
+      displayName: 'danbai',
+      url: 'https://www.v2ex.com/member/danbai',
+      topics: [],
+      replies: []
+    };
+    const parsed = await getV2exUserReplies(v2exProfile, {
+      fetcher: async () =>
+        new Response(
+          '<div class="dock_area"><table><tr><td class="flex-one-row">' +
+            '<span class="gray">回复了 qmjcxm 创建的主题 <span class="chevron">›</span> <a href="/t/1259869#reply20">V2EX 实测主题</a></span>' +
+            '<span class="fade">11 月 26 日</span></td></tr></table></div>' +
+            '<div class="inner"><div class="reply_content">V2EX 实测回复正文</div></div>'
+        )
+    });
+    const view = await render(
+      userScreen({
+        profile: { ...v2exProfile, replies: parsed.replies },
+        requestedUser: v2exProfile
+      })
+    );
+    await act(async () => {
+      fireEvent.press(view.getByText('回复'));
+    });
+    expect(view.getByText('danbai · 11 月 26 日')).toBeTruthy();
+    expect(view.getByText('V2EX 实测主题')).toBeTruthy();
+    expect(view.queryByText(/回复了 qmjcxm/)).toBeNull();
   });
 });

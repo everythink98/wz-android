@@ -12,7 +12,7 @@
 
 - **V2EX 公开只读**：无登录/通知/写操作；搜索经 SOV2EX（须隐私披露）。
 - **匿名 L/NS 搜索**：仅站点限定 Google Custom Tab；禁抓 HTML、隐藏 WebView、登录失效隐式降级、第三方域名 App Links/`intent-filter`。
-- **未核实写能力省略**：NodeSeek 删回复、妖火编回复/私信附件、L/妖火新建私信不提供；主帖编辑仅限本人帖。
+- **未核实写能力省略**：NodeSeek 删回复、妖火编回复、L/妖火新建私信不提供（妖火私信支持经 `aapi.helioho.st/upload.php` 传图插入 `[img]`，不含其他私信附件）；主帖编辑仅限本人帖。
 - **第三方隔离**：SOV2EX、NodeImage、妖火图床（`aapi.helioho.st/upload.php`）、LDC 等 401/错误不影响论坛登录态；禁自动点 OAuth 授权/条款/支付密码；图床结果未知禁切第二图床重传。
 - **不静默降级**：首页保完整卡片层级；净化后安全正文不因分类丢弃；单账号缺入口或空响应记 `NOT_VERIFIED`。
 

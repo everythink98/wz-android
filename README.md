@@ -69,7 +69,7 @@
 
 - 浏览与搜索：分类浏览（浏览与发帖分类独立映射），登录后支持原站分类搜索。
 - 互动与编辑：普通、悬赏、派币、投票、本地文件与外部资源等发帖，编辑本人主帖（含按权限追加悬赏），回复与删回复（不支持编辑回复），原站收藏与投票；专用 UBB 与表情编辑器，经第三方图床传图插入 UBB。
-- 消息与扩展：收件箱、系统、聊天（支持查看与回复已有消息，不支持新建私信与私信附件）。
+- 消息与扩展：收件箱、系统、聊天（支持查看与回复已有消息及经第三方图床传图，不支持新建私信）。
 
 </details>
 
@@ -85,7 +85,7 @@
 | **正文渲染** | 按站兼容表格、代码与终端多 Tab、ANSI 着色、MathJax SVG 公式、折叠引用、十图轮播与有界大图预览。 |
 | **外观字体** | 浅深主题，界面与阅读字号独立调节（85% 至 140%），可调行距、宽度、密度与未读红点；内置思源黑体，支持校验下载 4 款官方字体或导入本地字体。 |
 | **本地资料** | 本地收藏、关注用户与浏览历史（上限 5,000 条）存于本机 SQLite；支持启停与拖拽排序内容源，停用仅隐藏不删本地资料。 |
-| **草稿保护** | 发帖草稿按站点与账号隔离保存；写操作结果不明确时按 fail-closed 原则保留草稿，不盲目重试。 |
+| **草稿保护** | 发帖与编辑主帖草稿按站点与账号隔离存于本机 SQLite；楼层回复草稿仅保留在当前主题页内，离开后不持久化；写操作结果不明确时按 fail-closed 原则保留草稿，不盲目重试。 |
 | **代理备份** | 支持多套 HTTP / SOCKS5 代理配置，应用失败 fail-closed 不静默直连；支持不超过 5 MiB 的脱敏 JSON 导出与合并恢复。 |
 
 ## 安装与更新
@@ -107,13 +107,13 @@
 | **本地优先** | 无自建后端或云端账号，不提供云同步或服务端内容镜像。 |
 | **登录会话** | NodeSeek、linux.do、妖火的登录 Cookie 由 WebView 与 Android `CookieManager` 按站持有；App 仅在用户从账号中心主动按站清除时删除，原站亦可使会话过期。 |
 | **敏感配置** | NodeImage API Key、可选保存的账号凭据（支持时受 Android 用户身份认证保护）与代理配置存于 Android SecureStore。 |
-| **本机资料** | 本地收藏、关注、浏览历史与发帖草稿存于本机 SQLite。 |
+| **本机资料** | 本地收藏、关注、浏览历史以及发帖/编辑主帖草稿存于本机 SQLite；楼层回复草稿仅保留在当前主题页内，离开主题后不持久化。 |
 | **备份脱敏** | JSON 备份导出与恢复过滤 `Cookie`、`token`、`password`、`session`、`sid`、`csrf`、`proxy` 等敏感字段及私信记录。 |
 | **日志脱敏** | 诊断日志与网络日志采用白名单脱敏。 |
 | **后台通知** | 可选的 Android 后台摘要通知不包含帖子标题、正文或私信内容。 |
 
 <details>
-<summary><strong>展开第三方数据接收方明细（除四个原站外，共 8 项）</strong></summary>
+<summary><strong>展开第三方数据接收方明细（除四个原站外，共 9 项）</strong></summary>
 
 除 NodeSeek、linux.do、V2EX、妖火四个原站外，以下第三方服务会在对应功能触发时接收数据：
 
@@ -123,6 +123,7 @@
 | **妖火图床** | 访问 `aapi.helioho.st/upload.php`。妖火上传的图片发送给该第三方图床（单张上限 20 MiB），并在正文中插入返回的 UBB 链接。 |
 | **NodeImage** | 访问 `api.nodeimage.com`、`www.nodeimage.com`。NodeSeek 图片上传使用用户授权的 NodeImage API Key 将所选图片发送至 NodeImage。 |
 | **Google 搜索** | 访问 `www.google.com/search`。未登录 NodeSeek / linux.do 时，用户触发匿名搜索会在受控 Custom Tab 中将站点限定搜索词发送给 Google。 |
+| **Bilibili** | 访问 `player.bilibili.com`、`www.bilibili.com/blackboard/webplayer/mbplayer.html`。帖子正文包含受允许的 Bilibili 嵌入视频时，应用内 WebView 会加载播放器页面（禁用第三方 Cookie）。 |
 | **Cloudflare** | 访问 `challenges.cloudflare.com`。NodeSeek、linux.do 或 NodeImage 网页要求验证时，App 内 WebView 可加载 `challenges.cloudflare.com`。 |
 | **LINUX DO 生态** | linux.do 账号中心可读取等级（`connect.linux.do`）和积分（`credit.linux.do`）；站点验证页可能访问 `cdk.linux.do`，帖内红包页使用 `hb.lafi.sh`；认证材料按对应站点使用。 |
 | **GitHub** | 访问 `api.github.com`、`github.com`、`raw.githubusercontent.com`。App 启动后首次前台就绪时向 `api.github.com` 检查新版本；「关于阅坛」手动检查和下载 APK，或在「外观」下载可选官方字体时访问 `github.com` 或 `raw.githubusercontent.com`。 |

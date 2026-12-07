@@ -94,7 +94,11 @@ export function decideTopicAction({
   if (
     topic.closed &&
     (topic.source !== 'linuxdo' || topic.canCreatePost !== true) &&
-    (action === 'reply' || (action === 'upload' && !(topic.source === 'linuxdo' && reply?.canEdit === true)))
+    (action === 'reply' ||
+      (topic.source === 'nodeseek' && action === 'edit' && reply?.canEdit !== true) ||
+      (action === 'upload' &&
+        !(topic.source === 'linuxdo' && reply?.canEdit === true) &&
+        !(topic.source === 'nodeseek' && reply?.canEdit === true)))
   ) {
     return { allowed: false, reason: topic.source === 'yaohuo' ? 'topic-ended' : 'topic-closed' };
   }

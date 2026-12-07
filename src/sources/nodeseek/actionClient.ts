@@ -10,13 +10,11 @@ import { canContainCloudflareChallengePage } from '@/platform/network/cloudflare
 export const NODESEEK_ACTION_HEADERS = {
   accept: 'application/json, text/plain, */*',
   'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8',
-  'content-type': 'application/json',
   origin: NODESEEK_BASE_URL,
   referer: `${NODESEEK_BASE_URL}/`,
   'sec-fetch-dest': 'empty',
   'sec-fetch-mode': 'cors',
   'sec-fetch-site': 'same-origin',
-  'x-csrf-challenge': 'simple-token',
   'x-requested-with': 'XMLHttpRequest'
 };
 
@@ -145,6 +143,7 @@ export async function runNodeSeekAction({
 }) {
   const cleanUserAgent = (await resolveWebViewUserAgent(userAgent, signal)).trim();
 
+  const hasBody = typeof request.body === 'string' && request.body.length > 0;
   const url = `${NODESEEK_BASE_URL}${request.path}`;
   const response = await fetchWithTimeout(
     url,
@@ -153,10 +152,11 @@ export async function runNodeSeekAction({
         method: request.method,
         headers: {
           ...NODESEEK_ACTION_HEADERS,
+          ...(hasBody ? { 'content-type': 'application/json', 'x-csrf-challenge': 'simple-token' } : {}),
           ...request.headers,
           ...(cleanUserAgent ? { 'user-agent': cleanUserAgent } : {})
         },
-        body: request.body
+        body: hasBody ? request.body : undefined
       },
       { owner: 'write', priority: 'write' }
     ),

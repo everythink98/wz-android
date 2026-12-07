@@ -29,9 +29,13 @@ describe('NodeSeek topic creation', () => {
         ]
       })
     ).toString('base64');
-    const fetcher = vi.fn(async () => new Response(`<script>decode('${config}')</script>`));
-    expect(await loadNodeSeekTopicCreationContext({ fetcher, userAgent: 'test' })).toMatchObject({
-      categories: [{ id: 'tech', name: '技术' }],
+    const fetcher = vi.fn(
+      async () => new Response(`<script>decode('${config}')</script><input name="title" minlength="5" maxlength="80">`)
+    );
+    const context = await loadNodeSeekTopicCreationContext({ fetcher, userAgent: 'test' });
+    expect(context).toEqual({
+      source: 'nodeseek',
+      categories: [{ source: 'nodeseek', id: 'tech', name: '技术' }],
       ranks: [0, 1, 2, 255],
       insideFee: 5
     });

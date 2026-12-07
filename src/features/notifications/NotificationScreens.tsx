@@ -1051,6 +1051,7 @@ export function NotificationDetailScreen({
   onPrivateVisiblePosts,
   nodeSeekMemberId,
   replyBusy = false,
+  replyUploading = false,
   replyCloseRequestRef,
   pendingReplyTarget,
   replySessionEpoch,
@@ -1058,6 +1059,7 @@ export function NotificationDetailScreen({
   replyPendingNodeSeekPolls = [],
   replyError,
   replyStatus,
+  pendingReplyImageMarkup,
   replyVisible = false,
   historyBusy = false,
   historyError,
@@ -1086,7 +1088,9 @@ export function NotificationDetailScreen({
   onResolveLinuxDoUpload,
   onLoadLinuxDoTemplates,
   onUseLinuxDoTemplate,
-  onUploadReplyImage
+  onUploadReplyImage,
+  onInsertPendingReplyImage,
+  onDismissPendingReplyImage
 }: {
   actorUser?: UserReference;
   actorInHeader?: boolean;
@@ -1104,18 +1108,21 @@ export function NotificationDetailScreen({
   onPrivateVisiblePosts?: (floors: readonly number[]) => void;
   nodeSeekMemberId?: string;
   replyBusy?: boolean;
+  replyUploading?: boolean;
   replyCloseRequestRef?: Ref<ComposerCloseRequest>;
   pendingReplyTarget?: {
     id: string;
     source: ForumNotification['source'];
     format: 'markdown' | 'plain-text';
     disabledReason: string;
+    maxLength?: number;
   };
   replySessionEpoch?: number;
   replyContent?: string;
   replyPendingNodeSeekPolls?: PendingNodeSeekPoll[];
   replyError?: string;
   replyStatus?: string;
+  pendingReplyImageMarkup?: string | null;
   replyVisible?: boolean;
   historyBusy?: boolean;
   historyError?: string;
@@ -1144,7 +1151,9 @@ export function NotificationDetailScreen({
   onResolveLinuxDoUpload?: (shortUrl: string) => Promise<string>;
   onLoadLinuxDoTemplates?: () => Promise<LinuxDoTemplate[]>;
   onUseLinuxDoTemplate?: (id: string) => Promise<void>;
-  onUploadReplyImage?: () => unknown;
+  onUploadReplyImage?: (selection?: { start: number; end: number }) => unknown;
+  onInsertPendingReplyImage?: (selection?: { start: number; end: number }) => unknown;
+  onDismissPendingReplyImage?: () => void;
 }) {
   const [replyDismissal] = useState(createComposerDismissal);
   const onPageLayout = useStartupPageLayout();
@@ -1342,6 +1351,7 @@ export function NotificationDetailScreen({
       key="message-composer"
       editorEpoch={replySessionEpoch}
       busy={replyBusy}
+      uploadingImage={replyUploading}
       closeRequestRef={replyCloseRequestRef}
       content={replyContent}
       conversationId={composerTarget.id}
@@ -1350,11 +1360,13 @@ export function NotificationDetailScreen({
       discourseEmojiUrls={discourseEmojiUrls}
       error={replyError}
       format={composerTarget.format}
+      maxLength={composerTarget.maxLength}
       nodeSeekMemberId={nodeSeekMemberId}
       pendingNodeSeekPolls={replyPendingNodeSeekPolls}
       routeActive={routeActive}
       source={composerTarget.source}
       status={replyStatus}
+      pendingImageMarkup={pendingReplyImageMarkup}
       visible={replyVisible}
       onBackAfterClose={onBackAfterReplyClose}
       onChangeContent={onReplyContentChange}
@@ -1365,7 +1377,22 @@ export function NotificationDetailScreen({
       onResolveLinuxDoUpload={onResolveLinuxDoUpload}
       onLoadLinuxDoTemplates={onLoadLinuxDoTemplates}
       onUseLinuxDoTemplate={onUseLinuxDoTemplate}
-      onUploadImage={composerTarget.format === 'markdown' ? onUploadReplyImage : undefined}
+      onUploadImage={
+        composerTarget.format === 'markdown' ||
+        (composerTarget.source === 'yaohuo' && composerTarget.format === 'plain-text')
+          ? onUploadReplyImage
+          : undefined
+      }
+      onInsertPendingImage={
+        composerTarget.source === 'yaohuo' && composerTarget.format === 'plain-text'
+          ? onInsertPendingReplyImage
+          : undefined
+      }
+      onDismissPendingImage={
+        composerTarget.source === 'yaohuo' && composerTarget.format === 'plain-text'
+          ? onDismissPendingReplyImage
+          : undefined
+      }
     />
   ) : null;
   if (loading && !detail) {

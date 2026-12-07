@@ -273,6 +273,20 @@ describe('reply image upload helpers', () => {
   });
 
   it('rejects non-images and oversized files', () => {
+    expect(
+      normalizeReplyImageAsset({
+        uri: 'file:///cache/photo.avif',
+        name: '',
+        mimeType: '',
+        size: 1024
+      })
+    ).toEqual({
+      uri: 'file:///cache/photo.avif',
+      name: 'photo.avif',
+      mimeType: 'image/avif',
+      size: 1024
+    });
+
     expect(() =>
       normalizeReplyImageAsset({
         uri: 'file:///cache/file.txt',

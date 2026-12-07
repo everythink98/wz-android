@@ -1,4 +1,4 @@
-import { YAOHUO_BASE_URL } from './protocol';
+import { YAOHUO_BASE_URL, isYaohuoHost } from './protocol';
 
 export interface YaohuoActionRequest {
   path: string;
@@ -7,22 +7,36 @@ export interface YaohuoActionRequest {
   body?: string;
 }
 
+export const YAOHUO_MESSAGE_MAX_LENGTH = 2000;
+
 export function buildYaohuoMessageReplyRequest({
   content,
   fields,
-  path = '/bbs/messagelist_add.aspx'
+  path = '/bbs/messagelist_add.aspx',
+  ajax = true,
+  referer
 }: {
   content: string;
   fields: Record<string, string>;
   path?: string;
+  ajax?: boolean;
+  referer?: string;
 }): YaohuoActionRequest {
+  const normalized = normalizeYaohuoContent(content);
+  if (normalized.replace(/\r\n/g, '\n').length > YAOHUO_MESSAGE_MAX_LENGTH) {
+    throw new Error(`妖火私信内容不能超过 ${YAOHUO_MESSAGE_MAX_LENGTH} 字`);
+  }
   const params = new URLSearchParams(fields);
-  params.set('content', normalizeYaohuoContent(content));
-  params.set('ajax', '1');
+  params.set('content', normalized);
+  if (ajax) params.set('ajax', '1');
+  else params.delete('ajax');
   return {
     path,
     method: 'POST',
-    headers: { 'content-type': 'application/x-www-form-urlencoded; charset=UTF-8' },
+    headers: {
+      'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
+      ...(referer ? { referer } : {})
+    },
     body: params.toString()
   };
 }
@@ -51,11 +65,11 @@ function normalizeYaohuoContent(content: string) {
   return cleanRequiredText(content, '请输入回复内容').replace(/\r?\n/g, '\r\n');
 }
 
-function appendIfPresent(params: URLSearchParams, key: string, value?: string | number) {
-  const text = String(value ?? '').trim();
-  if (text) {
-    params.set(key, text);
-  }
+function normalizeYaohuoReplyContent(content: string) {
+  return cleanRequiredText(content, '请输入回复内容')
+    .replace(/\r\n?/g, '\n')
+    .replace(/\n/g, '[br]')
+    .replace(/\$\(/g, '$ (');
 }
 
 type YaohuoDeleteTarget = { topicId: string; replyId?: string };
@@ -68,12 +82,11 @@ function yaohuoDeleteUrl(deletePath: string, expected?: YaohuoDeleteTarget) {
   } catch {
     throw new Error('妖火删除链接不正确');
   }
-  const host = url.hostname.toLowerCase();
   if (
     !['http:', 'https:'].includes(url.protocol) ||
     url.username ||
     url.password ||
-    host !== 'www.yaohuo.me' ||
+    !isYaohuoHost(url.hostname) ||
     !/^\/bbs\/book_re_del\.aspx$/i.test(url.pathname)
   ) {
     throw new Error('妖火删除链接不正确');
@@ -93,6 +106,7 @@ function yaohuoDeleteUrl(deletePath: string, expected?: YaohuoDeleteTarget) {
   if (expected && (topicId !== expected.topicId || (expected.replyId !== undefined && replyId !== expected.replyId))) {
     throw new Error('妖火删除目标与当前回复不一致');
   }
+  url.searchParams.delete('sid');
   url.protocol = 'https:';
   url.hostname = 'www.yaohuo.me';
   return { url, topicId, replyId };
@@ -132,8 +146,7 @@ export function buildYaohuoReplyRequest({
   content,
   face,
   replyFloor,
-  toUserId,
-  sid
+  toUserId
 }: {
   topicId: string | number;
   classId?: string | number;
@@ -146,15 +159,14 @@ export function buildYaohuoReplyRequest({
   const params = new URLSearchParams({
     face: String(face ?? '').trim(),
     sendmsg: '0',
-    content: normalizeYaohuoContent(content),
+    content: normalizeYaohuoReplyContent(content),
     action: 'add',
     id: cleanPositiveInteger(topicId, '帖子 id'),
     siteid: '1000',
     lpage: '1',
-    g: replyFloor && toUserId ? '发表回复' : '快速回复'
+    g: '快速回复'
   });
   if (classId !== undefined) params.set('classid', cleanPositiveInteger(classId, '分区 id'));
-  appendIfPresent(params, 'sid', sid);
   if (Boolean(replyFloor) !== Boolean(toUserId)) throw new Error('妖火定向回复目标不完整');
   if (replyFloor && toUserId) {
     params.set('reply', cleanPositiveInteger(replyFloor, '楼层'));
@@ -173,15 +185,13 @@ export function buildYaohuoReplyRequest({
 
 export function buildYaohuoDeleteReplyRequest({
   deletePath,
-  expectedTopicId,
-  sid
+  expectedTopicId
 }: {
   deletePath: string;
   expectedTopicId: string;
   sid?: string;
 }): YaohuoActionRequest {
   const { url } = yaohuoDeleteUrl(deletePath, { topicId: expectedTopicId });
-  appendIfPresent(url.searchParams, 'sid', sid);
   return {
     path: `${url.pathname}${url.search}`,
     method: 'GET',
@@ -203,9 +213,13 @@ export function buildYaohuoFavoriteRequest({
     id: cleanPositiveInteger(topicId, '帖子 id')
   });
   return {
-    path: `/bbs/Share.aspx?${params.toString()}`,
-    method: 'GET',
-    headers: {}
+    path: '/bbs/Share.aspx?format=json',
+    method: 'POST',
+    headers: {
+      accept: 'application/json',
+      'content-type': 'application/x-www-form-urlencoded; charset=UTF-8'
+    },
+    body: params.toString()
   };
 }
 

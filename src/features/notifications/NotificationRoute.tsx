@@ -1527,8 +1527,10 @@ function EnabledNotificationDetailRoute({
   const [markMessage, setMarkMessage] = useState('');
 
   const [replyContent, setReplyContent] = useState('');
+  const replyContentRef = useRef('');
   const replyDraftRevisionRef = useRef(0);
   const [replyPendingNodeSeekPolls, setReplyPendingNodeSeekPolls] = useState<PendingNodeSeekPoll[]>([]);
+  const [pendingUploadedImage, setPendingUploadedImage] = useState<string | null>(null);
   const [replyError, setReplyError] = useState('');
   const [replyStatus, setReplyStatus] = useState('');
   const [openReplyFormat, setOpenReplyFormat] = useState<NonNullable<NotificationDetail['reply']>['format'] | null>(
@@ -1558,6 +1560,7 @@ function EnabledNotificationDetailRoute({
   );
   const {
     busy: replyBusy,
+    uploading: replyUploading,
     hasOperation: hasReplyOperation,
     isSending: isReplySending,
     owns: ownsReply,
@@ -1578,6 +1581,7 @@ function EnabledNotificationDetailRoute({
     (content: string) => {
       cancelChangedDraft(content);
       replyDraftRevisionRef.current += 1;
+      replyContentRef.current = content;
       setReplyContent(content);
     },
     [cancelChangedDraft]
@@ -2102,6 +2106,7 @@ function EnabledNotificationDetailRoute({
       cancelReply();
       composerControllersRef.current.forEach((controller) => controller.abort());
       composerControllersRef.current.clear();
+      setPendingUploadedImage(null);
     },
     [cancelReply, identityKey, item.id]
   );
@@ -2118,9 +2123,11 @@ function EnabledNotificationDetailRoute({
     composerControllersRef.current.clear();
     if (currentIdentityKey !== identityKey && !linuxDoPrivateTopic) {
       forgetUncertainReplies();
+      replyContentRef.current = '';
       setReplyContent('');
       setReplyPendingNodeSeekPolls([]);
     }
+    setPendingUploadedImage(null);
     setReplyError('');
     setReplyStatus('');
     setOpenReplyFormat(null);
@@ -2478,8 +2485,10 @@ function EnabledNotificationDetailRoute({
               if (!isCurrent() || (!settleSubmission && replyDraftRevisionRef.current !== submittedDraftRevision))
                 return false;
               replyDraftRevisionRef.current += 1;
+              replyContentRef.current = '';
               setReplyContent('');
               setReplyPendingNodeSeekPolls([]);
+              setPendingUploadedImage(null);
               setReplyStatus('');
               setOpenReplyFormat(null);
               return true;
@@ -2583,112 +2592,160 @@ function EnabledNotificationDetailRoute({
       runAfterReplyClose
     ]
   );
-  const uploadReplyImage = useCallback(async () => {
-    const ownsFocus = () => routeFocused && (navigation.isFocused?.() ?? true) && focusManager.isFocused();
-    if (
-      !ownsFocus() ||
-      !canAccessSource ||
-      hasReplyOperation() ||
-      detailQuery.data?.reply?.format !== 'markdown' ||
-      detailQuery.data.reply.disabledReason ||
-      item.source === 'yaohuo'
-    ) {
-      return undefined;
-    }
-    const run = beginReplyUpload({ identityKey, itemId: item.id, replySessionEpoch });
-    if (!run) return undefined;
-    const { controller } = run;
-    const stopRoute = navigation.addListener?.('blur', () => controller.abort());
-    const stopPreparing = focusManager.subscribe((focused) => {
-      if (!focused) controller.abort();
-    });
+  const applyYaohuoUploadedImage = useCallback(
+    (markup: string, selection?: { start: number; end: number }) => {
+      const current = replyContentRef.current;
+      const start = selection ? Math.max(0, Math.min(selection.start, current.length)) : current.length;
+      const end = selection ? Math.max(start, Math.min(selection.end, current.length)) : current.length;
+      const next = `${current.slice(0, start)}${markup}${current.slice(end)}`;
+      const maxLength = detailQuery.data?.reply?.maxLength;
+      if (maxLength && next.replace(/\r\n?/g, '\n').length > maxLength) {
+        setPendingUploadedImage(markup);
+        setReplyError('');
+        setReplyStatus(`图片已上传，正文超出 ${maxLength} 字暂未插入`);
+        return undefined;
+      }
+      changeReplyContent(next);
+      setPendingUploadedImage(null);
+      setReplyError('');
+      setReplyStatus('图片已插入草稿');
+      return { cursor: start + markup.length };
+    },
+    [changeReplyContent, detailQuery.data?.reply?.maxLength]
+  );
+  const insertPendingUploadedImage = useCallback(
+    (selection?: { start: number; end: number }) => {
+      if (!pendingUploadedImage) return undefined;
+      return applyYaohuoUploadedImage(pendingUploadedImage, selection);
+    },
+    [applyYaohuoUploadedImage, pendingUploadedImage]
+  );
+  const dismissPendingUploadedImage = useCallback(() => {
+    setPendingUploadedImage(null);
     setReplyError('');
     setReplyStatus('');
-    try {
-      const ticket = await runtime.composer.ensureWritableSession(item.source);
-      let nodeImageGeneration: number | undefined;
-      const assertCurrent = () => {
-        if (
-          controller.signal.aborted ||
-          ticket.identityKey !== identityKey ||
-          !runtime.composer.isWritableSessionTicketCurrent(ticket)
-        ) {
-          const error = new Error('账号状态已变化');
-          error.name = 'AbortError';
-          throw error;
-        }
-        if (nodeImageGeneration !== undefined && nodeImageGeneration !== currentNodeImageApiKeyGeneration()) {
-          throw Object.assign(new Error('NodeImage 凭据已变化'), { reason: 'stale' });
-        }
-      };
-      assertCurrent();
-      if (!ownsFocus()) return undefined;
-      let nodeImageApiKey: string | undefined;
-      if (item.source === 'nodeseek') {
-        nodeImageApiKey = (await runtime.composer.ensureNodeImageApiKey()) || undefined;
-        assertCurrent();
-        nodeImageGeneration = currentNodeImageApiKeyGeneration();
-        if (!nodeImageApiKey) {
-          throw new Error('NodeImage API Key 不可用，请到账号中心重新获取授权或手动粘贴');
-        }
+  }, []);
+  const uploadReplyImage = useCallback(
+    async (selection?: { start: number; end: number }) => {
+      const ownsFocus = () => routeFocused && (navigation.isFocused?.() ?? true) && focusManager.isFocused();
+      const replyFormat = detailQuery.data?.reply?.format;
+      const supportsImageUpload =
+        replyFormat === 'markdown' || (item.source === 'yaohuo' && replyFormat === 'plain-text');
+      if (
+        !ownsFocus() ||
+        !canAccessSource ||
+        hasReplyOperation() ||
+        !supportsImageUpload ||
+        detailQuery.data?.reply?.disabledReason
+      ) {
+        return undefined;
       }
-      if (!ownsFocus()) return undefined;
-      stopPreparing();
-      return await withPickedAttachmentCopies(
-        { type: 'image/*', maxFiles: 1, maxBytes: MAX_REPLY_IMAGE_UPLOAD_BYTES },
-        async (picked) => {
+      const startedRevision = replyDraftRevisionRef.current;
+      const run = beginReplyUpload({ identityKey, itemId: item.id, replySessionEpoch });
+      if (!run) return undefined;
+      const { controller } = run;
+      const stopRoute = navigation.addListener?.('blur', () => controller.abort());
+      const stopPreparing = focusManager.subscribe((focused) => {
+        if (!focused) controller.abort();
+      });
+      setReplyError('');
+      setReplyStatus('');
+      try {
+        const ticket = await runtime.composer.ensureWritableSession(item.source);
+        let nodeImageGeneration: number | undefined;
+        const assertCurrent = () => {
+          if (
+            controller.signal.aborted ||
+            ticket.identityKey !== identityKey ||
+            !runtime.composer.isWritableSessionTicketCurrent(ticket)
+          ) {
+            const error = new Error('账号状态已变化');
+            error.name = 'AbortError';
+            throw error;
+          }
+          if (nodeImageGeneration !== undefined && nodeImageGeneration !== currentNodeImageApiKeyGeneration()) {
+            throw Object.assign(new Error('NodeImage 凭据已变化'), { reason: 'stale' });
+          }
+        };
+        assertCurrent();
+        if (!ownsFocus()) return undefined;
+        let nodeImageApiKey: string | undefined;
+        if (item.source === 'nodeseek') {
+          nodeImageApiKey = (await runtime.composer.ensureNodeImageApiKey()) || undefined;
           assertCurrent();
-          if (!ownsFocus() || picked.canceled || !picked.assets?.[0]) return undefined;
-          const file = normalizeReplyImageAsset(picked.assets[0]);
-          const result = await gateway.uploadReplyImage(item.source, {
-            expectedIdentityKey: identityKey,
-            ...(item.source === 'linuxdo' && item.target.type === 'private-conversation'
-              ? { privateConversationId: item.target.conversationId, expectedSessionEpoch: ticket.sessionEpoch }
-              : {}),
-            file,
-            nodeImageApiKey,
-            beforeSend: assertCurrent,
-            signal: controller.signal
-          });
-          assertCurrent();
-          setReplyStatus('图片已插入草稿');
-          return result.markup;
+          nodeImageGeneration = currentNodeImageApiKeyGeneration();
+          if (!nodeImageApiKey) {
+            throw new Error('NodeImage API Key 不可用，请到账号中心重新获取授权或手动粘贴');
+          }
         }
-      );
-    } catch (error) {
-      if (controller.signal.aborted || (error instanceof Error && error.name === 'AbortError')) return undefined;
-      if (linuxDoPrivateTopic && isRecord(error) && error.reason === 'private-topic-now-public')
-        void detailQuery.refetch();
-      showDetailVerification(error);
-      setReplyError(
-        isNodeImageApiKeyExpiredError(error)
-          ? 'NodeImage API Key 不可用，请到账号中心重新获取授权或手动粘贴'
-          : errorMessage(error)
-      );
-      return undefined;
-    } finally {
-      stopPreparing();
-      stopRoute?.();
-      finishReply(controller);
-    }
-  }, [
-    canAccessSource,
-    detailQuery,
-    gateway,
-    identityKey,
-    item.source,
-    item.target,
-    linuxDoPrivateTopic,
-    runtime.composer,
-    hasReplyOperation,
-    beginReplyUpload,
-    finishReply,
-    navigation,
-    routeFocused,
-    showDetailVerification,
-    item.id,
-    replySessionEpoch
-  ]);
+        if (!ownsFocus()) return undefined;
+        stopPreparing();
+        return await withPickedAttachmentCopies(
+          { type: 'image/*', maxFiles: 1, maxBytes: MAX_REPLY_IMAGE_UPLOAD_BYTES },
+          async (picked) => {
+            assertCurrent();
+            if (!ownsFocus() || picked.canceled || !picked.assets?.[0]) return undefined;
+            const file = normalizeReplyImageAsset(picked.assets[0]);
+            const result = await gateway.uploadReplyImage(item.source, {
+              expectedIdentityKey: identityKey,
+              ...(item.source === 'linuxdo' && item.target.type === 'private-conversation'
+                ? { privateConversationId: item.target.conversationId, expectedSessionEpoch: ticket.sessionEpoch }
+                : {}),
+              file,
+              nodeImageApiKey,
+              beforeSend: assertCurrent,
+              signal: controller.signal
+            });
+            assertCurrent();
+            if (item.source === 'yaohuo') {
+              if (replyDraftRevisionRef.current !== startedRevision) {
+                setPendingUploadedImage(result.markup);
+                setReplyStatus('图片已上传，正文已变化暂未插入');
+                return undefined;
+              }
+              return applyYaohuoUploadedImage(result.markup, selection);
+            }
+            setReplyStatus('图片已插入草稿');
+            return result.markup;
+          }
+        );
+      } catch (error) {
+        if (controller.signal.aborted || (error instanceof Error && error.name === 'AbortError')) return undefined;
+        if (linuxDoPrivateTopic && isRecord(error) && error.reason === 'private-topic-now-public')
+          void detailQuery.refetch();
+        showDetailVerification(error);
+        setReplyError(
+          isNodeImageApiKeyExpiredError(error)
+            ? 'NodeImage API Key 不可用，请到账号中心重新获取授权或手动粘贴'
+            : errorMessage(error)
+        );
+        return undefined;
+      } finally {
+        stopPreparing();
+        stopRoute?.();
+        finishReply(controller);
+      }
+    },
+    [
+      applyYaohuoUploadedImage,
+      canAccessSource,
+      detailQuery,
+      gateway,
+      identityKey,
+      item.source,
+      item.target,
+      linuxDoPrivateTopic,
+      runtime.composer,
+      hasReplyOperation,
+      beginReplyUpload,
+      finishReply,
+      navigation,
+      routeFocused,
+      showDetailVerification,
+      item.id,
+      replySessionEpoch
+    ]
+  );
   const openTopic = useLatestCallback((linkedTopic?: Topic, linkedLocation?: TopicLocationTarget) => {
     if (!navigation.isFocused()) return;
     const topic = linkedTopic || targetTopic;
@@ -2731,6 +2788,7 @@ function EnabledNotificationDetailRoute({
           : undefined
       }
       replyBusy={replyBusy}
+      replyUploading={replyUploading}
       replyCloseRequestRef={replyCloseRequest}
       pendingReplyTarget={
         canAccessSource && openReplyFormat
@@ -2743,6 +2801,7 @@ function EnabledNotificationDetailRoute({
       discourseEmojiUrls={discourseEmojiUrls}
       replyError={replyError}
       replyStatus={replyStatus}
+      pendingReplyImageMarkup={pendingUploadedImage}
       replyVisible={replyVisible}
       historyBusy={historyBusy}
       historyError={historyError}
@@ -2789,7 +2848,10 @@ function EnabledNotificationDetailRoute({
         setReplyStatus('');
         setOpenReplyFormat(detailQuery.data?.reply?.format ?? null);
       }}
-      onReplyClose={() => setOpenReplyFormat(null)}
+      onReplyClose={() => {
+        setReplyStatus('');
+        setOpenReplyFormat(null);
+      }}
       onBackAfterReplyClose={() => {
         if (navigation.isFocused()) navigation.goBack();
       }}
@@ -2803,6 +2865,8 @@ function EnabledNotificationDetailRoute({
       onLoadLinuxDoTemplates={item.source === 'linuxdo' ? loadLinuxDoTemplates : undefined}
       onUseLinuxDoTemplate={item.source === 'linuxdo' ? useLinuxDoTemplate : undefined}
       onUploadReplyImage={uploadReplyImage}
+      onInsertPendingReplyImage={item.source === 'yaohuo' ? insertPendingUploadedImage : undefined}
+      onDismissPendingReplyImage={item.source === 'yaohuo' ? dismissPendingUploadedImage : undefined}
     />
   );
   return (

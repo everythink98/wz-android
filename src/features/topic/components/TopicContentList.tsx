@@ -2085,10 +2085,12 @@ export const TopicContentList = memo(function TopicContentList({
                     <DetailActionButton
                       active={Boolean(topic?.bookmarked)}
                       tone="favorite"
-                      accessibilityLabel={topic?.bookmarked ? '取消收藏' : '收藏'}
+                      accessibilityLabel={
+                        bookmarkDecision.reason === 'verify' ? '核对收藏状态' : topic?.bookmarked ? '取消收藏' : '收藏'
+                      }
                       icon={Bookmark}
                       activeIcon={BookmarkCheck}
-                      label="收藏"
+                      label={bookmarkDecision.reason === 'verify' ? '收藏待核对' : '收藏'}
                       pending={bookmarkDecision.reason === 'pending'}
                       styles={styles}
                       theme={theme}

@@ -340,6 +340,14 @@ describe('LDC account and transaction reads', () => {
     expect(fetcher).not.toHaveBeenCalled();
   });
 
+  it('accepts case-variant Discourse usernames between forum session, options, and Credit (P3-LD-4)', async () => {
+    const fetcher = fetchCredit(json({ ...account, username: 'Alice' }), { id: 42, username: 'ALICE' });
+    await expect(getLinuxDoCreditAccount({ userId: 'alice', username: 'alice', fetcher })).resolves.toMatchObject({
+      userId: '42',
+      username: 'Alice'
+    });
+  });
+
   it('stops before the next request when the owner cancels after identity verification', async () => {
     const controller = new AbortController();
     const fetcher = vi.fn<Fetcher>().mockImplementation(async () => {

@@ -9,13 +9,7 @@ export function isYaohuoLoginUrl(value: string) {
   try {
     const actual = new URL(value);
     const expected = new URL(YAOHUO_LOGIN_URL);
-    if (
-      actual.origin !== expected.origin ||
-      actual.username ||
-      actual.password ||
-      actual.pathname.toLowerCase() !== expected.pathname
-    )
-      return false;
+    if (!isYaohuoRequestUrl(actual.href) || actual.pathname.toLowerCase() !== expected.pathname) return false;
     const siteIds = [...actual.searchParams].filter(([name]) => name.toLowerCase() === 'siteid');
     return siteIds.length === 1 && siteIds[0]?.[1] === expected.searchParams.get('siteid');
   } catch {
@@ -38,9 +32,9 @@ export const YAOHUO_CATEGORIES: Category[] = [
   { source: 'yaohuo', id: '288', name: '网站公告' }
 ];
 
-function isYaohuoHost(hostname: string) {
+export function isYaohuoHost(hostname: string) {
   const host = hostname.toLowerCase();
-  return host === 'www.yaohuo.me';
+  return host === 'www.yaohuo.me' || host === 'yaohuo.me';
 }
 
 function normalizeYaohuoUrl(url: URL) {
@@ -98,11 +92,7 @@ export function yaohuoBoardFromListLink(href: string, baseUrl = YAOHUO_BASE_URL)
   if (!isYaohuoRequestUrl(href, baseUrl)) return undefined;
   const url = new URL(href, baseUrl);
   const id = queryValue(url, 'classid');
-  return url.origin === new URL(YAOHUO_BASE_URL).origin &&
-    /^\/bbs\/book_list\.aspx$/i.test(url.pathname) &&
-    /^[1-9]\d*$/.test(id)
-    ? id
-    : undefined;
+  return /^\/bbs\/book_list\.aspx$/i.test(url.pathname) && /^[1-9]\d*$/.test(id) ? id : undefined;
 }
 
 export function extractYaohuoUserIdFromHref(href?: string) {
@@ -148,11 +138,18 @@ export function nextYaohuoPage(
   if (!itemCount) {
     return null;
   }
-  const next = nextYaohuoPageHref(root, acceptsHref).match(/[?&]page=(\d+)/i)?.[1];
-  if (next && Number(next) > 0) {
-    return Number(next);
+  const candidates = yaohuoNextPageLinks(root)
+    .filter((href) => /[?&]page=\d+/i.test(href) && (!acceptsHref || acceptsHref(href)))
+    .map((href) => Number(href.match(/[?&]page=(\d+)/i)?.[1]))
+    .filter((candidate) => Number.isSafeInteger(candidate) && candidate > 0);
+  const forwardOrRepeated = candidates.find((candidate) => candidate >= page);
+  if (forwardOrRepeated !== undefined) {
+    return forwardOrRepeated;
   }
-  return !acceptsHref || !nextYaohuoPageHref(root) ? yaohuoNextPageFromTotal(root, page, limit) : null;
+  if (candidates.length > 0) {
+    return null;
+  }
+  return yaohuoNextPageFromTotal(root, page, limit);
 }
 
 function yaohuoNextPageFromTotal(root: ReturnType<typeof parseHtml>, page: number, limit: number) {
@@ -160,6 +157,22 @@ function yaohuoNextPageFromTotal(root: ReturnType<typeof parseHtml>, page: numbe
     root.querySelector('input[name="getTotal"], input#Action_getTotal')?.getAttribute('value')
   );
   return total && total > page * limit ? page + 1 : null;
+}
+
+export function yaohuoReportedTotalPages(root: ReturnType<typeof parseHtml>, currentPage: number) {
+  const containers = root
+    .querySelectorAll('.showpage, .modern-pagination-container, .post-pagination, .pagination, .pager')
+    .filter((node) => !node.closest('.bbscontent, .recontent, .post-content, .list-reply, .listdata, blockquote'));
+  for (const node of containers) {
+    const match = elementText(node).match(/第?\s*(\d+)\s*\/\s*(\d+)\s*页/);
+    if (!match) continue;
+    const reportedPage = parsePositiveInteger(match[1]);
+    const totalPages = parsePositiveInteger(match[2]);
+    if (reportedPage === currentPage && totalPages > 0) {
+      return totalPages;
+    }
+  }
+  return undefined;
 }
 
 export function queryValue(url: URL, name: string) {
@@ -174,6 +187,13 @@ export function queryValue(url: URL, name: string) {
 export function matchesYaohuoParameter(params: URLSearchParams, name: string, value: string, optional = false) {
   const values = [...params].filter(([key]) => key.toLowerCase() === name).map(([, actual]) => actual);
   return (optional && values.length === 0) || (values.length === 1 && values[0] === value);
+}
+
+export function hasYaohuoRequiresCaptchaScript(root: ReturnType<typeof parseHtml>) {
+  return root.querySelectorAll('script').some((script) => {
+    if (script.closest('.bbscontent, .recontent, blockquote')) return false;
+    return /\bwindow\.REQUIRES_CAPTCHA\s*=\s*true\b/i.test(script.textContent || '');
+  });
 }
 
 export function yaohuoReplyForm(
@@ -195,6 +215,21 @@ export function yaohuoReplyForm(
         const name = input.getAttribute('name');
         if (name && !input.hasAttribute('disabled')) fields.append(name, input.getAttribute('value') || '');
       }
+      for (const select of form.querySelectorAll('select[name]')) {
+        const name = select.getAttribute('name');
+        if (!name || select.hasAttribute('disabled')) continue;
+        const options = select.querySelectorAll('option').filter((option) => !option.hasAttribute('disabled'));
+        const selected = options.find((option) => option.hasAttribute('selected')) ?? options[0];
+        if (selected) fields.set(name, selected.getAttribute('value') ?? elementText(selected));
+      }
+      const submit = form.querySelector(
+        'input[type="submit"][name], button[type="submit"][name], button[name]:not([type])'
+      );
+      if (submit && !submit.hasAttribute('disabled')) {
+        const name = submit.getAttribute('name');
+        const value = submit.getAttribute('value');
+        if (name && value !== undefined) fields.set(name, value);
+      }
       if (
         action.pathname.toLowerCase() !== '/bbs/book_re.aspx' ||
         !matchesYaohuoParameter(fields, 'id', topicId) ||
@@ -212,6 +247,43 @@ export function yaohuoReplyForm(
             Boolean(fields.get('touserid') && fields.get('touserid') !== '0'))
       )
         return [];
+      return [{ action, fields }];
+    } catch {
+      return [];
+    }
+  });
+  return forms.length === 1 ? forms[0] : undefined;
+}
+
+export function yaohuoFavoriteForm(
+  root: ReturnType<typeof parseHtml>,
+  topicId: string,
+  classId: string,
+  baseUrl: string
+) {
+  const forms = root.querySelectorAll('form[action]').flatMap((form) => {
+    if (form.closest('.bbscontent, .recontent, blockquote') || form.getAttribute('method')?.toLowerCase() !== 'post')
+      return [];
+    try {
+      const action = new URL(requireYaohuoRequestUrl(form.getAttribute('action') || '', baseUrl));
+      if (!/^\/bbs\/share\.aspx$/i.test(action.pathname)) return [];
+      const fields = new URLSearchParams();
+      for (const control of form.querySelectorAll('input[name], select[name], textarea[name]')) {
+        if (control.hasAttribute('disabled')) continue;
+        const type = (control.getAttribute('type') || '').toLowerCase();
+        if (type === 'submit' || type === 'button' || type === 'reset' || type === 'image') continue;
+        if ((type === 'checkbox' || type === 'radio') && !control.hasAttribute('checked')) continue;
+        const name = control.getAttribute('name');
+        if (name) fields.append(name, control.getAttribute('value') || '');
+      }
+      if (
+        !matchesYaohuoParameter(fields, 'action', 'fav') ||
+        !matchesYaohuoParameter(fields, 'id', topicId) ||
+        !matchesYaohuoParameter(fields, 'classid', classId) ||
+        !fields.get('__CSRFToken')?.trim()
+      ) {
+        return [];
+      }
       return [{ action, fields }];
     } catch {
       return [];

@@ -111,4 +111,36 @@ describe('search read', () => {
       })
     ).rejects.toThrow('搜索结果缺少标题');
   });
+
+  it('rejects pure-exclude V2EX queries before calling SOV2EX and preserves SOV2EX JSON error messages (#33)', async () => {
+    const fetcher = vi.fn(async () => Response.json({ message: 'missing keyword' }, { status: 400 }));
+    await expect(searchTopics({ source: 'v2ex', query: '-foo -bar', fetcher })).rejects.toMatchObject({
+      message: '请输入至少一个搜索关键词',
+      reason: 'invalid-query'
+    });
+    expect(fetcher).not.toHaveBeenCalled();
+
+    await expect(
+      searchTopics({
+        source: 'v2ex',
+        query: 'x'.repeat(120),
+        fetcher: async () => Response.json({ message: 'too long keyword' }, { status: 400 })
+      })
+    ).rejects.toMatchObject({
+      message: 'too long keyword',
+      status: 400,
+      reason: 'invalid-query'
+    });
+
+    await expect(
+      searchTopics({
+        source: 'v2ex',
+        query: 'android',
+        fetcher: async () => Response.json({ message: 'Elasticsearch error' }, { status: 503 })
+      })
+    ).rejects.toMatchObject({
+      message: 'Elasticsearch error',
+      status: 503
+    });
+  });
 });

@@ -370,7 +370,7 @@ describe('NodeSeek private account data', () => {
     ).rejects.toThrow('格式不正确');
   });
 
-  it.each(['id', 'member_id', 'peer_id', 'type', 'diff', 'result', 'ref_id', 'created_at', 'comment_id'] as const)(
+  it.each(['id', 'member_id', 'type', 'diff', 'result', 'created_at'] as const)(
     'rejects Stardust records missing required %s evidence',
     async (field) => {
       await expect(
@@ -387,6 +387,48 @@ describe('NodeSeek private account data', () => {
       ).rejects.toThrow();
     }
   );
+
+  it('accepts nullable or omitted optional relational ids on system/admin/buyCode Stardust records while rejecting malformed values (P3-NS-4)', async () => {
+    for (const type of ['system', 'admin', 'buyCode'] as const) {
+      const page = await getNodeSeekStardustCredits({
+        userId: '7',
+        fetcher: async () =>
+          Response.json({
+            success: true,
+            records: [
+              { ...stardustRecord, type, peer_id: null, ref_id: null, comment_id: null },
+              {
+                id: 90,
+                member_id: 7,
+                type,
+                diff: 5,
+                result: 10,
+                created_at: stardustRecord.created_at
+              }
+            ],
+            exist_more: false,
+            cursor: 90
+          })
+      });
+      expect(page.entries).toHaveLength(2);
+    }
+    for (const field of ['peer_id', 'ref_id', 'comment_id'] as const) {
+      for (const invalid of ['bad', 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+        await expect(
+          getNodeSeekStardustCredits({
+            userId: '7',
+            fetcher: async () =>
+              Response.json({
+                success: true,
+                records: [{ ...stardustRecord, [field]: invalid }],
+                exist_more: false,
+                cursor: 91
+              })
+          })
+        ).rejects.toThrow('记录格式不正确');
+      }
+    }
+  });
 
   it('rejects mismatched Stardust owners, malformed money and non-ISO dates without inventing values', async () => {
     for (const fields of [{ member_id: 8 }, { diff: Infinity }, { result: Infinity }, { created_at: '3' }]) {

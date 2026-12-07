@@ -577,6 +577,61 @@ describe('yaohuo reply parsing', () => {
     );
     expect(replies[0]).toMatchObject({ author: '火友', excerpt: '回帖正文' });
   });
+
+  it('parses modern DIV.reply-item user replies with nested meta links, body links, and duplicate rows', () => {
+    const rowHtml = (floor: number, content: string, topicId: string, date: string) => `
+      <div class="reply-item">
+        <div class="reply-item-header">火友 (25933) #${floor}</div>
+        <div class="reply-content retext">${content}</div>
+        <div class="reply-meta">
+          <span class="reply-date">${date}</span>
+          <a class="reply-view-link" href="/bbs-${topicId}.html">查看</a>
+        </div>
+      </div>
+    `;
+    const html = `
+      <div class="reply-card">
+        ${rowHtml(18, '第一条回复 <a href="/bbs-999.html">引用原帖</a>', '1615469', '2026-12-07 18:10')}
+        ${rowHtml(18, '第一条回复 <a href="/bbs-999.html">引用原帖</a>', '1615469', '2026-12-07 18:10')}
+        ${rowHtml(5, '第二条回复', '1615470', '2026-12-07 17:05')}
+        <div class="reply-item">
+          <div class="reply-item-header">他人 (99999) #1</div>
+          <div class="reply-content retext">不应归属他人</div>
+          <div class="reply-meta"><span class="reply-date">2026-12-07 16:00</span><a class="reply-view-link" href="/bbs-1615471.html">查看</a></div>
+        </div>
+        <div class="reply-item">
+          <div class="reply-item-header">火友 (99999) #2</div>
+          <div class="reply-content retext">同名不同ID不应归属本人</div>
+          <div class="reply-meta"><span class="reply-date">2026-12-07 16:01</span><a class="reply-view-link" href="/bbs-1615472.html">查看</a></div>
+        </div>
+      </div>
+    `;
+    const replies = parseUserReplies(html, { id: '25933', username: '火友' });
+    expect(replies).toHaveLength(2);
+    expect(replies[0]).toMatchObject({
+      id: '1615469:18',
+      topicId: '1615469',
+      floor: 18,
+      excerpt: '第一条回复 引用原帖',
+      displayTimeText: '2026-12-07 18:10',
+      createdAt: '2026-12-07T10:10:00.000Z'
+    });
+    expect(replies[1]).toMatchObject({
+      id: '1615470:5',
+      topicId: '1615470',
+      floor: 5,
+      excerpt: '第二条回复',
+      displayTimeText: '2026-12-07 17:05'
+    });
+  });
+
+  it('extracts .uinfo-avatar-img from Yaohuo user profiles', () => {
+    const profile = parseUserProfile(
+      '<div class="uinfo-page"><img class="uinfo-avatar-img" src="/album/upload/25933.jpg"><div class="uinfo-nickname">火友</div></div>',
+      { id: '25933' }
+    );
+    expect(profile.avatar).toBe('https://www.yaohuo.me/album/upload/25933.jpg');
+  });
 });
 it.each([true, false])(
   'stops at a structural footer or reply boundary in a Yaohuo opening with markers %s',

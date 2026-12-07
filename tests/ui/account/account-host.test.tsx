@@ -119,7 +119,7 @@ describe('AccountHost NodeImage authorization boundary', () => {
       setLinuxDoWebViewErrorForSession: jest.fn(),
       setLoadingLinuxDoPageForSession: jest.fn(),
       setLoadingNodeImageAuthPage: jest.fn(),
-      setNodeImageAuthError: jest.fn(),
+      failNodeImageAuthPage: jest.fn(),
       showLinuxDoPanel: false,
       showNodeImageAuthPanel: true,
       styles: createAccountHostStyles(
@@ -189,5 +189,75 @@ describe('AccountHost NodeImage authorization boundary', () => {
     expect(nodeImageModalProps.error).toBe('代理状态切换中');
     expect(view.queryByTestId('nodeimage-webview', { includeHiddenElements: true })).toBeNull();
     expect(nodeImageWebViewMounts).toBe(mountsBeforeProxyBlock);
+  });
+
+  it('does not invoke failure callback on onMainFrameLoadStart and forwards real load/renderer errors (#9)', async () => {
+    const failNodeImageAuth = jest.fn();
+    const setLoadingNodeImageAuthPage = jest.fn();
+    const view = await render(
+      <AccountHost
+        checking={false}
+        closeNodeImageAuthPanel={jest.fn()}
+        credentialFillAttempt={0}
+        credentialFillPending={false}
+        handleCredentialLoginFormMessage={jest.fn(() => false)}
+        handleLinuxDoMessage={jest.fn()}
+        handleLinuxDoNavigation={jest.fn(() => false)}
+        handleNodeImageAuthMessage={jest.fn()}
+        handleNodeImageAuthNavigation={jest.fn(() => false)}
+        linuxDoCredentialSaved={false}
+        linuxDoLoginFormMode={false}
+        linuxDoSession={createAccountSessionViewModel(createAccountSessionSnapshot('linuxdo'))}
+        linuxDoWebViewError=""
+        linuxDoWebViewKey={0}
+        linuxDoWebViewRef={createRef<WebView>()}
+        loadingLinuxDoPage={false}
+        loadingNodeImageAuthPage={false}
+        mountLinuxDoWebView={false}
+        nodeImageAuthDocument={{
+          injectedJavaScript: 'session-script',
+          key: '1:nodeimage-session',
+          url: 'https://www.nodeimage.com/'
+        }}
+        nodeImageAuthError=""
+        nodeImageAuthWebViewRef={createRef<WebView>()}
+        requestLinuxDoCredentialFill={jest.fn()}
+        resetLinuxDoWebView={jest.fn()}
+        setLinuxDoWebViewErrorForSession={jest.fn()}
+        setLoadingLinuxDoPageForSession={jest.fn()}
+        setLoadingNodeImageAuthPage={setLoadingNodeImageAuthPage}
+        failNodeImageAuthPage={failNodeImageAuth}
+        showLinuxDoPanel={false}
+        showNodeImageAuthPanel
+        styles={createAccountHostStyles(
+          createTheme({ theme: 'light' }),
+          resolveReaderStyleSettings(createEmptyReaderData().settings)
+        )}
+        webViewBlockMessage=""
+        nodeImageWebViewBlockMessage=""
+        changeLinuxDoPanel={jest.fn()}
+        checkLinuxDoCookie={jest.fn()}
+        clearLinuxDoCookie={jest.fn()}
+      />
+    );
+
+    const onMainFrameLoadStart = nodeImageWebViewProps.onMainFrameLoadStart as (event: {
+      nativeEvent: { url: string; loading: boolean };
+    }) => void;
+    const onError = nodeImageWebViewProps.onError as (event: {
+      nativeEvent: { url?: string; description?: string };
+    }) => void;
+    const onRenderProcessGone = nodeImageWebViewProps.onRenderProcessGone as () => void;
+
+    await act(() => onMainFrameLoadStart({ nativeEvent: { url: 'https://www.nodeimage.com/', loading: true } }));
+    expect(setLoadingNodeImageAuthPage).toHaveBeenCalledWith(true);
+    expect(failNodeImageAuth).not.toHaveBeenCalled();
+
+    await act(() => onError({ nativeEvent: { url: 'https://www.nodeimage.com/', description: 'net::ERR_TIMED_OUT' } }));
+    expect(failNodeImageAuth).toHaveBeenCalledWith('NodeImage 页面加载失败：net::ERR_TIMED_OUT');
+
+    await act(() => onRenderProcessGone());
+    expect(failNodeImageAuth).toHaveBeenCalledWith('NodeImage 授权页面已停止，请关闭后重试。');
+    await view.unmount();
   });
 });

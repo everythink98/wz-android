@@ -95,4 +95,30 @@ describe('topic HTML element models', () => {
       expect.objectContaining({ fontSize: 32, lineHeight: size6 })
     ]);
   });
+
+  it('sanitizes legacy font color values and resolves relative legacy font sizes', () => {
+    const engine = new TRenderEngine({
+      cssProcessorConfig: {
+        inlinePropertiesWhitelist: ['color', 'fontWeight', 'fontStyle', 'textAlign', 'textDecorationLine']
+      },
+      customizeHTMLModels(models) {
+        return { ...models, ...createHtmlCustomElementModels('standard') };
+      },
+      stylesConfig: { baseStyle: { fontSize: 16 }, enableUserAgentStyles: true }
+    });
+    const tree = engine.buildTTree(
+      '<p><font color="#ff00aa">hex</font>' +
+        '<font color="javascript:alert(1)">bad-url</font>' +
+        '<font color="expression(alert(1))">bad-expr</font>' +
+        '<font size="+1">larger</font>' +
+        '<font size="-1">smaller</font></p>'
+    );
+    const styles = nodesWithTag(tree, 'font').map((node) => node.getNativeStyles() as Record<string, unknown>);
+    expect(styles[0]).toMatchObject({ color: '#ff00aa' });
+    expect(styles[1]?.color).toBeUndefined();
+    expect(styles[2]?.color).toBeUndefined();
+    expect(styles[3]).toMatchObject({ fontSize: 18, lineHeight: 27 });
+    expect(styles[4]?.fontSize).toBe(13);
+    expect(Number(styles[4]?.lineHeight)).toBeCloseTo(19.5, 2);
+  });
 });

@@ -50,7 +50,7 @@ function linuxDoActionError(data: Record<string, unknown> | unknown[], response:
   const editConflict =
     status === 409 &&
     ((typeof payload.error_type === 'string' && /^(?:post_)?edit(?:ing)?_conflict$/.test(payload.error_type)) ||
-      // PostsController#update returns one localized original_text conflict message in errors.
+      // PostsController#update and TopicsController#update return one localized conflict message in errors.
       (openingPostEdit &&
         isRecord(data) &&
         Object.keys(data).length === 1 &&
@@ -269,7 +269,9 @@ export async function runLinuxDoAction({
     throw linuxDoActionError(
       data,
       response,
-      openingPostEdit && request.method === 'PUT' && /^\/posts\/\d+\.json$/.test(request.path)
+      openingPostEdit &&
+        request.method === 'PUT' &&
+        (/^\/posts\/\d+\.json$/.test(request.path) || /^\/t\/-\/\d+\.json$/.test(request.path))
     );
   }
   return data;

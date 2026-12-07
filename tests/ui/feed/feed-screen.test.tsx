@@ -1844,7 +1844,11 @@ describe('Feed loading', () => {
     await fireEvent.press(view.getByLabelText('新评论'));
     expect(view.getByText('新评论')).toBeTruthy();
     await fireEvent.press(view.getByLabelText('日常'));
-    expect(view.queryByLabelText('列表筛选')).toBeNull();
+    expect(view.getByLabelText('列表筛选')).toBeTruthy();
+    expect(view.getByText('新评论')).toBeTruthy();
+    await fireEvent.press(view.getByLabelText('列表筛选'));
+    await fireEvent.press(view.getByLabelText('新帖子'));
+    expect(view.getByText('新帖子')).toBeTruthy();
 
     await fireEvent.press(view.getByTestId('feed-source-yaohuo'));
     await fireEvent.press(view.getByLabelText('妖火茶馆'));
@@ -1954,6 +1958,82 @@ describe('Feed loading', () => {
       expect(requestedPages).toEqual(['7']);
       expect(view.getByText('主题 32')).toBeTruthy();
       expect(view.getByTestId('feed-end-of-list')).toBeTruthy();
+    } finally {
+      await view.unmount();
+      appQueryClient.clear();
+    }
+  });
+
+  it('defaults NodeSeek category feed to replyTime from App Feed state and preserves toggled sort across pagination (#22)', async () => {
+    appQueryClient.clear();
+    const requestedUrls: string[] = [];
+    const makeListHtml = (prefix: string, page: number) => `
+      <ul class="post-list">
+        <li class="post-list-item">
+          <div class="post-title"><a href="/post-${page * 100 + 1}-1">${prefix} 第${page}页</a></div>
+          <a href="/categories/daily">日常</a>
+        </li>
+      </ul>
+      ${page === 1 ? '<a class="pager-next" href="/categories/daily/page-2">下一页</a>' : ''}
+    `;
+    const fetcher = jest.fn(async (input: string) => {
+      requestedUrls.push(input);
+      const url = new URL(input);
+      const sort = url.searchParams.get('sortBy') || 'default';
+      if (url.pathname === '/categories/daily/page-2') {
+        return new Response(makeListHtml(`日常(${sort})`, 2));
+      }
+      if (url.pathname === '/categories/daily') {
+        return new Response(makeListHtml(`日常(${sort})`, 1));
+      }
+      return new Response(makeListHtml(`全部(${sort})`, 1));
+    });
+    const gateway = createReadGateway({
+      fetcher,
+      anonymousFetcher: fetcher,
+      getEnabledSources: () => ['nodeseek'],
+      linuxDoUserAgent: () => 'saved',
+      nodeSeekUserAgent: () => 'saved',
+      readSessionRuntimeSnapshot: (source) => ({
+        source,
+        sourceEnabled: true,
+        authenticated: false,
+        authSurfaceOpen: false,
+        identityKey: `${source}:anonymous`,
+        identityTrust: 'none',
+        sessionEpoch: 0
+      })
+    });
+    const view = await render(
+      <QueryTestWrapper>
+        <ControllerFeed enabledSources={['nodeseek']} gateway={gateway} />
+      </QueryTestWrapper>
+    );
+    try {
+      await waitFor(() => expect(view.getByText('全部(postTime) 第1页')).toBeTruthy());
+      await fireEvent.press(view.getByTestId('feed-source-nodeseek'));
+      await waitFor(() => expect(view.getByText('新帖子')).toBeTruthy());
+
+      requestedUrls.length = 0;
+      await fireEvent.press(view.getByLabelText('日常'));
+      await waitFor(() => expect(view.getByText('日常(replyTime) 第1页')).toBeTruthy());
+      expect(requestedUrls).toEqual(['https://www.nodeseek.com/categories/daily?sortBy=replyTime']);
+      expect(view.getByText('新评论')).toBeTruthy();
+
+      requestedUrls.length = 0;
+      await fireEvent.press(view.getByLabelText('列表筛选'));
+      await fireEvent.press(view.getByLabelText('新帖子'));
+      await waitFor(() => expect(view.getByText('日常(postTime) 第1页')).toBeTruthy());
+      expect(requestedUrls).toEqual(['https://www.nodeseek.com/categories/daily?sortBy=postTime']);
+      expect(view.getByText('新帖子')).toBeTruthy();
+
+      requestedUrls.length = 0;
+      await fireEvent.press(view.getByText('加载第 2 页'));
+      await waitFor(() => expect(view.getByText('日常(postTime) 第2页')).toBeTruthy());
+      expect(requestedUrls).toEqual(['https://www.nodeseek.com/categories/daily/page-2?sortBy=postTime']);
+
+      await fireEvent.press(within(view.getByTestId('feed-secondary-nodeseek')).getByLabelText('全部'));
+      await waitFor(() => expect(view.getByText('新帖子')).toBeTruthy());
     } finally {
       await view.unmount();
       appQueryClient.clear();

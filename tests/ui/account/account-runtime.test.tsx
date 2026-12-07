@@ -7729,4 +7729,69 @@ describe('NodeImage mount-gated authorization timers and interruptions', () => {
       }
     }
   );
+
+  it('keeps NodeImage WebView mounted across onMainFrameLoadStart and fails only on real errors (#9)', async () => {
+    const { response } = accountClearFixture('nodeseek');
+    const fetcher = jest.fn(async () => response());
+    const { view, runtime } = await renderNodeSeekRuntime(fetcher);
+    try {
+      await act(async () => {
+        runtime().center.nodeImage.key.authorize();
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const stage1WebView = view.getByTestId('login-webview');
+      expect(stage1WebView.props.source).toEqual({ uri: 'https://www.nodeimage.com/' });
+
+      await act(async () => {
+        stage1WebView.props.onMainFrameLoadStart({
+          nativeEvent: { url: 'https://www.nodeimage.com/', loading: true }
+        });
+        await Promise.resolve();
+      });
+      expect(view.getByTestId('login-webview').props.source).toEqual({ uri: 'https://www.nodeimage.com/' });
+
+      await act(async () => {
+        view.getByTestId('login-webview').props.onLoadEnd({
+          nativeEvent: { url: 'https://www.nodeimage.com/', loading: false }
+        });
+        sendNodeImageMessage(
+          view.getByTestId('login-webview'),
+          'https://www.nodeimage.com',
+          'https://www.nodeimage.com/',
+          'nodeimage-session-expired',
+          { status: 401 }
+        );
+        await Promise.resolve();
+      });
+
+      const stage2WebView = view.getByTestId('login-webview');
+      expect(stage2WebView.props.source).toEqual({ uri: 'https://www.nodeseek.com/connect?target=NodeImage' });
+      await act(async () => {
+        stage2WebView.props.onMainFrameLoadStart({
+          nativeEvent: { url: 'https://www.nodeseek.com/connect?target=NodeImage', loading: true }
+        });
+        await Promise.resolve();
+      });
+      expect(view.getByTestId('login-webview').props.source).toEqual({
+        uri: 'https://www.nodeseek.com/connect?target=NodeImage'
+      });
+
+      await act(async () => {
+        view.getByTestId('login-webview').props.onError({
+          nativeEvent: {
+            url: 'https://www.nodeseek.com/connect?target=NodeImage',
+            description: 'net::ERR_CONNECTION_CLOSED'
+          }
+        });
+        await Promise.resolve();
+      });
+      expect(view.queryByTestId('login-webview')).toBeNull();
+      expect(view.getByText('NodeImage 页面加载失败：net::ERR_CONNECTION_CLOSED')).toBeTruthy();
+    } finally {
+      await view.unmount();
+    }
+  });
 });

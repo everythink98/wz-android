@@ -171,11 +171,15 @@ function createLinuxDoLevelProfile(): LinuxDoLevelProfile {
     post_count: 6,
     topic_count: 2
   });
-  const { requirements, achievedCount } = parseLinuxDoConnectProgress(linuxDoConnectHtml, summary);
+  const { requirements, achievedCount, sameAccount } = parseLinuxDoConnectProgress(
+    linuxDoConnectHtml.replace('<div>信任级别 3</div>', '<div>@visual-linuxdo · 信任级别 3</div>'),
+    summary
+  );
   return {
     ...summary,
     source: 'connect',
     estimate: false,
+    connectAccountVerified: sameAccount,
     requirements,
     achievedCount,
     totalCount: requirements.length,

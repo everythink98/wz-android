@@ -60,7 +60,7 @@ export function createTopicEditTransport(source: TopicCreationSource, userId = '
         if (fields.get('token') !== `fixture-edit-token-${token}`)
           return new Response('<div class="tip">token错误</div>');
         state.title = fields.get('book_title')!;
-        state.body = fields.get('book_content')!;
+        state.body = fields.get('book_content')!.replace(/\r\n?/g, '\n');
         return new Response('<div class="tip">修改成功！</div>');
       }
     } else {

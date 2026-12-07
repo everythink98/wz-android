@@ -291,4 +291,15 @@ describe('topic draft validation and category changes', () => {
       )
     ).toHaveProperty('attachments');
   });
+
+  it('enforces Yaohuo sendmoney 8-digit and freemoney 9-digit maxlength bounds', () => {
+    expect(validateTopicDraft({ ...yaohuoDraft(), kind: 'normal', reward: '99999999' }, yh)).toEqual({});
+    expect(validateTopicDraft({ ...yaohuoDraft(), kind: 'normal', reward: '100000000' }, yh)).toHaveProperty('reward');
+    expect(
+      validateTopicDraft({ ...yaohuoDraft(), kind: 'gift', gift: { total: '999999999', perPerson: '200' } }, yh)
+    ).toEqual({});
+    expect(
+      validateTopicDraft({ ...yaohuoDraft(), kind: 'gift', gift: { total: '1000000000', perPerson: '200' } }, yh)
+    ).toHaveProperty('gift');
+  });
 });

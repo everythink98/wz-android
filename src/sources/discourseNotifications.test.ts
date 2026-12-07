@@ -248,7 +248,7 @@ describe('Discourse notifications', () => {
         identityKey: 'linuxdo:7',
         userId: '7',
         limit: 3,
-        cursor: String(offset),
+        cursor: offset ? String(offset) : undefined,
         fetcher: async () =>
           jsonResponse({
             notifications: [{ id: 1 }, { id: 2 }],
@@ -579,6 +579,8 @@ describe('Discourse notifications', () => {
   });
 
   it('adds direct chat conversations to the first page of linux.do All Notifications', async () => {
+    const beforeCreatedAt = '2026-12-07T08:09:10.123456Z';
+    const beforeId = '9007199254740993';
     const fetcher = vi.fn(async (input: string) => {
       const url = new URL(input);
       if (url.pathname === '/chat/api/me/channels') {
@@ -588,18 +590,25 @@ describe('Discourse notifications', () => {
         });
       }
       expect(url.pathname).toBe('/notifications');
-      const offset = Number(url.searchParams.get('offset'));
+      expect(url.searchParams.has('offset')).toBe(false);
+      if (url.searchParams.has('before_id')) {
+        expect(url.searchParams.get('before_id')).toBe(beforeId);
+        expect(url.searchParams.get('before_created_at')).toBe(beforeCreatedAt);
+        return jsonResponse({ notifications: [{ id: 43, notification_type: 2, read: true, data: {} }] });
+      }
+      const next = new URLSearchParams({ username: 'alice', before_created_at: beforeCreatedAt, before_id: beforeId });
       return jsonResponse({
-        notifications: [{ id: offset === 0 ? 42 : 43, notification_type: 2, read: true, data: {} }],
-        total_rows_notifications: 2
+        notifications: [{ id: 42, notification_type: 2, read: true, data: {} }],
+        load_more_notifications: `/notifications?${next}`
       });
     });
-    const access = { categoryId: 'all', identityKey: 'linuxdo:7', userId: '7', fetcher };
+    const access = { categoryId: 'all', identityKey: 'linuxdo:alice', userId: '7', username: 'alice', fetcher };
     const first = await linuxDoNotificationAdapter.listPage(access);
-    expect(first).toMatchObject({ cursor: '1', hasMore: true, quality: 'complete' });
+    expect(first).toMatchObject({ cursor: expect.any(String), hasMore: true, quality: 'complete' });
     expect(first.items.map((item) => item.id)).toEqual(['42', 'chat-channel:71']);
     const second = await linuxDoNotificationAdapter.listPage({ ...access, cursor: first.cursor });
     expect(second.items.map((item) => item.id)).toEqual(['43']);
+    expect(second).toMatchObject({ cursor: null, hasMore: false, quality: 'complete' });
     expect(fetcher.mock.calls.filter(([url]) => new URL(url).pathname === '/chat/api/me/channels')).toHaveLength(1);
   });
 
@@ -617,6 +626,23 @@ describe('Discourse notifications', () => {
     });
     expect(page.items.map((item) => item.id)).toEqual(['42']);
     expect(page).toMatchObject({ quality: 'complete', historyNotice: expect.stringContaining('私聊') });
+  });
+
+  it.each([
+    'https://other.example/notifications?before_created_at=2026-12-07T08%3A09%3A10Z&before_id=5',
+    '/notifications?before_id=5',
+    '/notifications?before_created_at=2026-12-07T08%3A09%3A10Z&before_id=5'
+  ])('marks unusable continuation %s as incomplete', async (link) => {
+    const cursor = 'before_created_at=2026-12-07T08%3A09%3A10Z&before_id=5';
+    const page = await linuxDoNotificationAdapter.listPage({
+      identityKey: 'linuxdo:alice',
+      userId: 'alice',
+      cursor,
+      fetcher: async () => jsonResponse({ notifications: [{ id: 4 }], load_more_notifications: link })
+    });
+
+    expect(page).toMatchObject({ items: [{ id: '4' }], cursor: null, hasMore: false, quality: 'partial' });
+    expect(page).not.toHaveProperty('responseDateMs');
   });
 
   it('loads native chat messages and follows the oldest message id for history', async () => {
@@ -844,8 +870,8 @@ describe('Discourse notifications', () => {
       identityKey: 'linuxdo:alice',
       userId: 'alice',
       fetcher: async (input: string) =>
-        new URL(input).pathname === '/notifications'
-          ? jsonResponse({ notifications: [], total_rows_notifications: 0 })
+        new URL(input).pathname === '/session/current.json'
+          ? jsonResponse({ current_user: { username: 'alice', grouped_unread_notifications: {} } })
           : jsonResponse({
               direct_message_channels: [{ id: 1, current_user_membership: {} }],
               public_channels: [],
@@ -1401,8 +1427,9 @@ describe('Discourse notifications', () => {
     const notificationUrls = fetcher.mock.calls
       .map(([input]) => new URL(String(input)))
       .filter((url) => url.pathname === '/notifications');
-    expect(notificationUrls[0]?.searchParams.get('offset')).toBe('0');
-    expect(notificationUrls[0]?.searchParams.get('filter')).toBe('all');
+    expect(notificationUrls[0]?.searchParams.has('offset')).toBe(false);
+    expect(notificationUrls[0]?.searchParams.has('filter')).toBe(false);
+    expect(notificationUrls[0]?.searchParams.get('filter_by_types')).toBe('mentioned,replied');
     expect(notificationUrls[0]?.searchParams.has('recent')).toBe(false);
     expect(firstPage).toMatchObject({ quality: 'complete' as const, items: [], cursor: '2', hasMore: true });
     expect(sourceDiagnosticSummary(firstPage)).toMatchObject({
@@ -1422,7 +1449,8 @@ describe('Discourse notifications', () => {
             mentioned: 1,
             liked: 5,
             private_message: 6,
-            bookmark_reminder: 8,
+            bookmark_reminder: 24,
+            event_invitation: 28,
             chat_message: 30,
             badge_granted: 12,
             future_notice: 99
@@ -1442,7 +1470,10 @@ describe('Discourse notifications', () => {
 
     const notificationUrl = new URL(String(fetcher.mock.calls.at(-1)?.[0]));
     expect(notificationUrl.pathname).toBe('/notifications');
-    expect(notificationUrl.searchParams.get('offset')).toBe('0');
+    expect(notificationUrl.searchParams.has('offset')).toBe(false);
+    expect(notificationUrl.searchParams.get('filter_by_types')).toBe(
+      'bookmark_reminder,event_invitation,badge_granted,future_notice'
+    );
   });
 
   it('maps the Discourse private-message menu to conversation rows', async () => {
@@ -1512,7 +1543,7 @@ describe('Discourse notifications', () => {
     ]);
   });
 
-  it('loads recent private conversations when the menu omits users', async () => {
+  it('uses last_poster display name and avatar on user-menu-private-messages topics when users/participants are absent (#17)', async () => {
     const page = await linuxDoNotificationAdapter.listPage({
       categoryId: 'messages',
       identityKey: 'linuxdo:7',
@@ -1528,7 +1559,24 @@ describe('Discourse notifications', () => {
               title: '私信主题',
               bumped_at: '2026-08-03T10:00:00Z',
               unread_posts: 2,
-              last_poster: { id: 9, username: 'bob', name: 'Bob' }
+              last_poster: {
+                id: 9,
+                username: 'bob',
+                name: 'Bob',
+                avatar_template: '/user_avatar/linux.do/bob/{size}/1.png'
+              }
+            },
+            {
+              id: 202,
+              title: '自己回复的私信',
+              bumped_at: '2026-08-03T10:05:00Z',
+              unread_posts: 0,
+              last_poster: {
+                id: 7,
+                username: 'Alice',
+                name: '本人',
+                avatar_template: '/user_avatar/linux.do/alice/{size}/1.png'
+              }
             }
           ]
         })
@@ -1540,10 +1588,25 @@ describe('Discourse notifications', () => {
         kind: 'private-message',
         title: '私信主题',
         unread: true,
+        actor: {
+          id: 'bob',
+          name: 'Bob',
+          avatarUrl: 'https://linux.do/user_avatar/linux.do/bob/96/1.png'
+        },
         target: { type: 'private-conversation', conversationId: '201' }
+      },
+      {
+        kind: 'private-message',
+        title: '自己回复的私信',
+        unread: false,
+        actor: {
+          name: '本人',
+          avatarUrl: 'https://linux.do/user_avatar/linux.do/alice/96/1.png'
+        },
+        target: { type: 'private-conversation', conversationId: '202' }
       }
     ]);
-    expect(page.items[0]?.actor).toEqual({ name: '私信会话' });
+    expect(page.items[1]?.actor.id).toBeUndefined();
   });
 
   it.each([
@@ -1801,7 +1864,7 @@ describe('Discourse notifications', () => {
       expect.objectContaining({ id: '33', kind: 'other', unread: true })
     ]);
     expect(page.items[0]?.target).toMatchObject({ type: 'topic-post', topicId: '201', postNumber: 4 });
-    expect(new URL(fetcher.mock.calls[0]?.[0] || '').searchParams.get('offset')).toBe('0');
+    expect(new URL(fetcher.mock.calls[0]?.[0] || '').searchParams.has('offset')).toBe(false);
     expect(new URL(fetcher.mock.calls[0]?.[0] || '').searchParams.get('limit')).toBe('3');
   });
 
@@ -1892,31 +1955,39 @@ describe('Discourse notifications', () => {
     await expect(linuxDoNotificationAdapter.markAllRead(access)).resolves.toMatchObject({ confirmed });
   });
 
-  it('uses the unread filter and the authoritative unread total', async () => {
-    const fetcher = vi.fn(async (_input: string, _init?: RequestInit) =>
-      jsonResponse({
-        total_rows_notifications: 4,
-        notifications: []
-      })
-    );
+  it('reads grouped unread counts independently of notification history', async () => {
+    const fetcher = vi.fn(async (input: string) => {
+      expect(new URL(input).pathname).toBe('/session/current.json');
+      return jsonResponse({ current_user: { id: 7, username: 'alice', grouped_unread_notifications: { 2: 3, 6: 1 } } });
+    });
 
     await expect(
       linuxDoNotificationAdapter.readUnreadSnapshot({
         fetcher,
         identityKey: 'linuxdo:alice',
-        userId: 'alice'
+        userId: '7',
+        username: 'alice'
       })
     ).resolves.toMatchObject({ total: 4 });
-    const url = new URL(fetcher.mock.calls[0]?.[0] || '');
-    expect(url.searchParams.get('filter')).toBe('unread');
-    expect(url.searchParams.get('limit')).toBe('60');
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects an unread count from a different logged-in account', async () => {
+    await expect(
+      linuxDoNotificationAdapter.readUnreadSnapshot({
+        fetcher: async () =>
+          jsonResponse({ current_user: { username: 'bob', grouped_unread_notifications: { 2: 3 } } }),
+        identityKey: 'linuxdo:alice',
+        userId: 'alice'
+      })
+    ).rejects.toMatchObject({ reason: 'account-recheck-required' });
   });
 
   it('keeps the badge on for unread chats when ordinary notifications are empty', async () => {
     let hasUnread = true;
     const fetcher = vi.fn(async (input: string) => {
-      if (new URL(input).pathname === '/notifications') {
-        return jsonResponse({ total_rows_notifications: 0, notifications: [] });
+      if (new URL(input).pathname === '/session/current.json') {
+        return jsonResponse({ current_user: { username: '7', grouped_unread_notifications: {} } });
       }
       expect(new URL(input).pathname).toBe('/chat/api/me/channels');
       return jsonResponse({
@@ -1944,8 +2015,8 @@ describe('Discourse notifications', () => {
     'does not trust $channelTracking tracking even when a thread makes the badge nonempty',
     async ({ channelTracking }) => {
       const fetcher = vi.fn(async (input: string) =>
-        new URL(input).pathname === '/notifications'
-          ? jsonResponse({ total_rows_notifications: 0, notifications: [] })
+        new URL(input).pathname === '/session/current.json'
+          ? jsonResponse({ current_user: { username: 'alice', grouped_unread_notifications: {} } })
           : jsonResponse({
               direct_message_channels: [{ id: 71 }],
               public_channels: [],
@@ -1968,7 +2039,8 @@ describe('Discourse notifications', () => {
   it.each(['071', 'abc'])('rejects non-canonical channel tracking key %s for unread and delivery', async (key) => {
     const fetcher = vi.fn(async (input: string) => {
       const path = new URL(input).pathname;
-      if (path === '/notifications') return jsonResponse({ total_rows_notifications: 0, notifications: [] });
+      if (path === '/session/current.json')
+        return jsonResponse({ current_user: { username: 'alice', grouped_unread_notifications: {} } });
       expect(path).toBe('/chat/api/me/channels');
       return jsonResponse({
         direct_message_channels: [{ id: 71 }],
@@ -2414,5 +2486,64 @@ describe('Discourse notifications', () => {
       })
     ).rejects.toThrow('请输入回复内容');
     expect(fetcher).toHaveBeenCalledTimes(calls);
+  });
+
+  it('keeps topic-post placeholder replyCount undefined (#19) and maps boost_raw / live_invitation (P3-LD-3)', async () => {
+    const listPage = await linuxDoNotificationAdapter.listPage({
+      categoryId: 'all',
+      identityKey: 'linuxdo:7',
+      userId: '7',
+      username: 'alice',
+      fetcher: async (input: string) =>
+        new URL(input).pathname === '/chat/api/me/channels'
+          ? jsonResponse({ public_channels: [], direct_message_channels: [], tracking: { channel_tracking: {} } })
+          : jsonResponse({
+              notifications: [
+                {
+                  id: 5001,
+                  notification_type: 43,
+                  read: false,
+                  created_at: '2026-12-07T08:00:00Z',
+                  topic_id: 300,
+                  post_number: 2,
+                  data: {
+                    display_username: 'bob',
+                    boost_raw: '冲冲冲 <3 :rocket:',
+                    topic_title: '加电主题'
+                  }
+                },
+                {
+                  id: 5002,
+                  notification_type: 1000,
+                  read: false,
+                  created_at: '2026-12-07T08:01:00Z',
+                  data: { title: '直播邀请' }
+                }
+              ]
+            })
+    });
+    expect(listPage.items[0]).toMatchObject({
+      kind: 'system',
+      actor: { name: 'bob' },
+      preview: '冲冲冲 <3 :rocket:'
+    });
+    expect(listPage.items[1]).toMatchObject({ kind: 'system', title: '直播邀请' });
+
+    const detail = await linuxDoNotificationAdapter.loadDetail(listPage.items[0]!, {
+      identityKey: 'linuxdo:7',
+      userId: '7',
+      username: 'alice',
+      fetcher: async () =>
+        jsonResponse({
+          id: 300,
+          post_stream: {
+            posts: [
+              { id: 901, post_number: 2, username: 'bob', cooked: '<p>正文</p>', created_at: '2026-12-07T08:00:00Z' }
+            ]
+          }
+        })
+    });
+    expect(detail.topic?.isSummaryPlaceholder).toBe(true);
+    expect(detail.topic?.replyCount).toBeUndefined();
   });
 });

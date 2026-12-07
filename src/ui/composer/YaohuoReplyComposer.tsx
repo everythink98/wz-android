@@ -13,8 +13,6 @@ import {
   Italic,
   Keyboard as KeyboardIcon,
   Link,
-  List,
-  Quote,
   Smile,
   Type,
   X,
@@ -36,7 +34,7 @@ import {
 import { YAOHUO_FACE_ITEMS, yaohuoFaceImageUrl } from './expressionCatalogs';
 import { createYaohuoComposerPanels } from './yaohuoComposerPanels';
 
-type FormatAction = 'bold' | 'italic' | 'link' | 'image' | 'quote' | 'code' | 'list';
+type FormatAction = 'bold' | 'italic' | 'link' | 'image' | 'code';
 type Selection = { start: number; end: number };
 
 const FORMAT_ACTIONS: readonly { action: FormatAction; label: string; icon: LucideIcon }[] = [
@@ -44,9 +42,7 @@ const FORMAT_ACTIONS: readonly { action: FormatAction; label: string; icon: Luci
   { action: 'italic', label: '斜体', icon: Italic },
   { action: 'link', label: '链接', icon: Link },
   { action: 'image', label: '图片', icon: ImagePlus },
-  { action: 'quote', label: '引用', icon: Quote },
-  { action: 'code', label: '代码', icon: Code },
-  { action: 'list', label: '列表', icon: List }
+  { action: 'code', label: '代码', icon: Code }
 ];
 
 function selectedText(content: string, selection: Selection) {
@@ -71,12 +67,8 @@ function formatUbb(action: FormatAction, text: string) {
       return `[url=https://]${text || '链接文字'}[/url]`;
     case 'image':
       return `[img]${text || 'https://'}[/img]`;
-    case 'quote':
-      return `[quote]${text || '引用内容'}[/quote]`;
     case 'code':
       return `[code]${text || '代码'}[/code]`;
-    case 'list':
-      return `[list]\n[*]${text || '列表项'}\n[/list]`;
   }
 }
 
@@ -200,6 +192,7 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
       textAlignVertical: 'top'
     },
     actions: { alignItems: 'center', flexDirection: 'row', gap: 8, justifyContent: 'flex-end' },
+    actionsWithTools: { justifyContent: 'space-between' },
     disabled: { opacity: 0.45 },
     disabledReason: {
       color: theme.muted,
@@ -207,7 +200,27 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
       ...textSizeStyle(uiFontSize(12), uiFontSize(18))
     },
     error: { color: theme.danger, fontFamily: uiFontFamily, ...textSizeStyle(uiFontSize(12), uiFontSize(18)) },
-    status: { color: theme.muted, fontFamily: uiFontFamily, ...textSizeStyle(uiFontSize(12), uiFontSize(18)) }
+    status: { color: theme.muted, fontFamily: uiFontFamily, ...textSizeStyle(uiFontSize(12), uiFontSize(18)) },
+    pendingImageBanner: {
+      alignItems: 'center',
+      backgroundColor: neutralSurface,
+      borderColor: neutralBorder,
+      borderRadius: readerRadii.control,
+      borderWidth: StyleSheet.hairlineWidth,
+      flexDirection: 'row',
+      flexWrap: 'wrap',
+      gap: 8,
+      justifyContent: 'space-between',
+      paddingHorizontal: 10,
+      paddingVertical: 8
+    },
+    pendingImageText: {
+      color: theme.ink,
+      flexShrink: 1,
+      fontFamily: uiFontFamily,
+      ...textSizeStyle(uiFontSize(12), uiFontSize(18))
+    },
+    pendingImageActions: { alignItems: 'center', flexDirection: 'row', gap: 6 }
   });
 }
 
@@ -229,6 +242,9 @@ export function YaohuoReplyComposer({
   faceMode = 'selection',
   focusSignal,
   format = 'ubb',
+  insertUploadedMarkup,
+  maxLength,
+  pendingImageMarkup,
   inputAccessibilityLabel,
   placeholder = '输入回复内容',
   presentation = 'sheet',
@@ -236,7 +252,9 @@ export function YaohuoReplyComposer({
   submitLabel = '发送回复',
   title = '回复',
   onContentChange,
+  onDismissPendingImage,
   onFaceChange = () => undefined,
+  onInsertPendingImage,
   onOpenChange,
   onPanelChange,
   onReturnToEditor,
@@ -256,6 +274,9 @@ export function YaohuoReplyComposer({
   faceMode?: 'selection' | 'inline';
   focusSignal?: number;
   format?: 'ubb' | 'plain-text';
+  insertUploadedMarkup?: boolean;
+  maxLength?: number;
+  pendingImageMarkup?: string | null;
   inputAccessibilityLabel?: string;
   placeholder?: string;
   presentation?: 'sheet' | 'embedded';
@@ -263,14 +284,18 @@ export function YaohuoReplyComposer({
   submitLabel?: string;
   title?: string;
   onContentChange: (value: string) => boolean | void;
+  onDismissPendingImage?: () => void;
   onFaceChange?: (value: string) => void;
+  onInsertPendingImage?: (selection: Selection) => { cursor?: number } | void | unknown;
   onOpenChange?: (open: boolean) => void;
   dismissPanels?: boolean;
   // Includes keyboard handoff so the host keeps tool presentation stable until it settles.
   onPanelChange?: (active: boolean) => void;
   onReturnToEditor?: () => void;
   onSubmit?: () => void;
-  onUploadImage?: (() => void) | (() => Promise<string | undefined | void>);
+  onUploadImage?:
+    | ((selection?: Selection) => void)
+    | ((selection?: Selection) => Promise<string | { cursor?: number } | undefined | void>);
   pendingImageRef?: Ref<() => boolean>;
 }) {
   const { styles, theme } = useReaderThemeStyles(createStyles);
@@ -319,11 +344,15 @@ export function YaohuoReplyComposer({
   }, [panelActive, onPanelChange]);
   const [imagePending, setImagePending] = useState<'keyboard' | 'upload' | null>(null);
   const [imageError, setImageError] = useState('');
+  const [localImageStatus, setLocalImageStatus] = useState('');
+  const [localPendingImage, setLocalPendingImage] = useState<string | null>(null);
   const imageRequestRef = useRef<{ version: number } | null>(null);
   useImperativeHandle(pendingImageRef, () => () => imageRequestRef.current !== null, []);
   const uploadAllowed = useCommittedRef(!actionBusy && !disabledReason);
   useLayoutEffect(() => {
     contentVersionRef.current += 1;
+    setLocalPendingImage(null);
+    setLocalImageStatus('');
   }, [format, presentation]);
   useLayoutEffect(
     () => () => {
@@ -334,6 +363,8 @@ export function YaohuoReplyComposer({
   );
   const inputBusy = actionBusy || Boolean(imagePending);
   const displayError = error || imageError;
+  const displayStatus = imageError ? '' : status || localImageStatus;
+  const activePendingImage = pendingImageMarkup !== undefined ? pendingImageMarkup : localPendingImage;
   const selectedFaceLabel = YAOHUO_FACE_ITEMS.find((item) => item.value === face)?.label;
   const toolbarActions = FORMAT_ACTIONS.filter(
     (item) => item.action !== 'image' || (Boolean(onUploadImage) && presentation !== 'embedded')
@@ -358,14 +389,58 @@ export function YaohuoReplyComposer({
     },
     [onContentChange]
   );
+  const shouldInsertUploadedMarkup = insertUploadedMarkup ?? presentation === 'embedded';
+  const insertLocalMarkup = (markup: string, original: string, selection: Selection) => {
+    const next = replaceSelection(original, selection, markup);
+    if (maxLength && next.replace(/\r\n?/g, '\n').length > maxLength) {
+      setLocalPendingImage(markup);
+      setLocalImageStatus('');
+      setImageError(`图片已上传，正文超出 ${maxLength} 字暂未插入`);
+      return false;
+    }
+    changeContent(next);
+    const cursor = Math.max(0, Math.min(selection.start, original.length)) + markup.length;
+    selectionRef.current = { start: cursor, end: cursor };
+    setLocalPendingImage(null);
+    setImageError('');
+    setLocalImageStatus('图片已插入草稿');
+    return true;
+  };
+  const handleInsertPendingImage = () => {
+    if (!activePendingImage || inputBusy || disabledReason) return;
+    if (onInsertPendingImage) {
+      const outcome = onInsertPendingImage({ ...selectionRef.current });
+      if (outcome && typeof outcome === 'object' && 'cursor' in outcome && typeof outcome.cursor === 'number') {
+        selectionRef.current = { start: outcome.cursor, end: outcome.cursor };
+      }
+      return;
+    }
+    insertLocalMarkup(activePendingImage, contentRef.current, { ...selectionRef.current });
+  };
+  const handleDismissPendingImage = () => {
+    if (inputBusy) return;
+    if (onDismissPendingImage) {
+      onDismissPendingImage();
+      return;
+    }
+    setLocalPendingImage(null);
+    setImageError('');
+    setLocalImageStatus('');
+  };
   const uploadAtSelection = async () => {
     if (!onUploadImage || actionBusy || disabledReason || imageRequestRef.current || panels.pending) return;
     const request = { version: contentVersionRef.current };
     const original = contentRef.current;
     const selection = { ...selectionRef.current };
+    if (maxLength && original.replace(/\r\n?/g, '\n').length >= maxLength) {
+      setLocalImageStatus('');
+      setImageError(`内容不能超过 ${maxLength} 字，请精简后再插入图片。`);
+      return;
+    }
     imageRequestRef.current = request;
     setImagePending('keyboard');
     setImageError('');
+    setLocalImageStatus('');
     try {
       if (!awaitKeyboardSettled) throw new Error('当前入口尚未准备好图片选择');
       await awaitKeyboardSettled();
@@ -374,16 +449,25 @@ export function YaohuoReplyComposer({
         throw new Error('正文已变化，请重新选择图片。');
       inputRef.current?.blur();
       setImagePending('upload');
-      const markup = await onUploadImage();
-      if (presentation !== 'embedded') return;
-      if (imageRequestRef.current !== request || typeof markup !== 'string' || !markup.trim()) return;
+      const result = await onUploadImage(selection);
+      if (
+        !shouldInsertUploadedMarkup &&
+        result &&
+        typeof result === 'object' &&
+        'cursor' in result &&
+        typeof result.cursor === 'number'
+      ) {
+        selectionRef.current = { start: result.cursor, end: result.cursor };
+        return;
+      }
+      if (!shouldInsertUploadedMarkup) return;
+      if (imageRequestRef.current !== request || typeof result !== 'string' || !result.trim()) return;
       if (contentVersionRef.current !== request.version || contentRef.current !== original) {
+        setLocalPendingImage(result);
         setImageError('正文已变化，未自动插入图片。');
         return;
       }
-      changeContent(replaceSelection(original, selection, markup));
-      const cursor = Math.max(0, Math.min(selection.start, original.length)) + markup.length;
-      selectionRef.current = { start: cursor, end: cursor };
+      insertLocalMarkup(result, original, selection);
     } catch (cause) {
       if (imageRequestRef.current === request)
         setImageError(cause instanceof Error ? cause.message : '图片上传失败，请重试');
@@ -561,10 +645,31 @@ export function YaohuoReplyComposer({
           {displayError}
         </Text>
       ) : null}
-      {status ? (
+      {displayStatus ? (
         <Text accessibilityLiveRegion="polite" style={styles.status}>
-          {status}
+          {displayStatus}
         </Text>
+      ) : null}
+      {activePendingImage ? (
+        <View testID="yaohuo-pending-image-banner" style={styles.pendingImageBanner}>
+          <Text style={styles.pendingImageText}>已保留上传图片，精简正文后可直接插入</Text>
+          <View style={styles.pendingImageActions}>
+            <AppButton
+              compact
+              variant="ghost"
+              label="放弃图片"
+              disabled={inputBusy}
+              onPress={handleDismissPendingImage}
+            />
+            <AppButton
+              compact
+              variant="solid"
+              label="插入已上传图片"
+              disabled={inputBusy || Boolean(disabledReason)}
+              onPress={handleInsertPendingImage}
+            />
+          </View>
+        </View>
       ) : null}
       <TextInput
         ref={(node) => {
@@ -638,7 +743,17 @@ export function YaohuoReplyComposer({
       {formatTools}
       {facePanel}
       {presentation !== 'embedded' ? (
-        <View style={styles.actions}>
+        <View style={[styles.actions, format === 'plain-text' && onUploadImage ? styles.actionsWithTools : null]}>
+          {format === 'plain-text' && onUploadImage ? (
+            <IconButton
+              icon={ImagePlus}
+              iconOnly
+              iconSize={20}
+              label={imagePending || uploadingImage ? '上传中…' : '图片'}
+              disabled={inputBusy}
+              onPress={() => void uploadAtSelection()}
+            />
+          ) : null}
           <AppButton
             minWidth={84}
             label={actionBusy ? (uploadingImage ? '上传中' : '发送中') : submitLabel}

@@ -85,13 +85,17 @@ export async function searchV2ex(
   query: string,
   options: V2exOptions & { limit?: number; page?: number; sort?: SearchSort; filter?: V2exSearchFilter } = {}
 ): Promise<SearchResponse> {
+  const cleanQuery = query.trim();
+  if (!cleanQuery) {
+    throw Object.assign(new Error('请输入至少一个搜索关键词'), { reason: 'invalid-query', status: 400 });
+  }
   const limit = Math.max(1, Math.min(SOV2EX_MAX_PAGE_SIZE, Math.trunc(options.limit || 30)));
   const page = options.page || 1;
   const from = Math.max(0, page - 1) * limit;
   const size = Math.max(0, Math.min(limit, SOV2EX_MAX_PAGING_DEPTH - from));
   const activeSort = options.filter?.sort || options.sort;
   const params = new URLSearchParams({
-    q: query,
+    q: cleanQuery,
     size: String(size),
     from: String(from),
     version: '1.0.1'
@@ -116,8 +120,22 @@ export async function searchV2ex(
   if (gte !== undefined) {
     params.set('gte', String(gte));
   }
-  const data =
-    size > 0 ? await fetchJson<unknown>(`${SOV2EX_URL}/api/search?${params.toString()}`, options) : undefined;
+  let data: unknown;
+  if (size > 0) {
+    try {
+      data = await fetchJson<unknown>(`${SOV2EX_URL}/api/search?${params.toString()}`, options);
+    } catch (error) {
+      const status = isRecord(error) ? error.status : undefined;
+      const apiMessage = isRecord(error) && typeof error.apiMessage === 'string' ? error.apiMessage : '';
+      if (status === 400 || (status === 404 && /user not found/i.test(apiMessage))) {
+        throw Object.assign(new Error(apiMessage || `HTTP ${status}`), {
+          status,
+          reason: 'invalid-query'
+        });
+      }
+      throw error;
+    }
+  }
   const hits = size > 0 ? sov2exHits(data) : [];
   const items = hits
     .map((hit) => {

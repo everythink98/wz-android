@@ -41,6 +41,7 @@ import {
   nodeSeekPositiveId,
   nodeSeekTopicPagePath,
   nodeSeekTopicUrl,
+  optionalBoolean,
   optionalInteger,
   optionalNonNegativeInteger,
   parseNodeSeekPageDocument,
@@ -54,6 +55,7 @@ import {
   isIncompleteNodeSeekSearchPage,
   listPath,
   mergeNodeSeekCategories,
+  mergeRenderedTopicsWithEmbedded,
   nextSearchPath,
   normalizeCategories,
   parseHtmlCategories,
@@ -296,7 +298,7 @@ export async function getNodeSeekFeed(
 ): Promise<FeedResponse> {
   const requestOptions = withDefaultBrowserFetchIntent(options, 'feed', 'foreground');
   const page = options.page || 1;
-  const feedFilter = options.category ? 'postTime' : options.feedFilter || 'postTime';
+  const feedFilter = options.feedFilter || (options.category ? 'replyTime' : 'postTime');
   const {
     pageDocument,
     response,
@@ -306,21 +308,7 @@ export async function getNodeSeekFeed(
   const embedded = document.embedded;
   const renderedItems = parseHtmlTopics(document);
   const upstreamItems = embedded ? embeddedTopics(embedded) : [];
-  const metadataById = new Map(upstreamItems.map((item) => [item.id, item]));
-  const items = renderedItems.length
-    ? renderedItems.map((item) => {
-        const upstream = metadataById.get(item.id);
-        const replyCount = item.replyCount ?? upstream?.replyCount;
-        return upstream
-          ? {
-              ...item,
-              createdAt: item.createdAt || upstream.createdAt,
-              replyCount,
-              lastReplyAt: replyCount === 0 ? undefined : (item.lastReplyAt ?? upstream.lastReplyAt)
-            }
-          : item;
-      })
-    : upstreamItems;
+  const items = renderedItems.length ? mergeRenderedTopicsWithEmbedded(renderedItems, upstreamItems) : upstreamItems;
   const filtered = options.category
     ? items.filter(
         (item) => !item.categoryId || item.categoryId === options.category || item.category === options.category
@@ -476,6 +464,7 @@ export async function getNodeSeekTopic(
   const documentUrl = responseUrl || nodeSeekTopicUrl(id);
   const embedded = pageDocument.embedded;
   const postData = embedded && isRecord(embedded.postData) ? embedded.postData : null;
+  const isAdmin = isRecord(embedded?.user) && optionalBoolean(embedded.user.isAdmin) === true;
   const rendered = parseRenderedNodeSeekTopicHtml(pageDocument, id, options.replyLimit || 30);
   const embeddedTopic = postData
     ? normalizePostData(
@@ -484,7 +473,8 @@ export async function getNodeSeekTopic(
         nodeSeekTopicUrl(id),
         options.replyLimit || 30,
         rendered ?? undefined,
-        Boolean(nextNodeSeekPostPage(pageDocument, id))
+        Boolean(nextNodeSeekPostPage(pageDocument, id)),
+        isAdmin
       )
     : undefined;
   let topic = rendered ? mergeRenderedNodeSeekTopic(rendered, embeddedTopic) : embeddedTopic;
@@ -935,6 +925,8 @@ async function getNodeSeekRepliesChronological(
   const page = options.page || 1;
   const limit = options.limit || 30;
   const { pageDocument, postData, rendered, resolvedPage } = await fetchTopicPageData(id, page, requestOptions);
+  const isAdmin = isRecord(pageDocument.embedded?.user) && optionalBoolean(pageDocument.embedded.user.isAdmin) === true;
+  const lockedForEdit = Boolean(postData && optionalBoolean(postData.locked) === true && !isAdmin);
   const hasOffset = typeof options.offset === 'number' && options.offset >= 0;
   const offset = hasOffset ? (options.offset as number) : 0;
   const floorOffset = hasOffset ? offset : (page - 1) * NODESEEK_FLOORS_PER_PAGE;
@@ -973,7 +965,8 @@ async function getNodeSeekRepliesChronological(
       ? normalizeReplies(arrayField(postData.comments), {
           contentOverrides: renderedSource.filter((reply) => reply.contentHtml),
           skipFirst: page <= 1,
-          floorOffset: page <= 1 ? 0 : floorOffset
+          floorOffset: page <= 1 ? 0 : floorOffset,
+          lockedForEdit
         })
       : [];
     const verifiedCommentId = options.verification?.commentId;
@@ -1038,7 +1031,7 @@ async function getNodeSeekRepliesChronological(
       .slice(1)
       .map((comment) => (isRecord(comment) ? optionalInteger(comment.floorIndex ?? comment.floor) : undefined))
       .filter((floor): floor is number => Boolean(floor && floor > 0));
-    const allReplies = normalizeReplies(comments, { skipFirst: true });
+    const allReplies = normalizeReplies(comments, { skipFirst: true, lockedForEdit });
     const orderedReplies = options.orderedWindow
       ? projectNodeSeekOrderedPageItems(allReplies, page, explicitFloors)
       : allReplies;
@@ -1075,7 +1068,7 @@ async function getNodeSeekRepliesChronological(
   const explicitFloors = comments
     .map((comment) => (isRecord(comment) ? optionalInteger(comment.floorIndex ?? comment.floor) : undefined))
     .filter((floor): floor is number => Boolean(floor && floor > 0));
-  const normalizedItems = normalizeReplies(comments, { skipFirst: false, floorOffset });
+  const normalizedItems = normalizeReplies(comments, { skipFirst: false, floorOffset, lockedForEdit });
   const items = options.orderedWindow
     ? projectNodeSeekOrderedPageItems(normalizedItems, page, explicitFloors)
     : normalizedItems;

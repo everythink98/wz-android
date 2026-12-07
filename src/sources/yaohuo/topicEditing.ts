@@ -10,7 +10,17 @@ import {
 import { fetchWithTimeout, withRequestBeforeSend, type Fetcher } from '@/platform/network/request';
 import { withBrowserFetchIntent } from '@/platform/network/browserFetchIntent';
 import { YAOHUO_ACTION_HEADERS } from './actionClient';
-import { requireYaohuoRequestUrl, extractYaohuoUserIdFromHref, yaohuoReceiptTip } from './protocol';
+import { categoryNames } from './normalization';
+import {
+  extractYaohuoTopicParts,
+  extractYaohuoUserIdFromHref,
+  isYaohuoRequestUrl,
+  queryValue,
+  requireYaohuoRequestUrl,
+  yaohuoBoardFromListLink,
+  yaohuoReceiptTip,
+  yaohuoReplyForm
+} from './protocol';
 import { yaohuoLoginRequirementReason } from './sessionParser';
 
 type Options = { fetcher: Fetcher; userAgent: string; signal?: AbortSignal };
@@ -52,8 +62,23 @@ async function editForm(options: Options & { topicId: string; identityKey: strin
   const links = topic.root
     .querySelectorAll('a[href]')
     .filter((link) => !link.closest('.bbscontent, .recontent, blockquote'));
-  const editLink = links.find((link) => (link.getAttribute('href') || '').includes('book_view_mod.aspx'));
-  const classId = links.map((link) => link.getAttribute('href')?.match(/[?&]classid=(\d+)/)?.[1]).find(Boolean);
+  const editLink = links.find((link) => {
+    try {
+      const target = new URL(requireYaohuoRequestUrl(link.getAttribute('href') || '', topic.url));
+      return target.pathname.toLowerCase() === EDIT_PATH && queryValue(target, 'id') === topicId;
+    } catch {
+      return false;
+    }
+  });
+  const formClassId = yaohuoReplyForm(topic.root, topicId, topic.url)?.fields.get('classid');
+  const topicLinkClassId = links
+    .map((link) => extractYaohuoTopicParts(link.getAttribute('href')))
+    .find((parts) => parts.id === topicId && parts.classId && /^[1-9]\d*$/.test(parts.classId))?.classId;
+  const navClassId = links
+    .filter((link) => Boolean(link.closest('.Postinfo, .subtitle, .post-navigation')))
+    .map((link) => yaohuoBoardFromListLink(link.getAttribute('href') || '', topic.url))
+    .find(Boolean);
+  const classId = formClassId || topicLinkClassId || navClassId;
   const path = editLink
     ? requireYaohuoRequestUrl(editLink.getAttribute('href')!, topic.url)
     : `${EDIT_PATH}?action=go&id=${topicId}&siteid=1000${classId ? `&classid=${classId}` : ''}&lpage=1`;
@@ -77,19 +102,28 @@ async function editForm(options: Options & { topicId: string; identityKey: strin
   const fields = new URLSearchParams();
   for (const input of form.querySelectorAll('input[type="hidden"][name]')) {
     const name = input.getAttribute('name')!;
-    if (['action', 'id', 'classid', 'siteid', 'lpage', 'token'].includes(name))
-      fields.set(name, input.getAttribute('value') || '');
+    if (!input.hasAttribute('disabled')) fields.append(name, input.getAttribute('value') || '');
+  }
+  const submit = form.querySelector(
+    'button[type="submit"][name], input[type="submit"][name], button[name]:not([type])'
+  );
+  if (submit && !submit.hasAttribute('disabled')) {
+    fields.set(submit.getAttribute('name')!, submit.getAttribute('value') || '');
   }
   const title = form.querySelector('input[name="book_title"]');
   const body = form.querySelector('textarea[name="book_content"]');
-  if (fields.get('id') !== topicId || !fields.get('token') || !title || !body)
-    throw new Error('原站未返回目标帖子的完整修改表单');
+  const hasToken = Boolean(fields.get('__CSRFToken') || fields.get('token'));
+  if (fields.get('id') !== topicId || !hasToken || !title || !body) throw new Error('原站未返回目标帖子的完整修改表单');
   const categoryId = fields.get('classid') || '';
+  const positiveAttribute = (element: typeof title, attribute: string) => {
+    const value = Number(element?.getAttribute(attribute));
+    return Number.isSafeInteger(value) && value > 0 ? value : undefined;
+  };
   const context: TopicEditContext = {
     source: 'yaohuo',
     topicId,
     identityKey,
-    original: { title: title.getAttribute('value') || '', body: body.textContent, categoryId },
+    original: { title: title.getAttribute('value') || '', body: body.textContent.replace(/\r\n?/g, '\n'), categoryId },
     permissions: {
       title: true,
       body: true,
@@ -100,13 +134,16 @@ async function editForm(options: Options & { topicId: string; identityKey: strin
     },
     rules: {
       source: 'yaohuo',
-      categories: [{ id: categoryId, name: categoryId }],
+      categories: [{ id: categoryId, name: categoryNames.get(categoryId) || categoryId }],
       kinds: ['normal'],
       allowedFileExtensions: [],
-      titleMax: Number(title.getAttribute('maxlength')) || 50
+      titleMin: positiveAttribute(title, 'minlength'),
+      titleMax: positiveAttribute(title, 'maxlength') ?? 50,
+      bodyMin: positiveAttribute(body, 'minlength'),
+      bodyMax: positiveAttribute(body, 'maxlength')
     }
   };
-  return { context, fields, action };
+  return { context, fields, action, formUrl: formPage.url };
 }
 
 export async function loadYaohuoTopicEditContext(options: Options & { topicId: string; identityKey: string }) {
@@ -117,13 +154,13 @@ export async function editYaohuoTopic(options: Options & { draft: TopicDraft }):
   const { draft } = options;
   if (draft.source !== 'yaohuo' || !draft.edit) throw new Error('妖火编辑目标不正确');
   const target = { ...options, topicId: draft.edit.topicId, identityKey: draft.identityKey };
-  const { context, fields, action } = await editForm(target);
+  const { context, fields, action, formUrl } = await editForm(target);
   const errors = validateTopicEdit(draft, context);
   if (Object.keys(errors).length) return { status: 'rejected', message: Object.values(errors).join('；') };
   if (topicEditConflict(draft.edit.original, context.original))
     return { status: 'conflict', message: '原站内容已变化，请核对最新内容', latest: context.original };
   fields.set('book_title', draft.title);
-  fields.set('book_content', draft.body);
+  fields.set('book_content', draft.body.replace(/\r\n?/g, '\n').replace(/\n/g, '\r\n'));
   if (draft.additionalReward) fields.set('additionalReward', draft.additionalReward);
   const unknown = { status: 'unknown', message: '妖火未确认保存结果，请到原站核对；不要重复追加悬赏' } as const;
   const dispatch = { mayHaveSent: false };
@@ -137,6 +174,7 @@ export async function editYaohuoTopic(options: Options & { draft: TopicDraft }):
           method: 'POST',
           headers: {
             ...YAOHUO_ACTION_HEADERS,
+            referer: formUrl,
             'user-agent': await resolveWebViewUserAgent(options.userAgent, options.signal),
             'content-type': 'application/x-www-form-urlencoded'
           },
@@ -153,8 +191,9 @@ export async function editYaohuoTopic(options: Options & { draft: TopicDraft }):
   }
   if (response.status >= 500) return unknown;
   const receiptUrl = new URL(response.url || action);
-  if (receiptUrl.origin !== new URL(action).origin) return unknown;
-  if (yaohuoLoginRequirementReason(html, response.url)) return { status: 'rejected', message: '妖火要求重新登录' };
+  if (!isYaohuoRequestUrl(receiptUrl.href)) return unknown;
+  if (yaohuoLoginRequirementReason(html, response.url))
+    return { status: 'unknown', message: '妖火返回登录或访问验证页，保存结果待核对；不要重复追加悬赏' };
   const onEditPage =
     receiptUrl.pathname.toLowerCase() === EDIT_PATH &&
     (!receiptUrl.searchParams.has('id') || receiptUrl.searchParams.get('id') === target.topicId);

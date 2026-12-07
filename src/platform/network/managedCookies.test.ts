@@ -1,6 +1,15 @@
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const secureStoreMock = vi.hoisted(() => ({
+  deleteItemAsync: vi.fn(async () => undefined)
+}));
 
 vi.mock('react-native', () => ({ NativeModules: {} }));
+vi.mock('expo-secure-store', () => ({
+  deleteItemAsync: secureStoreMock.deleteItemAsync,
+  getItemAsync: vi.fn(async () => null),
+  setItemAsync: vi.fn(async () => undefined)
+}));
 
 import {
   clearManagedLoginCookies,
@@ -10,6 +19,9 @@ import {
 } from './managedCookies';
 
 describe('managed WebView Cookie boundary', () => {
+  beforeEach(() => {
+    secureStoreMock.deleteItemAsync.mockReset().mockResolvedValue(undefined);
+  });
   it('requires native acknowledgement of the account barrier', async () => {
     await expect(setLinuxDoCookieResponseBarrier(true, 'surface-open', 7, {})).rejects.toThrow();
     const native = {
@@ -60,5 +72,22 @@ describe('managed WebView Cookie boundary', () => {
 
     await expect(clearManagedLoginCookies('yaohuo', module)).resolves.toBe(true);
     expect(module.clearManagedLoginCookies).toHaveBeenCalledWith('yaohuo', {});
+    expect(secureStoreMock.deleteItemAsync).not.toHaveBeenCalled();
+  });
+
+  it('clears the isolated Connect level snapshot only after an explicit linux.do cookie clear succeeds (P3-LD-6)', async () => {
+    const module: ManagedCookieNativeModule = {
+      clearManagedLoginCookies: vi.fn(async () => true)
+    };
+
+    await expect(clearManagedLoginCookies('linuxdo', module)).resolves.toBe(true);
+    expect(secureStoreMock.deleteItemAsync).toHaveBeenCalledExactlyOnceWith('linuxdo-level-connect-session');
+
+    secureStoreMock.deleteItemAsync.mockClear();
+    const failed: ManagedCookieNativeModule = {
+      clearManagedLoginCookies: vi.fn(async () => false)
+    };
+    await expect(clearManagedLoginCookies('linuxdo', failed)).rejects.toThrow('登录 Cookie 删除未确认');
+    expect(secureStoreMock.deleteItemAsync).not.toHaveBeenCalled();
   });
 });

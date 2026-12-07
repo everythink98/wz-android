@@ -152,7 +152,7 @@ export function AccountHosts({
         setLinuxDoWebViewErrorForSession={verification.setLinuxDoWebViewErrorForSession}
         setLoadingLinuxDoPageForSession={verification.setLoadingLinuxDoPageForSession}
         setLoadingNodeImageAuthPage={nodeImage.panel.setLoading}
-        setNodeImageAuthError={nodeImage.panel.fail}
+        failNodeImageAuthPage={nodeImage.panel.fail}
         showLinuxDoPanel={view.showLinuxDoPanel}
         showNodeImageAuthPanel={nodeImage.panel.visible}
         styles={styles}

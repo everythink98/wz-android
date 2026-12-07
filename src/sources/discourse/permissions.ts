@@ -4,5 +4,5 @@ export function canToggleDiscourseLike(
   item: { canLike?: boolean; liked?: boolean; currentUserReaction?: CurrentUserReaction | null } | null | undefined
 ) {
   if (item?.currentUserReaction) return item.currentUserReaction.canUndo;
-  return item?.canLike === true || item?.liked === true;
+  return item?.canLike === true;
 }

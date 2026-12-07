@@ -204,4 +204,52 @@ describe('Yaohuo topic creation', () => {
     });
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
+
+  it('reconciles live #multiFileSelect accept with file-common.js dynamic book_file extensions (.md/.py/.xlsx, no .wma/.doc)', async () => {
+    const liveFileForm = `<form method="post" action="/bbs/book_view_addfile.aspx" enctype="multipart/form-data">
+      <input name="action" type="hidden" value="gomod"><input name="classid" type="hidden" value="213">
+      <input name="siteid" type="hidden" value="1000"><input name="__CSRFToken" type="hidden" value="fresh-token">
+      <input name="request_id" type="hidden" value="0123456789abcdef01234567">
+      <input name="book_title" minlength="5" maxlength="50"><textarea name="book_content" minlength="15"></textarea>
+      <input type="file" id="multiFileSelect" accept=".txt,.zip,.rar,.7z,.apk,.jpg,.jpeg,.png,.gif,.webp,.heic,.heif,.torrent,.mp3,.wma,.wav,.pdf,.xls,.doc,.docx" multiple>
+      <button type="submit" name="g" id="submitBtn">发表文件帖</button></form>`;
+    const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === 'POST') return new Response('<div class="tip">发表成功！</div>');
+      if (url.includes('classid=206'))
+        return new Response('<a href="/bbs/book_view_add.aspx?classid=213">悬赏问答</a>');
+      if (url.includes('book_view_addurl'))
+        return new Response(
+          form('resources', undefined, '213') + '<a href="/bbs/book_view_addfile.aspx?classid=213">本地</a>'
+        );
+      if (url.includes('book_view_addfile')) return new Response(liveFileForm);
+      return new Response(
+        form('normal', undefined, '213') + '<a href="/bbs/book_view_addurl.aspx?classid=213">资源</a>'
+      );
+    });
+    const context = await loadYaohuoTopicCreationContext({ fetcher, userAgent: 'test' });
+    expect(context.source).toBe('yaohuo');
+    if (context.source !== 'yaohuo') throw new Error('expected yaohuo');
+    expect(context.allowedFileExtensions).toEqual(expect.arrayContaining(['md', 'py', 'xlsx', 'zip', 'png']));
+    expect(context.allowedFileExtensions).not.toContain('wma');
+    expect(context.allowedFileExtensions).not.toContain('doc');
+
+    const mdInput = input('files');
+    mdInput.draft.attachments[0] = {
+      ...mdInput.draft.attachments[0]!,
+      name: 'notes.md',
+      mimeType: 'text/markdown'
+    };
+    await expect(createYaohuoTopic({ input: mdInput, fetcher, userAgent: 'test' })).resolves.toHaveProperty(
+      'status',
+      'posted'
+    );
+
+    const docInput = input('files');
+    docInput.draft.attachments[0] = {
+      ...docInput.draft.attachments[0]!,
+      name: 'legacy.doc',
+      mimeType: 'application/msword'
+    };
+    await expect(createYaohuoTopic({ input: docInput, fetcher, userAgent: 'test' })).rejects.toThrow('文件格式不支持');
+  });
 });

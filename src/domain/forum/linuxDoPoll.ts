@@ -129,6 +129,8 @@ function cleanInline(value: string) {
   return value.replace(/[\r\n]/g, ' ').trim();
 }
 
+const DISCOURSE_POLL_MAX_VALUE = 2_147_483_647;
+
 export function serializeLinuxDoPoll(draft: LinuxDoPollDraft, capabilities?: LinuxDoPollCapabilities | null) {
   const options = draft.options.map(cleanInline).filter(Boolean);
   if (capabilities?.canCreate === false) throw new Error('当前账号不能创建投票');
@@ -136,12 +138,25 @@ export function serializeLinuxDoPoll(draft: LinuxDoPollDraft, capabilities?: Lin
     throw new Error(`投票最多允许 ${capabilities.maxOptions} 个选项`);
   if (draft.type !== 'number' && options.length < 1) throw new Error('投票至少需要一个选项');
   if (draft.type !== 'number' && new Set(options).size !== options.length) throw new Error('投票选项不能重复');
-  if (draft.type === 'multiple' || draft.type === 'number') {
-    if (!Number.isSafeInteger(draft.min) || draft.min < 0) throw new Error('最小值不正确');
+  if (draft.type === 'multiple') {
+    if (options.length < 2) throw new Error('多选投票至少需要两个选项');
+    if (!Number.isSafeInteger(draft.min) || draft.min < 1) throw new Error('最小值不正确');
     if (!Number.isSafeInteger(draft.max) || draft.max < draft.min) throw new Error('最大值不正确');
+    if (draft.min >= options.length) throw new Error('最小选择数必须小于选项数');
+    if (draft.max > options.length) throw new Error('最大选择数不能超过选项数');
   }
-  if (draft.type === 'number' && (!Number.isSafeInteger(draft.step) || draft.step < 1)) throw new Error('步长不正确');
-  if (draft.type === 'multiple' && draft.max > options.length) throw new Error('最大选择数不能超过选项数');
+  if (draft.type === 'number') {
+    if (!Number.isSafeInteger(draft.min) || draft.min < 0 || draft.min > DISCOURSE_POLL_MAX_VALUE)
+      throw new Error('最小值不正确');
+    if (!Number.isSafeInteger(draft.max) || draft.max < draft.min || draft.max > DISCOURSE_POLL_MAX_VALUE)
+      throw new Error('最大值不正确');
+    if (!Number.isSafeInteger(draft.step) || draft.step < 1) throw new Error('步长不正确');
+    // Matches Discourse PollsValidator#valid_numbers? (`(max - min + 1) / step < 2`) and poll_maximum_options.
+    if (Math.floor((draft.max - draft.min + 1) / draft.step) < 2) throw new Error('数字投票至少需要两个有效选项');
+    const generatedOptions = Math.floor((draft.max - draft.min) / draft.step) + 1;
+    if (capabilities?.maxOptions !== undefined && generatedOptions > capabilities.maxOptions)
+      throw new Error(`投票最多允许 ${capabilities.maxOptions} 个选项`);
+  }
   const name = cleanInline(draft.name);
   if (name.includes(']') || (name.includes('"') && name.includes("'"))) throw new Error('投票名称不正确');
   const quote = /[\s"']/.test(name) ? (name.includes('"') ? "'" : '"') : '';

@@ -764,13 +764,15 @@ export function normalizeReplies(
     start = 0,
     floorOffset = 0,
     contentOverrides = [],
-    skipUnmatchedContent = false
+    skipUnmatchedContent = false,
+    lockedForEdit = false
   }: {
     skipFirst: boolean;
     start?: number;
     floorOffset?: number;
     contentOverrides?: readonly Reply[];
     skipUnmatchedContent?: boolean;
+    lockedForEdit?: boolean;
   }
 ) {
   const source = skipFirst ? comments.slice(1) : comments;
@@ -826,7 +828,13 @@ export function normalizeReplies(
         upvoted: optionalBoolean(comment.upvoted),
         liked: optionalBoolean(comment.liked),
         disliked: optionalBoolean(comment.disliked),
-        ...(poster.isMe === true ? { canEdit: true, canLike: false } : poster.isMe === false ? { canEdit: false } : {}),
+        ...(poster.isMe === true
+          ? { canEdit: !lockedForEdit, canLike: false }
+          : poster.isMe === false
+            ? { canEdit: false }
+            : lockedForEdit
+              ? { canEdit: false }
+              : {}),
         isOp: poster.isOp === true || String(poster.info || '').trim() === '楼主' || undefined,
         hot: comment.hot === true || undefined,
         pinned: comment.pined === true || comment.pinned === true || undefined,
@@ -842,8 +850,11 @@ export function normalizePostData(
   url: string,
   replyLimit = 30,
   rendered?: TopicDetail,
-  hasLaterPage = false
+  hasLaterPage = false,
+  isAdmin = false
 ): TopicDetail {
+  const closed = optionalBoolean(data.locked);
+  const lockedForEdit = closed === true && !isAdmin;
   const comments = arrayField(data.comments);
   const first = isRecord(comments[0]) ? comments[0] : {};
   const op = isRecord(data.op) ? data.op : {};
@@ -865,7 +876,8 @@ export function normalizePostData(
   const allReplies = normalizeReplies(comments, {
     skipFirst: true,
     contentOverrides: rendered?.replies,
-    skipUnmatchedContent: Boolean(rendered?.replies.length)
+    skipUnmatchedContent: Boolean(rendered?.replies.length),
+    lockedForEdit
   });
   const replies = allReplies.slice(0, replyLimit);
   const replyCount = nodeSeekExplicitReplyCount(data);
@@ -914,7 +926,7 @@ export function normalizePostData(
         : textExcerptFromPlainText(first.markdown || '')),
     contentHtml: rendered?.contentHtml || nodeSeekContentCandidateHtml(first.content, first.markdown),
     commentId: nodeSeekPositiveId(first.commentId),
-    canEdit: poster.isMe === true,
+    canEdit: poster.isMe === true && !lockedForEdit,
     upvoteCount: optionalInteger(first.upvoteCount),
     likeCount: optionalInteger(first.likeCount),
     dislikeCount: optionalInteger(first.dislikeCount),
@@ -923,7 +935,7 @@ export function normalizePostData(
     disliked: optionalBoolean(first.disliked),
     collectionCount: optionalInteger(data.collectionCount),
     collected: optionalBoolean(data.collected),
-    closed: optionalBoolean(data.locked),
+    closed,
     ...(optionalBoolean(data.pined ?? data.pinned) ? { pinned: true } : {}),
     ...(accessRequirement ? { accessRequirement } : {}),
     replies,

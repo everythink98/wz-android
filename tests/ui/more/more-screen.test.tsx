@@ -1877,7 +1877,7 @@ describe('More screen state and actions', () => {
     const connect =
       level < 4
         ? parseLinuxDoConnectProgress(
-            linuxDoConnectHtml.replace('<div>信任级别 3</div>', `<div>信任级别 ${level}</div>`),
+            linuxDoConnectHtml.replace('<div>信任级别 3</div>', `<div>@alice · 信任级别 ${level}</div>`),
             summary
           )
         : null;
@@ -1886,6 +1886,7 @@ describe('More screen state and actions', () => {
           ...summary,
           source: 'connect' as const,
           estimate: false,
+          connectAccountVerified: connect.sameAccount,
           requirements: connect.requirements,
           achievedCount: connect.achievedCount,
           totalCount: connect.requirements.length

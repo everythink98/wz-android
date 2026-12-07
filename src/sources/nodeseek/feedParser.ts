@@ -132,11 +132,11 @@ export function parseHtmlTopics(document: NodeSeekPageDocument) {
     const lastReplyTime = row.querySelector('.info-last-comment-time time');
     const visibleTime = elementText(lastReplyTime);
     const replyCount = integerFromElement(row.querySelector('.info-comments-count'));
-    const lastReplyAt =
-      replyCount === 0
-        ? ''
-        : toIsoString(lastReplyTime?.getAttribute('datetime') || lastReplyTime?.getAttribute('title')) ||
-          (/^\d{4}[-/]/.test(visibleTime) ? toIsoString(visibleTime) : '');
+    const parsedRowTime =
+      toIsoString(lastReplyTime?.getAttribute('datetime') || lastReplyTime?.getAttribute('title')) ||
+      (/^\d{4}[-/]/.test(visibleTime) ? toIsoString(visibleTime) : '');
+    const createdAt = replyCount === 0 ? parsedRowTime : '';
+    const lastReplyAt = replyCount === 0 ? '' : parsedRowTime;
     const accessRequirement = nodeSeekAccessRequirementFromListRow(row, title);
     const pinned = row.querySelector('.post-title span[title="置顶"] svg.pined');
     renderedItems.push({
@@ -150,9 +150,9 @@ export function parseHtmlTopics(document: NodeSeekPageDocument) {
       categoryId,
       category: categoryName,
       url: nodeSeekSearchTopicUrl(id, href),
-      createdAt: '',
+      createdAt,
       lastReplyAt: lastReplyAt || undefined,
-      displayTimeText: lastReplyAt ? undefined : visibleTime || undefined,
+      displayTimeText: createdAt || lastReplyAt ? undefined : visibleTime || undefined,
       replyCount,
       viewCount: parseViewCount(
         elementText(row.querySelector('.info-views')) || row.querySelector('.info-views')?.getAttribute('title')
@@ -195,6 +195,27 @@ export function parseHtmlTopics(document: NodeSeekPageDocument) {
   return items;
 }
 
+export function mergeRenderedTopicsWithEmbedded(renderedItems: Topic[], upstreamItems: Topic[]): Topic[] {
+  if (!renderedItems.length || !upstreamItems.length) {
+    return renderedItems;
+  }
+  const metadataById = new Map(upstreamItems.map((item) => [item.id, item]));
+  return renderedItems.map((item) => {
+    const upstream = metadataById.get(item.id);
+    if (!upstream) return item;
+    const replyCount = item.replyCount ?? upstream.replyCount;
+    const createdAt = upstream.createdAt || item.createdAt || (replyCount === 0 ? item.lastReplyAt || '' : '');
+    const lastReplyAt = replyCount === 0 ? undefined : (item.lastReplyAt ?? upstream.lastReplyAt);
+    return {
+      ...item,
+      createdAt,
+      replyCount,
+      lastReplyAt,
+      displayTimeText: createdAt || lastReplyAt ? undefined : item.displayTimeText
+    };
+  });
+}
+
 export function parseNodeSeekSearchTopics(document: NodeSeekPageDocument) {
   const { embedded, html, root } = document;
   const renderedItems = parseHtmlTopics(document);
@@ -222,7 +243,8 @@ export function parseNodeSeekSearchTopics(document: NodeSeekPageDocument) {
         arrayField(embedded.posts).length
       : 0;
   const seen = new Set<string>();
-  const items = useRenderedSearch ? renderedItems : embedded ? embeddedTopics(embedded) : [];
+  const upstreamItems = embedded ? embeddedTopics(embedded) : [];
+  const items = useRenderedSearch ? mergeRenderedTopicsWithEmbedded(renderedItems, upstreamItems) : upstreamItems;
   return {
     candidateCount,
     items: items.filter((topic) => {
@@ -323,7 +345,11 @@ export function nextSearchPath(document: NodeSeekPageDocument, fallbackPage: num
   return null;
 }
 
-export function listPath(page: number, category?: string, feedFilter: NodeSeekFeedFilter = 'postTime') {
+export function listPath(
+  page: number,
+  category?: string,
+  feedFilter: NodeSeekFeedFilter = category ? 'replyTime' : 'postTime'
+) {
   const prefix = category ? `/categories/${encodeURIComponent(category)}` : '';
   const path = page > 1 ? `${prefix}/page-${page}` : `${prefix || '/'}`;
   return `${path}?sortBy=${feedFilter}`;

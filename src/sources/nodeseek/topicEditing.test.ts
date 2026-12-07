@@ -93,4 +93,40 @@ describe('NodeSeek own opening edits', () => {
     expect(result).toMatchObject({ status: 'unknown', message: expect.stringMatching(/原站.*验证.*核对/) });
     expect(transport.writes()).toHaveLength(1);
   });
+
+  it('rejects editing a locked NodeSeek topic for non-admins and permits admins (#23)', async () => {
+    const makeHtml = (isAdmin: number) => {
+      const config = Buffer.from(
+        JSON.stringify({
+          user: { id: '42', rank: 2, isAdmin },
+          postData: {
+            postId: 123,
+            title: 'Locked Topic',
+            rank: 0,
+            locked: 1,
+            category: 'tech',
+            comments: [{ floorIndex: 0, commentId: 789, markdown: 'Body', poster: { id: '42', isMe: true } }]
+          }
+        })
+      ).toString('base64');
+      return `<script>decode('${config}')</script>`;
+    };
+    await expect(
+      loadNodeSeekTopicEditContext({
+        topicId: '123',
+        identityKey: 'nodeseek:42',
+        userAgent: 'test',
+        fetcher: async () => new Response(makeHtml(0))
+      })
+    ).rejects.toThrow(/锁定/);
+
+    await expect(
+      loadNodeSeekTopicEditContext({
+        topicId: '123',
+        identityKey: 'nodeseek:42',
+        userAgent: 'test',
+        fetcher: async () => new Response(makeHtml(1))
+      })
+    ).resolves.toMatchObject({ topicId: '123', original: { title: 'Locked Topic' } });
+  });
 });

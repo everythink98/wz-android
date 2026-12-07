@@ -29,9 +29,10 @@ import { sanitizeContentHtmlWithRoot } from '@/domain/forum/contentSanitizer';
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
 import { fetchWithTimeout } from '@/platform/network/request';
 import { fetchYaohuoDocument, fetchYaohuoHtml } from './reader';
-import { isYaohuoLoginUrl, requireYaohuoRequestUrl, YAOHUO_BASE_URL } from './protocol';
+import { markYaohuoFaceImages } from './topicParser';
+import { isYaohuoLoginUrl, isYaohuoRequestUrl, requireYaohuoRequestUrl, YAOHUO_BASE_URL } from './protocol';
 import { ensureYaohuoHtmlLoggedIn, yaohuoLoginRequiredError } from './sessionParser';
-import { buildYaohuoMessageReplyRequest } from './actionRequest';
+import { buildYaohuoMessageReplyRequest, YAOHUO_MESSAGE_MAX_LENGTH } from './actionRequest';
 import { runYaohuoAction } from './actionClient';
 
 const yaohuoNotificationCategories = [
@@ -53,8 +54,7 @@ type YaohuoUnreadScan =
 function messageId(href: string) {
   try {
     const url = new URL(href.replace(/&amp;/gi, '&'), YAOHUO_BASE_URL);
-    if (url.origin !== new URL(YAOHUO_BASE_URL).origin || !/^\/bbs\/messagelist_view\.aspx$/i.test(url.pathname))
-      return '';
+    if (!isYaohuoRequestUrl(url.href) || !/^\/bbs\/messagelist_view\.aspx$/i.test(url.pathname)) return '';
     const id = url.searchParams.get('id') || '';
     return /^\d+$/.test(id) ? id : '';
   } catch {
@@ -176,6 +176,12 @@ function detailActorId(root: ChatNode) {
   return link?.tagName === 'A' ? senderProfileId(link.getAttribute('href') || '') : undefined;
 }
 
+function sanitizeChatContent(html: string, detailUrl: string) {
+  const sanitized = sanitizeContentHtmlWithRoot(html, detailUrl);
+  markYaohuoFaceImages(sanitized.root);
+  return { ...sanitized, contentHtml: sanitized.root.toString() };
+}
+
 function chatContent(value: string, detailUrl: string) {
   const content = value
     .replace(
@@ -184,14 +190,14 @@ function chatContent(value: string, detailUrl: string) {
     )
     .replace(/^(?:\s|&nbsp;)*回复内容\s*[：:]?(?:(?:\s|&nbsp;)*<br\s*\/?>(?:\s|&nbsp;)*)?/i, '')
     .replace(/(?:(?:\s|&nbsp;)|<br\s*\/?>|\|)+$/gi, '');
-  return sanitizeContentHtmlWithRoot(content, detailUrl);
+  return sanitizeChatContent(content, detailUrl);
 }
 
 function currentChatContent(row: ReturnType<typeof parseHtml>, detailUrl: string) {
   const html = row.querySelector('.chat-bubble')?.innerHTML || '';
   return row.classList.contains('chat-msg--notice')
     ? chatContent(html, detailUrl)
-    : sanitizeContentHtmlWithRoot(html, detailUrl);
+    : sanitizeChatContent(html, detailUrl);
 }
 
 function currentChatMessages(
@@ -454,10 +460,18 @@ function chatMessages(root: ReturnType<typeof parseHtml>, detailUrl: string, oth
     .map(({ message }) => message);
 }
 
+const messageRecipientSeparatorPattern = /[\s\u3000.,，、;；]+/;
+
 function recipientValues(entries: Iterable<[string, string]>) {
   return Array.from(entries)
-    .filter(([key]) => /^(?:toid|touserid|touseridlist)$/i.test(key))
-    .map(([, value]) => value);
+    .filter(([key]) => /^(?:touserid|touseridlist)$/i.test(key))
+    .flatMap(([, value]) => {
+      const parts = value
+        .split(messageRecipientSeparatorPattern)
+        .map((part) => part.trim())
+        .filter(Boolean);
+      return parts.length ? parts : [''];
+    });
 }
 
 function messageReplyForm(root: ChatNode, baseUrl: string, recipient: string) {
@@ -471,11 +485,25 @@ function messageReplyForm(root: ChatNode, baseUrl: string, recipient: string) {
   });
   if (!form || !form.querySelector('[name="content"]')) return null;
   const url = new URL(form.getAttribute('action') || '', baseUrl);
-  if (url.origin !== new URL(YAOHUO_BASE_URL).origin) throw new Error('妖火私信回复地址不正确');
+  if (!isYaohuoRequestUrl(url.href)) throw new Error('妖火私信回复地址不正确');
   const entries = form
     .querySelectorAll('input[name]')
-    .filter((input) => (input.getAttribute('type') || '').toLowerCase() === 'hidden' && !input.hasAttribute('disabled'))
+    .filter((input) => {
+      if (input.hasAttribute('disabled')) return false;
+      const type = (input.getAttribute('type') || '').toLowerCase();
+      const name = input.getAttribute('name') || '';
+      return (
+        type === 'hidden' ||
+        ((type === '' || type === 'text') && /^(?:touserid|touseridlist)$/i.test(name)) ||
+        (type === 'submit' && name.toLowerCase() === 'g')
+      );
+    })
     .map((input): [string, string] => [input.getAttribute('name')!, input.getAttribute('value') || '']);
+  const submitButton = form.querySelector('button[type="submit"][name="g"], button[name="g"]:not([type])');
+  if (submitButton && !submitButton.hasAttribute('disabled') && !entries.some(([key]) => key.toLowerCase() === 'g')) {
+    const value = submitButton.getAttribute('value') ?? elementText(submitButton);
+    if (value) entries.push([submitButton.getAttribute('name')!, value]);
+  }
   const recipients = [...recipientValues(entries), ...recipientValues(url.searchParams)];
   if (!recipients.length || recipients.some((id) => id !== recipient))
     throw new Error('妖火私信收件人与当前会话不一致');
@@ -499,8 +527,7 @@ function messageReplyLink(root: ChatNode, baseUrl: string, recipient: string) {
       continue;
     try {
       const url = new URL(link.getAttribute('href') || '', baseUrl);
-      if (url.origin !== new URL(YAOHUO_BASE_URL).origin || !/^\/bbs\/messagelist_add\.aspx$/i.test(url.pathname))
-        continue;
+      if (!isYaohuoRequestUrl(url.href) || !/^\/bbs\/messagelist_add\.aspx$/i.test(url.pathname)) continue;
       if (!recipientValues(url.searchParams).some((id) => id !== recipient)) return url.href;
       mismatched = true;
     } catch {
@@ -614,7 +641,7 @@ export const yaohuoNotificationAdapter = {
         messages: sortChatMessages(messages),
         messageAnchorId,
         ...(messageHistory ? { messageHistory } : {}),
-        ...(replyable ? { reply: { format: 'plain-text' } } : {}),
+        ...(replyable ? { reply: { format: 'plain-text', maxLength: YAOHUO_MESSAGE_MAX_LENGTH } } : {}),
         ...(replyable && !messageHistory ? { historyNotice: '仅展示原站当前返回的聊天记录。' } : {})
       };
     }
@@ -637,7 +664,7 @@ export const yaohuoNotificationAdapter = {
               item.actor.name,
               toIsoString(originalTime, '+08:00') || item.createdAt
             ),
-            reply: { format: 'plain-text' as const },
+            reply: { format: 'plain-text' as const, maxLength: YAOHUO_MESSAGE_MAX_LENGTH },
             historyNotice: '原站仅提供最近 20 条聊天记录。'
           }
         : {})
@@ -680,6 +707,7 @@ export const yaohuoNotificationAdapter = {
     const recipient = sender ?? item.actor.id;
     if (!positiveId(recipient)) throw new Error('无法核对妖火私信收件人');
     let form = messageReplyForm(root, page.url, recipient);
+    let ajax = true;
     if (!form) {
       const replyUrl = messageReplyLink(root, page.url, recipient);
       if (!replyUrl) throw new Error('妖火私信回复表单未找到');
@@ -693,10 +721,11 @@ export const yaohuoNotificationAdapter = {
       )
         throw new Error('妖火私信收件人与当前会话不一致');
       form = messageReplyForm(parseHtml(page.html), page.url, recipient);
+      ajax = false;
     }
     if (!form) throw new Error('妖火私信回复表单未找到');
     const result = await runYaohuoAction({
-      request: buildYaohuoMessageReplyRequest({ ...form, content }),
+      request: buildYaohuoMessageReplyRequest({ ...form, content, ajax, referer: page.url }),
       fetcher: options.fetcher,
       signal: options.signal,
       timeoutMs: options.timeoutMs

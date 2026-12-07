@@ -84,6 +84,9 @@ function imageMimeTypeFromName(name: string) {
   if (extension === 'gif') {
     return 'image/gif';
   }
+  if (extension === 'avif') {
+    return 'image/avif';
+  }
   return 'image/jpeg';
 }
 

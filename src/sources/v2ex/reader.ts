@@ -45,7 +45,8 @@ import {
   safeV2exNodePath as safeNodePath,
   safeV2exTopicUrl as safeTopicUrl,
   v2exMemberUrl as memberUrl,
-  v2exNodeIdFromHref as nodeIdFromHref
+  v2exNodeIdFromHref as nodeIdFromHref,
+  v2exPageHrefFromOnclick as pageHrefFromOnclick
 } from './protocol';
 import { annotateSourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import { orientReplyWindow } from '@/sources/replyWindows';
@@ -57,7 +58,8 @@ const V2EX_LINKED_REPLY_PAGE_LIMIT = 100;
 const V2EX_REPLY_PAGE_SIZE = 100;
 const V2EX_HTML_TIMEZONE = '+08:00';
 const V2EX_RELATIVE_TIME =
-  /\b(?:\d{1,4}\s*(?:seconds?|minutes?|hours?|days?|weeks?|months?|years?|[smhdw])\s+ago|just now|yesterday)\b|(?:\d{1,4}\s*(?:年|个月|周|天|小时|分钟|秒)\s*){1,3}前|刚刚|刚才|昨天|前天/i;
+  /\b(?:(?:\d{1,4}\s*(?:seconds?|secs?|minutes?|mins?|hours?|hrs?|days?|weeks?|months?|years?|[smhdw])\s*){1,3}ago|just now|yesterday)\b|(?:\d{1,4}\s*(?:年|个月|周|天|小时|分钟|秒)\s*){1,3}前|刚刚|刚才|昨天|前天/i;
+const V2EX_LAST_REPLY_MARKER = /最后回复来自|lastly replied by|last reply from/i;
 type V2exFeedScan =
   { kind: 'reading'; page: number; items: Topic[] } | { kind: 'ready'; items: Topic[]; remoteHasMore: boolean };
 type V2exRecentPosition = { page: number; firstId?: string };
@@ -188,9 +190,17 @@ export function normalizeHtmlTopic(
     element.querySelector('strong a[href^="/member/"]') ||
     element.querySelector('a[href^="/member/"]');
   const memberHref = memberLink?.getAttribute('href') || '';
-  const memberName = elementText(memberLink);
+  const memberName =
+    elementText(memberLink) || elementText(element.querySelector('.small.fade strong, .fade.small strong'));
   const avatar = element.querySelector('img.avatar')?.getAttribute('src');
   const info = element.querySelector('.topic_info');
+  const infoText = info
+    ? elementText(info)
+    : element
+        .querySelectorAll('.small.fade, .fade.small')
+        .map((node) => elementText(node))
+        .filter(Boolean)
+        .join(' • ');
   const timeElement = info?.querySelector('time, span[title]') || element.querySelector('time[datetime], span[title]');
   const visibleTime = timeElement?.rawTagName === 'time' ? elementText(timeElement) : '';
   const timestamp = timeElement?.getAttribute('datetime') || timeElement?.getAttribute('title');
@@ -200,10 +210,13 @@ export function normalizeHtmlTopic(
     ) ||
     element.querySelector('td[align="right"] .count_livid,td[align="right"] .count_orange') ||
     element.querySelector('.count_livid');
-  const countText = replyBadge?.text || href.match(/#reply(\d+)/)?.[1] || '';
-  const createdAt =
+  const replyCount = v2exStructuredCount(replyBadge?.text) ?? v2exStructuredCount(href.match(/#reply(\d+)/)?.[1]);
+  const parsedTime =
     toV2exHtmlIsoString(timestamp) || (/^\d{4}[-/]/.test(visibleTime) ? toV2exHtmlIsoString(visibleTime) : '');
-  const displayTimeText = !createdAt && (visibleTime || elementText(info).match(V2EX_RELATIVE_TIME)?.[0]);
+  const displayTimeText = !parsedTime ? visibleTime || infoText.match(V2EX_RELATIVE_TIME)?.[0] || '' : '';
+  const isExplicitZeroReply = replyCount === 0 && !V2EX_LAST_REPLY_MARKER.test(infoText);
+  const createdAt = isExplicitZeroReply ? parsedTime : '';
+  const lastReplyAt = parsedTime || undefined;
   const accessRequirement = accessRequirementFromPlainText(elementText(element).replace(title, ' '));
   const pinned = /(?:^|;)\s*background(?:-image)?\s*:[^;]*\burl\([^)]*\/corner_star\.png(?:\?[^)]*)?["']?\s*\)/i.test(
     element.getAttribute('style') || ''
@@ -220,9 +233,9 @@ export function normalizeHtmlTopic(
     category: elementText(nodeLink) || categoryId,
     url: `${BASE_URL}/t/${id}`,
     createdAt,
-    lastReplyAt: createdAt || undefined,
+    lastReplyAt,
     ...(displayTimeText ? { displayTimeText } : {}),
-    replyCount: Number.parseInt(String(countText || '0'), 10) || 0,
+    ...(replyCount !== undefined ? { replyCount } : {}),
     excerpt: '',
     ...(pinned ? { pinned: true } : {}),
     ...(accessRequirement ? { accessRequirement } : {})
@@ -269,7 +282,7 @@ function interactionTypeName(value: unknown) {
   return '';
 }
 
-function v2exStructuredCount(value: unknown) {
+export function v2exStructuredCount(value: unknown) {
   const count =
     typeof value === 'number'
       ? value
@@ -371,7 +384,13 @@ function parseV2exSupplements(root: ReturnType<typeof parseHtml>) {
         return '';
       }
       const titleTime = element.querySelector('.fade span[title]')?.getAttribute('title') || '';
-      const displayTime = titleTime ? toV2exHtmlIsoString(titleTime) || titleTime : '';
+      const fallbackFadeTime = !titleTime
+        ? elementText(element.querySelector('.fade'))
+            .match(/[·•]\s*(.+)$/)?.[1]
+            ?.trim() || ''
+        : '';
+      const rawTime = titleTime || fallbackFadeTime;
+      const displayTime = rawTime ? toV2exHtmlIsoString(rawTime) || rawTime : '';
       const label = `补充 ${index + 1}${displayTime ? ` · ${displayTime}` : ''}`;
       return `<blockquote><p><strong>${escapeHtmlFully(label)}</strong></p>${content}</blockquote>`;
     })
@@ -391,7 +410,19 @@ function parseV2exReplyMeta(root: ReturnType<typeof parseHtml>, id: string) {
   for (const element of replyNodes) {
     const commentId = parsePositiveInteger(String(element.getAttribute('id') || '').replace(/^r_/, ''));
     const floor = parsePositiveInteger(element.querySelector('.no')?.text);
-    const createdAt = toV2exHtmlIsoString(element.querySelector('.ago')?.getAttribute('title'));
+    const replyTimeCandidate = element
+      .querySelectorAll('.ago, .fade.small, .small.fade, time')
+      .find((item) => parseV2exThanksCount(item.innerHTML || item.text) === undefined);
+    const replyTimeText = elementText(replyTimeCandidate);
+    const createdAt =
+      toV2exHtmlIsoString(
+        element.querySelector('.ago')?.getAttribute('title') ||
+          replyTimeCandidate?.getAttribute('datetime') ||
+          replyTimeCandidate?.getAttribute('title')
+      ) ||
+      (/^\d{4}[-/]/.test(replyTimeText) ? toV2exHtmlIsoString(replyTimeText) : '') ||
+      replyTimeText.match(V2EX_RELATIVE_TIME)?.[0] ||
+      '';
     const replyContent = element.querySelector('.reply_content')?.innerHTML || '';
     const thanksCount = element
       .querySelectorAll('.small')
@@ -457,13 +488,17 @@ function parseV2exLinkedTopicPages(root: ReturnType<typeof parseHtml>, id: strin
   const expectedOrigin = new URL(BASE_URL).origin;
   const expectedPath = `/t/${encodeURIComponent(id)}`;
   const topicPageUrl = `${BASE_URL}${expectedPath}`;
-  for (const link of root.querySelectorAll('a[href]')) {
+  for (const link of root.querySelectorAll('a[href], input[onclick], button[onclick]')) {
     if (link.closest('.topic_content, .reply_content, .subtle, .markdown_body, blockquote, [id^="r_"]')) continue;
-    const label = elementText(link);
-    const isPager = link.classList.contains('page_normal') || /\b(?:next|prev)\b/i.test(link.getAttribute('rel') || '');
+    const isLink = link.rawTagName.toLowerCase() === 'a';
+    const rawHref = isLink ? link.getAttribute('href') || '' : pageHrefFromOnclick(link.getAttribute('onclick'));
+    if (!rawHref) continue;
+    const label = elementText(link) || String(link.getAttribute('value') || '').trim();
+    const isPager =
+      !isLink || link.classList.contains('page_normal') || /\b(?:next|prev)\b/i.test(link.getAttribute('rel') || '');
     if (!isPager && !/^(?:\d+|[上下]一?页|next|previous|[‹›«»←→])$/i.test(label)) continue;
     try {
-      const url = new URL(link.getAttribute('href') || '', topicPageUrl);
+      const url = new URL(rawHref, topicPageUrl);
       const pageValues = url.searchParams.getAll('p');
       if (url.origin !== expectedOrigin || url.pathname !== expectedPath || pageValues.length !== 1) {
         continue;
@@ -685,10 +720,22 @@ function parseV2exListPage(html: string, page: number, path: string, fallbackCat
     .querySelectorAll('.cell')
     .map((element) => normalizeHtmlTopic(element, fallbackCategory))
     .filter(Boolean) as Topic[];
-  const hasMore = root.querySelectorAll('a[href]').some((link) => {
+  const expectedOrigin = new URL(BASE_URL).origin;
+  const hasMore = root.querySelectorAll('a[href], input[onclick], button[onclick]').some((control) => {
+    const rawHref =
+      control.rawTagName.toLowerCase() === 'a'
+        ? control.getAttribute('href') || ''
+        : pageHrefFromOnclick(control.getAttribute('onclick'));
+    if (!rawHref) return false;
     try {
-      const url = new URL(link.getAttribute('href') || '', BASE_URL);
-      return url.pathname === path && Number(url.searchParams.get('p') || '1') > page;
+      const url = new URL(rawHref, BASE_URL);
+      return (
+        url.origin === expectedOrigin &&
+        !url.username &&
+        !url.password &&
+        url.pathname === path &&
+        Number(url.searchParams.get('p') || '1') > page
+      );
     } catch {
       return false;
     }
@@ -728,10 +775,22 @@ export async function fetchJson<T>(url: string, options: V2exOptions = {}) {
     },
     options
   );
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status}`);
-  }
   const body = await response.text();
+  if (!response.ok) {
+    let payload: unknown;
+    try {
+      payload = body ? JSON.parse(body) : undefined;
+    } catch {
+      payload = undefined;
+    }
+    const apiMessage = isRecord(payload) && typeof payload.message === 'string' ? payload.message.trim() : '';
+    const apiStatus = isRecord(payload) && typeof payload.status === 'string' ? payload.status.trim() : '';
+    throw Object.assign(new Error(apiMessage || `HTTP ${response.status}`), {
+      status: response.status,
+      ...(apiMessage ? { apiMessage } : {}),
+      ...(apiStatus ? { apiStatus } : {})
+    });
+  }
   try {
     return JSON.parse(body) as T;
   } catch {
@@ -779,8 +838,13 @@ async function fetchHtmlWindow(
     return null;
   }
   const cursor = options.continuation;
-  if (!options.category && cursor && (cursor.recent || cursor.seenIds.size)) {
+  const useCursorScan = Boolean(
+    (!options.category && cursor && (cursor.recent || cursor.seenIds.size)) ||
+    (options.category && (options.page === 1 || (cursor && (cursor.recent || cursor.seenIds.size))))
+  );
+  if (useCursorScan) {
     if (options.limit <= 0) return { items: [], hasMore: false, nextPage: null, candidateCount: 0, droppedCount: 0 };
+    const seenIds = cursor?.seenIds ?? new Set<string>();
     return withAbortableTimeout(
       async (signal) => {
         let items: Topic[] = [];
@@ -788,28 +852,35 @@ async function fetchHtmlWindow(
         let droppedCount = 0;
         const scannedWindows = new Map<string, number>();
         // Older full cursors have already discarded earlier IDs. Find their first overlap once.
-        let seekOverlap = !cursor.recent && options.page > 2 && cursor.seenIds.size === V2EX_FEED_CURSOR_LIMIT;
-        let firstId = cursor.recent?.firstId;
+        let seekOverlap =
+          !options.category && !cursor?.recent && options.page > 2 && seenIds.size === V2EX_FEED_CURSOR_LIMIT;
+        let firstId = cursor?.recent?.firstId;
         const estimatedPage = Math.floor(v2exHtmlWindowStart(options) / HTML_LIST_PAGE_SIZE) + 1;
-        for (let page = cursor.recent?.page ?? 1; ; page++) {
+        for (let page = cursor?.recent?.page ?? 1; ; page++) {
           if (signal.aborted) throw new RequestCanceledError();
           const html = await fetchText(`${BASE_URL}${path}?p=${page}`, { ...options, signal });
-          const upstream = parseV2exListPage(html, page, path);
+          const upstream = parseV2exListPage(html, page, path, options.category);
           candidateCount += upstream.candidateCount;
           droppedCount += upstream.candidateCount - upstream.items.length;
           let start = 0;
           if (seekOverlap) {
-            const overlap = upstream.items.findIndex((item) => cursor.seenIds.has(item.id));
+            const overlap = upstream.items.findIndex((item) => seenIds.has(item.id));
             seekOverlap = overlap < 0 && upstream.items.length > 0 && upstream.hasMore && page < estimatedPage;
             start = Math.max(0, overlap);
           } else if (firstId) {
-            start = v2exContinuationStart(upstream.items, firstId);
-            if (start < upstream.items.length) firstId = undefined;
+            if (options.category) {
+              const anchor = upstream.items.findIndex((item) => item.id === firstId);
+              start = anchor >= 0 ? anchor : 0;
+              firstId = undefined;
+            } else {
+              start = v2exContinuationStart(upstream.items, firstId);
+              if (start < upstream.items.length) firstId = undefined;
+            }
           }
           if (!seekOverlap) {
             items = mergeTopics(
               items,
-              upstream.items.slice(start).filter((item) => !cursor.seenIds.has(item.id))
+              upstream.items.slice(start).filter((item) => !seenIds.has(item.id))
             );
           }
           const firstUnreturned = items[options.limit];
@@ -829,7 +900,7 @@ async function fetchHtmlWindow(
               items,
               hasMore: true,
               nextPage: options.page + 1,
-              recent: nextV2exRecentPage(page, upstream.items, items),
+              recent: options.category ? { page: page + 1 } : nextV2exRecentPage(page, upstream.items, items),
               candidateCount,
               droppedCount
             };
@@ -931,7 +1002,7 @@ export async function getV2exFeed(
   if (!options.category && page === 1) {
     const html = await fetchText(`${BASE_URL}/?tab=all`, options);
     const { items, candidateCount, hasRecentLink } = parseV2exTabPage(html);
-    const hasMore = items.length > 0 && (hasRecentLink || items.length > limit);
+    const hasMore = items.length > 0 && hasRecentLink;
     const response = {
       items,
       hasMore,
@@ -1083,10 +1154,11 @@ function mergeV2exReplyMeta(replies: Reply[], detail: V2exHtmlDetail | null) {
     if (!meta) {
       return reply;
     }
+    const metaHasIsoDate = Boolean(meta.createdAt && !Number.isNaN(Date.parse(meta.createdAt)));
     return {
       ...reply,
       ...(meta.authorLevelLabel && !reply.authorLevelLabel ? { authorLevelLabel: meta.authorLevelLabel } : {}),
-      ...(meta.createdAt ? { createdAt: meta.createdAt } : {}),
+      ...(metaHasIsoDate || (!reply.createdAt && meta.createdAt) ? { createdAt: meta.createdAt } : {}),
       ...(meta.floor ? { floor: meta.floor } : {}),
       ...(meta.replyTarget && !reply.replyTarget ? { replyTarget: meta.replyTarget } : {}),
       ...(typeof meta.thanksCount === 'number' ? { thanksCount: meta.thanksCount } : {})

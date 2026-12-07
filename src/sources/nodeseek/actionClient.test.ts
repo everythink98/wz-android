@@ -86,6 +86,8 @@ describe('runNodeSeekAction', () => {
     );
     const calls = fetcher.mock.calls as unknown as [string, RequestInit?][];
     expect(calls[0]?.[1]?.headers).not.toHaveProperty('cookie');
+    expect(calls[0]?.[1]?.headers).not.toHaveProperty('content-type');
+    expect(calls[0]?.[1]?.headers).not.toHaveProperty('x-csrf-challenge');
     expect(browserFetchIntentFromInit(calls[0]?.[1])).toEqual({
       owner: 'write',
       priority: 'write'
@@ -109,7 +111,7 @@ describe('runNodeSeekAction', () => {
     expect(poll).not.toHaveProperty('ownerId');
   });
 
-  it('sends NodeSeek write requests with browser-like action headers', async () => {
+  it('sends NodeSeek write requests with browser-like action headers and omits JSON content-type on bodyless POSTs (P3-NS-3)', async () => {
     const fetcher = vi.fn(async () => jsonResponse({ success: true }));
 
     await runNodeSeekAction({
@@ -125,14 +127,12 @@ describe('runNodeSeekAction', () => {
         headers: expect.objectContaining({
           accept: 'application/json, text/plain, */*',
           'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8',
-          'content-type': 'application/json',
           origin: 'https://www.nodeseek.com',
           referer: 'https://www.nodeseek.com/',
           'sec-fetch-dest': 'empty',
           'sec-fetch-mode': 'cors',
           'sec-fetch-site': 'same-origin',
           'user-agent': 'native-provider-user-agent',
-          'x-csrf-challenge': 'simple-token',
           'x-requested-with': 'XMLHttpRequest'
         }),
         body: undefined,
@@ -143,6 +143,8 @@ describe('runNodeSeekAction', () => {
       expect.any(String),
       expect.objectContaining({
         headers: expect.not.objectContaining({
+          'content-type': expect.anything(),
+          'x-csrf-challenge': expect.anything(),
           'sec-ch-ua': expect.anything(),
           'sec-ch-ua-mobile': expect.anything(),
           'sec-ch-ua-platform': expect.anything()
@@ -151,6 +153,8 @@ describe('runNodeSeekAction', () => {
     );
     const calls = fetcher.mock.calls as unknown as [string, RequestInit?][];
     expect(calls[0]?.[1]?.headers).not.toHaveProperty('cookie');
+    expect(calls[0]?.[1]?.headers).not.toHaveProperty('content-type');
+    expect(calls[0]?.[1]?.headers).not.toHaveProperty('x-csrf-challenge');
     expect(browserFetchIntentFromInit(calls[0]?.[1])).toEqual({
       owner: 'write',
       priority: 'write'
@@ -190,6 +194,7 @@ describe('runNodeSeekAction', () => {
       'https://www.nodeseek.com/api/content/new-comment',
       expect.objectContaining({
         headers: expect.objectContaining({
+          'content-type': 'application/json',
           'csrf-token': 'fixed-csrf-token',
           'x-csrf-challenge': 'simple-token'
         })

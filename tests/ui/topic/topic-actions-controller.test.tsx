@@ -86,6 +86,7 @@ import { fetchNodeSeekVoteInfo, runNodeSeekAction } from '@/sources/nodeseek/act
 import { runYaohuoAction, type YaohuoActionResult } from '@/sources/yaohuo/actionClient';
 import type { ReadGateway } from '@/sources/readGateway';
 import { runLinuxDoAction } from '@/sources/linuxdo/actionClient';
+import { getLinuxDoCategories } from '@/sources/linuxdo/reader';
 import { useTopicActionsController } from '@/features/topic/actions/useTopicActionsController';
 import { useTopicSessionController } from '@/features/topic/useTopicSessionController';
 import { cleanupContentSourceQueries } from '@/app/useContentSourceQueryCleanup';
@@ -105,7 +106,12 @@ import {
 import type { Reply, Source, TopicDetail, TopicPoll } from '@/domain/forum/models';
 import type { DiscoursePostPolicy } from '@/domain/forum/discoursePolicy';
 import { QueryObserver } from '@tanstack/react-query';
-import { prepareReplyContent, requirePreparedForumContent, type PreparedReply } from '@/domain/forum/topicContentSplit';
+import {
+  prepareReplyContent,
+  prepareTopicContent,
+  requirePreparedForumContent,
+  type PreparedReply
+} from '@/domain/forum/topicContentSplit';
 import {
   nodeSeekPendingPollToken,
   normalizePendingNodeSeekPoll,
@@ -2743,9 +2749,9 @@ describe('topic action query mutations', () => {
     expect(finishes[0]).not.toHaveProperty('serverConfirmed');
   });
 
-  it('cancels an existing like even when canLike is false', async () => {
+  it('cancels an existing like when canLike reflects can_undo=true and blocks when expired (P3-LD-1)', async () => {
     const linuxDoDetail = detailFor('linuxdo', {
-      canLike: false,
+      canLike: true,
       commentId: 987654,
       liked: true,
       likeCount: 4,
@@ -2775,12 +2781,29 @@ describe('topic action query mutations', () => {
     });
     expect(hook.result.current.actions.actionBusy).toBe(false);
     expect(notify).not.toHaveBeenCalledWith('当前帖子不能点赞');
+
+    mockRunLinuxDoAction.mockClear();
+    const expiredLike = detailFor('linuxdo', {
+      canLike: false,
+      commentId: 987654,
+      liked: true,
+      likeCount: 4,
+      polls: []
+    });
+    seedTopicCache(expiredLike);
+    const expiredNotify = jest.fn();
+    const expiredHook = await renderActions({ notify: expiredNotify, topicDetail: expiredLike });
+    await act(async () => {
+      await expiredHook.result.current.actions.interact('like', 987654);
+    });
+    expect(mockRunLinuxDoAction).not.toHaveBeenCalled();
+    expect(expiredNotify).toHaveBeenCalledWith('当前帖子不能点赞');
   });
 
   it('restores an existing like when cancellation fails', async () => {
     mockRunLinuxDoAction.mockRejectedValueOnce(new Error('temporary failure'));
     const linuxDoDetail = detailFor('linuxdo', {
-      canLike: false,
+      canLike: true,
       commentId: 987654,
       liked: true,
       likeCount: 4,
@@ -4262,8 +4285,9 @@ describe('topic action query mutations', () => {
     expect(mockRunYaohuoAction).toHaveBeenCalledWith(
       expect.objectContaining({
         request: expect.objectContaining({
-          method: 'GET',
-          path: '/bbs/Share.aspx?action=fav&siteid=1000&classid=177&id=42'
+          method: 'POST',
+          path: '/bbs/Share.aspx?format=json',
+          body: 'action=fav&siteid=1000&classid=177&id=42'
         })
       })
     );
@@ -4272,6 +4296,36 @@ describe('topic action query mutations', () => {
       bookmarkId: 987
     });
     expect(notify).toHaveBeenCalledWith('收藏已提交');
+  });
+
+  it('marks Yaohuo favorite unknown when POST /bbs/Share.aspx?format=json dispatches without confirming favoriteId', async () => {
+    const fetcher = jest.fn<typeof fetch>(async (_input, init) => {
+      prepareRequestToSend(init);
+      return new Response('{}');
+    });
+    mockRunYaohuoAction.mockImplementationOnce(async ({ fetcher: actionFetcher }) => {
+      await actionFetcher!('https://www.yaohuo.me/bbs/Share.aspx?format=json', {
+        method: 'POST',
+        body: 'action=fav&siteid=1000&classid=177&id=42'
+      });
+      return { status: 'unknown', message: '操作结果无法确认，请刷新原帖核对' };
+    });
+    const yaohuoDetail = detailFor('yaohuo', {
+      bookmarked: false,
+      categoryId: '177',
+      polls: []
+    });
+    const { detailKey } = seedTopicCache(yaohuoDetail);
+    const notify = jest.fn();
+    const hook = await renderActions({ fetcher, notify, topicDetail: yaohuoDetail });
+
+    await act(async () => {
+      await hook.result.current.actions.favoriteOnYaohuoSite();
+    });
+
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(notify).toHaveBeenCalledWith('收藏结果待核对。再次点击可读取原站状态。');
+    expect(appQueryClient.getQueryData<TopicDetail>(detailKey)?.bookmarked).toBe(false);
   });
 
   it('cancels a Yaohuo favorite and clears the visible state', async () => {
@@ -6386,5 +6440,120 @@ describe('topic action query mutations', () => {
     expect(mockRunNodeSeekAction).not.toHaveBeenCalled();
     expect(fetcher).not.toHaveBeenCalled();
     expect(notify).toHaveBeenCalledWith('Ref ID 必须为大于等于 100 的安全整数');
+  });
+
+  it('handles linux.do Post-only, valid Topic, and incomplete Topic bookmarks without unsafe writes (#5)', async () => {
+    // 1) Post-only bookmark -> Topic is unbookmarked, allows POST /bookmarks.json
+    const unbookmarked = detailFor('linuxdo', { bookmarked: false, bookmarkId: undefined });
+    const unbookmarkedKey = seedTopicCache(unbookmarked).detailKey;
+    mockRunLinuxDoAction.mockResolvedValueOnce({ id: 777 });
+    const hookAdd = await renderActions({ topicDetail: unbookmarked });
+    expect(hookAdd.result.current.actions.decisionFor({ action: 'bookmark' })).toEqual({
+      allowed: true,
+      reason: 'allowed'
+    });
+    await act(async () => {
+      await hookAdd.result.current.actions.bookmarkOnDiscourseSite();
+    });
+    expect(mockRunLinuxDoAction).toHaveBeenCalledWith(
+      expect.objectContaining({
+        request: expect.objectContaining({ path: '/bookmarks.json', method: 'POST' })
+      })
+    );
+    expect(appQueryClient.getQueryData<TopicDetail>(unbookmarkedKey)).toMatchObject({
+      bookmarked: true,
+      bookmarkId: 777
+    });
+
+    // 2) Valid Topic bookmark -> allows DELETE /bookmarks/:id.json
+    mockRunLinuxDoAction.mockClear();
+    const withId = detailFor('linuxdo', { bookmarked: true, bookmarkId: 777 });
+    const withIdKey = seedTopicCache(withId).detailKey;
+    mockRunLinuxDoAction.mockResolvedValueOnce({ success: 'OK' });
+    const hookWithId = await renderActions({ topicDetail: withId });
+    expect(hookWithId.result.current.actions.decisionFor({ action: 'bookmark' })).toEqual({
+      allowed: true,
+      reason: 'allowed'
+    });
+    await act(async () => {
+      await hookWithId.result.current.actions.bookmarkOnDiscourseSite();
+    });
+    expect(mockRunLinuxDoAction).toHaveBeenCalledWith(
+      expect.objectContaining({
+        request: expect.objectContaining({ path: '/bookmarks/777.json', method: 'DELETE' })
+      })
+    );
+    expect(appQueryClient.getQueryData<TopicDetail>(withIdKey)).toMatchObject({
+      bookmarked: false,
+      bookmarkId: undefined
+    });
+
+    // 3) Incomplete Topic bookmark (bookmarked=true without bookmarkId) -> verify state, 0 writes, read-only reconcile
+    mockRunLinuxDoAction.mockClear();
+    const missingId = detailFor('linuxdo', { bookmarked: true, bookmarkId: undefined });
+    const missingIdKey = seedTopicCache(missingId).detailKey;
+    const notify = jest.fn();
+    const getTopic = jest
+      .fn<ReadGateway['getTopic']>()
+      .mockResolvedValueOnce(prepareTopicContent(detailFor('linuxdo', { bookmarked: true, bookmarkId: undefined })))
+      .mockResolvedValueOnce(prepareTopicContent(detailFor('linuxdo', { bookmarked: true, bookmarkId: 777 })));
+    const hookMissingId = await renderActions({
+      topicDetail: missingId,
+      notify,
+      interactionReads: { getTopic }
+    });
+    expect(hookMissingId.result.current.actions.decisionFor({ action: 'bookmark' })).toEqual({
+      allowed: true,
+      reason: 'verify'
+    });
+
+    await act(async () => {
+      await hookMissingId.result.current.actions.bookmarkOnDiscourseSite();
+    });
+    expect(mockRunLinuxDoAction).not.toHaveBeenCalled();
+    expect(getTopic).toHaveBeenCalledTimes(1);
+    expect(appQueryClient.getQueryData<TopicDetail>(missingIdKey)).toMatchObject({
+      bookmarked: true,
+      bookmarkId: undefined
+    });
+
+    await act(async () => {
+      await hookMissingId.result.current.actions.bookmarkOnDiscourseSite();
+    });
+    expect(mockRunLinuxDoAction).not.toHaveBeenCalled();
+    expect(getTopic).toHaveBeenCalledTimes(2);
+    expect(appQueryClient.getQueryData<TopicDetail>(missingIdKey)).toMatchObject({
+      bookmarked: true,
+      bookmarkId: 777
+    });
+    expect(notify).toHaveBeenCalledWith('已核对原站收藏状态');
+  });
+
+  it('enforces cached category warden_min_post_length before dispatching a linux.do reply (P3-LD-2)', async () => {
+    await getLinuxDoCategories({
+      linuxDoAccess: { categoryCacheScope: `authenticated:${initialForumSessionEpochs.linuxdo}` },
+      fetcher: async () =>
+        Response.json({
+          categories: [{ id: 4, name: '技术', custom_fields: { warden_min_post_length: '12' } }]
+        })
+    });
+    const linuxDoTopic = detailFor('linuxdo', {
+      categoryId: '4',
+      canCreatePost: true,
+      isPrivateMessage: false
+    });
+    seedTopicCache(linuxDoTopic);
+    const notify = jest.fn();
+    mockRunLinuxDoAction.mockClear();
+    const hook = await renderActions({ topicDetail: linuxDoTopic, notify });
+    await act(async () => {
+      hook.result.current.topicSession.commands.composer.changeContent('太短了');
+    });
+    await act(async () => {
+      await hook.result.current.actions.submitReply();
+    });
+    expect(notify).toHaveBeenCalledWith('此版块回复至少需要 12 个字符');
+    expect(mockRunLinuxDoAction).not.toHaveBeenCalled();
+    expect(hook.result.current.topicSession.state.replyContent).toBe('太短了');
   });
 });

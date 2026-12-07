@@ -52,4 +52,27 @@ describe('LinuxDo poll codec', () => {
     expect(rankedMarkdown).toContain('type=ranked_choice');
     expect(rankedMarkdown).not.toContain('chartType=');
   });
+
+  it('matches Discourse PollsValidator rules for multiple and number polls (#18)', () => {
+    const base = emptyLinuxDoPoll();
+    const capabilities = { groups: [], canUseStaffResults: false, maxOptions: 20 };
+    expect(() => serializeLinuxDoPoll({ ...base, type: 'multiple', options: ['仅一项'], min: 1, max: 1 })).toThrow();
+    expect(() => serializeLinuxDoPoll({ ...base, type: 'multiple', options: ['A', 'B'], min: 0, max: 2 })).toThrow();
+    expect(() => serializeLinuxDoPoll({ ...base, type: 'multiple', options: ['A', 'B'], min: 2, max: 2 })).toThrow();
+    expect(serializeLinuxDoPoll({ ...base, type: 'multiple', options: ['A', 'B'], min: 1, max: 2 })).toContain(
+      'type=multiple results=always min=1 max=2'
+    );
+
+    expect(() => serializeLinuxDoPoll({ ...base, type: 'number', min: 1, max: 1, step: 1 }, capabilities)).toThrow();
+    expect(() => serializeLinuxDoPoll({ ...base, type: 'number', min: 1, max: 3, step: 2 }, capabilities)).toThrow();
+    expect(() => serializeLinuxDoPoll({ ...base, type: 'number', min: 1, max: 21, step: 1 }, capabilities)).toThrow(
+      '最多允许 20'
+    );
+    expect(() =>
+      serializeLinuxDoPoll({ ...base, type: 'number', min: 0, max: 2_147_483_648, step: 1_000_000_000 })
+    ).toThrow();
+    expect(serializeLinuxDoPoll({ ...base, type: 'number', min: 1, max: 20, step: 1 }, capabilities)).toContain(
+      'min=1 max=20 step=1'
+    );
+  });
 });

@@ -162,7 +162,14 @@ function parseCompactListItems(root: ReturnType<typeof parseHtml>, fallbackClass
 
 export function parseYaohuoListHtml(
   html: string,
-  options: { classId?: string; limit?: number; page?: number; preserveOrder?: boolean; url?: string } = {}
+  options: {
+    classId?: string;
+    limit?: number;
+    page?: number;
+    preserveOrder?: boolean;
+    allowEmpty?: boolean;
+    url?: string;
+  } = {}
 ): FeedResponse {
   ensureYaohuoHtmlLoggedIn(html, options.url);
   return parseYaohuoListDocument(parseHtml(html), html, options);
@@ -176,12 +183,14 @@ export function parseYaohuoListDocument(
     limit = 30,
     page = 1,
     preserveOrder = false,
+    allowEmpty = false,
     categories
   }: {
     classId?: string;
     limit?: number;
     page?: number;
     preserveOrder?: boolean;
+    allowEmpty?: boolean;
     url?: string;
     categories?: readonly Category[];
   } = {}
@@ -237,13 +246,14 @@ export function parseYaohuoListDocument(
   const compactCandidates = root.querySelectorAll('a[href*="/bbs-"], a[href*="book_view"]').length;
   const candidateCount = Math.max(rows.length, chunks.length, compactCandidates);
   const explicitEmpty = /暂无|没有(?:相关)?(?:帖子|主题|内容)|无(?:帖子|主题|内容)/.test(elementText(root));
+  const expectedEmpty = page > 1 || explicitEmpty || Boolean(classId) || allowEmpty;
   return annotateSourceDiagnosticSummary(result, {
     parserVariant: 'html-list',
     candidateCount,
     validCount: result.items.length,
     droppedCount: Math.max(0, candidateCount - result.items.length),
-    isExpectedEmpty: candidateCount === 0 && (page > 1 || explicitEmpty || Boolean(classId)),
-    isParseEmpty: candidateCount === 0 && page === 1 && !classId && !explicitEmpty,
+    isExpectedEmpty: candidateCount === 0 && expectedEmpty,
+    isParseEmpty: candidateCount === 0 && !expectedEmpty,
     hasRepeatedCursor: linkedPage === page
   });
 }

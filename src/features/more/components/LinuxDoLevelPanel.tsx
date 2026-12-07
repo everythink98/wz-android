@@ -80,7 +80,13 @@ export function LinuxDoLevelPanel({
               <View style={styles.levelMetaRow}>
                 <Text style={styles.levelTitle}>{formatDiscourseLevelHeading(profile)}</Text>
                 <Text style={styles.levelBadge}>
-                  {profile.estimate ? '本机估算' : profile.source === 'connect' ? 'Connect 当前账号' : '本机数据'}
+                  {profile.estimate
+                    ? '本机估算'
+                    : profile.source === 'connect'
+                      ? profile.connectAccountVerified === true
+                        ? 'Connect 当前账号'
+                        : 'Connect 当前会话'
+                      : '本机数据'}
                 </Text>
                 {profile.totalCount ? (
                   <Text style={styles.meta}>

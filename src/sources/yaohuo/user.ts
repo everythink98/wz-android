@@ -104,9 +104,9 @@ export async function getYaohuoUserTopics(
       break;
     }
     const result = parseYaohuoListDocument(page.root, page.html, {
-      classId: '0',
       limit: 30,
       page: pageNumber,
+      allowEmpty: true,
       url: page.url
     });
     evidence.push(result);
@@ -115,7 +115,7 @@ export async function getYaohuoUserTopics(
       seen.add(topic.id);
       topics.push(topic.author ? topic : { ...topic, author: profile.displayName || profile.username });
     }
-    const nextUrl = yaohuoUserTopicNextPageUrlFromRoot(page.root, page.url, profile.id, result.items.length, 30);
+    const nextUrl = yaohuoUserTopicNextPageUrlFromRoot(page.root, page.url, profile.id, result.items.length, 15);
     const read: number = scan.read + 1;
     scan =
       nextUrl && topics.length < 30 && read < (options.cursor ? 1 : 10)

@@ -11,7 +11,9 @@ import {
 } from '@/platform/network/request';
 import { createLinuxDoWebViewFallbackFetcher } from './browserFallback';
 import {
+  cachedLinuxDoCategoryMinPostLength,
   categoryMapForTopics,
+  categoryMapFromData,
   fetchLinuxDoJson,
   getLinuxDoCategories,
   getLinuxDoFeed,
@@ -40,6 +42,7 @@ it('keeps the publication time unknown for a restricted topic with no source tim
   expect(detail.accessRequirement?.type).toBe('permission');
   expect(detail.createdAt).toBe('');
   expect(detail.lastReplyAt).toBeUndefined();
+  expect(detail.replyCount).toBeUndefined();
 });
 
 const deletedReply = {
@@ -2289,5 +2292,148 @@ describe('linux.do successful emoji cache', () => {
     await expect(getLinuxDoEmojiUrls({ fetcher })).rejects.toThrow('格式不正确');
     await expect(getLinuxDoEmojiUrls({ fetcher })).resolves.toEqual({ heart: 'https://linux.do/heart.png' });
     expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('linux.do topic bookmarks (#5)', () => {
+  const baseTopic = (overrides: Record<string, unknown> = {}) => ({
+    id: 900,
+    title: 'Bookmark test',
+    slug: 'bookmark-test',
+    created_at: '2026-08-15T00:00:00.000Z',
+    posts_count: 2,
+    views: 10,
+    archetype: 'regular',
+    post_stream: {
+      stream: [1001, 1002],
+      posts: [
+        {
+          id: 1001,
+          post_number: 1,
+          username: 'alice',
+          cooked: '<p>opening</p>',
+          created_at: '2026-08-15T00:00:00.000Z'
+        },
+        { id: 1002, post_number: 2, username: 'bob', cooked: '<p>reply</p>', created_at: '2026-08-15T00:01:00.000Z' }
+      ]
+    },
+    ...overrides
+  });
+
+  it('extracts Topic bookmarkId from data.bookmarks[] matching Topic + topicId', async () => {
+    const detail = await getLinuxDoTopic('900', {
+      fetcher: async () =>
+        jsonResponse(
+          baseTopic({
+            bookmarked: true,
+            bookmarks: [
+              { id: 501, bookmarkable_id: 1002, bookmarkable_type: 'Post', post_number: 2 },
+              { id: 777, bookmarkable_id: 900, bookmarkable_type: 'Topic', post_number: 1 }
+            ]
+          })
+        )
+    });
+    expect(detail.bookmarked).toBe(true);
+    expect(detail.bookmarkId).toBe(777);
+  });
+
+  it('does not mark the Topic bookmarked when data.bookmarks[] only contains Post bookmarks', async () => {
+    const detail = await getLinuxDoTopic('900', {
+      fetcher: async () =>
+        jsonResponse(
+          baseTopic({
+            bookmarked: true,
+            bookmarks: [{ id: 501, bookmarkable_id: 1002, bookmarkable_type: 'Post', post_number: 2 }]
+          })
+        )
+    });
+    expect(detail.bookmarked).toBe(false);
+    expect(detail.bookmarkId).toBeUndefined();
+  });
+
+  it('ignores a Topic bookmark in data.bookmarks[] belonging to another topic ID', async () => {
+    const detail = await getLinuxDoTopic('900', {
+      fetcher: async () =>
+        jsonResponse(
+          baseTopic({
+            bookmarked: true,
+            bookmarks: [{ id: 888, bookmarkable_id: 901, bookmarkable_type: 'Topic' }]
+          })
+        )
+    });
+    expect(detail.bookmarked).toBe(false);
+    expect(detail.bookmarkId).toBeUndefined();
+  });
+
+  it('preserves bookmarked=true without bookmarkId for incomplete Topic bookmark records (#5)', async () => {
+    const missingId = await getLinuxDoTopic('900', {
+      fetcher: async () =>
+        jsonResponse(
+          baseTopic({
+            bookmarked: true,
+            bookmarks: [{ bookmarkable_id: 900, bookmarkable_type: 'Topic', post_number: 1 }]
+          })
+        )
+    });
+    expect(missingId.bookmarked).toBe(true);
+    expect(missingId.bookmarkId).toBeUndefined();
+
+    const invalidId = await getLinuxDoTopic('900', {
+      fetcher: async () =>
+        jsonResponse(
+          baseTopic({
+            bookmarked: true,
+            bookmarks: [{ id: 0, bookmarkable_id: 900, bookmarkable_type: 'Topic' }]
+          })
+        )
+    });
+    expect(invalidId.bookmarked).toBe(true);
+    expect(invalidId.bookmarkId).toBeUndefined();
+
+    const legacyIncomplete = await getLinuxDoTopic('900', {
+      fetcher: async () => jsonResponse(baseTopic({ bookmarked: true }))
+    });
+    expect(legacyIncomplete.bookmarked).toBe(true);
+    expect(legacyIncomplete.bookmarkId).toBeUndefined();
+
+    const mixedRecords = await getLinuxDoTopic('900', {
+      fetcher: async () =>
+        jsonResponse(
+          baseTopic({
+            bookmarked: true,
+            bookmarks: [
+              { bookmarkable_id: 900, bookmarkable_type: 'Topic' },
+              { id: 777, bookmarkable_id: 900, bookmarkable_type: 'Topic' }
+            ]
+          })
+        )
+    });
+    expect(mixedRecords.bookmarked).toBe(true);
+    expect(mixedRecords.bookmarkId).toBe(777);
+  });
+});
+
+describe('linux.do category warden_min_post_length (P3-LD-2)', () => {
+  it('parses warden_min_post_length from /site.json category custom_fields and caches it per scope', async () => {
+    const map = categoryMapFromData({
+      categories: [
+        { id: 4, name: '技术', custom_fields: { warden_min_post_length: '12' } },
+        { id: 5, name: '水区', custom_fields: { warden_min_post_length: 0 } }
+      ]
+    });
+    expect(map.get('4')?.minPostLength).toBe(12);
+    expect(map.get('5')?.minPostLength).toBeUndefined();
+
+    const scope = 'warden-min-post-length-test';
+    await getLinuxDoCategories({
+      linuxDoAccess: { categoryCacheScope: scope },
+      fetcher: async () =>
+        jsonResponse({
+          categories: [{ id: 4, name: '技术', custom_fields: { warden_min_post_length: '15' } }]
+        })
+    });
+    expect(cachedLinuxDoCategoryMinPostLength('4', scope)).toBe(15);
+    expect(cachedLinuxDoCategoryMinPostLength('4', 'other-scope')).toBeUndefined();
+    expect(cachedLinuxDoCategoryMinPostLength('999', scope)).toBeUndefined();
   });
 });

@@ -12,7 +12,13 @@ import { fetchWithTimeout, type Fetcher } from '@/platform/network/request';
 import { withBrowserFetchIntent } from '@/platform/network/browserFetchIntent';
 import { appendFileToFormData } from '@/sources/imageUpload';
 import { YAOHUO_ACTION_HEADERS } from './actionClient';
-import { YAOHUO_BASE_URL, matchesYaohuoParameter, requireYaohuoRequestUrl, yaohuoReceiptTip } from './protocol';
+import {
+  YAOHUO_BASE_URL,
+  isYaohuoRequestUrl,
+  matchesYaohuoParameter,
+  requireYaohuoRequestUrl,
+  yaohuoReceiptTip
+} from './protocol';
 import { yaohuoLoginRequirementReason } from './sessionParser';
 
 type Options = { fetcher: Fetcher; userAgent: string; signal?: AbortSignal };
@@ -48,6 +54,27 @@ async function readPage(path: string, { fetcher, userAgent, signal }: Options) {
   if (!response.ok) throw new Error(`妖火发帖表单读取失败：HTTP ${response.status}`);
   if (response.url) requireYaohuoRequestUrl(response.url);
   return { root: parseHtml(html), url };
+}
+
+const YAOHUO_DYNAMIC_BOOK_FILE_ADDED_EXTENSIONS = ['md', 'py', 'xlsx'] as const;
+const YAOHUO_DYNAMIC_BOOK_FILE_DROPPED_EXTENSIONS = new Set(['wma', 'doc']);
+
+function parseYaohuoAllowedFileExtensions(scope: ReturnType<typeof parseHtml>) {
+  const dynamicInput = scope.querySelector('input[type="file"][name="book_file"]');
+  const fileInput = dynamicInput ?? scope.querySelector('input[type="file"]');
+  const accept = fileInput?.getAttribute('accept') || '';
+  const extensions = accept
+    .split(',')
+    .map((value) => value.trim().replace(/^\./, '').toLowerCase())
+    .filter(Boolean);
+  if (!dynamicInput && fileInput?.getAttribute('id') === 'multiFileSelect' && extensions.length) {
+    const reconciled = extensions.filter((extension) => !YAOHUO_DYNAMIC_BOOK_FILE_DROPPED_EXTENSIONS.has(extension));
+    for (const extension of YAOHUO_DYNAMIC_BOOK_FILE_ADDED_EXTENSIONS) {
+      if (!reconciled.includes(extension)) reconciled.push(extension);
+    }
+    return reconciled;
+  }
+  return [...new Set(extensions)];
 }
 
 function numberAttribute(root: ReturnType<typeof parseHtml>, selector: string, attribute: string) {
@@ -97,12 +124,9 @@ export async function loadYaohuoTopicCreationContext(options: Options): Promise<
       .find((item) => /book_view_addfile\.aspx/i.test(item.getAttribute('href') || ''));
     if (link) {
       const files = await readPage(requireYaohuoRequestUrl(link.getAttribute('href') || '', resources.url), options);
-      const accept = files.root.querySelector('input[type="file"]')?.getAttribute('accept');
-      if (accept) {
-        allowedFileExtensions = accept
-          .split(',')
-          .map((value) => value.trim().replace(/^\./, '').toLowerCase())
-          .filter(Boolean);
+      const parsedExtensions = parseYaohuoAllowedFileExtensions(files.root);
+      if (parsedExtensions.length) {
+        allowedFileExtensions = parsedExtensions;
         kinds.push('files');
       }
     }
@@ -126,7 +150,7 @@ function postingResult(html: string, response: Response, input: CreateTopicInput
   const receipt = new URL(response.url || action);
   const target = new URL(action);
   if (
-    receipt.origin !== target.origin ||
+    !isYaohuoRequestUrl(receipt.href) ||
     receipt.pathname.toLowerCase() !== target.pathname.toLowerCase() ||
     !matchesYaohuoParameter(receipt.searchParams, 'classid', input.draft.categoryId, true)
   )
@@ -200,17 +224,13 @@ export async function createYaohuoTopic({
     }
   });
   if (!form) throw new Error('妖火未返回匹配的发帖表单，请刷新后重试');
-  const fileAccept = form.querySelector('input[type="file"]')?.getAttribute('accept') || '';
   const errors = validateTopicDraft(
     { ...draft, body },
     {
       source: 'yaohuo',
       categories: [{ id: draft.categoryId, name: '' }],
       kinds: [draft.kind],
-      allowedFileExtensions: fileAccept
-        .split(',')
-        .map((value) => value.trim().replace(/^\./, '').toLowerCase())
-        .filter(Boolean),
+      allowedFileExtensions: parseYaohuoAllowedFileExtensions(form),
       titleMin: numberAttribute(form, '[name="book_title"]', 'minlength') ?? 5,
       titleMax: numberAttribute(form, '[name="book_title"]', 'maxlength') ?? 50,
       bodyMin: numberAttribute(form, '[name="book_content"]', 'minlength') ?? 15,

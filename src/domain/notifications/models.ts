@@ -99,6 +99,7 @@ export interface NotificationDetail {
   reply?: {
     format: 'markdown' | 'plain-text';
     disabledReason?: string;
+    maxLength?: number;
   };
   historyNotice?: string;
   topic?: Topic;

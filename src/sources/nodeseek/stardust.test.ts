@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   fetchNodeSeekStardustPaymentPage,
   fetchNodeSeekStardustStatus,
+  nodeSeekStardustReceiverName,
   normalizeNodeSeekStardustStatus,
   summarizeNodeSeekStardustPaymentPages
 } from './stardust';
@@ -273,5 +274,23 @@ describe('NodeSeek composer write protocols', () => {
     expect(prepared.contentHtml).toContain('<forum-nodeseek-stardust');
     expect(prepared.contentHtml).toContain('data-one-time="true"');
     expect(prepared.contentPlan.rows.map((row) => row.type)).toEqual(['richText', 'poll']);
+  });
+
+  it('requires explicit allowedOrigin === true on stardust payment-prepare responses (#4)', () => {
+    expect(nodeSeekStardustReceiverName({ success: true, allowedOrigin: true, receiver_name: 'alice' })).toBe('alice');
+    for (const payload of [
+      { success: true, receiver_name: 'alice' },
+      { success: true, allowedOrigin: false, receiver_name: 'alice' },
+      { success: true, allowedOrigin: 'true', receiver_name: 'alice' },
+      { success: true, allowedOrigin: 1, receiver_name: 'alice' }
+    ]) {
+      expect(() => nodeSeekStardustReceiverName(payload)).toThrow('调用支付的网站未被授权');
+    }
+    expect(() => nodeSeekStardustReceiverName({ success: false, allowedOrigin: true, receiver_name: 'alice' })).toThrow(
+      '获取支付基础信息失败'
+    );
+    expect(() => nodeSeekStardustReceiverName({ success: true, allowedOrigin: true, receiver_name: '  ' })).toThrow(
+      '获取支付基础信息失败'
+    );
   });
 });

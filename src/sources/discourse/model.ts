@@ -438,7 +438,15 @@ export function discoursePostFields(
   const action = likeAction(raw.actions_summary);
   const liked = isRecord(action) ? Boolean(action.acted) : undefined;
   const canLike =
-    raw.yours === true ? false : isRecord(action) && typeof action.can_act === 'boolean' ? action.can_act : undefined;
+    raw.yours === true
+      ? false
+      : isRecord(action)
+        ? action.acted === true
+          ? action.can_undo === true
+          : typeof action.can_act === 'boolean'
+            ? action.can_act
+            : undefined
+        : undefined;
   const commentId = positiveInteger(raw.id);
   const floor = positiveInteger(raw.post_number);
   const username = String(raw.username || '').trim();

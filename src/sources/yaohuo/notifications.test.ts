@@ -269,7 +269,7 @@ describe('Yaohuo notifications', () => {
       expect.objectContaining({ author: '张三', mine: false, contentHtml: '对方历史' }),
       expect.objectContaining({ author: '我', mine: true, contentHtml: '我的历史' })
     ]);
-    expect(detail.reply).toEqual({ format: 'plain-text' });
+    expect(detail.reply).toEqual({ format: 'plain-text', maxLength: 2000 });
     expect(detail.historyNotice).toBe('原站仅提供最近 20 条聊天记录。');
     expect(result).toEqual({ confirmed: false, message: '原站仍显示为未读，请稍后重试' });
   });
@@ -333,7 +333,7 @@ describe('Yaohuo notifications', () => {
         ]);
         expect(detail.messages?.[0]?.contentHtml).toContain('目标正文');
         expect(detail.messages?.[3]?.contentHtml).toContain('tofloor=90');
-        expect(detail.reply).toEqual({ format: 'plain-text' });
+        expect(detail.reply).toEqual({ format: 'plain-text', maxLength: 2000 });
         expect(detail.historyNotice).toBe('仅展示原站当前返回的聊天记录。');
       }
       expect(fetcher).toHaveBeenCalledTimes(2);
@@ -805,7 +805,7 @@ describe('Yaohuo notifications', () => {
       if (init?.method === 'POST') return html('<div class="tip">发送信息成功！</div>');
       if (path.pathname.endsWith('/messagelist_add.aspx'))
         return html(
-          '<form action="/bbs/messagelist_add.aspx"><input type="hidden" name="toid" value="9"><textarea name="content"></textarea></form>'
+          '<form action="/bbs/messagelist_add.aspx"><input type="text" name="touseridlist" value="9"><textarea name="content"></textarea></form>'
         );
       return html(
         '<div class="content"><b>发件人：</b><a href="/bbs/userinfo.aspx?touserid=9">张三</a><br/><b>内容：</b><span><a href="/bbs/messagelist_add.aspx?touserid=18">联系另一位成员</a></span><br/><a class="urlbtn" href="https://[incomplete">回复/转发</a><a class="urlbtn" href="messagelist_add.aspx?touserid=9">回复/转发</a></div>'
@@ -1067,4 +1067,124 @@ describe('Yaohuo unread snapshot scan', () => {
       expect(fetcher).toHaveBeenCalledTimes(3);
     }
   );
+
+  it('harvests visible text touseridlist on live messagelist_add.aspx, submits full-page POST with g, and rejects >2000 chars', async () => {
+    const item = {
+      source: 'yaohuo' as const,
+      id: '41',
+      kind: 'private-message' as const,
+      actor: { name: '张三', id: '9' },
+      title: '消息',
+      createdAt: null,
+      unread: false,
+      target: {
+        type: 'message-detail' as const,
+        messageId: '41',
+        url: 'https://www.yaohuo.me/bbs/messagelist_view.aspx?id=41'
+      }
+    };
+    const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
+      const path = new URL(url);
+      if (init?.method === 'POST') return html('<div class="tip">发送信息成功！</div>');
+      if (path.pathname.endsWith('/messagelist_add.aspx')) {
+        return html(`
+          <form id="msgaddForm" method="post" action="/bbs/messagelist_add.aspx">
+            <input type="text" name="touseridlist" value="9" />
+            <textarea name="content"></textarea>
+            <input type="hidden" name="action" value="gomod" />
+            <input type="hidden" name="__CSRFToken" value="pm-csrf-1" />
+            <input type="hidden" name="classid" value="0" />
+            <input type="hidden" name="siteid" value="1000" />
+            <input type="hidden" name="types" value="" />
+            <input type="hidden" name="issystem" value="" />
+            <input type="submit" name="g" value="发送" />
+          </form>
+        `);
+      }
+      return html(
+        '<div class="content"><b>发件人：</b><a href="/bbs/userinfo.aspx?touserid=9">张三</a><br/><b>内容：</b><span>正文</span><br/><a href="/bbs/messagelist_add.aspx?touserid=9">回复/转发</a></div>'
+      );
+    });
+    const access = { fetcher, identityKey: 'yaohuo:7', userId: '7' };
+    await expect(yaohuoNotificationAdapter.replyToConversation(item, 'a'.repeat(2001), access)).rejects.toThrow('2000');
+    expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(0);
+
+    await expect(yaohuoNotificationAdapter.replyToConversation(item, '收到\n谢谢', access)).resolves.toEqual({
+      confirmed: true,
+      message: '发送信息成功！'
+    });
+    const postInit = fetcher.mock.calls.find(([, init]) => init?.method === 'POST')?.[1];
+    const params = new URLSearchParams(String(postInit?.body));
+    expect(params.get('touseridlist')).toBe('9');
+    expect(params.get('__CSRFToken')).toBe('pm-csrf-1');
+    expect(params.get('action')).toBe('gomod');
+    expect(params.get('g')).toBe('发送');
+    expect(params.get('content')).toBe('收到\r\n谢谢');
+    expect(params.has('ajax')).toBe(false);
+  });
+
+  it('treats hidden toid on live msgview-composer as replied-to message ID while validating touseridlist as recipient UID', async () => {
+    const item = {
+      source: 'yaohuo' as const,
+      id: '14030449',
+      kind: 'private-message' as const,
+      actor: { name: '其实我很酷', id: '33126' },
+      title: '私信',
+      createdAt: null,
+      unread: false,
+      target: {
+        type: 'message-detail' as const,
+        messageId: '14030449',
+        url: 'https://www.yaohuo.me/bbs/messagelist_view.aspx?types=0&id=14030449&page=1'
+      }
+    };
+    const liveViewHtml = `
+      <div class="msgview-page" data-message-id="14030449" data-partner-id="33126" data-partner-name="其实我很酷">
+        <div class="chat-list">
+          <div class="chat-msg chat-msg--in is-anchor" data-message-id="14030449" data-date="2026-12-07" data-sender="33126">
+            <div class="chat-bubble bubble">你好<br><img src="https://img.meituan.net/sample.jpg" class="ubbimg" referrerpolicy="no-referrer"><img src="/face/淡定.gif" class="ubbimg"></div>
+            <div class="chat-time">21:30</div>
+          </div>
+        </div>
+        <form action="/bbs/messagelist_add.aspx" method="post" class="msgview-composer">
+          <input type="hidden" name="action" value="gomod" />
+          <input type="hidden" name="__CSRFToken" value="live-pm-csrf-36" />
+          <input type="hidden" name="classid" value="0" />
+          <input type="hidden" name="siteid" value="1000" />
+          <input type="hidden" name="types" value="0" />
+          <input type="hidden" name="issystem" value="" />
+          <input type="hidden" name="toid" value="14030449" />
+          <input type="hidden" name="title" value="" />
+          <input type="hidden" name="touseridlist" value="33126" />
+          <textarea name="content"></textarea>
+          <input type="submit" name="g" value="发送" />
+        </form>
+      </div>
+    `;
+    const fetcher = vi.fn(async (_url: string, init?: RequestInit) =>
+      init?.method === 'POST' ? html('OK') : html(liveViewHtml)
+    );
+    const access = { fetcher, identityKey: 'yaohuo:7', userId: '7' };
+
+    await expect(
+      yaohuoNotificationAdapter.replyToConversation(
+        item,
+        '测试站内信\n[img]https://img.meituan.net/pic.jpg[/img]',
+        access
+      )
+    ).resolves.toEqual({ confirmed: true, message: '发送信息成功！' });
+    const postCall = fetcher.mock.calls.find(([, init]) => init?.method === 'POST')!;
+    const params = new URLSearchParams(String(postCall[1]?.body));
+    expect(params.get('toid')).toBe('14030449');
+    expect(params.get('touseridlist')).toBe('33126');
+    expect(params.get('__CSRFToken')).toBe('live-pm-csrf-36');
+    expect(params.get('ajax')).toBe('1');
+    expect(params.get('content')).toBe('测试站内信\r\n[img]https://img.meituan.net/pic.jpg[/img]');
+    expect(new Headers(postCall[1]?.headers).get('referer')).toBe(item.target.url);
+
+    const detail = await yaohuoNotificationAdapter.loadDetail(item, access);
+    expect(detail.messages?.[0]?.contentHtml).toContain('https://img.meituan.net/sample.jpg');
+    expect(detail.messages?.[0]?.contentHtml).toContain('referrerpolicy="no-referrer"');
+    expect(detail.messages?.[0]?.contentHtml).toContain('data-forum-bounded-inline-image="true"');
+  });
 });

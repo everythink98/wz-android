@@ -550,7 +550,7 @@ export const nodeSeekNotificationAdapter = {
           path: `/api/notification/${group}/markViewed?all=true`,
           method: 'POST',
           headers: {},
-          body: ''
+          body: undefined
         },
         fetcher: options.fetcher,
         signal: options.signal,

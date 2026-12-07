@@ -49,7 +49,7 @@ export function AccountHost({
   setLinuxDoWebViewErrorForSession,
   setLoadingLinuxDoPageForSession,
   setLoadingNodeImageAuthPage,
-  setNodeImageAuthError,
+  failNodeImageAuthPage,
   showNodeImageAuthPanel,
   showLinuxDoPanel,
   changeLinuxDoPanel,
@@ -92,7 +92,7 @@ export function AccountHost({
   setLinuxDoWebViewErrorForSession: (value: string, webViewKey?: number, credentialAttempt?: number) => void;
   setLoadingLinuxDoPageForSession: (value: boolean, webViewKey?: number) => void;
   setLoadingNodeImageAuthPage: (value: boolean) => void;
-  setNodeImageAuthError: (value: string) => void;
+  failNodeImageAuthPage: (message: string) => void;
   showNodeImageAuthPanel: boolean;
   showLinuxDoPanel: boolean;
   changeLinuxDoPanel: (value: boolean) => void;
@@ -177,7 +177,6 @@ export function AccountHost({
                 nodeImageFrame.url = url;
                 if (earlyFailure) return;
                 nodeImageFrame.failed = false;
-                setNodeImageAuthError('');
                 setLoadingNodeImageAuthPage(true);
               }}
               onLoadEnd={({ nativeEvent }) => {
@@ -198,7 +197,7 @@ export function AccountHost({
                 nodeImageFrame.url = url || nodeImageFrame.url;
                 nodeImageFrame.failed = true;
                 setLoadingNodeImageAuthPage(false);
-                setNodeImageAuthError(
+                failNodeImageAuthPage(
                   `NodeImage 页面加载失败：${event.nativeEvent.description || '请检查网络后关闭重试。'}`
                 );
               }}
@@ -206,7 +205,7 @@ export function AccountHost({
               onRenderProcessGone={() => {
                 if (!activeNodeImageFrame()) return;
                 setLoadingNodeImageAuthPage(false);
-                setNodeImageAuthError('NodeImage 授权页面已停止，请关闭后重试。');
+                failNodeImageAuthPage('NodeImage 授权页面已停止，请关闭后重试。');
               }}
               onShouldStartLoadWithRequest={handleNodeImageAuthNavigation}
             />

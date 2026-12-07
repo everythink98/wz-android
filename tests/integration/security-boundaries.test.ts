@@ -45,11 +45,15 @@ describe('Android App security review guards', () => {
     expect(isLinuxDoBrowserRequestPair('https://connect.linux.do/', linuxDoConnect)).toBe(true);
     expect(isLinuxDoBrowserRequestPair('https://example.com/callback', linuxDoConnect)).toBe(false);
 
-    expect(isYaohuoRequestUrl('https://yaohuo.me/bbs/book_view.aspx?id=1')).toBe(false);
+    expect(isYaohuoRequestUrl('https://yaohuo.me/bbs/book_view.aspx?id=1')).toBe(true);
+    expect(requireYaohuoRequestUrl('https://yaohuo.me/bbs/book_view.aspx?id=1')).toBe(
+      'https://www.yaohuo.me/bbs/book_view.aspx?id=1'
+    );
     expect(isYaohuoRequestUrl('https://www.yaohuo.me/bbs/book_view.aspx?id=1')).toBe(true);
     expect(requireYaohuoRequestUrl('https://www.yaohuo.me/bbs/book_view.aspx?id=1')).toBe(
       'https://www.yaohuo.me/bbs/book_view.aspx?id=1'
     );
+    expect(isYaohuoRequestUrl('https://sub.yaohuo.me/bbs/book_view.aspx?id=1')).toBe(false);
     expect(isYaohuoRequestUrl('http://yaohuo.me/bbs/book_view.aspx?id=1')).toBe(false);
     expect(isYaohuoRequestUrl('https://yaohuo.me.evil.example/bbs/book_view.aspx?id=1')).toBe(false);
     expect(isYaohuoRequestUrl('https://evil.example@yaohuo.me/bbs/book_view.aspx?id=1')).toBe(false);

@@ -5,6 +5,7 @@ import type { ReadRecovery } from '@/platform/query/readRecovery';
 import type { ReadGateway } from '@/sources/readGateway';
 import { useDiscourseVisited } from '@/platform/query/useDiscourseVisited';
 import {
+  defaultFeedFilterFor,
   defaultFeedFilters,
   shouldAllowFeedRemotePagination,
   shouldLoadCategoriesForSource,
@@ -42,6 +43,7 @@ import type {
   FeedFilterState,
   FeedResponse,
   FeedSource,
+  NodeSeekFeedFilter,
   SourceErrorInfo,
   SourceFeedFilter,
   SourceErrors,
@@ -100,10 +102,14 @@ class FeedQueryError extends Error {
 function feedFilterForRequest(
   source: FeedSource,
   category: string,
-  filters: FeedFilterState
+  filters: FeedFilterState,
+  nodeSeekCategoryFilter?: NodeSeekFeedFilter
 ): SourceFeedFilter | undefined {
   if (!shouldUseFeedFilter(source, category)) {
     return undefined;
+  }
+  if (source === 'nodeseek' && category) {
+    return nodeSeekCategoryFilter ?? defaultFeedFilterFor('nodeseek', category);
   }
   return source !== 'all' && isFeedFilterSource(source) ? filters[source] : undefined;
 }
@@ -310,6 +316,7 @@ export function useFeedController({
   );
   const [categoryFilter, setCategoryFilterState] = useState('');
   const [feedFilters, setFeedFilters] = useState<FeedFilterState>(defaultFeedFilters);
+  const [nodeSeekCategoryFilter, setNodeSeekCategoryFilter] = useState<NodeSeekFeedFilter | undefined>(undefined);
   if (previousLayoutKey !== feedLayoutKey) {
     // Start the new Pager with the default controls while preserving the read snapshot.
     setPreviousLayoutKey(feedLayoutKey);
@@ -317,6 +324,7 @@ export function useFeedController({
     setReadingFilter('all');
     setCategoryFilterState('');
     setFeedFilters(defaultFeedFilters);
+    setNodeSeekCategoryFilter(undefined);
   }
   const feedSourceIncluded = feedSource === 'all' || enabledFeedSources.includes(feedSource);
   const feedSourceRequestEnabled =
@@ -325,6 +333,7 @@ export function useFeedController({
     if (feedSourceIncluded) return;
     setFeedSource('all');
     setCategoryFilterState('');
+    setNodeSeekCategoryFilter(undefined);
   }, [feedSourceIncluded]);
   const [handledReadErrors] = useState(() => new WeakMap<Query, number>());
   const claimReadError = useCallback(
@@ -355,7 +364,7 @@ export function useFeedController({
         )
       : readGateway.getReadPlan(feedSource, 'feed');
   const feedReadPlanScope = feedReadPlan.cacheScope;
-  const feedFilter = feedFilterForRequest(feedSource, categoryFilter, feedFilters);
+  const feedFilter = feedFilterForRequest(feedSource, categoryFilter, feedFilters, nodeSeekCategoryFilter);
   const feedRead = useMemo<FeedRead>(
     () => ({
       plan: feedReadPlan,
@@ -1095,19 +1104,24 @@ export function useFeedController({
       if (source === 'yaohuo') yaohuoLoginPromptedRef.current = false;
       setFeedSource(source);
       setCategoryFilterState('');
+      setNodeSeekCategoryFilter(undefined);
     },
     [enabledFeedSources, feedSource, queryClient]
   );
 
   const setFeedFilter = useCallback(
     (filter: SourceFeedFilter) => {
+      if (feedSource === 'nodeseek' && categoryFilter) {
+        setNodeSeekCategoryFilter(filter as NodeSeekFeedFilter);
+        return;
+      }
       setFeedFilters((current) =>
         feedSource !== 'all' && isFeedFilterSource(feedSource)
           ? ({ ...current, [feedSource]: filter } as FeedFilterState)
           : current
       );
     },
-    [feedSource]
+    [categoryFilter, feedSource]
   );
 
   const setCategoryFilter = useCallback(
@@ -1115,6 +1129,7 @@ export function useFeedController({
       if (category === categoryFilter) return;
       if (feedSource === 'yaohuo') yaohuoLoginPromptedRef.current = false;
       setCategoryFilterState(category);
+      setNodeSeekCategoryFilter(undefined);
     },
     [categoryFilter, feedSource]
   );

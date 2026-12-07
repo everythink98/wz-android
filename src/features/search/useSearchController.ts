@@ -15,7 +15,7 @@ import {
   type DiscourseSource,
   type SessionSource
 } from '@/domain/forum/sourceCatalog';
-import { mergeTopics, type SearchSort } from '@/domain/forum/feed';
+import { mergeTopics, positiveSearchQuery, type SearchSort } from '@/domain/forum/feed';
 import {
   buildDiscourseSearchQuery,
   DEFAULT_SEARCH_FILTERS,
@@ -177,7 +177,7 @@ function remoteSearchResult(group: SearchGroup): RemoteSearchSourceResult {
 }
 
 function searchErrorKind(error?: SourceErrorInfo): SearchGroup['errorKind'] {
-  return error?.reason === 'query-too-short' ? 'invalid-query' : error?.kind;
+  return error?.reason === 'query-too-short' || error?.reason === 'invalid-query' ? 'invalid-query' : error?.kind;
 }
 
 function searchGroupForUnexpectedError(source: Source, error: unknown): SearchGroup {
@@ -1159,6 +1159,10 @@ export function useSearchController({
       const query = (runOptions.query ?? searchQuery).trim();
       if (!query) {
         notify('请输入搜索词');
+        return 'completed';
+      }
+      if (!positiveSearchQuery(query).trim()) {
+        notify('请输入至少一个搜索关键词');
         return 'completed';
       }
       const source = runOptions.source ?? searchSource;

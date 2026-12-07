@@ -1227,7 +1227,7 @@ it.each(['sibling thread tail', 'channel head'])(
         if (poll) return forumNotifications(note(1190, 8, laterReply), note(1201, 7, siblingTail));
         return Response.json(
           {
-            notifications: url.searchParams.get('offset') === '0' ? older.slice(0, 59) : older.slice(59),
+            notifications: url.searchParams.has('offset') ? older.slice(59) : older.slice(0, 59),
             total_rows_notifications: 61
           },
           { headers: { Date: cutoffDate } }

@@ -446,13 +446,13 @@ function cleanUserDisplayName(user: UserDetails) {
 }
 
 function cleanUserStat(source: Source, value: unknown) {
-  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
     return undefined;
   }
   if (source === 'yaohuo' && value > 999_999) {
     return undefined;
   }
-  return Math.round(value);
+  return value;
 }
 
 function isPollutedYaohuoUserText(value: unknown) {

@@ -613,6 +613,80 @@ describe('Yaohuo reply composer', () => {
     expect(toolbar.props.horizontal).toBe(true);
     expect(toolbar.props.showsHorizontalScrollIndicator).toBe(false);
     expect(toolbarStyle.flexDirection).toBe('row');
-    expect(view.getByLabelText('列表')).toBeTruthy();
+    expect(view.getByLabelText('代码')).toBeTruthy();
+    expect(view.queryByLabelText('引用')).toBeNull();
+    expect(view.queryByLabelText('列表')).toBeNull();
+  });
+
+  it('supports plain-text Yaohuo PM image upload with cursor insertion, draft preservation, and 2000-char guard', async () => {
+    const onUploadImage = jest
+      .fn<() => Promise<string | undefined>>()
+      .mockResolvedValueOnce('[img]https://img.meituan.net/pm.jpg[/img]')
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error('图床上传失败：网络错误'))
+      .mockResolvedValueOnce('[img]https://img.meituan.net/too-long.jpg[/img]');
+    let latest = '看图：';
+    function PlainTextPmHarness({ maxLength = 2000 }: { maxLength?: number }) {
+      const [content, setContent] = useState(latest);
+      return (
+        <YaohuoReplyComposer
+          actionBusy={false}
+          awaitKeyboardSettled={async () => undefined}
+          content={content}
+          format="plain-text"
+          insertUploadedMarkup
+          maxLength={maxLength}
+          onContentChange={(value) => {
+            latest = value;
+            setContent(value);
+          }}
+          onUploadImage={onUploadImage}
+        />
+      );
+    }
+    const view = await render(<PlainTextPmHarness />);
+    const input = view.getByPlaceholderText('输入回复内容');
+    expect(view.queryByLabelText('表情')).toBeNull();
+    expect(view.queryByLabelText('粗体')).toBeNull();
+    expect(view.getByLabelText('图片')).toBeTruthy();
+
+    await fireEvent.press(view.getByLabelText('图片'));
+    await waitFor(() => expect(input.props.value).toBe('看图：[img]https://img.meituan.net/pm.jpg[/img]'));
+
+    // Canceled upload preserves draft untouched.
+    await fireEvent.press(view.getByLabelText('图片'));
+    await waitFor(() => expect(onUploadImage).toHaveBeenCalledTimes(2));
+    expect(input.props.value).toBe('看图：[img]https://img.meituan.net/pm.jpg[/img]');
+
+    // Upload error shows message and preserves draft untouched.
+    await fireEvent.press(view.getByLabelText('图片'));
+    await waitFor(() => expect(view.getByText('图床上传失败：网络错误')).toBeTruthy());
+    expect(input.props.value).toBe('看图：[img]https://img.meituan.net/pm.jpg[/img]');
+
+    // Exceeding 2000-char limit refuses to truncate or corrupt [img], retains uploaded markup, and lets user insert after trimming with 0 re-uploads.
+    const nearLimit = 'a'.repeat(1980);
+    await fireEvent.changeText(input, nearLimit);
+    await fireEvent(input, 'selectionChange', { nativeEvent: { selection: { start: 1980, end: 1980 } } });
+    await fireEvent.press(view.getByLabelText('图片'));
+    await waitFor(() => expect(view.getByText(/图片已上传.*2000 字/)).toBeTruthy());
+    expect(view.queryByText('图片已插入草稿')).toBeNull();
+    expect(input.props.value).toBe(nearLimit);
+    expect(view.getByLabelText('插入已上传图片')).toBeTruthy();
+    expect(view.getByLabelText('放弃图片')).toBeTruthy();
+
+    // Pressing insert while still over 2000 chars keeps markup retained with 0 extra uploads.
+    await fireEvent.press(view.getByLabelText('插入已上传图片'));
+    expect(input.props.value).toBe(nearLimit);
+    expect(onUploadImage).toHaveBeenCalledTimes(4);
+
+    // After trimming draft, pressing insert inserts retained markup with 0 re-uploads and confirms insertion.
+    const trimmed = 'a'.repeat(1900);
+    await fireEvent.changeText(input, trimmed);
+    await fireEvent(input, 'selectionChange', { nativeEvent: { selection: { start: 1900, end: 1900 } } });
+    await fireEvent.press(view.getByLabelText('插入已上传图片'));
+    expect(onUploadImage).toHaveBeenCalledTimes(4);
+    expect(input.props.value).toBe(`${trimmed}[img]https://img.meituan.net/too-long.jpg[/img]`);
+    expect(view.queryByLabelText('插入已上传图片')).toBeNull();
+    expect(view.getByText('图片已插入草稿')).toBeTruthy();
   });
 });

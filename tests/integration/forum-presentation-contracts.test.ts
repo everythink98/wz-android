@@ -8,6 +8,7 @@ import {
 import { isCanceledRequest } from '@/platform/network/errors';
 import { isLinuxDoCloudflareError } from '@/sources/errors';
 import { parseForumTopicLink, parseInternalTopicOpenLink, parseForumUserLink } from '@/domain/forum/links';
+import { YAOHUO_CATEGORIES } from '@/sources/yaohuo/protocol';
 import { REQUEST_CANCELED_MESSAGE } from '@/platform/network/request';
 
 describe('Android app utils', () => {
@@ -121,9 +122,14 @@ describe('Android app utils', () => {
       id: '655',
       title: '妖火主题',
       categoryId: '201',
-      category: '资源分享',
+      category: '资源共享',
       url: 'https://www.yaohuo.me/bbs-655.html'
     });
+    for (const board of YAOHUO_CATEGORIES) {
+      expect(
+        parseForumTopicLink(`/bbs/book_view.aspx?id=655&classid=${board.id}`, 'https://www.yaohuo.me/bbs-1.html')
+      ).toMatchObject({ categoryId: board.id, category: board.name });
+    }
   });
 
   it('keeps bare-domain Yaohuo topic links inside the app', () => {

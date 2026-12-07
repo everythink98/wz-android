@@ -198,7 +198,12 @@ export async function getNodeSeekStardustCredits(
     const memberId = stardustRecordId(value.member_id);
     if (String(memberId) !== options.userId) throw new Error('NodeSeek 星辰收支记录身份不匹配');
     for (const field of ['peer_id', 'ref_id', 'comment_id'] as const) {
-      if (typeof value[field] !== 'number' || !Number.isSafeInteger(value[field])) {
+      const fieldValue = value[field];
+      if (
+        fieldValue !== undefined &&
+        fieldValue !== null &&
+        (typeof fieldValue !== 'number' || !Number.isSafeInteger(fieldValue))
+      ) {
         throw new Error('NodeSeek 星辰收支记录格式不正确');
       }
     }

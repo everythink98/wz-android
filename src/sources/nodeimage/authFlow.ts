@@ -3,7 +3,7 @@ import type { NodeImageAuthPayload } from '@/platform/network/loginWebViewScript
 import { nodeImageApiKeyFromResponse } from './upload';
 
 export type NodeImageAuthPhase = 'nodeimage-session' | 'nodeseek-cauth' | 'nodeimage-verify';
-export type NodeImageAuthOwner = Readonly<{ identityKey: string; sessionEpoch: number }>;
+export type NodeImageAuthOwner = Readonly<{ identityKey: string; sessionEpoch: number; username?: string }>;
 export type NodeImageAuthState =
   | { phase: 'nodeimage-session'; confirmation?: 'pending' }
   | { phase: 'nodeseek-cauth'; connect: 'awaiting-ready' | 'started' }
@@ -226,10 +226,7 @@ export async function processNodeImageAuthMessage(
     fail('NodeSeek 身份、会话或 NodeImage 凭据已变化，请关闭后重试。');
     return;
   }
-  const providerOwnerMatches =
-    typeof data.nodeSeekUserId === 'string' &&
-    /^[1-9]\d*$/.test(data.nodeSeekUserId) &&
-    flow.owner.identityKey === 'nodeseek:' + data.nodeSeekUserId;
+  const providerOwnerMatches = nodeImageProviderOwnerMatches(flow.owner, data, flow.state.phase === 'nodeimage-verify');
   if (flow.state.phase === 'nodeimage-session') {
     if (flow.state.confirmation === 'pending') return;
     if (
@@ -336,6 +333,36 @@ export async function processNodeImageAuthMessage(
   if (terminateNodeImageAuthFlow(flow)) {
     await effects.complete(apiKey);
   }
+}
+
+function nodeImageProviderOwnerMatches(
+  owner: NodeImageAuthOwner,
+  data: Record<string, unknown>,
+  allowVerifiedUsername: boolean
+) {
+  const hasUserId = data.nodeSeekUserId !== undefined && data.nodeSeekUserId !== '';
+  const hasUsername = data.nodeSeekUsername !== undefined && data.nodeSeekUsername !== '';
+  if (!hasUserId && (!allowVerifiedUsername || !hasUsername)) return false;
+  if (hasUserId) {
+    if (
+      typeof data.nodeSeekUserId !== 'string' ||
+      !/^[1-9]\d*$/.test(data.nodeSeekUserId) ||
+      owner.identityKey !== 'nodeseek:' + data.nodeSeekUserId
+    ) {
+      return false;
+    }
+  }
+  if (hasUsername) {
+    const actualUsername = typeof data.nodeSeekUsername === 'string' ? data.nodeSeekUsername.trim().toLowerCase() : '';
+    const expectedUsername = typeof owner.username === 'string' ? owner.username.trim().toLowerCase() : '';
+    if (!actualUsername) return false;
+    if (expectedUsername) {
+      if (actualUsername !== expectedUsername) return false;
+    } else if (!hasUserId) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function nextNodeImageAuthPhase(phase: NodeImageAuthPhase, messageType: string): NodeImageAuthPhase | null {

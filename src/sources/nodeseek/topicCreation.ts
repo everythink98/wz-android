@@ -50,19 +50,12 @@ export async function loadNodeSeekTopicCreationContext({
     });
   const categories = normalizeCategories(data!);
   if (!categories.length) throw new Error('NodeSeek 未返回可发帖版块');
-  const title = document.root.querySelector('input[name="title"]');
-  const limit = (name: string) => {
-    const value = Number(title?.getAttribute(name));
-    return Number.isSafeInteger(value) && value > 0 ? value : undefined;
-  };
   acceptForumReadResponse(response);
   return {
     source: 'nodeseek',
     categories,
     ranks: [...Array.from({ length: rank + 1 }, (_, index) => index), 255],
-    insideFee: 5,
-    titleMin: limit('minlength'),
-    titleMax: limit('maxlength')
+    insideFee: 5
   };
 }
 
