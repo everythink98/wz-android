@@ -1,4 +1,6 @@
 import type { UserProfile, UserReplyActivity } from '@/domain/forum/models';
+import { sha256Hex } from '@/domain/network/sha256';
+import { yaohuoProfileName } from '@/domain/forum/userNavigation';
 import {
   absoluteUrl,
   elementText,
@@ -18,7 +20,7 @@ import {
   currentYaohuoClock,
   parseYaohuoDate,
   profileStats,
-  safeYaohuoProfileName,
+  yaohuoFallbackProfileName,
   yaohuoDisplayTimeText,
   yaohuoTrailingTimeText,
   yaohuoProfileLevelLabel
@@ -30,9 +32,10 @@ export function parseYaohuoUserProfileDocument(
 ): UserProfile {
   const visibleText = elementText(root);
   const displayName =
-    safeYaohuoProfileName(elementText(root.querySelector('.uinfo-nickname'))) ||
-    safeYaohuoProfileName(visibleText.match(/(?:昵称|用户名)\s*[:：]\s*([^\s<]+)/)?.[1]) ||
-    safeYaohuoProfileName(elementText(root.querySelector('.username, .user-name, h1'))) ||
+    yaohuoProfileName(elementText(root.querySelector('.uinfo-nickname'))) ||
+    yaohuoProfileName(elementText(root.querySelector('.username, .user-name'))) ||
+    yaohuoFallbackProfileName(visibleText.match(/(?:昵称|用户名)\s*[:：]\s*([^\s<]+)/)?.[1]) ||
+    yaohuoFallbackProfileName(elementText(root.querySelector('h1'))) ||
     username ||
     id;
   const levelLabel = yaohuoProfileLevelLabel(visibleText);
@@ -93,6 +96,20 @@ export function parseYaohuoUserProfileDocument(
     partialErrorCount: 0,
     isParseEmpty: !hasProfileSurface && result.topics.length === 0
   });
+}
+
+function yaohuoActivityId(
+  topicId: string,
+  floor: number | undefined,
+  dateText: string,
+  createdAt: string,
+  content: string,
+  index: number
+) {
+  if (floor) return `${topicId}:${floor}`;
+  if (!dateText && !content) return `${topicId}:row:${index}`;
+  const time = /^(?:刚刚|刚才|\d+\s*(?:分钟|小时|天)前)$/.test(dateText) ? dateText : createdAt || dateText;
+  return JSON.stringify([topicId, time, sha256Hex(content)]);
 }
 
 export function parseYaohuoUserRepliesDocument(
@@ -162,11 +179,7 @@ export function parseYaohuoUserRepliesDocument(
         const createdAt = parseYaohuoDate(dateText, now);
         const linkText = elementText(viewLink);
         const topicTitle = !linkText || linkText === '查看' ? '查看原帖' : linkText;
-        const replyIdentity = floor
-          ? `${topicId}:${floor}`
-          : contentText
-            ? [topicId, contentText].join(':')
-            : `${topicId}:row:${index}`;
+        const replyIdentity = yaohuoActivityId(topicId, floor, dateText, createdAt, contentText, index);
         if (seen.has(replyIdentity)) {
           return null;
         }
@@ -213,11 +226,7 @@ export function parseYaohuoUserRepliesDocument(
       const floor = Number.isSafeInteger(floorNumber) && floorNumber > 0 ? floorNumber : undefined;
       const contentText = body.slice(floorMatch?.[0].length ?? 0).trim();
       const excerpt = textExcerptFromPlainText(contentText);
-      const replyIdentity = floor
-        ? `${topicId}:${floor}`
-        : contentText
-          ? [topicId, contentText].join(':')
-          : `${topicId}:row:${index}`;
+      const replyIdentity = yaohuoActivityId(topicId, floor, dateText, createdAt, contentText, index);
       if (seen.has(replyIdentity)) {
         return null;
       }

@@ -25,6 +25,7 @@ export interface DiscourseActionRequest {
 }
 
 export type DiscourseAction =
+  | { type: 'get-post'; postId: string | number }
   | { type: 'toggle-reaction'; postId: string | number; reactionId: string }
   | { type: 'create-boost'; postId: string | number; content: string }
   | { type: 'delete-boost'; boostId: string | number }
@@ -97,6 +98,8 @@ function requiredText(value: string, message: string) {
 }
 
 export function buildDiscourseActionRequest(action: DiscourseAction): DiscourseActionRequest {
+  if (action.type === 'get-post')
+    return { path: `/posts/${positiveInteger(action.postId, '帖子 id')}.json`, method: 'GET', headers: {} };
   if (action.type === 'toggle-reaction') {
     if (!/^[a-z0-9_+-]+$/.test(action.reactionId)) throw new Error('表情反应不正确');
     return {

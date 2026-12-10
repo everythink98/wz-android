@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, type RefObject } from 'react';
 import { View } from 'react-native';
 import { WebView, type WebViewMessageEvent, type WebViewProps } from 'react-native-webview';
+import type { WebViewHttpError } from 'react-native-webview/lib/WebViewTypes';
 import { shouldHandleBrowserHttpError } from './browserFetchQueue';
 import { LINUXDO_BROWSER_FETCH_SCRIPT, NODESEEK_BROWSER_FETCH_SCRIPT } from './useHiddenBrowserFetchController';
 import type { LinuxDoBrowserFetchRequest, NodeSeekBrowserFetchRequest } from './useSessionController';
@@ -29,13 +30,13 @@ type HiddenBrowserDocumentProps = Pick<
   | 'onMessage'
   | 'onLoad'
   | 'onError'
-  | 'onHttpError'
   | 'onRenderProcessGone'
 > & {
   browserRef: RefObject<WebView | null>;
   script: string;
   styles: AccountHostStyles;
   clearHttpError: () => void;
+  onHttpError: (error: WebViewHttpError) => void;
 };
 
 function HiddenBrowserDocument(props: HiddenBrowserDocumentProps) {
@@ -44,7 +45,7 @@ function HiddenBrowserDocument(props: HiddenBrowserDocumentProps) {
   const frame = useRef<{
     url?: string;
     errorUrl?: string;
-    nextError?: Parameters<NonNullable<WebViewProps['onHttpError']>>[0];
+    nextError?: WebViewHttpError;
   }>({});
   const bindDocument = useCallback(
     (view: WebView | null) => {
@@ -75,24 +76,24 @@ function HiddenBrowserDocument(props: HiddenBrowserDocumentProps) {
         const firstCommitOfFailedDocument = previous.url === undefined && previous.errorUrl === url;
         frame.current = { url, errorUrl: firstCommitOfFailedDocument ? url : undefined };
         if (!firstCommitOfFailedDocument && previous.errorUrl !== undefined) props.clearHttpError();
-        if (earlyError?.nativeEvent.url?.split('#', 1)[0] === url) {
+        if (earlyError?.url?.split('#', 1)[0] === url) {
           frame.current.errorUrl = url;
-          props.onHttpError?.(earlyError);
+          props.onHttpError(earlyError);
         }
       }}
       onLoadEnd={() => documentRef.current?.injectJavaScript(script)}
       onLoad={props.onLoad}
       onMessage={props.onMessage}
       onError={props.onError}
-      onHttpError={(event) => {
+      onHttpError={({ nativeEvent }) => {
         if (!documentRef.current) return;
-        const url = event.nativeEvent.url?.split('#', 1)[0];
+        const url = nativeEvent.url?.split('#', 1)[0];
         if (url && frame.current.url !== undefined && frame.current.url !== url) {
-          frame.current.nextError = event;
+          frame.current.nextError = nativeEvent;
           return;
         }
         frame.current.errorUrl = url ?? '';
-        props.onHttpError?.(event);
+        props.onHttpError(nativeEvent);
       }}
       onRenderProcessGone={props.onRenderProcessGone}
       renderError={() => <View style={styles.hiddenBrowserWebView} />}
@@ -121,7 +122,7 @@ export function HiddenBrowserHost({
   handleNodeSeekBrowserFetchMessage: (event: WebViewMessageEvent) => void;
   linuxDoBrowserWebViewRef: RefObject<WebView | null>;
   nodeSeekBrowserWebViewRef: RefObject<WebView | null>;
-  onLinuxDoHttpErrorStatus: (requestId: number, statusCode?: number) => void;
+  onLinuxDoHttpErrorStatus: (requestId: number, error?: WebViewHttpError) => void;
   onNodeSeekHttpErrorStatus: (requestId: number, statusCode?: number) => void;
   onNodeSeekAccountHomeLoaded: (requestId: number) => void;
   state: HiddenBrowserState;
@@ -213,7 +214,7 @@ export function HiddenBrowserHost({
               const loadedUrl = event?.nativeEvent?.url;
               const { id, owner, url } = nodeSeekBrowserFetchRequest;
               if (
-                owner === 'account' &&
+                (owner === 'account' || owner === 'account-overview') &&
                 loadedUrl &&
                 isNodeSeekBrowserRequestPair(loadedUrl, url) &&
                 new URL(url).pathname === '/' &&
@@ -228,22 +229,19 @@ export function HiddenBrowserHost({
                 event.nativeEvent.description || 'NodeSeek 页面加载失败'
               );
             }}
-            onHttpError={(event) => {
+            onHttpError={(error) => {
               if (
-                !shouldHandleBrowserHttpError(nodeSeekBrowserFetchRequest.url, event.nativeEvent.url, (url) =>
+                !shouldHandleBrowserHttpError(nodeSeekBrowserFetchRequest.url, error.url, (url) =>
                   isNodeSeekBrowserRequestPair(url, nodeSeekBrowserFetchRequest.url)
                 )
               ) {
                 return;
               }
-              if (event.nativeEvent.statusCode === 403 || event.nativeEvent.statusCode === 404) {
-                onNodeSeekHttpErrorStatus(nodeSeekBrowserFetchRequest.id, event.nativeEvent.statusCode);
+              if (error.statusCode === 403 || error.statusCode === 404) {
+                onNodeSeekHttpErrorStatus(nodeSeekBrowserFetchRequest.id, error.statusCode);
                 return;
               }
-              failNodeSeekBrowserFetchById(
-                nodeSeekBrowserFetchRequest.id,
-                `NodeSeek 页面返回错误 ${event.nativeEvent.statusCode}`
-              );
+              failNodeSeekBrowserFetchById(nodeSeekBrowserFetchRequest.id, `NodeSeek 页面返回错误 ${error.statusCode}`);
             }}
             onRenderProcessGone={handleNodeSeekBrowserRenderProcessGone}
           />
@@ -270,15 +268,15 @@ export function HiddenBrowserHost({
                 event.nativeEvent.description || 'linux.do 页面加载失败'
               );
             }}
-            onHttpError={(event) => {
+            onHttpError={(error) => {
               if (
-                !shouldHandleBrowserHttpError(linuxDoBrowserFetchRequest.url, event.nativeEvent.url, (url) =>
+                !shouldHandleBrowserHttpError(linuxDoBrowserFetchRequest.url, error.url, (url) =>
                   isLinuxDoBrowserRequestPair(url, linuxDoBrowserFetchRequest.url)
                 )
               ) {
                 return;
               }
-              onLinuxDoHttpErrorStatus(linuxDoBrowserFetchRequest.id, event.nativeEvent.statusCode);
+              onLinuxDoHttpErrorStatus(linuxDoBrowserFetchRequest.id, error);
             }}
             onRenderProcessGone={handleLinuxDoBrowserRenderProcessGone}
           />

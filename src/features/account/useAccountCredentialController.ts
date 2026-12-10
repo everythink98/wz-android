@@ -38,6 +38,7 @@ export function useAccountCredentialController({
   changeYaohuoLoginPanel,
   canPrepareCredentialFill,
   notify,
+  openCustomLogin,
   refreshAccountStatus,
   setYaohuoLoginPrompt,
   webViewBlockMessage
@@ -47,21 +48,28 @@ export function useAccountCredentialController({
   changeYaohuoLoginPanel: (visible: boolean) => void;
   canPrepareCredentialFill?: (site: CredentialSite) => boolean;
   notify: (message: string) => void;
-  refreshAccountStatus: () => Promise<unknown>;
+  openCustomLogin?: (site: SessionSite, fill: boolean) => boolean;
+  refreshAccountStatus: (onSiteChecked?: (site: SessionSite) => void | Promise<unknown>) => Promise<unknown>;
   setYaohuoLoginPrompt: (message: string) => void;
   webViewBlockMessage: string;
 }) {
   const [credentialSummaries, setCredentialSummaries] = useState<CredentialSummaries>(emptyCredentialSummaries);
   const [fillSession] = useState(createCredentialFillSession);
   const [fillSnapshot, setFillSnapshot] = useState(fillSession.snapshot);
-  const { attempt: credentialFillAttempt, pendingSite: pendingCredentialFillSite } = fillSnapshot;
+  const [nativeFillPendingSite, setNativeFillPendingSite] = useState<CredentialSite | null>(null);
+  const { attempt: credentialFillAttempt, pendingSite: legacyPendingCredentialFillSite } = fillSnapshot;
+  const pendingCredentialFillSite = legacyPendingCredentialFillSite ?? nativeFillPendingSite;
   const publishFill = useCallback(() => setFillSnapshot(fillSession.snapshot), [fillSession]);
   const credentialFillAttemptRef = useRef(0);
+  const nativeFillGenerationRef = useRef(0);
+  const nativeFillSiteRef = useRef<CredentialSite | null>(null);
   const summaryLoadGenerationRef = useRef(0);
   const summaryRevisionRef = useRef({ nodeseek: 0, linuxdo: 0, yaohuo: 0 });
   const lifetimeRef = useRef(new AbortController());
   const pendingWritesRef = useRef(new Set<CredentialWrite>());
   const notifyRef = useCommittedRef(notify);
+  const canPrepareCredentialFillRef = useCommittedRef(canPrepareCredentialFill);
+  const openCustomLoginRef = useCommittedRef(openCustomLogin);
 
   useLayoutEffect(() => {
     if (lifetimeRef.current.signal.aborted) lifetimeRef.current = new AbortController();
@@ -115,11 +123,96 @@ export function useAccountCredentialController({
 
   const clearCredentialLoginIntent = useCallback(
     (site: CredentialSite, reason: 'canceled' | 'storage_error' = 'canceled') => {
+      if (nativeFillSiteRef.current === site) {
+        nativeFillGenerationRef.current += 1;
+        nativeFillSiteRef.current = null;
+        setNativeFillPendingSite(null);
+      }
       finishCredentialFillTrace(site, reason === 'canceled' ? 'canceled' : 'failure', { reason });
       fillSession.close(site);
       publishFill();
     },
     [fillSession, finishCredentialFillTrace, publishFill]
+  );
+
+  const fillNativeForm = useCallback(
+    async (
+      site: CredentialSite,
+      onFill: (account: string, secret: string) => void,
+      isCurrent?: () => boolean
+    ): Promise<boolean> => {
+      const owner = lifetimeRef.current.signal;
+      if (owner.aborted) return false;
+      if (canPrepareCredentialFillRef.current?.(site) === false) return false;
+      const generation = ++nativeFillGenerationRef.current;
+      nativeFillSiteRef.current = site;
+      setNativeFillPendingSite(site);
+      const stillActive = () =>
+        !owner.aborted &&
+        lifetimeRef.current.signal === owner &&
+        nativeFillGenerationRef.current === generation &&
+        nativeFillSiteRef.current === site &&
+        isCurrent?.() !== false;
+      const clearNativePending = () => {
+        if (nativeFillGenerationRef.current === generation && nativeFillSiteRef.current === site) {
+          nativeFillSiteRef.current = null;
+          setNativeFillPendingSite(null);
+        }
+      };
+      const trace = beginDiagnosticTrace('credential', 'load', {
+        site,
+        store: 'secure-store',
+        flow: 'foreground',
+        generation
+      });
+      markDiagnosticStage(trace, 'credential', { site, store: 'secure-store', state: 'pending', generation });
+      try {
+        const credential = await credentialVault.readForFill(site);
+        if (!stillActive()) {
+          finishDiagnosticTrace(trace, 'stale', { site, reason: 'superseded' });
+          return false;
+        }
+        if (!credential) {
+          markDiagnosticStage(trace, 'credential', {
+            site,
+            store: 'secure-store',
+            state: 'empty',
+            reason: 'missing_credential'
+          });
+          finishDiagnosticTrace(trace, 'blocked', { site, reason: 'missing_credential' });
+          notifyRef.current('没有可用的保存登录信息，请重新保存。');
+          void reloadCredentialSummaries();
+          return false;
+        }
+        markDiagnosticStage(trace, 'credential', { site, store: 'secure-store', state: 'loaded' });
+        // Pass (account, secret) positionally so no file outside this controller ever accesses .password.
+        // Filling populates the native form inputs only and NEVER auto-submits.
+        onFill(credential.account, credential.password);
+        markDiagnosticStage(trace, 'apply', { site, state: 'success' });
+        finishDiagnosticTrace(trace, 'success', { site });
+        notifyRef.current('已填入保存的登录信息，请完成验证后手动登录。');
+        return true;
+      } catch (error) {
+        if (!stillActive()) {
+          finishDiagnosticTrace(trace, 'stale', { site, reason: 'superseded' });
+          return false;
+        }
+        const reason = normalizeDiagnosticReason(error);
+        markDiagnosticStage(trace, 'credential', {
+          site,
+          store: 'secure-store',
+          state: 'error',
+          reason
+        });
+        finishDiagnosticTrace(trace, reason === 'canceled' ? 'canceled' : 'failure', { site, reason });
+        notifyRef.current(`未填入登录信息：${errorMessage(error)}`);
+        void reloadCredentialSummaries();
+        return false;
+      } finally {
+        clearNativePending();
+      }
+    },
+    [canPrepareCredentialFillRef, notifyRef, reloadCredentialSummaries]
   );
 
   const retireCredentialFillDocument = useCallback(
@@ -148,6 +241,48 @@ export function useAccountCredentialController({
     void reloadCredentialSummaries();
   }, [reloadCredentialSummaries]);
 
+  const requestWebViewCredentialFill = useCallback(
+    (site: CredentialSite) => {
+      const owner = lifetimeRef.current.signal;
+      if (owner.aborted) return null;
+      if (canPrepareCredentialFillRef.current?.(site) === false) {
+        clearCredentialLoginIntent(site);
+        return null;
+      }
+
+      const previousTrace = fillSession.active;
+      if (previousTrace) {
+        finishCredentialFillTrace(previousTrace.site, 'stale', { reason: 'superseded' }, previousTrace.trace);
+      }
+      const attempt = ++credentialFillAttemptRef.current;
+      const trace = beginDiagnosticTrace('credential', 'load', {
+        site,
+        store: 'secure-store',
+        flow: 'foreground',
+        generation: attempt
+      });
+      markDiagnosticStage(trace, 'guard', { site, state: 'pending', generation: attempt });
+      fillSession.begin({ site, attempt, trace, owner });
+      publishFill();
+      if (webViewBlockMessage) {
+        markDiagnosticStage(trace, 'guard', { site, state: 'failure', reason: 'network_error' });
+        finishCredentialFillTrace(site, 'blocked', { reason: 'network_error' }, trace);
+        fillSession.consumeForm(site);
+        publishFill();
+        return null;
+      }
+      return attempt;
+    },
+    [
+      canPrepareCredentialFillRef,
+      clearCredentialLoginIntent,
+      fillSession,
+      finishCredentialFillTrace,
+      publishFill,
+      webViewBlockMessage
+    ]
+  );
+
   const openAccountLogin = useCallback(
     (site: SessionSite, fill: boolean, startAtChallenge = false) => {
       if (lifetimeRef.current.signal.aborted) return;
@@ -167,46 +302,20 @@ export function useAccountCredentialController({
       } else {
         opened = changeLinuxDoPanel(true, startAtChallenge);
       }
-      if (!opened || (fill && canPrepareCredentialFill?.(site) === false)) {
+      if (!opened) {
         clearCredentialLoginIntent(site);
         return;
       }
-      if (!fill) {
-        return;
-      }
-
-      const previousTrace = fillSession.active;
-      if (previousTrace) {
-        finishCredentialFillTrace(previousTrace.site, 'stale', { reason: 'superseded' }, previousTrace.trace);
-      }
-      const attempt = ++credentialFillAttemptRef.current;
-      const trace = beginDiagnosticTrace('credential', 'load', {
-        site,
-        store: 'secure-store',
-        flow: 'foreground',
-        generation: attempt
-      });
-      markDiagnosticStage(trace, 'guard', { site, state: 'pending', generation: attempt });
-      fillSession.begin({ site, attempt, trace, owner: lifetimeRef.current.signal });
-      publishFill();
-      if (webViewBlockMessage) {
-        markDiagnosticStage(trace, 'guard', { site, state: 'failure', reason: 'network_error' });
-        finishCredentialFillTrace(site, 'blocked', { reason: 'network_error' }, trace);
-        fillSession.consumeForm(site);
-        publishFill();
-      }
+      if (fill) requestWebViewCredentialFill(site);
     },
     [
       changeLinuxDoPanel,
       changeNodeSeekLoginPanel,
       changeYaohuoLoginPanel,
-      canPrepareCredentialFill,
       clearCredentialLoginIntent,
       fillSession,
-      finishCredentialFillTrace,
-      publishFill,
-      setYaohuoLoginPrompt,
-      webViewBlockMessage
+      requestWebViewCredentialFill,
+      setYaohuoLoginPrompt
     ]
   );
 
@@ -331,10 +440,10 @@ export function useAccountCredentialController({
   );
 
   const handleAccountCenterCommand = useCallback(
-    async (command: Exclude<AccountCenterCommand, { type: 'open-user' }>) => {
+    async (command: Exclude<AccountCenterCommand, { type: 'open-user' | 'check-site' }>) => {
       if (lifetimeRef.current.signal.aborted) return;
       if (command.type === 'refresh') {
-        await refreshAccountStatus();
+        await refreshAccountStatus(command.onSiteChecked);
         return;
       }
       if (command.type === 'open-linuxdo-verification') {
@@ -342,7 +451,32 @@ export function useAccountCredentialController({
         return;
       }
       if (command.type === 'open-login' || command.type === 'open-login-with-fill') {
-        openAccountLogin(command.site, command.type === 'open-login-with-fill');
+        const fill = command.type === 'open-login-with-fill';
+        if (openCustomLoginRef.current) {
+          if (fill) {
+            if (canPrepareCredentialFillRef.current?.(command.site) === false) {
+              openCustomLoginRef.current(command.site, false);
+              return;
+            }
+            const armedGeneration = ++nativeFillGenerationRef.current;
+            nativeFillSiteRef.current = command.site;
+            setNativeFillPendingSite(command.site);
+            const opened = openCustomLoginRef.current(command.site, true);
+            if (
+              !opened &&
+              nativeFillGenerationRef.current === armedGeneration &&
+              nativeFillSiteRef.current === command.site
+            ) {
+              nativeFillSiteRef.current = null;
+              setNativeFillPendingSite(null);
+            }
+            return;
+          }
+          clearCredentialLoginIntent(command.site);
+          openCustomLoginRef.current(command.site, false);
+          return;
+        }
+        openAccountLogin(command.site, fill);
         return;
       }
 
@@ -448,7 +582,14 @@ export function useAccountCredentialController({
         summaryRevisionRef.current[command.site] += 1;
       }
     },
-    [notifyRef, openAccountLogin, refreshAccountStatus]
+    [
+      canPrepareCredentialFillRef,
+      clearCredentialLoginIntent,
+      notifyRef,
+      openAccountLogin,
+      openCustomLoginRef,
+      refreshAccountStatus
+    ]
   );
 
   return {
@@ -456,12 +597,15 @@ export function useAccountCredentialController({
     credentialFillAttempt,
     credentialLoginSite: credentialFillAttempt?.site ?? null,
     credentialSummaries,
+    fillNativeForm,
     finishCredentialFillForLoginFailure,
     handleAccountCenterCommand,
     handleCredentialLoginFormMessage,
+    nativeFillPendingSite,
     openAccountLogin,
     pendingCredentialFillSite,
     reloadCredentialSummaries,
+    requestWebViewCredentialFill,
     retireCredentialFillDocument
   };
 }

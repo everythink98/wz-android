@@ -105,31 +105,41 @@ export function createTopicEditTransport(source: TopicCreationSource, userId = '
             raw: state.body,
             can_edit: state.canEditBody
           });
+        const withUrl = (response: Response) => {
+          Object.defineProperty(response, 'url', { value: url.href, configurable: true });
+          return response;
+        };
         if (url.pathname === '/site.json')
-          return jsonResponse({
-            categories: [
-              { id: 4, name: '技术', permission: 1 },
-              { id: 5, name: '反馈', permission: 1, topic_template: '不要覆盖原文' }
-            ]
-          });
+          return withUrl(
+            jsonResponse({
+              categories: [
+                { id: 4, name: '技术', permission: 1 },
+                { id: 5, name: '反馈', permission: 1, topic_template: '不要覆盖原文' }
+              ]
+            })
+          );
         if (url.pathname === '/session/current.json')
-          return jsonResponse({
-            current_user: { id: userId, username: String(userId), trust_level: 2, can_create_topic: true }
-          });
+          return withUrl(
+            jsonResponse({
+              current_user: { id: userId, username: String(userId), trust_level: 2, can_create_topic: true }
+            })
+          );
         if (url.pathname === '/session/csrf') return jsonResponse({ csrf: 'fixture-csrf' });
         if (url.pathname === '/tags/filter/search') return jsonResponse({ results: state.tags });
         if (url.pathname === '/latest')
-          return new Response(
-            `<script id="data-preloaded" type="application/json">${JSON.stringify({
-              siteSettings: JSON.stringify({
-                authorized_extensions: 'png|pdf',
-                min_topic_title_length: 1,
-                min_first_post_length: 1,
-                max_post_length: 64000,
-                max_tags_per_topic: 8,
-                post_voting_enabled: true
-              })
-            })}</script>`
+          return withUrl(
+            new Response(
+              `<script id="data-preloaded" type="application/json">${JSON.stringify({
+                siteSettings: JSON.stringify({
+                  authorized_extensions: 'png|pdf',
+                  min_topic_title_length: 1,
+                  min_first_post_length: 1,
+                  max_post_length: 64000,
+                  max_tags_per_topic: 8,
+                  post_voting_enabled: true
+                })
+              })}</script>`
+            )
           );
       }
       if (source === 'yaohuo') {

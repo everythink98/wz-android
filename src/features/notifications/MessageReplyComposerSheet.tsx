@@ -20,6 +20,7 @@ import type {
 } from '@/domain/forum/structuredComposer';
 import type { LinuxDoTemplate } from '@/sources/linuxdo/templates';
 import type { LinuxDoPollCapabilities } from '@/domain/forum/linuxDoPoll';
+import type { UploadProgressEvent } from '@/platform/network/request';
 
 function createStyles(theme: ReaderTheme, _settings: ReaderStyleSettings) {
   return StyleSheet.create({
@@ -127,6 +128,8 @@ export function MessageReplyComposerSheet({
   routeActive = true,
   source,
   status,
+  uploadProgress,
+  onCancelUpload,
   visible,
   onBackAfterClose,
   onChangeContent,
@@ -159,6 +162,8 @@ export function MessageReplyComposerSheet({
   routeActive?: boolean;
   source: Source;
   status?: string;
+  uploadProgress?: UploadProgressEvent;
+  onCancelUpload?: () => void;
   visible: boolean;
   onBackAfterClose?: () => void;
   onChangeContent: (content: string) => void;
@@ -191,6 +196,7 @@ export function MessageReplyComposerSheet({
     visible,
     routeActive,
     closeRequestRef,
+    onCloseStart: onCancelUpload,
     onClose,
     onBackAfterClose
   });
@@ -221,6 +227,7 @@ export function MessageReplyComposerSheet({
             key={editorEpoch}
             ref={structuredRef}
             actionBusy={busy}
+            mediaBusy={uploadingImage}
             closeLabel="取消"
             content={content}
             disabledReason={disabledReason}
@@ -232,6 +239,8 @@ export function MessageReplyComposerSheet({
             pendingNodeSeekPolls={pendingNodeSeekPolls}
             presentation={presentation}
             status={status}
+            uploadProgress={uploadProgress}
+            onCancelUpload={onCancelUpload}
             submitLabel="发送回复"
             title="回复私信"
             visible={visible && routeActive && !closing}
@@ -271,26 +280,19 @@ export function MessageReplyComposerSheet({
             key={editorEpoch}
             actionBusy={busy}
             uploadingImage={uploadingImage}
-            closeLabel="取消"
+            uploadProgress={uploadProgress}
+            onCancelUpload={onCancelUpload}
             content={content}
             disabledReason={disabledReason}
             error={error}
             focusSignal={focusSignal}
-            format="plain-text"
-            insertUploadedMarkup={!onInsertPendingImage}
             maxLength={maxLength}
             pendingImageMarkup={pendingImageMarkup}
-            inputAccessibilityLabel="私信回复内容"
-            placeholder="输入回复内容"
             status={status}
-            submitLabel="发送回复"
-            title="回复私信"
             onContentChange={onChangeContent}
             onDismissPendingImage={onDismissPendingImage}
             onInsertPendingImage={onInsertPendingImage}
-            onOpenChange={(open) => {
-              if (!open) close();
-            }}
+            onClose={() => close()}
             onSubmit={() => onSubmit()}
             onUploadImage={onUploadImage}
             awaitKeyboardSettled={awaitKeyboardSettled}

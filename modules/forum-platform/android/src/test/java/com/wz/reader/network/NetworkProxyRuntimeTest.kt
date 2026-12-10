@@ -7,6 +7,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.InetAddress
+import java.net.ProtocolException
 import java.net.Proxy
 import java.net.ServerSocket
 import java.net.Socket
@@ -20,6 +21,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import com.bumptech.glide.Priority
 import com.bumptech.glide.load.Options
@@ -36,13 +38,18 @@ import okhttp3.Cookie
 import okhttp3.Interceptor
 import okhttp3.JavaNetCookieJar
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.Response
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
+import okio.BufferedSink
+import okio.ForwardingSink
 import okio.ForwardingSource
 import okio.Timeout
 import okio.buffer
@@ -1616,6 +1623,8 @@ class NetworkProxyRuntimeTest {
   fun regAccount033YaohuoAnonymousCookiesDoNotBlockLoginCookieCleanup() {
     assertFalse(hasActiveYaohuoLoginCookie("ASP.NET_SessionId=anonymous; GUID=visitor"))
     assertFalse(hasActiveYaohuoLoginCookie("ASP.NET_SessionId=anonymous; GUID=visitor; sidyaohuo=-2"))
+    assertFalse(hasActiveYaohuoLoginCookie("sidwww=-2; GUID=visitor"))
+    assertTrue(hasActiveYaohuoLoginCookie("sidwww=logged-in-session; GUID=visitor"))
     assertTrue(hasActiveYaohuoLoginCookie("sidyaohuo=logged-in-session"))
     assertTrue(hasActiveYaohuoLoginCookie("sidyaohuo=-2; sidyaohuo=logged-in-session"))
   }
@@ -1623,7 +1632,7 @@ class NetworkProxyRuntimeTest {
   @Test
   fun regAccount034YaohuoClearCoversLegacyWwwDomainCookies() {
     val expected = buildSet {
-      for (name in listOf("sidyaohuo", "ASP.NET_SessionId", "GUID")) {
+      for (name in listOf("sidyaohuo", "sidwww", "ASP.NET_SessionId", "GUID")) {
         for (domain in listOf(null, "yaohuo.me", "www.yaohuo.me")) {
           add(Triple("https://www.yaohuo.me/", name, domain))
           if (domain != "www.yaohuo.me") add(Triple("https://yaohuo.me/", name, domain))
@@ -4205,6 +4214,687 @@ class NetworkProxyRuntimeTest {
       assertNull(transport.execute(request, client.newCall(request)))
     } finally {
       executor.shutdownNow()
+    }
+  }
+
+  private class RepeatableMultipartUploadBody(
+    payload: ByteArray = ByteArray(4096) { index -> ((index * 31) and 0xff).toByte() },
+    filename: String = "sample.jpg"
+  ) : RequestBody() {
+    private val delegate: RequestBody = MultipartBody.Builder()
+      .setType(MultipartBody.FORM)
+      .addFormDataPart("file", filename, payload.toRequestBody("application/octet-stream".toMediaType()))
+      .build()
+    val writeCount = AtomicInteger(0)
+    val totalBytesWritten = AtomicLong(0)
+
+    override fun contentType() = delegate.contentType()
+
+    override fun contentLength(): Long = delegate.contentLength()
+
+    override fun writeTo(sink: BufferedSink) {
+      writeCount.incrementAndGet()
+      val countingSink = object : ForwardingSink(sink) {
+        override fun write(source: Buffer, byteCount: Long) {
+          super.write(source, byteCount)
+          totalBytesWritten.addAndGet(byteCount)
+        }
+      }.buffer()
+      delegate.writeTo(countingSink)
+      countingSink.flush()
+    }
+  }
+
+  private class ByteCountingServerSocketFactory : javax.net.ServerSocketFactory() {
+    val acceptedConnections = AtomicInteger(0)
+    val receivedBytes = AtomicLong(0)
+
+    private class CountingSocket(private val receivedBytes: AtomicLong) : Socket() {
+      @Volatile private var wrappedInput: InputStream? = null
+
+      override fun getInputStream(): InputStream {
+        wrappedInput?.let { return it }
+        val delegate = super.getInputStream()
+        return object : java.io.FilterInputStream(delegate) {
+          override fun read(): Int = super.read().also { if (it >= 0) receivedBytes.incrementAndGet() }
+
+          override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+            super.read(buffer, offset, length).also { if (it > 0) receivedBytes.addAndGet(it.toLong()) }
+        }.also { wrappedInput = it }
+      }
+    }
+
+    private fun countingServerSocket(): ServerSocket = object : ServerSocket() {
+      override fun accept(): Socket {
+        val socket = CountingSocket(receivedBytes)
+        implAccept(socket)
+        acceptedConnections.incrementAndGet()
+        return socket
+      }
+    }
+
+    override fun createServerSocket(): ServerSocket = countingServerSocket()
+
+    override fun createServerSocket(port: Int): ServerSocket = countingServerSocket().apply {
+      bind(InetSocketAddress(port))
+    }
+
+    override fun createServerSocket(port: Int, backlog: Int): ServerSocket = countingServerSocket().apply {
+      bind(InetSocketAddress(port), backlog)
+    }
+
+    override fun createServerSocket(port: Int, backlog: Int, ifAddress: InetAddress?): ServerSocket =
+      countingServerSocket().apply {
+        bind(InetSocketAddress(ifAddress, port), backlog)
+      }
+  }
+
+  private fun managedUploadClient(
+    configure: OkHttpClient.Builder.() -> Unit = {}
+  ): OkHttpClient = NetworkProxyRuntime.configureManagedClient(OkHttpClient.Builder())
+    .proxy(Proxy.NO_PROXY)
+    .cookieJar(okhttp3.CookieJar.NO_COOKIES)
+    .eventListener(okhttp3.EventListener.NONE)
+    .apply(configure)
+    .build()
+
+  @Test
+  fun singleShotUploadInterceptorsAreIdempotentAndInstalledBeforeCookiesOnForumLaneOnly() {
+    val first = NetworkProxyRuntime.configureManagedClient(OkHttpClient.Builder()).build()
+    val reapplied = NetworkProxyRuntime.configureManagedClient(first.newBuilder()).build()
+
+    assertEquals(1, reapplied.interceptors.count { it is SingleShotUploadInterceptor })
+    assertEquals(1, reapplied.networkInterceptors.count { it is SingleShotUploadNetworkGuard })
+    val guardIndex = reapplied.networkInterceptors.indexOfFirst { it is SingleShotUploadNetworkGuard }
+    val cookieIndex = reapplied.networkInterceptors.indexOfFirst { it is CookieResponseInterceptor }
+    assertTrue("SingleShotUploadNetworkGuard must run before CookieResponseInterceptor", guardIndex in 0 until cookieIndex)
+
+    val media = NetworkProxyRuntime.configureMediaClient(reapplied.newBuilder()).build()
+    assertEquals(0, media.interceptors.count { it is SingleShotUploadInterceptor })
+    assertEquals(0, media.networkInterceptors.count { it is SingleShotUploadNetworkGuard })
+  }
+
+  @Test
+  fun singleShotUploadBlocksAllRedirectCodesWithoutForwardingToSecondServer() {
+    for (statusCode in listOf(300, 301, 302, 303, 307, 308)) {
+      val serverBBytes = ByteCountingServerSocketFactory()
+      okhttp3.mockwebserver.MockWebServer().use { serverA ->
+        okhttp3.mockwebserver.MockWebServer().apply { serverSocketFactory = serverBBytes }.use { serverB ->
+          serverA.start()
+          serverB.start()
+          val sinkUrl = serverB.url("/sink-$statusCode").toString()
+          serverA.enqueue(
+            okhttp3.mockwebserver.MockResponse()
+              .setResponseCode(statusCode)
+              .setHeader("Location", sinkUrl)
+              .setHeader("X-Origin-Marker", "server-a")
+              .setBody("redirected")
+          )
+          serverB.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(200).setBody("sink-hit"))
+
+          val client = managedUploadClient()
+          val body = RepeatableMultipartUploadBody()
+          val uploadUrl = serverA.url("/upload-$statusCode")
+          val request = Request.Builder()
+            .url(uploadUrl)
+            .header(UPLOAD_SINGLE_SHOT_HEADER, "1")
+            .header("X-API-Key", "secret-upload-key")
+            .post(body)
+            .build()
+
+          try {
+            client.newCall(request).execute().use { response ->
+              assertEquals("status $statusCode must be returned to caller", statusCode, response.code)
+              assertEquals("Location must be restored for $statusCode", sinkUrl, response.header("Location"))
+              assertEquals("server-a", response.header("X-Origin-Marker"))
+              assertEquals("response.request.url must stay on Server A for $statusCode", uploadUrl, response.request.url)
+            }
+            assertEquals("Server A must receive exactly one POST for $statusCode", 1, serverA.requestCount)
+            val recordedA = requireNotNull(serverA.takeRequest(2, TimeUnit.SECONDS))
+            assertEquals("POST", recordedA.method)
+            assertEquals("secret-upload-key", recordedA.getHeader("X-API-Key"))
+            assertEquals(body.contentLength(), recordedA.bodySize)
+            assertTrue(
+              "internal single-shot header must never reach wire for $statusCode",
+              recordedA.headers.names().none { it.equals(UPLOAD_SINGLE_SHOT_HEADER, ignoreCase = true) }
+            )
+            assertEquals("Server B must receive zero requests for $statusCode", 0, serverB.requestCount)
+            assertEquals("Server B must receive zero raw bytes for $statusCode", 0L, serverBBytes.receivedBytes.get())
+            assertEquals("Server B must accept zero sockets for $statusCode", 0, serverBBytes.acceptedConnections.get())
+            assertEquals("multipart body must be written once for $statusCode", 1, body.writeCount.get())
+            assertEquals(body.contentLength(), body.totalBytesWritten.get())
+          } finally {
+            client.connectionPool.evictAll()
+          }
+        }
+      }
+    }
+  }
+
+  @Test
+  fun singleShotUploadBlocks408And503RetriesAndPreservesOriginalHeaders() {
+    for (retryAfter in listOf(null, "0")) {
+      okhttp3.mockwebserver.MockWebServer().use { serverA ->
+        val response408 = okhttp3.mockwebserver.MockResponse().setResponseCode(408).setBody("timeout")
+        if (retryAfter != null) response408.setHeader("Retry-After", retryAfter)
+        serverA.enqueue(response408)
+        serverA.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(200).setBody("unexpected-retry"))
+
+        val client = managedUploadClient()
+        val body = RepeatableMultipartUploadBody()
+        val uploadUrl = serverA.url("/upload-408")
+        val request = Request.Builder()
+          .url(uploadUrl)
+          .header(UPLOAD_SINGLE_SHOT_HEADER, "1")
+          .post(body)
+          .build()
+
+        try {
+          client.newCall(request).execute().use { response ->
+            assertEquals(408, response.code)
+            assertEquals(retryAfter, response.header("Retry-After"))
+            assertEquals(uploadUrl, response.request.url)
+          }
+          assertEquals(1, serverA.requestCount)
+          val recorded = requireNotNull(serverA.takeRequest(2, TimeUnit.SECONDS))
+          assertEquals("POST", recorded.method)
+          assertTrue(recorded.headers.names().none { it.equals(UPLOAD_SINGLE_SHOT_HEADER, ignoreCase = true) })
+          assertEquals(1, body.writeCount.get())
+        } finally {
+          client.connectionPool.evictAll()
+        }
+      }
+
+      // Belt-and-suspenders: even with a null request body, 408 Retry-After masking prevents retry and restores headers.
+      okhttp3.mockwebserver.MockWebServer().use { serverA ->
+        val response408 = okhttp3.mockwebserver.MockResponse().setResponseCode(408)
+        if (retryAfter != null) response408.setHeader("Retry-After", retryAfter)
+        serverA.enqueue(response408)
+        serverA.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(200))
+
+        val client = managedUploadClient()
+        val url = serverA.url("/null-body-408")
+        val request = Request.Builder()
+          .url(url)
+          .header(UPLOAD_SINGLE_SHOT_HEADER, "1")
+          .delete(null)
+          .build()
+        assertNull(request.body)
+
+        try {
+          client.newCall(request).execute().use { response ->
+            assertEquals(408, response.code)
+            assertEquals(retryAfter, response.header("Retry-After"))
+            assertEquals(url, response.request.url)
+          }
+          assertEquals(1, serverA.requestCount)
+        } finally {
+          client.connectionPool.evictAll()
+        }
+      }
+    }
+
+    okhttp3.mockwebserver.MockWebServer().use { serverA ->
+      serverA.enqueue(
+        okhttp3.mockwebserver.MockResponse()
+          .setResponseCode(503)
+          .setHeader("Retry-After", "0")
+          .setBody("unavailable")
+      )
+      serverA.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(200).setBody("unexpected-retry"))
+
+      val client = managedUploadClient()
+      val body = RepeatableMultipartUploadBody()
+      val uploadUrl = serverA.url("/upload-503")
+      val request = Request.Builder()
+        .url(uploadUrl)
+        .header(UPLOAD_SINGLE_SHOT_HEADER, "1")
+        .post(body)
+        .build()
+
+      try {
+        client.newCall(request).execute().use { response ->
+          assertEquals(503, response.code)
+          assertEquals("0", response.header("Retry-After"))
+          assertEquals(uploadUrl, response.request.url)
+        }
+        assertEquals(1, serverA.requestCount)
+        val recorded = requireNotNull(serverA.takeRequest(2, TimeUnit.SECONDS))
+        assertEquals("POST", recorded.method)
+        assertTrue(recorded.headers.names().none { it.equals(UPLOAD_SINGLE_SHOT_HEADER, ignoreCase = true) })
+        assertEquals(1, body.writeCount.get())
+      } finally {
+        client.connectionPool.evictAll()
+      }
+    }
+
+    // Belt-and-suspenders: 503 + Retry-After: 0 with null request body also stays single-shot and restores Retry-After.
+    okhttp3.mockwebserver.MockWebServer().use { serverA ->
+      serverA.enqueue(
+        okhttp3.mockwebserver.MockResponse()
+          .setResponseCode(503)
+          .setHeader("Retry-After", "0")
+      )
+      serverA.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(200))
+
+      val client = managedUploadClient()
+      val request = Request.Builder()
+        .url(serverA.url("/null-body-503"))
+        .header(UPLOAD_SINGLE_SHOT_HEADER, "1")
+        .delete(null)
+        .build()
+      assertNull(request.body)
+
+      try {
+        client.newCall(request).execute().use { response ->
+          assertEquals(503, response.code)
+          assertEquals("0", response.header("Retry-After"))
+        }
+        assertEquals(1, serverA.requestCount)
+      } finally {
+        client.connectionPool.evictAll()
+      }
+    }
+  }
+
+  @Test
+  fun singleShotUploadDoesNotRetryKeepAlivePostReceiveTcpDrop() {
+    okhttp3.mockwebserver.MockWebServer().use { serverA ->
+      serverA.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(200).setBody("warm"))
+      serverA.enqueue(
+        okhttp3.mockwebserver.MockResponse()
+          .setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.DISCONNECT_AFTER_REQUEST)
+      )
+      serverA.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(200).setBody("unexpected-retry"))
+
+      val client = managedUploadClient {
+        retryOnConnectionFailure(true)
+      }
+      val body = RepeatableMultipartUploadBody()
+      try {
+        client.newCall(Request.Builder().url(serverA.url("/warmup")).get().build()).execute().use { response ->
+          assertEquals(200, response.code)
+          assertEquals("warm", response.body?.string())
+        }
+
+        val uploadRequest = Request.Builder()
+          .url(serverA.url("/upload-drop"))
+          .header(UPLOAD_SINGLE_SHOT_HEADER, "1")
+          .post(body)
+          .build()
+        assertThrows(IOException::class.java) {
+          client.newCall(uploadRequest).execute().close()
+        }
+
+        val warmup = requireNotNull(serverA.takeRequest(2, TimeUnit.SECONDS))
+        val upload = requireNotNull(serverA.takeRequest(2, TimeUnit.SECONDS))
+        assertEquals("GET", warmup.method)
+        assertEquals("POST", upload.method)
+        assertEquals(body.contentLength(), upload.bodySize)
+        assertTrue(upload.headers.names().none { it.equals(UPLOAD_SINGLE_SHOT_HEADER, ignoreCase = true) })
+        assertEquals("Server A must observe warmup GET plus exactly one POST", 2, serverA.requestCount)
+        assertEquals("multipart body must be written once", 1, body.writeCount.get())
+      } finally {
+        client.connectionPool.evictAll()
+      }
+    }
+  }
+
+  @Test
+  fun singleShotUploadEnforcesHardNetworkAttemptFuse421AndOneShotRequestBody() {
+    val body = RepeatableMultipartUploadBody()
+    val oneShot = OneShotRequestBody(body)
+    assertTrue(oneShot.isOneShot())
+    assertEquals(body.contentType(), oneShot.contentType())
+    assertEquals(body.contentLength(), oneShot.contentLength())
+    assertEquals(body.isDuplex(), oneShot.isDuplex())
+    oneShot.writeTo(Buffer())
+    assertEquals(1, body.writeCount.get())
+    assertThrows(ProtocolException::class.java) { oneShot.writeTo(Buffer()) }
+    assertEquals(1, body.writeCount.get())
+
+    // When RetryAndFollowUpInterceptor bypasses requestIsOneShot() (e.g. null body after pooled
+    // keep-alive drop), SingleShotUploadNetworkGuard still hard-fuses attempt 2 with ProtocolException
+    // before any second wire exchange reaches Server A.
+    okhttp3.mockwebserver.MockWebServer().use { serverA ->
+      serverA.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(200).setBody("warm"))
+      serverA.enqueue(
+        okhttp3.mockwebserver.MockResponse()
+          .setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.DISCONNECT_AFTER_REQUEST)
+      )
+      serverA.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(200).setBody("unexpected-retry"))
+      val downstreamAttempts = AtomicInteger(0)
+      val client = managedUploadClient {
+        retryOnConnectionFailure(true)
+        addNetworkInterceptor { chain ->
+          if (chain.request().url.encodedPath == "/null-body-drop") {
+            downstreamAttempts.incrementAndGet()
+          }
+          chain.proceed(chain.request())
+        }
+      }
+      try {
+        client.newCall(Request.Builder().url(serverA.url("/warmup")).get().build()).execute().use {
+          assertEquals(200, it.code)
+          assertEquals("warm", it.body?.string())
+        }
+        val dropRequest = Request.Builder()
+          .url(serverA.url("/null-body-drop"))
+          .header(UPLOAD_SINGLE_SHOT_HEADER, "1")
+          .delete(null)
+          .build()
+        assertNull(dropRequest.body)
+        val error = assertThrows(ProtocolException::class.java) {
+          client.newCall(dropRequest).execute().close()
+        }
+        assertEquals("Single-shot upload cannot be retried", error.message)
+        assertEquals("second wire attempt must be blocked before reaching transport", 1, downstreamAttempts.get())
+        assertEquals("Server A must observe warmup GET plus exactly one DELETE", 2, serverA.requestCount)
+      } finally {
+        client.connectionPool.evictAll()
+      }
+    }
+
+    // 421 Misdirected Request stays single-shot and returns 421.
+    okhttp3.mockwebserver.MockWebServer().use { serverA ->
+      serverA.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(421).setBody("misdirected"))
+      serverA.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(200).setBody("unexpected-retry"))
+      val client = managedUploadClient()
+      val uploadBody = RepeatableMultipartUploadBody()
+      val uploadUrl = serverA.url("/upload-421")
+      try {
+        client.newCall(
+          Request.Builder()
+            .url(uploadUrl)
+            .header(UPLOAD_SINGLE_SHOT_HEADER, "1")
+            .post(uploadBody)
+            .build()
+        ).execute().use { response ->
+          assertEquals(421, response.code)
+          assertEquals(uploadUrl, response.request.url)
+        }
+        assertEquals(1, serverA.requestCount)
+        assertEquals(1, uploadBody.writeCount.get())
+      } finally {
+        client.connectionPool.evictAll()
+      }
+    }
+  }
+
+  @Test
+  fun singleShotUploadStripsMalformedHeaderValuesBeforeWire() {
+    okhttp3.mockwebserver.MockWebServer().use { serverA ->
+      val cases = listOf(
+        UPLOAD_SINGLE_SHOT_HEADER to "bogus",
+        UPLOAD_SINGLE_SHOT_HEADER.lowercase() to "bogus",
+        UPLOAD_SINGLE_SHOT_HEADER to "0",
+        UPLOAD_SINGLE_SHOT_HEADER to ""
+      )
+      repeat(cases.size) { serverA.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(200)) }
+      val client = managedUploadClient()
+      try {
+        for ((headerName, headerValue) in cases) {
+          val request = Request.Builder()
+            .url(serverA.url("/malformed"))
+            .header(headerName, headerValue)
+            .post(RepeatableMultipartUploadBody())
+            .build()
+          client.newCall(request).execute().use { assertEquals(200, it.code) }
+          val recorded = requireNotNull(serverA.takeRequest(2, TimeUnit.SECONDS))
+          assertTrue(
+            "malformed header $headerName=$headerValue must be stripped before wire",
+            recorded.headers.names().none { it.equals(UPLOAD_SINGLE_SHOT_HEADER, ignoreCase = true) }
+          )
+        }
+      } finally {
+        client.connectionPool.evictAll()
+      }
+    }
+  }
+
+  @Test
+  fun groupedNegativeControlsWithoutSingleShotHeaderDemonstrateOkHttpRetriesAndRedirects() {
+    // Group 1: 408 under default retryOnConnectionFailure(true) -> 2 POSTs; under false -> 1 POST.
+    for ((retryOnFailure, expectedPosts, expectedStatus) in listOf(
+      Triple(true, 2, 200),
+      Triple(false, 1, 408)
+    )) {
+      okhttp3.mockwebserver.MockWebServer().use { serverA ->
+        serverA.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(408))
+        serverA.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(200).setBody("retried"))
+        val client = managedUploadClient { retryOnConnectionFailure(retryOnFailure) }
+        val body = RepeatableMultipartUploadBody()
+        try {
+          client.newCall(
+            Request.Builder()
+              .url(serverA.url("/neg-408"))
+              .post(body)
+              .build()
+          ).execute().use { response ->
+            assertEquals(expectedStatus, response.code)
+          }
+          assertEquals(
+            "408 with retryOnConnectionFailure=$retryOnFailure must send $expectedPosts POST(s)",
+            expectedPosts,
+            serverA.requestCount
+          )
+          assertEquals(expectedPosts, body.writeCount.get())
+        } finally {
+          client.connectionPool.evictAll()
+        }
+      }
+    }
+
+    // Group 2: 503 + Retry-After: 0 -> 2 POSTs under BOTH retryOnConnectionFailure(true) and (false).
+    for (retryOnFailure in listOf(true, false)) {
+      okhttp3.mockwebserver.MockWebServer().use { serverA ->
+        serverA.enqueue(
+          okhttp3.mockwebserver.MockResponse()
+            .setResponseCode(503)
+            .setHeader("Retry-After", "0")
+        )
+        serverA.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(200).setBody("retried"))
+        val client = managedUploadClient { retryOnConnectionFailure(retryOnFailure) }
+        val body = RepeatableMultipartUploadBody()
+        try {
+          client.newCall(
+            Request.Builder()
+              .url(serverA.url("/neg-503"))
+              .post(body)
+              .build()
+          ).execute().use { response ->
+            assertEquals(200, response.code)
+          }
+          assertEquals(
+            "503 + Retry-After: 0 with retryOnConnectionFailure=$retryOnFailure must still send 2 POSTs",
+            2,
+            serverA.requestCount
+          )
+          assertEquals(2, body.writeCount.get())
+        } finally {
+          client.connectionPool.evictAll()
+        }
+      }
+    }
+
+    // Group 3: keep-alive post-receive TCP drop without single-shot header retries and sends 2 POSTs.
+    okhttp3.mockwebserver.MockWebServer().use { serverA ->
+      serverA.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(200).setBody("warm"))
+      serverA.enqueue(
+        okhttp3.mockwebserver.MockResponse()
+          .setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.DISCONNECT_AFTER_REQUEST)
+      )
+      serverA.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(200).setBody("retried"))
+      val client = managedUploadClient { retryOnConnectionFailure(true) }
+      val body = RepeatableMultipartUploadBody()
+      try {
+        client.newCall(Request.Builder().url(serverA.url("/warmup")).get().build()).execute().use { response ->
+          assertEquals(200, response.code)
+          assertEquals("warm", response.body?.string())
+        }
+        client.newCall(
+          Request.Builder()
+            .url(serverA.url("/neg-drop"))
+            .post(body)
+            .build()
+        ).execute().use { response ->
+          assertEquals(200, response.code)
+          assertEquals("retried", response.body?.string())
+        }
+        assertEquals("keep-alive drop without single-shot header must send warmup GET plus 2 POSTs", 3, serverA.requestCount)
+        assertEquals(2, body.writeCount.get())
+      } finally {
+        client.connectionPool.evictAll()
+      }
+    }
+
+    // Group 4: 307/308/301/302/303 under default followRedirects(true) forward to Server B with X-API-Key.
+    for (statusCode in listOf(307, 308, 301, 302, 303)) {
+      val serverBBytes = ByteCountingServerSocketFactory()
+      okhttp3.mockwebserver.MockWebServer().use { serverA ->
+        okhttp3.mockwebserver.MockWebServer().apply { serverSocketFactory = serverBBytes }.use { serverB ->
+          serverA.start()
+          serverB.start()
+          serverA.enqueue(
+            okhttp3.mockwebserver.MockResponse()
+              .setResponseCode(statusCode)
+              .setHeader("Location", serverB.url("/forwarded-$statusCode").toString())
+          )
+          serverB.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(200).setBody("forwarded"))
+
+          val client = managedUploadClient { followRedirects(true) }
+          val body = RepeatableMultipartUploadBody()
+          try {
+            client.newCall(
+              Request.Builder()
+                .url(serverA.url("/neg-redirect-$statusCode"))
+                .header("X-API-Key", "leaked-api-key")
+                .post(body)
+                .build()
+            ).execute().use { response ->
+              assertEquals(200, response.code)
+            }
+            assertEquals(1, serverA.requestCount)
+            assertTrue("Server B must receive forwarded request for $statusCode", serverB.requestCount >= 1)
+            assertTrue("Server B must receive raw bytes for $statusCode", serverBBytes.receivedBytes.get() > 0L)
+            val recordedB = requireNotNull(serverB.takeRequest(2, TimeUnit.SECONDS))
+            assertEquals("leaked-api-key", recordedB.getHeader("X-API-Key"))
+            if (statusCode == 307 || statusCode == 308) {
+              assertEquals("POST", recordedB.method)
+              assertTrue("Server B must receive multipart bytes for $statusCode", recordedB.bodySize > 0L)
+              assertEquals(body.contentLength(), recordedB.bodySize)
+            } else {
+              assertEquals("GET", recordedB.method)
+            }
+          } finally {
+            client.connectionPool.evictAll()
+          }
+        }
+      }
+    }
+  }
+
+  @Test
+  fun singleShotUploadPreservesCookieIsolationBetweenOmitAndManagedLinuxDoInclude() {
+    val cert = okhttp3.tls.HeldCertificate.Builder()
+      .addSubjectAlternativeName("linux.do")
+      .build()
+    val serverCerts = okhttp3.tls.HandshakeCertificates.Builder()
+      .heldCertificate(cert)
+      .build()
+    val clientCerts = okhttp3.tls.HandshakeCertificates.Builder()
+      .addTrustedCertificate(cert.certificate)
+      .build()
+    val localDns = object : okhttp3.Dns {
+      override fun lookup(hostname: String) = listOf(InetAddress.getByName("127.0.0.1"))
+    }
+    val managedJar = ReadOnlyCookieJarContainer(
+      JavaNetCookieJar(ReadOnlyWebViewCookieHandler { "_t=live-token; _forum_session=live-session" })
+    )
+
+    okhttp3.mockwebserver.MockWebServer().use { server ->
+      server.useHttps(serverCerts.sslSocketFactory(), false)
+      server.start()
+      server.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(200).setBody("{\"ok\":true}"))
+      server.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(200).setBody("{\"ok\":true}"))
+
+      val uploadUrl = "https://linux.do:${server.port}/uploads.json"
+      val omitClient = managedUploadClient {
+        cookieJar(okhttp3.CookieJar.NO_COOKIES)
+        sslSocketFactory(clientCerts.sslSocketFactory(), clientCerts.trustManager)
+        dns(localDns)
+      }
+      val includeClient = managedUploadClient {
+        cookieJar(managedJar)
+        sslSocketFactory(clientCerts.sslSocketFactory(), clientCerts.trustManager)
+        dns(localDns)
+      }
+      try {
+        omitClient.newCall(
+          Request.Builder()
+            .url(uploadUrl)
+            .header(UPLOAD_SINGLE_SHOT_HEADER, "1")
+            .post(RepeatableMultipartUploadBody())
+            .build()
+        ).execute().use { assertEquals(200, it.code) }
+        val omitRequest = requireNotNull(server.takeRequest(2, TimeUnit.SECONDS))
+        assertNull("credentials: omit must send no Cookie header", omitRequest.getHeader("Cookie"))
+        assertTrue(omitRequest.headers.names().none { it.equals(UPLOAD_SINGLE_SHOT_HEADER, ignoreCase = true) })
+
+        includeClient.newCall(
+          Request.Builder()
+            .url(uploadUrl)
+            .header(UPLOAD_SINGLE_SHOT_HEADER, "1")
+            .post(RepeatableMultipartUploadBody())
+            .build()
+        ).execute().use { assertEquals(200, it.code) }
+        val includeRequest = requireNotNull(server.takeRequest(2, TimeUnit.SECONDS))
+        assertEquals("_t=live-token; _forum_session=live-session", includeRequest.getHeader("Cookie"))
+        assertTrue(includeRequest.headers.names().none { it.equals(UPLOAD_SINGLE_SHOT_HEADER, ignoreCase = true) })
+      } finally {
+        omitClient.connectionPool.evictAll()
+        includeClient.connectionPool.evictAll()
+      }
+    }
+  }
+
+  @Test
+  fun singleShotUploadFailsClosedThroughBlockedProxyPort9() {
+    okhttp3.mockwebserver.MockWebServer().use { trapServer ->
+      trapServer.start()
+      trapServer.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(200).setBody("bypassed"))
+      NetworkProxyRuntime.blockNetworkRequests()
+      val client = NetworkProxyRuntime.configureManagedClient(OkHttpClient.Builder())
+        .cookieJar(okhttp3.CookieJar.NO_COOKIES)
+        .eventListener(okhttp3.EventListener.NONE)
+        .dns(object : okhttp3.Dns {
+          override fun lookup(hostname: String) = listOf(InetAddress.getByName("127.0.0.1"))
+        })
+        .connectTimeout(3, TimeUnit.SECONDS)
+        .readTimeout(3, TimeUnit.SECONDS)
+        .build()
+      val body = RepeatableMultipartUploadBody()
+      try {
+        val selected = client.proxySelector.select(java.net.URI("https://tc.qdqqd.com/uploadmt"))
+        assertEquals(1, selected.size)
+        assertEquals(Proxy.Type.HTTP, selected.single().type())
+        assertEquals(9, (selected.single().address() as InetSocketAddress).port)
+
+        assertThrows(IOException::class.java) {
+          client.newCall(
+            Request.Builder()
+              .url("http://upload.example.invalid:${trapServer.port}/upload")
+              .header(UPLOAD_SINGLE_SHOT_HEADER, "1")
+              .post(body)
+              .build()
+          ).execute().close()
+        }
+        assertEquals("blocked proxy must prevent any request from reaching the direct host", 0, trapServer.requestCount)
+        assertEquals("blocked proxy must fail before writing request body", 0, body.writeCount.get())
+      } finally {
+        client.connectionPool.evictAll()
+        NetworkProxyRuntime.blockNetworkRequests()
+      }
     }
   }
 }

@@ -174,27 +174,33 @@ function parseReplayError(input) {
 
 export const sensitiveReplayErrorCode = (error) => parseReplayError(error).code;
 
+// A selector predicate exposes only its boolean result, including on account and credential screens.
+export function probeSelectorVisibility(read) {
+  let info;
+  try {
+    const parsed = JSON.parse(read());
+    if (parsed?.success === true) {
+      const pass = parsed.data?.pass;
+      return typeof pass === 'boolean'
+        ? { kind: pass ? 'visible' : 'none' }
+        : { kind: 'unknown', code: 'COMMAND_FAILED' };
+    }
+    info = parseReplayError(parsed);
+  } catch (cause) {
+    info = parseReplayError(cause);
+  }
+  return info.absent ? { kind: 'none' } : { kind: 'unknown', code: info.code };
+}
+
 /** @param {{ flags: string[]; options: Record<string, unknown>; deadlineAt?: number; remaining?: number; runAgentDevice: (args: string[], options?: Record<string, unknown>) => string }} params */
 export function probeVerificationPanel({ flags, options, deadlineAt, remaining, runAgentDevice }) {
   const dead = deadlineAt ?? performance.now() + (remaining ?? 0);
   const probe = (expr) => {
     const budget = Math.floor(dead - performance.now());
     if (budget <= 0) return { kind: 'unknown', code: 'TIMEOUT' };
-    let info;
-    try {
-      const out = runAgentDevice(['is', 'visible', expr, ...flags], { ...options, timeout: Math.min(budget, 10_000) });
-      const parsed = JSON.parse(out);
-      if (parsed?.success === true) {
-        const pass = parsed.data?.pass;
-        return typeof pass === 'boolean'
-          ? { kind: pass ? 'visible' : 'none' }
-          : { kind: 'unknown', code: 'COMMAND_FAILED' };
-      }
-      info = parseReplayError(parsed);
-    } catch (cause) {
-      info = parseReplayError(cause);
-    }
-    return info.absent ? { kind: 'none' } : { kind: 'unknown', code: info.code };
+    return probeSelectorVisibility(() =>
+      runAgentDevice(['is', 'visible', expr, ...flags], { ...options, timeout: Math.min(budget, 10_000) })
+    );
   };
   const content = probe('id="login-webview-content"');
   if (content.kind !== 'visible') return content;

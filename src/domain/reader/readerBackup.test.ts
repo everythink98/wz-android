@@ -17,6 +17,42 @@ import {
 import type { Topic } from '@/domain/forum/models';
 
 describe('reader JSON backup', () => {
+  it.each(['favorite', 'profile'] as const)('removes every copy of a private topic identified in the %s', (marker) => {
+    const data = createEmptyReaderData();
+    const topic: Topic = { source: 'linuxdo', id: '7', title: '合成主题', author: 'test', url: '/t/7', createdAt: '' };
+    const at = '2026-01-01T00:00:00Z';
+    const publicTopic = { ...topic, source: 'v2ex' as const };
+    data.favorites['linuxdo:7'] = {
+      topic: { ...topic, isPrivateMessage: marker === 'favorite' || undefined },
+      savedAt: at
+    };
+    data.deletedRecords.history['linuxdo:7'] = at;
+    data.followedUsers['linuxdo:test'] = {
+      user: {
+        source: 'linuxdo',
+        id: 'test',
+        username: 'test',
+        url: '/u/test',
+        topics: [{ ...topic, isPrivateMessage: marker === 'profile' || undefined }, publicTopic]
+      },
+      followedAt: at
+    };
+    for (const clean of [
+      JSON.parse(exportReaderBackupJson(data)) as typeof data,
+      parseReaderBackupJson(JSON.stringify(data)),
+      validateStoredReaderData(data)
+    ]) {
+      expect(clean.favorites).toEqual({});
+      expect(clean.deletedRecords.history).toEqual({});
+      expect(clean.followedUsers['linuxdo:test']?.user.topics.map(topicKey)).toEqual(['v2ex:7']);
+    }
+    const local = createEmptyReaderData();
+    local.history['linuxdo:7'] = { topic, savedAt: at };
+    expect(mergeReaderData(local, parseReaderBackupJson(JSON.stringify(data))).history).toEqual({});
+    const restored = mergeReaderData(data, parseReaderBackupJson(JSON.stringify(local)));
+    expect(restored.history).toEqual({});
+    expect(restored.followedUsers['linuxdo:test']?.user.topics.map(topicKey)).toEqual(['v2ex:7']);
+  });
   it('drops private LinuxDo topics and matching cross-collection tombstones on export, import and migration', () => {
     const data = createEmptyReaderData();
     const topic: Topic = {

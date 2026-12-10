@@ -334,6 +334,7 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
     };
   }, [active, previewOrigin?.floor, previewOrigin?.topicId, readingRuntime, readingScope, topic.id, topic.source]);
   const actions = useTopicActionsController({
+    openOriginalPage: openOriginalUrl,
     active,
     isRouteFocused: navigation.isFocused,
     sessionEpochs: runtime.account.sessionEpochs,

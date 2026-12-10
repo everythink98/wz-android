@@ -79,7 +79,7 @@ function detailContentLooksRestricted(topic: Topic | TopicDetail) {
   return Boolean(accessRequirementFromNoticeText(text, { requireStart: true }));
 }
 
-function shouldUseFallbackAccessRequirement(topic: Topic | TopicDetail, fallback: Topic) {
+export function shouldUseFallbackAccessRequirement(topic: Topic | TopicDetail, fallback: Topic) {
   if (!fallback.accessRequirement) {
     return false;
   }
@@ -98,6 +98,11 @@ function shouldUseFallbackAccessRequirement(topic: Topic | TopicDetail, fallback
   return (
     accessRequirementSpecificity(fallback.accessRequirement) > accessRequirementSpecificity(topic.accessRequirement)
   );
+}
+
+export function yaohuoProfileName(value: unknown) {
+  const text = typeof value === 'string' ? value.trim() : '';
+  return text.length <= 32 ? text : '';
 }
 
 function v2exAvatarSizeKey(uri: string) {

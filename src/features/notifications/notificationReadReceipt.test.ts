@@ -17,4 +17,21 @@ describe('private-topic read receipt', () => {
     receipt.beginVisit();
     expect(receipt.privateTopicTimings(5)).toBeUndefined();
   });
+
+  it('continues after a confirmed partial receipt without reporting the earlier floor or time again', () => {
+    const receipt = createNotificationReadReceipt();
+    receipt.observePrivatePosts([2], 0);
+    receipt.observePrivatePosts([2, 3], 600);
+    receipt.observePrivatePosts([3], 1100);
+    const first = receipt.privateTopicTimings(1);
+    expect(first).toEqual({ topicTime: 1100, timings: { 2: 1100 } });
+    const attempt = receipt.begin(first)!;
+    receipt.observePrivatePosts([3], 1700);
+    receipt.completed(attempt, true, undefined, true);
+    expect(receipt.attemptedThisVisit).toBe(false);
+    expect(receipt.privateTopicTimings(1)).toEqual({ topicTime: 600, timings: { 3: 600 } });
+    const next = receipt.begin(receipt.privateTopicTimings(1))!;
+    receipt.failed(next);
+    expect(receipt.attemptedThisVisit).toBe(true);
+  });
 });

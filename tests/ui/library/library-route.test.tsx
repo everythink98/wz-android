@@ -8,7 +8,7 @@ import { LibraryRoute } from '@/features/library/LibraryRoute';
 import { LibraryRouteRuntimeProvider } from '@/features/library/LibraryRouteRuntime';
 import type { LibraryScreen } from '@/features/library/LibraryScreen';
 import { queryReaderCategories, queryReaderPage } from '@/platform/storage/readerDataStore';
-import { readerLibraryQueryKeys } from '@/platform/query/serverState';
+import { createAppQueryClient, readerLibraryQueryKeys } from '@/platform/query/serverState';
 import type { ReaderPage } from '@/platform/storage/readerDatabase';
 import { createEmptyReaderState } from '@/domain/reader/readerRecordState';
 import { createTopicListItemStateIndex } from '@/domain/forum/topicListItemState';
@@ -104,8 +104,11 @@ const page = (id: string, next?: ReaderPage['next']): ReaderPage => ({
   ],
   next
 });
-async function mount(enabledSources: readonly Source[] = ['nodeseek'], data = createEmptyReaderState()) {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+async function mount(
+  enabledSources: readonly Source[] = ['nodeseek'],
+  data = createEmptyReaderState(),
+  client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } })
+) {
   const value = {
     enabledSources,
     notify: jest.fn(),
@@ -135,6 +138,23 @@ afterEach(() => {
   jest.restoreAllMocks();
 });
 describe('Library route database query lifecycle', () => {
+  it('reopens invalidated local records and categories from storage with the app query client', async () => {
+    const client = createAppQueryClient();
+    query.mockResolvedValueOnce(page('before')).mockResolvedValue(page('after'));
+    const first = await mount(['nodeseek'], createEmptyReaderState(), client);
+    await waitFor(() => expect(mockScreen.categoryItems.some(({ value }) => value === 'nodeseek:daily')).toBe(true));
+    await first.unmount();
+    categoryQuery.mockResolvedValue([{ source: 'nodeseek', id: 'new', name: '新分类' }]);
+    await client.invalidateQueries({ queryKey: readerLibraryQueryKeys.collection('favorites') });
+    const reopened = await mount(['nodeseek'], createEmptyReaderState(), client);
+    try {
+      await waitFor(() => expect(mockScreen.favoriteRecords[0]?.topic.id).toBe('after'));
+      await waitFor(() => expect(mockScreen.categoryItems.some(({ value }) => value === 'nodeseek:new')).toBe(true));
+    } finally {
+      await reopened.unmount();
+      client.clear();
+    }
+  });
   it.each([
     { source: 'nodeseek', visible: true },
     { source: 'linuxdo', visible: false }

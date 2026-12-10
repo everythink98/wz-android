@@ -3,7 +3,7 @@ import type { MoreScreenStyles } from '../styles';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { Alert, Keyboard, Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
-import { ChevronRight, RefreshCw, Settings2 } from 'lucide-react-native';
+import { ChevronRight, KeyRound, LogIn, LogOut, RefreshCw, Settings2 } from 'lucide-react-native';
 import { List } from 'react-native-paper';
 import { AppTextInput as TextInput } from '@/ui/controls/InputControls';
 import { CredentialVaultError, type CredentialSummaries } from '@/platform/storage/credentialVault';
@@ -144,14 +144,22 @@ function createAccountCenterStyles(theme: ReaderTheme, settings: ReaderStyleSett
       paddingTop: 0
     },
     secondaryActions: {
-      alignItems: 'center',
       borderTopColor: theme.line,
       borderTopWidth: StyleSheet.hairlineWidth,
       flexDirection: 'row',
       flexWrap: 'wrap',
       gap: 8,
-      paddingHorizontal: 0,
-      paddingVertical: 6
+      paddingTop: 12
+    },
+    settingAction: { minHeight: 48, justifyContent: 'center' },
+    pairedAction: { minWidth: '46%', flexGrow: 1 },
+    savedAccountAction: { alignSelf: 'flex-start', minHeight: 48, justifyContent: 'center' },
+    logoutRow: {
+      borderTopColor: theme.line,
+      borderTopWidth: StyleSheet.hairlineWidth,
+      marginTop: 4,
+      paddingTop: 12,
+      paddingBottom: 4
     },
     accountFeatures: {
       borderTopColor: theme.line,
@@ -354,7 +362,7 @@ function CredentialEditor({
     <View style={accountStyles.section}>
       <List.Item
         testID="account-credential-row"
-        title="自动填入"
+        title="登录信息"
         accessible={false}
         onPress={openEditor}
         description={
@@ -374,7 +382,7 @@ function CredentialEditor({
           !editing
             ? () => (
                 <AppButton
-                  compact
+                  style={settingStyles.action}
                   label={
                     view.credential.state === 'invalidated'
                       ? '重新设置'
@@ -389,7 +397,7 @@ function CredentialEditor({
         }
       />
       <ModalSheetFrame
-        backdropLabel={`关闭${view.label}自动填入设置`}
+        backdropLabel={`关闭${view.label}登录信息设置`}
         keyboardAvoidingEnabled={keyboardAvoidingEnabled}
         visible={editing}
         onRequestClose={closeEditor}
@@ -397,13 +405,13 @@ function CredentialEditor({
         <ModalSheetHeader
           title={
             view.credential.state === 'missing'
-              ? '设置自动填入'
+              ? '保存登录信息'
               : view.credential.state === 'invalidated'
-                ? '重新设置自动填入'
-                : '管理自动填入'
+                ? '重新设置登录信息'
+                : '管理登录信息'
           }
           subtitle={view.label}
-          closeLabel="关闭自动填入编辑"
+          closeLabel="关闭登录信息编辑"
           closeDisabled={busy}
           onClose={closeEditor}
         />
@@ -518,6 +526,7 @@ export function AccountCenterPanel({
   onSelectedSiteChange?: (site: SessionSite) => void;
 }) {
   const [expandedSite, setExpandedSite] = useState<SessionSite>('nodeseek');
+  const [logoutPendingSite, setLogoutPendingSite] = useState<SessionSite | null>(null);
   const [settingsState, setSettingsState] = useState<
     { phase: 'unvisited' } | { owner: string; phase: 'expanded' | 'collapsed' }
   >({ phase: 'unvisited' });
@@ -591,6 +600,9 @@ export function AccountCenterPanel({
   const waitingForForm = pendingFillSite === selectedView.site;
   const primaryDisabled = !primary || waitingForForm;
   const loggedIn = selectedView.isLoggedIn;
+  const siteSession = sessions[selectedView.site];
+  const loggingOutHere = logoutPendingSite === selectedView.site;
+  const pairedActionStyle = [accountStyles.settingAction, accountStyles.pairedAction];
   const levelLabel = profile?.levelLabel || selectedView.user?.levelLabel;
   const identityStatus = levelLabel ? `${selectedView.statusLabel} · ${levelLabel}` : selectedView.statusLabel;
   const renderSettings = siteSettings?.[selectedView.site];
@@ -701,26 +713,41 @@ export function AccountCenterPanel({
               styles={styles}
               onCommand={onCommand}
             />
-            {loggedIn ? (
+            {loggedIn && selectedView.credential.hasCredential ? (
+              <AppButton
+                label="填入已保存账号"
+                accessibilityHint="打开本站登录页并填入账号和密码"
+                icon={KeyRound}
+                variant="ghost"
+                style={accountStyles.savedAccountAction}
+                disabled={waitingForForm || Boolean(logoutPendingSite)}
+                onPress={() => {
+                  setSettingsState({ phase: 'unvisited' });
+                  void onCommand({ type: 'open-login-with-fill', site: selectedView.site });
+                }}
+              />
+            ) : null}
+            {loggedIn || siteSession.logoutPending ? (
               <View style={accountStyles.secondaryActions}>
                 <AppButton
-                  compact
-                  accessibilityLabel="检测或重新登录"
-                  label="检测或重新登录"
-                  onPress={() => {
-                    setSettingsState({ phase: 'unvisited' });
-                    void onCommand({ type: 'open-login', site: selectedView.site });
-                  }}
+                  label={siteSession.logoutPending ? '核对退出结果' : '核对当前账号'}
+                  accessibilityHint={`核对${selectedView.label}的登录状态`}
+                  variant="primary"
+                  icon={RefreshCw}
+                  style={pairedActionStyle}
+                  loading={siteSession.isVerifying}
+                  disabled={Boolean(logoutPendingSite)}
+                  onPress={() => void onCommand({ type: 'check-site', site: selectedView.site })}
                 />
-                {selectedView.credential.hasCredential ? (
+                {loggedIn ? (
                   <AppButton
-                    compact
-                    accessibilityLabel="填入并登录"
-                    label="填入并登录"
-                    disabled={waitingForForm}
+                    label="重新登录"
+                    icon={LogIn}
+                    style={pairedActionStyle}
+                    disabled={Boolean(logoutPendingSite)}
                     onPress={() => {
                       setSettingsState({ phase: 'unvisited' });
-                      void onCommand({ type: 'open-login-with-fill', site: selectedView.site });
+                      void onCommand({ type: 'open-login', site: selectedView.site });
                     }}
                   />
                 ) : null}
@@ -728,6 +755,36 @@ export function AccountCenterPanel({
             ) : null}
             {renderSettings ? (
               <View style={accountStyles.accountFeatures}>{renderSettings(active && settingsExpanded)}</View>
+            ) : null}
+            {(loggedIn && !siteSession.logoutPending) || loggingOutHere ? (
+              <View style={accountStyles.logoutRow}>
+                <AppButton
+                  testID="account-site-logout"
+                  variant="danger"
+                  icon={LogOut}
+                  style={accountStyles.settingAction}
+                  label={loggingOutHere ? '正在退出…' : '退出登录'}
+                  loading={loggingOutHere}
+                  disabled={Boolean(logoutPendingSite)}
+                  onPress={() => {
+                    const { site, label } = selectedView;
+                    Alert.alert(`退出 ${label}？`, '原站退出后会清除本机该站的登录 Cookie。', [
+                      { text: '取消', style: 'cancel' },
+                      {
+                        text: '退出登录',
+                        style: 'destructive',
+                        onPress: () => {
+                          setLogoutPendingSite(site);
+                          void Promise.resolve()
+                            .then(() => onCommand({ type: 'logout-site', site }))
+                            .catch((error: unknown) => Alert.alert('退出登录失败', messageFromError(error)))
+                            .finally(() => setLogoutPendingSite(null));
+                        }
+                      }
+                    ]);
+                  }}
+                />
+              </View>
             ) : null}
           </View>
         </ExpandableContent>

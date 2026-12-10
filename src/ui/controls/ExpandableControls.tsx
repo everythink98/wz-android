@@ -161,6 +161,7 @@ export function MenuButton({
   prominent = false,
   testID,
   value = '',
+  valueBelow = false,
   expanded,
   onPress
 }: {
@@ -173,6 +174,7 @@ export function MenuButton({
   prominent?: boolean;
   testID?: string;
   value?: string;
+  valueBelow?: boolean;
   expanded?: boolean;
   onPress: () => void;
 }) {
@@ -182,7 +184,7 @@ export function MenuButton({
     PixelRatio.getFontScale
   );
   const { styles, theme, settings } = useReaderThemeStyles(createExpandableStyles);
-  const inlineValue = Boolean(value) && !nested && systemFontScale * settings.uiFontScale <= 1.25;
+  const inlineValue = Boolean(value) && !nested && !valueBelow && systemFontScale * settings.uiFontScale <= 1.25;
   const Icon = icon;
   const nestedActionColor = theme.primary;
   const isDisabled = disabled || busy;
@@ -201,7 +203,7 @@ export function MenuButton({
       titleNumberOfLines={0}
       description={inlineValue ? undefined : value || undefined}
       descriptionStyle={styles.meta}
-      descriptionNumberOfLines={2}
+      descriptionNumberOfLines={valueBelow ? 0 : 2}
       left={
         nested || !Icon
           ? undefined

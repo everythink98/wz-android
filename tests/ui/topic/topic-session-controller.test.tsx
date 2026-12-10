@@ -227,6 +227,23 @@ describe('topic route sessions', () => {
     await hook.unmount();
   });
 
+  it('accepts staged reply files only for the open Yaohuo reply that selected them', async () => {
+    const topic = { ...firstTopic, source: 'yaohuo' as const };
+    const hook = await renderNativeHook(() => useTopicSessionController({ notify: jest.fn(), topic }));
+    const files = [{ uri: 'file:///reply.txt', name: 'reply.txt', size: 10, mimeType: 'text/plain' }];
+    await act(() => hook.result.current.commands.composer.toggle(true));
+    const opening = hook.result.current.commands.composer;
+    await act(() => {
+      expect(opening.changeFiles(files)).toBe(true);
+    });
+    await act(() => opening.toggle(false));
+    await act(() => hook.result.current.commands.composer.toggle(true));
+    await act(() => {
+      expect(opening.changeFiles([])).toBe(false);
+    });
+    expect(hook.result.current.state.replyFiles).toEqual(files);
+  });
+
   it('returns a private-topic draft to its original account after session verification', async () => {
     const topic: Topic = {
       ...firstTopic,

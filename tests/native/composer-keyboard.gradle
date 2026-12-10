@@ -5,6 +5,7 @@ beforeProject { p ->
         p.extensions.getByName('android').sourceSets.getByName('test').java.exclude('reanimated-settlement/**', 'screens/**')
         p.dependencies.add('testImplementation', 'junit:junit:4.13.2')
         p.dependencies.add('testImplementation', 'org.robolectric:robolectric:4.16')
+        p.dependencies.add('testImplementation', 'androidx.webkit:webkit:1.17.0')
         // Expo's generated Record classes expose this implementation dependency as a supertype.
         p.dependencies.add('testImplementation', 'io.github.expo.pika:pika-api:1.1.0')
     }

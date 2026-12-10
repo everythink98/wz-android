@@ -244,6 +244,17 @@ describe('forum content sanitizer media referrer policy', () => {
     expect(root.querySelector('forum-link-card')?.getAttribute('image-referrerpolicy')).toBe('no-referrer');
   });
 
+  it('recognizes parameterized HLS MIME types without requiring a filename extension', () => {
+    const html = sanitizeContentHtml(
+      '<video><source src="/live" type=" Application/vnd.apple.mpegurl ; codecs=avc1 "></video>',
+      'https://www.yaohuo.me/'
+    );
+    const video = parseHtml(html).querySelector('forum-video');
+
+    expect(video?.getAttribute('src')).toBe('https://www.yaohuo.me/live');
+    expect(video?.getAttribute('data-stream-type')).toBe('hls');
+  });
+
   it('removes an unsafe video poster without removing the playable source', () => {
     const html = sanitizeContentHtml(
       '<video src="https://cdn.example/video.mp4" poster="javascript:alert(1)"></video>',

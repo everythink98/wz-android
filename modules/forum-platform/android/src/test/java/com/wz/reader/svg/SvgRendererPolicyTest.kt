@@ -63,6 +63,15 @@ class SvgRendererPolicyTest {
   }
 
   @Test
+  fun utf8BomDoesNotChangeTheValidatedSvgRoot() {
+    val document = "\uFEFF" + """<?xml version="1.0"?><s:svg xmlns:s="http://www.w3.org/2000/svg" viewBox="0 0 8 5"/>"""
+    assertTrue(isValidSvgDocument(document.toByteArray(Charsets.UTF_8)))
+    assertEquals(SvgDocumentDimensions(8.0, 5.0), svgDocumentDimensions(document))
+    assertFalse(isValidSvgDocument("\uFEFF<!DOCTYPE svg><svg/>".toByteArray(Charsets.UTF_8)))
+    assertFalse(isValidSvgDocument("""<s:svg xmlns:s="urn:other"/>""".toByteArray(Charsets.UTF_8)))
+  }
+
+  @Test
   fun boundedReaderStopsAfterOneMiBPlusOneByte() {
     val exact = okio.Buffer().write(ByteArray(MAX_SVG_BYTES))
     assertEquals(MAX_SVG_BYTES, boundedSvgBytes(exact)?.size)

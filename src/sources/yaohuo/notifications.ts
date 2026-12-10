@@ -30,8 +30,8 @@ import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAg
 import { fetchWithTimeout } from '@/platform/network/request';
 import { fetchYaohuoDocument, fetchYaohuoHtml } from './reader';
 import { markYaohuoFaceImages } from './topicParser';
-import { isYaohuoLoginUrl, isYaohuoRequestUrl, requireYaohuoRequestUrl, YAOHUO_BASE_URL } from './protocol';
-import { ensureYaohuoHtmlLoggedIn, yaohuoLoginRequiredError } from './sessionParser';
+import { isYaohuoRequestUrl, YAOHUO_BASE_URL } from './protocol';
+import { readYaohuoJsonResponse } from './sessionParser';
 import { buildYaohuoMessageReplyRequest, YAOHUO_MESSAGE_MAX_LENGTH } from './actionRequest';
 import { runYaohuoAction } from './actionClient';
 
@@ -50,6 +50,12 @@ type YaohuoChatScope = { kind: 'system' } | { kind: 'member'; partnerId?: string
 type YaohuoUnreadScan =
   | { kind: 'reading'; cursor: number; seen: Set<number>; items: ForumNotification[]; pages: NotificationPage[] }
   | { kind: 'complete'; items: ForumNotification[]; pages: NotificationPage[] };
+
+class YaohuoInboxPageOutOfRange extends Error {
+  constructor(readonly lastPage: number) {
+    super('妖火消息分页格式不正确');
+  }
+}
 
 function messageId(href: string) {
   try {
@@ -78,7 +84,10 @@ function parsePage(
   const marker = elementText(root.querySelector('.showpage')).match(/(\d+)\s*\/\s*(\d+)\s*页/);
   const current = Number(marker?.[1]) || requestedPage;
   const total = Number(marker?.[2]) || current;
-  if (marker && Number(marker[1]) !== requestedPage) throw new Error('妖火消息分页格式不正确');
+  if (marker && Number(marker[1]) !== requestedPage) {
+    if (current === total && current > 0 && requestedPage > total) throw new YaohuoInboxPageOutOfRange(total);
+    throw new Error('妖火消息分页格式不正确');
+  }
   const rows = root.querySelectorAll('.msglist-rows .msglist-row');
   const explicitEmpty = Boolean(root.querySelector('.msglist-page .msglist-empty'));
   if (!rows.length && !explicitEmpty) throw new Error('妖火消息列表格式不正确');
@@ -338,26 +347,7 @@ async function readMessageWindow(
       },
       options
     );
-    const responseUrl = requireYaohuoRequestUrl(response.url || url);
-    const responseBody = await response.text();
-    if (!response.ok) {
-      const location = response.headers.get('location');
-      if (
-        response.status >= 300 &&
-        response.status < 400 &&
-        location &&
-        isYaohuoLoginUrl(requireYaohuoRequestUrl(location, url))
-      )
-        throw yaohuoLoginRequiredError();
-      if (responseBody.trimStart().startsWith('<')) ensureYaohuoHtmlLoggedIn(responseBody, responseUrl);
-      throw Object.assign(new Error(`HTTP ${response.status}`), { status: response.status });
-    }
-    try {
-      return JSON.parse(responseBody);
-    } catch {
-      ensureYaohuoHtmlLoggedIn(responseBody, responseUrl);
-      throw new Error('妖火会话响应格式不正确');
-    }
+    return readYaohuoJsonResponse(response, url, '妖火会话响应格式不正确');
   };
   const token = await requestJson('/bbs/messagelist_del.aspx?action=csrftoken');
   if (!isRecord(token) || token.success !== true || typeof token.token !== 'string' || !token.token.trim()) {
@@ -740,15 +730,29 @@ export const yaohuoNotificationAdapter = {
     _detail: NotificationDetail,
     options: NotificationAdapterAccess
   ): Promise<NotificationMarkResult> {
-    const page = await readListPage(
-      options,
-      Math.max(1, Number(item.remoteCursor) || 1),
-      false,
-      item.remoteGroup || 'all'
-    );
-    const refreshed = page.items.find((candidate) => candidate.id === item.id);
-    return refreshed && !refreshed.unread
-      ? { confirmed: true }
-      : { confirmed: false, message: '原站仍显示为未读，请稍后重试' };
+    let origin = Math.max(1, Number(item.remoteCursor) || 1);
+    const pages = [origin];
+    for (let index = 0; index < pages.length && index < maxUnreadScanPages; index++) {
+      const current = pages[index];
+      let page: NotificationPage;
+      try {
+        page = await readListPage(options, current, false, item.remoteGroup || 'all');
+      } catch (error) {
+        if (!(error instanceof YaohuoInboxPageOutOfRange)) throw error;
+        if (error.lastPage < origin) {
+          origin = error.lastPage;
+          pages.splice(index + 1, pages.length, origin);
+        }
+        continue;
+      }
+      const refreshed = page.items.find((candidate) => candidate.id === item.id);
+      if (refreshed) {
+        return refreshed.unread ? { confirmed: false, message: '原站仍显示为未读，请稍后重试' } : { confirmed: true };
+      }
+      // A new or removed inbox entry can move this row in either direction.
+      if (current >= origin && page.cursor) pages.push(Number(page.cursor));
+      if (current <= origin && current > 1) pages.push(current - 1);
+    }
+    return { confirmed: false, message: '暂时未能在消息列表中找到这条消息，请刷新列表核对已读状态' };
   }
 } satisfies NotificationAdapter;

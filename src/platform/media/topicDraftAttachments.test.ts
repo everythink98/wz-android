@@ -248,7 +248,8 @@ describe('durable draft attachments', () => {
     rmSync(fileURLToPath(attachment.uri));
     const missing = await files.verifyTopicDraftAttachments(restored);
     expect(missing.body).toBe(draft.body);
-    expect(missing.attachments[0]).toMatchObject({ id: attachment.id, uri: attachment.uri, status: 'failed' });
+    expect(missing.attachments[0]).toMatchObject({ id: attachment.id, uri: attachment.uri, status: 'unknown' });
+    expect(missing.attachments[0].error).toContain('本机文件已丢失');
   });
 
   it('deletes only an owned attachment after its persisted reference is removed', async () => {

@@ -11,6 +11,15 @@ import {
 } from './replyPagination';
 
 describe('topic query pagination', () => {
+  it('keeps distinct floorless replies that share an author, timestamp and long prefix', () => {
+    const base = { author: 'alice', createdAt: '2026-12-10T01:30:00Z' };
+    const prefix = '<blockquote>' + 'shared quotation '.repeat(10) + '</blockquote>';
+    const first = { ...base, contentHtml: prefix + 'first' };
+    const second = { ...base, contentHtml: prefix + 'second' };
+    const page = { items: [first, second, { ...first }] } as ReplyPage;
+    expect(mergedReplyPages({ pages: [page], pageParams: [{ kind: 'start' }] })).toEqual([first, second]);
+  });
+
   it('accepts an advancing reply cursor', () => {
     expect(
       hasNextReplyPage({

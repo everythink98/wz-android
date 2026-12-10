@@ -150,11 +150,24 @@ describe('login form adapters', () => {
     expect(LOGIN_FORM_ADAPTERS.nodeseek.matchesUrl(url)).toBe(false);
   });
 
+  it('supports the queryless Yaohuo login form linked from the original homepage', () => {
+    const { adapter, html } = siteCases[2];
+    const url = 'https://www.yaohuo.me/waplogin.aspx';
+    const page = createPage(adapter, html, url);
+    evaluateScript(page, adapter.probeScript(1));
+    evaluateScript(page, adapter.fillScript({ account: 'fixture-user', password: 'fixture-password' }, 1));
+    expect(adapter.matchesUrl(url)).toBe(true);
+    expect(parseLoginFormMessage(page.postMessage.mock.calls[1]?.[0])).toMatchObject({
+      type: 'login-form-fill',
+      ok: true,
+      url
+    });
+  });
+
   it.each([
-    'https://www.yaohuo.me/waplogin.aspx',
     'https://www.yaohuo.me/waplogin.aspx?siteid=999',
     'https://www.yaohuo.me/waplogin.aspx?siteid=1000&next=home'
-  ])('rejects a Yaohuo page without the exact site query: %s', (url) => {
+  ])('rejects a Yaohuo page with an unsupported site query: %s', (url) => {
     const { message } = runScript(
       LOGIN_FORM_ADAPTERS.yaohuo,
       siteCases[2].html,

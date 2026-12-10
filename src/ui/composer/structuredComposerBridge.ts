@@ -12,12 +12,17 @@ export function nextComposerRequestId(origin: 'native' | 'host') {
 }
 
 export const MAX_COMPOSER_EMOJI_COUNT = 2000;
+export const MAX_COMPOSER_ACTION_ERROR_LENGTH = 300;
 export const EDIT_RECOVERY_CHUNK_LENGTH = 32 * 1024;
-const composerSiteSchema = z.enum(['linuxdo', 'nodeseek']);
+const composerSiteSchema = z.enum(['linuxdo', 'nodeseek', 'yaohuo']);
 const composerModeSchema = z.enum(['rich', 'source']);
 const composerToolbarActionSchema = z.enum([
   'emoji',
+  'yaohuo-face',
   'upload-image',
+  'upload-video',
+  'mention',
+  'toggle-mode',
   'bold',
   'italic',
   'heading-0',
@@ -72,6 +77,12 @@ const composerToolbarStateSchema = z.strictObject({
       'stickers',
       'emoji',
       'format',
+      'yaohuo-image',
+      'yaohuo-video',
+      'yaohuo-tools',
+      'yaohuo-emoji',
+      'yaohuo-face',
+      'yaohuo-mention',
       'more'
     ])
     .nullable(),
@@ -143,6 +154,7 @@ export const composerHostMessageSchema = z.discriminatedUnion('type', [
       mode: composerModeSchema,
       readOnly: z.boolean().optional(),
       nodeSeekMemberId: z.string().regex(/^\d+$/).optional(),
+      yaohuoFace: z.string().max(80).optional(),
       discourseEmoji: z.array(discourseEmojiSchema).max(MAX_COMPOSER_EMOJI_COUNT).default([]),
       theme: editorThemeSchema
     })
@@ -167,6 +179,14 @@ export const composerHostMessageSchema = z.discriminatedUnion('type', [
         documentEpoch: z.number().int().nonnegative(),
         markdown: z.string().max(MAX_COMPOSER_MARKDOWN_LENGTH).optional()
       }),
+      z.strictObject({
+        name: z.literal('upload-feedback'),
+        documentEpoch: z.number().int().nonnegative(),
+        uploadId: z.string().min(1).max(80),
+        label: z.string().max(100),
+        fraction: z.number().min(0).max(1).optional(),
+        cancelable: z.boolean()
+      }),
       z.strictObject({ name: z.literal('focus') }),
       z.strictObject({ name: z.literal('blur') }),
       z.strictObject({ name: z.literal('undo') }),
@@ -179,12 +199,16 @@ export const composerHostMessageSchema = z.discriminatedUnion('type', [
         name: z.literal('host-action-result'),
         requestId: z.string().min(1).max(80),
         result: z.unknown().optional(),
-        error: z.string().max(300).optional()
+        error: z.string().max(MAX_COMPOSER_ACTION_ERROR_LENGTH).optional()
       })
     ])
   }),
   z.strictObject({ type: z.literal('SET_MODE'), payload: z.strictObject({ mode: composerModeSchema }) }),
   z.strictObject({ type: z.literal('SET_READ_ONLY'), payload: z.strictObject({ readOnly: z.boolean() }) }),
+  z.strictObject({
+    type: z.literal('SET_YAOHUO_FACE'),
+    payload: z.strictObject({ documentEpoch: z.number().int().nonnegative(), face: z.string().max(80) })
+  }),
   z.strictObject({
     type: z.literal('SET_NODESEEK_MEMBER'),
     payload: z.strictObject({
@@ -285,6 +309,12 @@ export const composerEditorMessageSchema = z.discriminatedUnion('type', [
         'preview-topic',
         'prepare-panel',
         'upload-image',
+        'upload-video',
+        'cancel-upload',
+        'load-yaohuo-emoji',
+        'remember-yaohuo-emoji',
+        'load-yaohuo-mentions',
+        'select-yaohuo-face',
         'load-linuxdo-templates',
         'use-linuxdo-template',
         'load-linuxdo-poll-capabilities',

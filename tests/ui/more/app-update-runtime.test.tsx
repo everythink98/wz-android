@@ -1081,7 +1081,7 @@ describe('recoverable app updates', () => {
     await fireEvent.press(view.getByLabelText('检查更新'));
     expect(view.getByRole('button', { name: '收起更新说明' })).toBeTruthy();
     expect(view.getByLabelText('下载并安装')).toBeEnabled();
-    expect(view.queryByTestId('more-update-check')).toBeNull();
+    expect(view.getByTestId('more-update-check')).toBeEnabled();
     expect(sectionStyle()).toEqual(idleStyle);
   });
 
@@ -1116,6 +1116,24 @@ describe('recoverable app updates', () => {
     expect(mockNotify).toHaveBeenCalledWith('已打开安装确认');
     expect(view.queryByText(/已打开安装确认|本地安装包/)).toBeNull();
     expect(view.queryByText('安装成功')).toBeNull();
+  });
+
+  it('checks again in the same session after a withdrawn download and installs a replacement with the same version', async () => {
+    mockPlans.push(async () => {
+      throw new Error('HTTP 404');
+    });
+    const view = await render(<RuntimePanel />);
+    await waitFor(() => expect(view.getByLabelText('检查更新')).toBeEnabled());
+    await fireEvent.press(view.getByLabelText('检查更新'));
+    await fireEvent.press(view.getByLabelText('下载并安装'));
+    await waitFor(() => expect(view.getByText(/HTTP 404/)).toBeTruthy());
+    const replacement = { ...update(), sha256: 'c'.repeat(64) };
+    mockCheck.mockResolvedValueOnce(replacement);
+    NativeModules.ApkInstallerModule.inspectApk = jest.fn(async () => replacement);
+    await fireEvent.press(view.getByLabelText('检查更新'));
+    await fireEvent.press(view.getByRole('button', { name: `下载 ${replacement.version} 并替换本地包` }));
+    await waitFor(() => expect(view.getByLabelText('安装')).toBeEnabled());
+    expect(mockFiles.has(target(replacement, true))).toBe(true);
   });
 
   it('keeps local installation beside an explicit action to replace it with the newer version', async () => {

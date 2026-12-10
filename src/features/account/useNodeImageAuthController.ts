@@ -184,7 +184,7 @@ export function useNodeImageAuthController({
   beginSurface: () => { generation: number };
   finishSurface: (reason: AuthSurfaceCloseReason) => Promise<AccountReconcileResult> | null;
   notify: (message: string) => void;
-  prepareSurfaceOpen: () => void;
+  prepareSurfaceOpen: () => boolean | void;
   readRuntime: () => SessionRuntimeSnapshot;
   reconcileAccountStatus: (surfaceGeneration: number) => Promise<AccountReconcileResult>;
   surfaceVisible: boolean;
@@ -567,7 +567,7 @@ export function useNodeImageAuthController({
       },
       open: async (nonce) => {
         if (hostLifetime(hostRef.current) !== lifetime || readRuntime().sourceEnabled === false) return null;
-        prepareSurfaceOpen();
+        if (prepareSurfaceOpen() === false) return null;
         const surfaceTicket = beginSurface();
         const credentialGeneration = beginNodeImageApiKeyAuthorization();
         const trace = beginDiagnosticTrace('credential', 'auth', {

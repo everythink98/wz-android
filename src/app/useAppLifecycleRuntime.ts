@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { AppState, ToastAndroid, useWindowDimensions, type LayoutChangeEvent } from 'react-native';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { AppState, Linking, ToastAndroid, useWindowDimensions, type LayoutChangeEvent } from 'react-native';
 import { focusManager } from '@tanstack/react-query';
 import type { UserActivityTab, UserReference } from '@/domain/forum/models';
 import type { LoginNavigationRequest } from '@/domain/session/loginNavigation';
@@ -9,8 +9,8 @@ import { openHttpUrl } from '@/ui/navigation/openHttpUrl';
 import { LOGIN_WEBVIEW_ALLOWED_HOSTS, shouldOpenLoginWebViewUrl } from '@/platform/network/loginWebViewNavigation';
 import type { Screen } from '@/ui/navigation/types';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
-import { useAppDeepLinkNavigation } from './useAppDeepLinkNavigation';
-import { currentRecoveryRoute, navigationRef, pushUserRoute } from './appNavigation';
+import { useAppDeepLinkNavigation, type DiscourseAuthRedirectEvent } from './useAppDeepLinkNavigation';
+import { currentRecoveryRoute, navigationRef, pushTopicRoute, pushUserRoute } from './appNavigation';
 import { beginDiagnosticTrace, finishDiagnosticTrace } from '@/platform/diagnostics/diagnostics';
 import { diagnosticRef, type DiagnosticFields } from '@/platform/diagnostics/diagnosticPolicy';
 import { useInitialForegroundRuntime } from './useInitialForegroundRuntime';
@@ -32,7 +32,21 @@ export function useAppLifecycleRuntime() {
     recoveryRoute: ReturnType<typeof currentRecoveryRoute>;
   }>({ screen: 'feed', routeKey: '', recoveryRoute: undefined });
   const [navigationListeners] = useState(() => new Set<() => void>());
-  const onNavigationReady = useAppDeepLinkNavigation();
+  const [discourseAuthRedirect, setDiscourseAuthRedirect] = useState<DiscourseAuthRedirectEvent | null>(null);
+  const [initialAuthDeepLinkSettled, setInitialAuthDeepLinkSettled] = useState(false);
+  const handleDiscourseAuthRedirect = useCallback((event: DiscourseAuthRedirectEvent) => {
+    setDiscourseAuthRedirect(event);
+  }, []);
+  const handleInitialAuthDeepLinkSettled = useCallback((hasAuthRedirect: boolean) => {
+    if (!hasAuthRedirect) setInitialAuthDeepLinkSettled(true);
+  }, []);
+  const settleInitialAuthDeepLink = useCallback(() => {
+    setInitialAuthDeepLinkSettled(true);
+  }, []);
+  const onNavigationReady = useAppDeepLinkNavigation(Linking, pushTopicRoute, {
+    onDiscourseAuthRedirect: handleDiscourseAuthRedirect,
+    onInitialAuthDeepLinkSettled: handleInitialAuthDeepLinkSettled
+  });
   const initialForeground = useInitialForegroundRuntime();
   const { feedContentReady, onDestinationReady } = initialForeground;
 
@@ -146,22 +160,32 @@ export function useAppLifecycleRuntime() {
     };
   }, []);
 
+  const loginNavigation = useMemo(
+    () => ({
+      linuxdo: (request: LoginNavigationRequest) => handleLoginNavigation(request, LOGIN_WEBVIEW_ALLOWED_HOSTS.linuxdo),
+      linuxdoOAuth: (request: LoginNavigationRequest) =>
+        handleLoginNavigation(request, LOGIN_WEBVIEW_ALLOWED_HOSTS.linuxdoOAuth),
+      nodeimage: (request: LoginNavigationRequest) =>
+        handleLoginNavigation(request, LOGIN_WEBVIEW_ALLOWED_HOSTS.nodeimage),
+      nodeseek: (request: LoginNavigationRequest) =>
+        handleLoginNavigation(request, LOGIN_WEBVIEW_ALLOWED_HOSTS.nodeseek),
+      yaohuo: (request: LoginNavigationRequest) => handleLoginNavigation(request, LOGIN_WEBVIEW_ALLOWED_HOSTS.yaohuo)
+    }),
+    [handleLoginNavigation]
+  );
+
   return {
     appActive,
+    discourseAuthRedirect,
+    initialAuthDeepLinkSettled,
+    settleInitialAuthDeepLink,
     onUserInteraction: recordUserInteraction,
     getCurrentScreen,
     getPublishedRecoveryRoute,
     height,
     feedContentReady,
     initialForegroundReady: initialForeground.initialForegroundReady,
-    loginNavigation: {
-      linuxdo: (request: LoginNavigationRequest) => handleLoginNavigation(request, LOGIN_WEBVIEW_ALLOWED_HOSTS.linuxdo),
-      nodeimage: (request: LoginNavigationRequest) =>
-        handleLoginNavigation(request, LOGIN_WEBVIEW_ALLOWED_HOSTS.nodeimage),
-      nodeseek: (request: LoginNavigationRequest) =>
-        handleLoginNavigation(request, LOGIN_WEBVIEW_ALLOWED_HOSTS.nodeseek),
-      yaohuo: (request: LoginNavigationRequest) => handleLoginNavigation(request, LOGIN_WEBVIEW_ALLOWED_HOSTS.yaohuo)
-    },
+    loginNavigation,
     notify,
     onCatalogSettled: initialForeground.onCatalogSettled,
     onFeedInitialContentReady: initialForeground.onFeedInitialContentReady,

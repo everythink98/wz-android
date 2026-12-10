@@ -1,6 +1,7 @@
 import { describe, expect, it, jest } from '@jest/globals';
 import { act, render, renderHook } from '@testing-library/react-native';
 import { createRef, Suspense, useState, type ReactNode } from 'react';
+import { ScrollView, type ScrollViewInstance } from 'react-native';
 import { ScrollAnchor, type ScrollAnchorRef } from '@shopify/flash-list/dist/recyclerview/components/ScrollAnchor';
 import { RecyclerViewManager } from '@shopify/flash-list/dist/recyclerview/RecyclerViewManager';
 import {
@@ -9,10 +10,11 @@ import {
 } from '@shopify/flash-list/dist/recyclerview/hooks/useRecyclerViewController';
 import { createNativeScrollAnchor } from './nativeScrollAnchor';
 
-function createList() {
+function createList(initialScrollIndex?: number) {
   const data = Array.from({ length: 20 }, (_, index) => ({ id: String(index) }));
   const manager = new RecyclerViewManager({
     data,
+    initialScrollIndex,
     keyExtractor: (item) => item.id,
     renderItem: null,
     drawDistance: 200
@@ -34,6 +36,39 @@ const stamp = (cycleId: number, requestId: number, correction = 0): ScrollCorrec
 });
 
 describe('FlashList layout correction', () => {
+  it.each(['drag', 'scrollToOffset', 'scrollToTop'] as const)(
+    'does not restore the initial index after %s takes over',
+    async (takeover) => {
+      jest.useFakeTimers();
+      const { manager } = createList(5);
+      const scrollView = createRef<ScrollViewInstance>();
+      const view = await render(<ScrollView ref={scrollView} />);
+      if (!scrollView.current) throw new Error('Expected mounted scroll view');
+      const scrollTo = jest.spyOn(scrollView.current, 'scrollTo').mockImplementation(() => undefined);
+      const hook = await renderHook(() => useRecyclerViewController(manager, null, scrollView, { current: null }));
+      try {
+        const { applyInitialScrollIndex, beginScrollInteraction, handlerMethods } = hook.result.current;
+        await act(() => applyInitialScrollIndex());
+        expect(scrollTo).toHaveBeenLastCalledWith({ x: 0, y: 600, animated: false });
+
+        await act(() => {
+          if (takeover === 'drag') beginScrollInteraction('drag', 1, 300);
+          else if (takeover === 'scrollToOffset') handlerMethods.scrollToOffset({ offset: 300 });
+          else handlerMethods.scrollToTop();
+        });
+        scrollTo.mockClear();
+        await act(() => applyInitialScrollIndex());
+        await act(() => jest.runOnlyPendingTimersAsync());
+        expect(scrollTo).not.toHaveBeenCalled();
+      } finally {
+        await hook.unmount();
+        await view.unmount();
+        manager.dispose();
+        jest.useRealTimers();
+      }
+    }
+  );
+
   it.each(['missed', 'reset'])('uses the native viewport after a %s correction', async (failure) => {
     const { data, manager } = createList();
     const scrollBy = jest.fn<(delta: number) => void>();

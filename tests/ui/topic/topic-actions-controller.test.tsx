@@ -70,6 +70,13 @@ jest.mock('@/sources/nodeimage/upload', () => ({
 jest.mock('@/platform/media/prepareUploadImage', () => ({
   prepareUploadImage: async (file: unknown) => ({ file, cleanup: () => undefined })
 }));
+jest.mock('@/sources/linuxdo/imageUpload', () => ({
+  loadLinuxDoUploadRules: async () => ({ allowedExtensions: ['png'], maxImageBytes: 4 * 1024 * 1024 }),
+  prepareLinuxDoUploadImage: async (file: unknown) => ({ file, cleanup: () => undefined })
+}));
+jest.mock('@/platform/media/boundedUploadImage', () => ({
+  validateUploadArtifact: () => 128
+}));
 
 jest.mock('@/sources/nodeimage/credentials', () => ({
   currentNodeImageApiKeyGeneration: jest.fn()
@@ -86,12 +93,15 @@ import { fetchNodeSeekVoteInfo, runNodeSeekAction } from '@/sources/nodeseek/act
 import { runYaohuoAction, type YaohuoActionResult } from '@/sources/yaohuo/actionClient';
 import type { ReadGateway } from '@/sources/readGateway';
 import { runLinuxDoAction } from '@/sources/linuxdo/actionClient';
+import { mockUploadReceipt, mockYaohuoUploadCapability } from '../../helpers/uploadReceipt';
 import { getLinuxDoCategories } from '@/sources/linuxdo/reader';
 import { useTopicActionsController } from '@/features/topic/actions/useTopicActionsController';
 import { useTopicSessionController } from '@/features/topic/useTopicSessionController';
+import * as replyAttachmentFiles from '@/features/topic/replyAttachmentFiles';
 import { cleanupContentSourceQueries } from '@/app/useContentSourceQueryCleanup';
-import { resetForumSourceQueries } from '@/features/account/sessionQueryOwnership';
+import { removeUnconfirmedForumSourceQueries, resetForumSourceQueries } from '@/features/account/sessionQueryOwnership';
 import { appQueryClient, forumQueryKeys, forumWriteReceiptKeys } from '@/platform/query/serverState';
+import { prepareForumReplySubmission } from '@/platform/query/forumReplySubmission';
 import { captureDiscoursePolicyRead, recordDiscoursePolicyReceipt } from '@/platform/query/discoursePolicyCache';
 import { initialForumSessionEpochs, type ForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { currentNodeImageApiKeyGeneration } from '@/sources/nodeimage/credentials';
@@ -105,7 +115,7 @@ import {
 } from '@/domain/session/siteSessionState';
 import type { Reply, Source, TopicDetail, TopicPoll } from '@/domain/forum/models';
 import type { DiscoursePostPolicy } from '@/domain/forum/discoursePolicy';
-import { QueryObserver } from '@tanstack/react-query';
+import { focusManager, QueryObserver } from '@tanstack/react-query';
 import {
   prepareReplyContent,
   prepareTopicContent,
@@ -124,7 +134,7 @@ import {
   type WritableSessionTicket
 } from '@/domain/session/writableSessionGate';
 import { readNodeSeekPollJournalEntry, saveNodeSeekPollJournalEntry } from '@/platform/persistence/nodeSeekPollJournal';
-import { prepareRequestToSend, RequestTimeoutError } from '@/platform/network/request';
+import { prepareRequestToSend, RequestCanceledError, RequestTimeoutError } from '@/platform/network/request';
 import { LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { readManagedCookieHeader } from '@/platform/network/managedCookies';
@@ -193,6 +203,14 @@ const editableReply: Reply = {
   floor: 2
 };
 const discourseReplyPost = { id: 121, post_number: 21, topic_id: 42 };
+
+const ownYaohuoReply = {
+  ...editableReply,
+  commentId: 9,
+  authorId: '123',
+  canDelete: true,
+  yaohuoDeleteQuote: { userId: '123', money: 60, experience: 20, currency: '妖晶', attachments: 0 }
+};
 
 type ActionSource = Exclude<Source, 'v2ex'>;
 
@@ -365,7 +383,10 @@ async function renderActions({
               }
             });
           }
-          return fetcher(url, init);
+          const response = await fetcher(url, init);
+          return init?.method === 'POST' && /\/(?:uploads\.json|api\/upload|upload\.php|uploadmt)$/.test(url)
+            ? mockUploadReceipt(response, url)
+            : response;
         },
         isWritableSessionTicketCurrent:
           isWritableSessionTicketCurrent || ((ticket) => ticket.sessionEpoch === props.sessionEpochs[ticket.source]),
@@ -1616,7 +1637,7 @@ describe('topic action query mutations', () => {
     let groupName = 'trust_level_1';
     const fetcher = jest.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
-      return new Response(
+      const response = new Response(
         JSON.stringify(
           url.endsWith('/site.json')
             ? {
@@ -1628,6 +1649,8 @@ describe('topic action query mutations', () => {
             : { current_user: { staff: false, username: '123' } }
         )
       );
+      Object.defineProperty(response, 'url', { value: url, configurable: true });
+      return response;
     });
     const ensureWritableSession = jest.fn(async () => ({
       source: 'linuxdo' as const,
@@ -1683,10 +1706,16 @@ describe('topic action query mutations', () => {
     const restricted: TopicPoll = { ...poll, name: 'poll', postId: '420', restrictedGroups: ['fixture_group'] };
     const fetcher = jest.fn<typeof fetch>(async (input, init) => {
       prepareRequestToSend(init);
-      const pathname = new URL(String(input)).pathname;
-      if (pathname === '/session/current.json') return Response.json({ current_user: { username: '123', groups } });
-      if (pathname === '/site.json') return Response.json({ groups: [{ id: 81, name: 'fixture_group' }] });
-      if (pathname === '/latest') return new Response('<html></html>');
+      const url = String(input);
+      const pathname = new URL(url).pathname;
+      const withUrl = (response: Response) => {
+        Object.defineProperty(response, 'url', { value: url, configurable: true });
+        return response;
+      };
+      if (pathname === '/session/current.json')
+        return withUrl(Response.json({ current_user: { username: '123', groups } }));
+      if (pathname === '/site.json') return withUrl(Response.json({ groups: [{ id: 81, name: 'fixture_group' }] }));
+      if (pathname === '/latest') return withUrl(new Response('<html></html>'));
       if (pathname === '/session/csrf') return Response.json({ csrf: 'fixture' });
       if (pathname === '/polls/vote') return Response.json({ poll: restricted, vote: ['1'] });
       throw new Error(`Unexpected ${pathname}`);
@@ -2750,6 +2779,7 @@ describe('topic action query mutations', () => {
   });
 
   it('cancels an existing like when canLike reflects can_undo=true and blocks when expired (P3-LD-1)', async () => {
+    mockRunLinuxDoAction.mockResolvedValueOnce({ id: 987654, actions_summary: [{ id: 2, can_act: true }] });
     const linuxDoDetail = detailFor('linuxdo', {
       canLike: true,
       commentId: 987654,
@@ -2823,6 +2853,7 @@ describe('topic action query mutations', () => {
   });
 
   it('applies a confirmed like only to the exact topic cache', async () => {
+    mockRunLinuxDoAction.mockResolvedValueOnce({ id: 987654, actions_summary: [{ id: 2, acted: true }] });
     const linuxDoDetail = detailFor('linuxdo', {
       canLike: true,
       commentId: 987654,
@@ -3944,7 +3975,7 @@ describe('topic action query mutations', () => {
     const target = `siteid=1000&classid=177&reid=9&id=${topic.id}`;
     const commitPath = `/bbs/book_re_del.aspx?action=godel&${target}`;
     const reply: Reply = {
-      ...editableReply,
+      ...ownYaohuoReply,
       canDelete: true,
       deletePath: direct ? commitPath : `/bbs/book_re_del.aspx?action=go&${target}`
     };
@@ -3997,7 +4028,7 @@ describe('topic action query mutations', () => {
       const endpoint = '/bbs/book_re_del.aspx';
       const common = `classid=177&id=${topic.id}&siteid=1000`;
       const original: Reply = {
-        ...editableReply,
+        ...ownYaohuoReply,
         canDelete: true,
         deletePath: `${endpoint}?action=godel&reid=9&page=1&lpage=2&${common}`
       };
@@ -4008,7 +4039,7 @@ describe('topic action query mutations', () => {
             ? `${endpoint}?${common}&lpage=2&page=1&reid=9&action=godel`
             : `${endpoint}?action=${change === 'confirmation link' ? 'go' : 'godel'}&reid=9&page=6&lpage=5&${common}`
       };
-      const other = { ...original, floor: 10, deletePath: `${endpoint}?action=godel&reid=10&${common}` };
+      const other = { ...original, commentId: 10, floor: 10, deletePath: `${endpoint}?action=godel&reid=10&${common}` };
       const requests: { action: string | null; reid: string | null; page: string | null; lpage: string | null }[] = [];
       const fetcher: typeof fetch = async (input, init) => {
         prepareRequestToSend(init);
@@ -4088,8 +4119,7 @@ describe('topic action query mutations', () => {
     const events = captureDiagnosticEvents();
     const topic = detailFor('yaohuo');
     const reply = {
-      ...editableReply,
-      canDelete: true,
+      ...ownYaohuoReply,
       deletePath: `/bbs/book_re_del.aspx?action=godel&id=${topic.id}&reid=x&classid=177`
     };
     const notify = jest.fn();
@@ -4837,6 +4867,111 @@ describe('topic action query mutations', () => {
     }
   );
 
+  it.each(['cancel', 'close', 'change-target', 'transport-error'] as const)(
+    'settles a dispatched reply image once on %s',
+    async (outcome) => {
+      const events = captureDiagnosticEvents();
+      const receipt = Promise.withResolvers<string>();
+      const sent = Promise.withResolvers<void>();
+      mockUploadNodeSeekReplyImage.mockImplementationOnce(async ({ fetcher }) => {
+        await fetcher!('https://api.nodeimage.com/api/upload', { method: 'POST' });
+        sent.resolve();
+        return receipt.promise;
+      });
+      mockGetDocument.mockResolvedValueOnce({
+        canceled: false,
+        assets: [{ uri: 'file:///cache/test.png', name: 'test.png', mimeType: 'image/png', lastModified: 0 }]
+      });
+      const notify = jest.fn();
+      seedTopicCache();
+      const hook = await renderActions({
+        notify,
+        ensureNodeImageApiKey: async () => 'key',
+        fetcher: async (_url, init) => {
+          prepareRequestToSend(init);
+          return Response.json({});
+        }
+      });
+      let pending!: Promise<unknown>;
+      await act(async () => {
+        pending = hook.result.current.actions.uploadReplyImage();
+        await sent.promise;
+      });
+      const snapshot = Promise.withResolvers<void>();
+      if (outcome !== 'transport-error') {
+        await act(() => {
+          if (outcome === 'cancel') hook.result.current.actions.cancelReplyUpload();
+          else if (outcome === 'close')
+            hook.result.current.topicSession.commands.composer.dismissal.close(
+              () => snapshot.promise,
+              () => undefined
+            );
+          else hook.result.current.topicSession.commands.composer.replyToFloor(editableReply);
+        });
+        if (outcome !== 'close') expect(hook.result.current.actions.replyUploadUncertain).toBe(true);
+      }
+      await act(async () => {
+        if (outcome === 'transport-error') receipt.reject(new Error('图片连接中断'));
+        else receipt.resolve('https://nodeimage.com/late.png');
+        await pending;
+      });
+      await act(() => snapshot.resolve());
+      expect(hook.result.current.topicSession.state.replyContent).toBe('');
+      expect(notify.mock.calls).toEqual(outcome === 'transport-error' ? [['图片连接中断']] : []);
+      expect(events.filter((event) => event.operation === 'image-upload' && event.phase === 'finish')).toEqual([
+        expect.objectContaining({ outcome: outcome === 'transport-error' ? 'failure' : 'canceled' })
+      ]);
+    }
+  );
+
+  it('releases a canceled verification prompt for a shared private upload without opening the picker', async () => {
+    const scope = { identityKey: 'linuxdo:123', sessionEpoch: 0 };
+    const topic = detailFor('linuxdo', { canCreatePost: true, isPrivateMessage: true, privateMessageScope: scope });
+    seedTopicCache(topic);
+    appQueryClient.setQueryData(
+      forumWriteReceiptKeys.uploadUncertain('linuxdo', { ...scope, targetKey: 'linuxdo-pm:42' }),
+      true
+    );
+    const hook = await renderActions({ topicDetail: topic });
+    const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+    let pending!: Promise<unknown>;
+    await act(() => {
+      pending = hook.result.current.actions.uploadReplyImage();
+    });
+    await waitFor(() => expect(alert.mock.calls[0]?.[0]).toBe('核对上次上传结果'));
+    await act(() => hook.result.current.actions.cancelReplyUpload());
+    await waitFor(() => expect(hook.result.current.actions.actionBusy).toBe(false));
+    await act(async () => {
+      alert.mock.calls[0]?.[2]?.find((button) => button.text === '已核对，重新上传')?.onPress?.();
+      await pending;
+    });
+    expect(mockGetDocument).not.toHaveBeenCalled();
+    expect(hook.result.current.actions.replyUploadUncertain).toBe(true);
+  });
+
+  it('honors the conversation receipt when the same linux.do private reply is reopened as a topic', async () => {
+    const scope = { identityKey: 'linuxdo:123', sessionEpoch: 0 };
+    const topic = detailFor('linuxdo', { canCreatePost: true, isPrivateMessage: true, privateMessageScope: scope });
+    seedTopicCache(topic);
+    const body = '同一私信会话的回复';
+    const inConversation = prepareForumReplySubmission(
+      appQueryClient,
+      'linuxdo',
+      { ...scope, targetKey: 'linuxdo-pm:42' },
+      body
+    );
+    inConversation.begin()!('uncertain');
+    const fetcher = jest.fn<typeof fetch>();
+    const hook = await renderActions({ topicDetail: topic, fetcher });
+    const alert = jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => {
+      buttons?.find((button) => button.style === 'cancel')?.onPress?.();
+    });
+    await act(() => hook.result.current.topicSession.commands.composer.changeContent(body));
+    await act(() => hook.result.current.actions.submitReply());
+    expect(alert).toHaveBeenCalledWith('上次回复可能已发送', expect.any(String), expect.any(Array), expect.anything());
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
   it('does not insert a NodeImage upload completed by a cleared API key', async () => {
     const recordedEvents = captureDiagnosticEvents();
     let generation = 5;
@@ -4883,6 +5018,71 @@ describe('topic action query mutations', () => {
     ]);
   });
 
+  it('returns a playable-link UBB tag after one Yaohuo video upload', async () => {
+    const topic = detailFor('yaohuo', { categoryId: '177', polls: [] });
+    const media = 'https://media.example.com/clip.mp4';
+    const fetcher = jest.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      expect(String(url)).toBe('https://tc.qdqqd.com/uploadmt');
+      expect(init?.method).toBe('POST');
+      expect(init?.body).toBeInstanceOf(FormData);
+      return Response.json({ data: media });
+    });
+    mockGetDocument.mockResolvedValueOnce({
+      canceled: false,
+      assets: [{ uri: 'file:///cache/clip.mp4', name: 'clip.mp4', mimeType: 'video/mp4', size: 512, lastModified: 0 }]
+    });
+    seedTopicCache(topic);
+    const hook = await renderActions({ topicDetail: topic, fetcher });
+    await act(async () => {
+      await expect(hook.result.current.actions.uploadReplyVideoMarkup()).resolves.toBe('[movie]' + media + '[/movie]');
+    });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(hook.result.current.topicSession.state.replyContent).toBe('');
+  });
+
+  it('waits for the app to resume after the Android picker returns a Yaohuo reply image', async () => {
+    const selection = Promise.withResolvers<DocumentPicker.DocumentPickerResult>();
+    const topic = detailFor('yaohuo', { categoryId: '177', polls: [] });
+    const fetcher = jest.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      prepareRequestToSend(init);
+      return init?.method === 'OPTIONS'
+        ? mockYaohuoUploadCapability(String(url))
+        : Response.json({ code: 200, data: { url: 'https://images.example.com/photo.png' } });
+    });
+    mockGetDocument.mockReturnValueOnce(selection.promise);
+    seedTopicCache(topic);
+    const hook = await renderActions({ topicDetail: topic, fetcher, isRouteFocused: () => true });
+    let pending!: Promise<unknown>;
+    try {
+      await act(async () => {
+        pending = hook.result.current.actions.uploadReplyImage();
+      });
+      await waitFor(() => expect(mockGetDocument).toHaveBeenCalledTimes(1));
+      focusManager.setFocused(false);
+      await hook.rerender({ active: false, sessionEpochs: initialForumSessionEpochs });
+      await act(async () => {
+        selection.resolve({
+          canceled: false,
+          assets: [
+            { uri: 'file:///cache/test.png', name: 'test.png', mimeType: 'image/png', size: 128, lastModified: 0 }
+          ]
+        });
+      });
+      expect(fetcher).not.toHaveBeenCalled();
+      await hook.rerender({ active: true, sessionEpochs: initialForumSessionEpochs });
+      await act(async () => {
+        focusManager.setFocused(true);
+        await pending;
+      });
+      expect(fetcher.mock.calls.map(([, init]) => init?.method)).toEqual(['OPTIONS', 'POST']);
+      expect(hook.result.current.topicSession.state.replyContent).toContain(
+        '[img]https://images.example.com/photo.png[/img]'
+      );
+    } finally {
+      focusManager.setFocused(undefined);
+    }
+  });
+
   it.each(['current', 'changed'] as const)(
     'guards the Yaohuo image transport after proxy readiness for a %s owner',
     async (owner) => {
@@ -4892,6 +5092,10 @@ describe('topic action query mutations', () => {
         async () => new Response(JSON.stringify({ code: 200, data: { url: 'https://images.example.com/photo.png' } }))
       );
       const fetcher = jest.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+        if (init?.method === 'OPTIONS') {
+          prepareRequestToSend(init);
+          return mockYaohuoUploadCapability(String(url));
+        }
         await prepared.promise;
         prepareRequestToSend(init);
         expect(String(url)).toBe('https://aapi.helioho.st/upload.php');
@@ -4909,7 +5113,7 @@ describe('topic action query mutations', () => {
       await act(async () => {
         pending = hook.result.current.actions.uploadReplyImage();
       });
-      await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
       await waitFor(() => expect(hook.result.current.actions.replyImageUploading).toBe(true));
       current = owner === 'current';
       await act(async () => {
@@ -4927,7 +5131,11 @@ describe('topic action query mutations', () => {
   it('keeps the Yaohuo session and draft when the independent image host returns 401', async () => {
     const onSessionExpired = jest.fn();
     const notify = jest.fn();
-    const fetcher = jest.fn(async () => new Response(JSON.stringify({ msg: '图床拒绝请求' }), { status: 401 }));
+    const fetcher = jest.fn(async (url: RequestInfo | URL, init?: RequestInit) =>
+      init?.method === 'OPTIONS'
+        ? mockYaohuoUploadCapability(String(url))
+        : new Response(JSON.stringify({ msg: '图床拒绝请求' }), { status: 401 })
+    );
     const topic = detailFor('yaohuo', { categoryId: '177', polls: [] });
     seedTopicCache(topic);
     mockGetDocument.mockResolvedValueOnce({
@@ -4939,7 +5147,7 @@ describe('topic action query mutations', () => {
     await act(async () => {
       await hook.result.current.actions.uploadReplyImage();
     });
-    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(fetcher.mock.calls.map(([, init]) => init?.method)).toEqual(['OPTIONS', 'POST']);
     expect(onSessionExpired).not.toHaveBeenCalled();
     expect(notify).toHaveBeenCalledWith('图床上传失败：图床拒绝请求');
     expect(hook.result.current.topicSession.state.replyContent).toBe('保留原稿');
@@ -4979,6 +5187,126 @@ describe('topic action query mutations', () => {
     expect(hook.result.current.topicSession.state.replyContent).toBe('existing draft');
   });
 
+  it.each(['rejected', 'missing-receipt', 'server-error', 'challenge'] as const)(
+    'classifies a dispatched linux.do upload %s',
+    async (kind) => {
+      mockRunLinuxDoAction.mockImplementation(runLinuxDoActionActual);
+      mockGetDocument.mockResolvedValueOnce({
+        canceled: false,
+        assets: [{ uri: 'file:///cache/test.png', name: 'test.png', mimeType: 'image/png', lastModified: 0 }]
+      });
+      const fetcher = jest.fn<typeof fetch>(async (url, init) => {
+        prepareRequestToSend(init);
+        if (new URL(String(url)).pathname === '/session/csrf') return Response.json({ csrf: 'csrf' });
+        expect(new URL(String(url)).pathname).toBe('/uploads.json');
+        if (kind === 'challenge')
+          return new Response('<html>Just a moment...</html>', {
+            status: 403,
+            headers: { 'cf-mitigated': 'challenge' }
+          });
+        if (kind === 'missing-receipt') return new Response(null, { status: 422 });
+        return Response.json({ errors: ['该文件类型不允许上传'] }, { status: kind === 'rejected' ? 422 : 503 });
+      });
+      let focused = true;
+      const notify = jest.fn<(message: string) => void>(() => {
+        if (kind === 'rejected') focused = false;
+      });
+      const showLinuxDoVerification = jest.fn();
+      const topic = detailFor('linuxdo', { canCreatePost: true });
+      seedTopicCache(topic);
+      const hook = await renderActions({
+        topicDetail: topic,
+        fetcher,
+        notify,
+        showLinuxDoVerification,
+        isRouteFocused: () => focused
+      });
+      await act(() => hook.result.current.actions.uploadReplyImage());
+      expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
+      if (kind === 'rejected') expect(notify).toHaveBeenCalledWith('该文件类型不允许上传');
+      if (kind === 'challenge') expect(showLinuxDoVerification).toHaveBeenCalledTimes(1);
+      expect(hook.result.current.actions.replyUploadUncertain).toBe(kind !== 'rejected');
+    }
+  );
+
+  it.each(['same identity and key', 'rotated key', 'changed identity'] as const)(
+    'keeps a dispatched reply image pending on route blur for %s',
+    async (owner) => {
+      let focused = true;
+      let ticketCurrent = true;
+      let generation = 0;
+      mockCurrentNodeImageGeneration.mockImplementation(() => generation);
+      const receipt = Promise.withResolvers<string>();
+      const sent = Promise.withResolvers<void>();
+      mockUploadNodeSeekReplyImage.mockImplementationOnce(async ({ fetcher }) => {
+        await fetcher!('https://api.nodeimage.com/api/upload', { method: 'POST' });
+        sent.resolve();
+        return receipt.promise;
+      });
+      mockGetDocument.mockResolvedValueOnce({
+        canceled: false,
+        assets: [{ uri: 'file:///cache/test.png', name: 'test.png', mimeType: 'image/png', lastModified: 0 }]
+      });
+      const notify = jest.fn();
+      seedTopicCache();
+      const hook = await renderActions({
+        notify,
+        ensureNodeImageApiKey: async () => 'key',
+        isRouteFocused: () => focused,
+        isWritableSessionTicketCurrent: () => ticketCurrent,
+        fetcher: async (_url, init) => {
+          prepareRequestToSend(init);
+          return Response.json({});
+        }
+      });
+
+      let pending!: Promise<unknown>;
+      await act(async () => {
+        pending = hook.result.current.actions.uploadReplyImage();
+        await sent.promise;
+      });
+      focused = false;
+      if (owner === 'rotated key') generation++;
+      if (owner === 'changed identity') ticketCurrent = false;
+      await act(async () => {
+        receipt.resolve('https://nodeimage.com/late.png');
+        await expect(pending).resolves.toBeUndefined();
+      });
+
+      expect(hook.result.current.actions.replyUploadUncertain).toBe(owner === 'same identity and key');
+      expect(hook.result.current.topicSession.state.replyContent).toBe('');
+      expect(notify).not.toHaveBeenCalledWith('图片已插入');
+    }
+  );
+
+  it('does not lock a new reply upload after a confirmed receipt and immediate route exit', async () => {
+    mockGetDocument.mockResolvedValueOnce({
+      canceled: false,
+      assets: [{ uri: 'file:///cache/test.png', name: 'test.png', mimeType: 'image/png', lastModified: 0 }]
+    });
+    mockUploadNodeSeekReplyImage.mockImplementationOnce(async ({ fetcher }) => {
+      await fetcher!('https://api.nodeimage.com/api/upload', { method: 'POST' });
+      return 'https://nodeimage.com/confirmed.png';
+    });
+    let focused = true;
+    const notify = jest.fn<(message: string) => void>(() => {
+      focused = false;
+    });
+    seedTopicCache();
+    const hook = await renderActions({
+      fetcher: async (_url, init) => {
+        prepareRequestToSend(init);
+        return Response.json({});
+      },
+      isRouteFocused: () => focused,
+      ensureNodeImageApiKey: async () => 'key',
+      notify
+    });
+    await act(() => hook.result.current.actions.uploadReplyImage());
+    expect(notify).toHaveBeenCalledWith('图片已插入');
+    expect(hook.result.current.actions.replyUploadUncertain).toBe(false);
+  });
+
   it('stops before file selection when the saved NodeImage key is unavailable', async () => {
     const ensureNodeImageApiKey = jest.fn(async () => null);
     const notify = jest.fn();
@@ -5010,7 +5338,7 @@ describe('topic action query mutations', () => {
       canceled: false,
       assets: [{ uri: 'file:///cache/test.png', name: 'test.png', mimeType: 'image/png', lastModified: 0 }]
     });
-    const fetcher = jest.fn<typeof fetch>(async () => new Response('{"message":"Invalid API Key"}', { status }));
+    const fetcher = jest.fn<typeof fetch>(async () => new Response('{"error":"Invalid API Key"}', { status }));
     const ensureNodeImageApiKey = jest.fn(async () => 'old-key');
     const notify = jest.fn();
     const onSessionExpired = jest.fn();
@@ -5047,7 +5375,8 @@ describe('topic action query mutations', () => {
     expect(onSessionExpired).not.toHaveBeenCalled();
     expect(requestAccountRecheck).not.toHaveBeenCalled();
     expect(hook.result.current.topicSession.state.replyContent).toBe('existing draft');
-    expect(notify).toHaveBeenCalledWith('NodeImage API Key 不可用，请到账号中心重新获取授权或手动粘贴');
+    expect(notify).toHaveBeenCalledWith('Invalid API Key');
+    expect(hook.result.current.actions.replyUploadUncertain).toBe(false);
     expect(notify).not.toHaveBeenCalledWith('图片已插入');
   });
 
@@ -6219,6 +6548,95 @@ describe('topic action query mutations', () => {
     }
   );
 
+  it('requires confirmation when reopening a topic after losing a dispatched reply receipt', async () => {
+    mockRunNodeSeekAction.mockImplementation(runNodeSeekActionActual);
+    const fetcher = jest.fn<typeof fetch>(async (_url, init) => {
+      prepareRequestToSend(init);
+      throw new Error('response lost after dispatch');
+    });
+    const alert = jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => {
+      buttons?.find((button) => button.style === 'cancel')?.onPress?.();
+    });
+    const snapshot = {
+      ...snapshotWithNodeSeekPoll('reply_reopen_0001'),
+      markdown: '跨页面重复回复',
+      pendingNodeSeekPolls: []
+    };
+    const first = await renderActions({ fetcher });
+    await act(() => first.result.current.actions.submitReply(snapshot));
+    await first.unmount();
+    const reopened = await renderActions({ fetcher });
+    await act(() => reopened.result.current.actions.submitReply(snapshot));
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(alert).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['attachment', 'notify author'] as const)(
+    'distinguishes a changed Yaohuo reply %s after a lost receipt',
+    async (change) => {
+      const fetcher = jest.fn<typeof fetch>(async (_url, init) => {
+        prepareRequestToSend(init);
+        throw new Error('response lost');
+      });
+      mockRunYaohuoAction
+        .mockImplementationOnce(async ({ fetcher, request }) => {
+          if (!fetcher) throw new Error('缺少写入请求的 fetcher');
+          await fetcher('https://www.yaohuo.me' + request.path, { method: 'POST' });
+          throw new Error('expected a lost response');
+        })
+        .mockResolvedValueOnce({ status: 'confirmed', message: '已回复' });
+      const alert = jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => {
+        buttons?.find((button) => button.style === 'cancel')?.onPress?.();
+      });
+      const hook = await renderActions({ topicDetail: detailFor('yaohuo'), fetcher });
+      await act(() => hook.result.current.topicSession.commands.composer.changeContent('相同正文'));
+      await act(() => hook.result.current.actions.submitReply());
+      await act(() => {
+        const editor = hook.result.current.topicSession.commands.composer;
+        if (change === 'attachment')
+          editor.changeFiles([{ uri: 'file:///selected.txt', name: 'selected.txt', size: 4, mimeType: 'text/plain' }]);
+        else editor.changeNotifyAuthor(true);
+      });
+      await act(() => hook.result.current.actions.submitReply());
+      expect(alert).not.toHaveBeenCalled();
+      expect(mockRunYaohuoAction).toHaveBeenCalledTimes(2);
+    }
+  );
+
+  it.each([false, true])('silently cancels a Yaohuo file reply and guards a dispatched retry (%s)', async (sent) => {
+    const events = captureDiagnosticEvents();
+    const notify = jest.fn();
+    jest.spyOn(replyAttachmentFiles, 'assertReplyAttachmentFiles').mockImplementation(() => {});
+    mockRunYaohuoAction.mockImplementation(async ({ fetcher, request }) => {
+      if (!fetcher) throw new Error('缺少写入请求的 fetcher');
+      await fetcher('https://www.yaohuo.me' + request.path, { method: 'POST' });
+      throw new Error('expected a canceled request');
+    });
+    const hook = await renderActions({
+      topicDetail: detailFor('yaohuo'),
+      notify,
+      fetcher: async (_url, init) => {
+        if (sent) prepareRequestToSend(init);
+        throw new RequestCanceledError();
+      }
+    });
+    const alert = jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => {
+      buttons?.find((button) => button.style === 'cancel')?.onPress?.();
+    });
+    await act(() => {
+      const editor = hook.result.current.topicSession.commands.composer;
+      editor.changeContent('带附件的回复');
+      editor.changeFiles([{ uri: 'file:///selected.txt', name: 'selected.txt', size: 4, mimeType: 'text/plain' }]);
+    });
+    await act(() => hook.result.current.actions.submitReply());
+    expect(notify).not.toHaveBeenCalled();
+    expect(events.filter((event) => event.phase === 'finish' && event.operation === 'submit')).toEqual([
+      expect.objectContaining({ outcome: 'canceled' })
+    ]);
+    await act(() => hook.result.current.actions.submitReply());
+    expect(alert).toHaveBeenCalledTimes(sent ? 1 : 0);
+  });
+
   it.each(['reply target', 'account'] as const)(
     'does not carry an unconfirmed reply across a new %s',
     async (change) => {
@@ -6442,6 +6860,117 @@ describe('topic action query mutations', () => {
     expect(notify).toHaveBeenCalledWith('Ref ID 必须为大于等于 100 的安全整数');
   });
 
+  it.each(['bookmark', 'like', 'vote'] as const)(
+    'requires a matching linux.do %s receipt and reconciles an empty response without another write',
+    async (action) => {
+      mockRunLinuxDoAction.mockImplementation(runLinuxDoActionActual);
+      const targetPoll = { ...poll, name: 'choice', postId: '987654', voted: false };
+      const topic = detailFor('linuxdo', {
+        commentId: 987654,
+        canLike: true,
+        liked: false,
+        likeCount: 3,
+        bookmarked: false,
+        polls: [targetPoll]
+      });
+      const { detailKey } = seedTopicCache(topic);
+      const notify = jest.fn();
+      const getTopic = jest.fn<ReadGateway['getTopic']>().mockResolvedValue(prepareTopicContent(topic));
+      let writes = 0;
+      let reads = 0;
+      const fetcher = jest.fn<typeof fetch>(async (input, init) => {
+        const path = new URL(String(input)).pathname;
+        if (path === '/session/csrf') return Response.json({ csrf: 'local-test' });
+        if (path === '/posts/987654.json' && init?.method === 'GET') {
+          reads++;
+          return Response.json({
+            id: 987654,
+            topic_id: 42,
+            like_count: 3,
+            actions_summary: [{ id: 2, can_act: true }],
+            polls: [
+              {
+                id: 81,
+                name: 'choice',
+                options: [
+                  { id: '1', html: 'One' },
+                  { id: '2', html: 'Two' }
+                ]
+              }
+            ]
+          });
+        }
+        if (init?.method === 'POST' || init?.method === 'PUT') {
+          writes++;
+          return writes === 1 ? Response.json({ success: false, errors: ['原站已拒绝'] }) : new Response('');
+        }
+        throw new Error('unexpected request');
+      });
+      const options = { topicDetail: topic, notify, fetcher, interactionReads: { getTopic } };
+      let hook = await renderActions(options);
+      const submit = (choices = ['1']) => {
+        const actions = hook.result.current.actions;
+        if (action === 'like') return actions.interact('like', 987654);
+        if (action === 'bookmark') return actions.bookmarkOnDiscourseSite();
+        return actions.votePoll(targetPoll, choices);
+      };
+      const expectUnchanged = () =>
+        expect(appQueryClient.getQueryData<TopicDetail>(detailKey)).toMatchObject({
+          bookmarked: false,
+          liked: false,
+          likeCount: 3,
+          polls: [{ voted: false }]
+        });
+      await act(async () => {
+        await submit();
+      });
+      expect(writes).toBe(1);
+      expectUnchanged();
+      expect(notify).toHaveBeenCalledWith('原站已拒绝');
+      await act(async () => {
+        await submit();
+      });
+      expect(writes).toBe(2);
+      expectUnchanged();
+      expect(notify).toHaveBeenCalledWith(expect.stringContaining('待核对'));
+      const decision = () =>
+        hook.result.current.actions.decisionFor({
+          action,
+          ...(action === 'vote' ? { poll: targetPoll } : action === 'like' ? { target: topic } : {})
+        }).reason;
+      await waitFor(() => expect(decision()).toBe('verify'));
+      await hook.unmount();
+      await act(async () => {
+        removeUnconfirmedForumSourceQueries('linuxdo', appQueryClient);
+        seedTopicCache(topic);
+      });
+      const views = projectTestAccountSessions(loggedInStates('linuxdo'));
+      for (const scope of [
+        { topicDetail: { ...topic, id: '43' } },
+        { sessionEpochs: { ...initialForumSessionEpochs, linuxdo: initialForumSessionEpochs.linuxdo + 1 } },
+        {
+          siteSessionViewModels: {
+            ...views,
+            linuxdo: { ...views.linuxdo, currentUser: { ...views.linuxdo.currentUser!, id: 'other' } }
+          }
+        }
+      ]) {
+        hook = await renderActions({ ...options, ...scope });
+        expect(decision()).not.toBe('verify');
+        await hook.unmount();
+      }
+      hook = await renderActions(options);
+      expect(decision()).toBe('verify');
+      await act(async () => {
+        await submit([]);
+      });
+      expect(writes).toBe(2);
+      expect(action === 'bookmark' ? getTopic.mock.calls.length : reads).toBe(1);
+      expectUnchanged();
+      await waitFor(() => expect(decision()).not.toBe('verify'));
+    }
+  );
+
   it('handles linux.do Post-only, valid Topic, and incomplete Topic bookmarks without unsafe writes (#5)', async () => {
     // 1) Post-only bookmark -> Topic is unbookmarked, allows POST /bookmarks.json
     const unbookmarked = detailFor('linuxdo', { bookmarked: false, bookmarkId: undefined });
@@ -6555,5 +7084,239 @@ describe('topic action query mutations', () => {
     expect(notify).toHaveBeenCalledWith('此版块回复至少需要 12 个字符');
     expect(mockRunLinuxDoAction).not.toHaveBeenCalled();
     expect(hook.result.current.topicSession.state.replyContent).toBe('太短了');
+  });
+
+  it('finishes the diagnostic trace with blocked/busy when a reply media upload is already active', async () => {
+    const events = captureDiagnosticEvents();
+    const upload = Promise.withResolvers<Record<string, unknown>>();
+    mockRunLinuxDoAction.mockImplementationOnce(async () => upload.promise);
+    mockGetDocument.mockResolvedValueOnce({
+      canceled: false,
+      assets: [{ uri: 'file:///cache/test.png', name: 'test.png', mimeType: 'image/png', size: 128, lastModified: 0 }]
+    });
+    const linuxDoDetail = detailFor('linuxdo', { canCreatePost: true, polls: [] });
+    seedTopicCache(linuxDoDetail);
+    const hook = await renderActions({ topicDetail: linuxDoDetail });
+    let pending!: Promise<unknown>;
+    await act(async () => {
+      pending = hook.result.current.actions.uploadReplyImage();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(mockRunLinuxDoAction).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      await expect(hook.result.current.actions.uploadReplyImage()).resolves.toBeUndefined();
+    });
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        area: 'reply',
+        operation: 'image-upload',
+        phase: 'finish',
+        outcome: 'blocked',
+        source: 'linuxdo',
+        reason: 'busy'
+      })
+    );
+
+    await act(async () => {
+      upload.resolve({ short_url: 'upload://busy-test.png' });
+      await pending;
+    });
+    expect(mockGetDocument).toHaveBeenCalledTimes(1);
+    expect(hook.result.current.actions.replyImageUploading).toBe(false);
+  });
+
+  it('notifies the user when a reply image upload resolves an empty image URL', async () => {
+    const events = captureDiagnosticEvents();
+    mockCurrentNodeImageGeneration.mockReturnValue(1);
+    mockUploadNodeSeekReplyImage.mockResolvedValueOnce('');
+    mockGetDocument.mockResolvedValueOnce({
+      canceled: false,
+      assets: [{ uri: 'file:///cache/empty.png', name: 'empty.png', mimeType: 'image/png', size: 128, lastModified: 0 }]
+    });
+    const notify = jest.fn();
+    seedTopicCache();
+    const hook = await renderActions({
+      ensureNodeImageApiKey: jest.fn(async () => 'valid-key'),
+      notify
+    });
+
+    await act(async () => {
+      await expect(hook.result.current.actions.uploadReplyImage()).resolves.toBeUndefined();
+    });
+
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify).toHaveBeenCalledWith('图片上传结果不正确');
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        area: 'reply',
+        operation: 'image-upload',
+        phase: 'finish',
+        outcome: 'failure',
+        source: 'nodeseek',
+        reason: 'invalid_response'
+      })
+    );
+  });
+
+  it('reports Yaohuo session expiration on HTTP 401 in searchReplyMentions without expiring on login HTML or stale tickets', async () => {
+    const onSessionExpired = jest.fn();
+    const deferred = Promise.withResolvers<Response>();
+    const fetcher = jest
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ success: false, error: '请先登录' }, { status: 401 }))
+      .mockResolvedValueOnce(
+        new Response('<title>访问验证</title>', { status: 200, headers: { 'content-type': 'text/html' } })
+      )
+      .mockImplementationOnce(async () => deferred.promise);
+    const yaohuoDetail = detailFor('yaohuo', { categoryId: '177', polls: [] });
+    const sessionEpochs = { ...initialForumSessionEpochs, yaohuo: 3 };
+    const hook = await renderActions({
+      fetcher,
+      onSessionExpired,
+      sessionEpochs,
+      topicDetail: yaohuoDetail
+    });
+
+    await act(async () => {
+      await expect(hook.result.current.actions.searchReplyMentions('alice')).rejects.toMatchObject({
+        status: 401,
+        reason: 'http-401'
+      });
+    });
+    expect(onSessionExpired).toHaveBeenCalledTimes(1);
+    expect(onSessionExpired).toHaveBeenCalledWith('yaohuo', 3);
+
+    await act(async () => {
+      await expect(hook.result.current.actions.searchReplyMentions('alice')).rejects.toMatchObject({
+        source: 'yaohuo',
+        loginRequired: true
+      });
+    });
+    expect(onSessionExpired).toHaveBeenCalledTimes(1);
+
+    let stalePending!: Promise<unknown>;
+    await act(async () => {
+      stalePending = hook.result.current.actions.searchReplyMentions('alice');
+      await Promise.resolve();
+    });
+    await hook.rerender({
+      sessionEpochs: { ...initialForumSessionEpochs, yaohuo: 4 }
+    });
+    await act(async () => {
+      deferred.resolve(Response.json({ success: false, error: '请先登录' }, { status: 401 }));
+      await expect(stalePending).rejects.toMatchObject({ status: 401, reason: 'http-401' });
+    });
+    expect(onSessionExpired).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves the Yaohuo login hint and uncertain lock on a held 302 login redirect for a file reply', async () => {
+    const notify = jest.fn();
+    jest.spyOn(replyAttachmentFiles, 'assertReplyAttachmentFiles').mockImplementation(() => {});
+    mockRunYaohuoAction.mockImplementation(runYaohuoActionActual);
+    const htmlWithUrl = (body: string, url: string, status = 200, headers: Record<string, string> = {}) => {
+      const response = new Response(body, {
+        status,
+        headers: { 'content-type': 'text/html', ...headers }
+      });
+      Object.defineProperty(response, 'url', { value: url, configurable: true });
+      return response;
+    };
+    const fetcher = jest.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      if (init?.method === 'POST') {
+        prepareRequestToSend(init);
+        return htmlWithUrl('', url, 302, { location: '/waplogin.aspx?siteid=1000' });
+      }
+      if (url.endsWith('/bbs-42.html')) {
+        return htmlWithUrl(
+          `<form action="/bbs/book_re.aspx" method="post">
+            <input name="id" value="42" type="hidden" />
+            <input name="classid" value="177" type="hidden" />
+            <textarea name="content"></textarea>
+          </form>
+          <a href="/bbs/book_re_addfile.aspx?action=class&amp;siteid=1000&amp;id=42">文件回复</a>`,
+          url
+        );
+      }
+      return htmlWithUrl(
+        `<form id="uploadForm" name="f" action="/bbs/book_re_addfile.aspx" method="post" enctype="multipart/form-data">
+          <input type="hidden" name="action" value="gomod">
+          <input type="hidden" name="classid" value="177">
+          <input type="hidden" name="siteid" value="1000">
+          <input type="hidden" name="lpage" value="1">
+          <input type="hidden" name="id" value="42">
+          <input type="hidden" name="request_id" value="fresh-request">
+          <input type="hidden" name="__CSRFToken" value="fresh-file-token">
+          <select name="face"><option value="">无表情</option></select>
+          <textarea name="book_content" required></textarea>
+          <input id="multiFileSelect" type="file" accept=".txt" multiple>
+          <input type="hidden" name="num" value="1">
+        </form>`,
+        url
+      );
+    });
+    const alert = jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => {
+      buttons?.find((button) => button.style === 'cancel')?.onPress?.();
+    });
+    const yaohuoDetail = detailFor('yaohuo', { categoryId: '177', polls: [] });
+    const hook = await renderActions({ fetcher, notify, topicDetail: yaohuoDetail });
+    await act(() => {
+      const editor = hook.result.current.topicSession.commands.composer;
+      editor.changeContent('带附件回复内容');
+      editor.changeFiles([{ uri: 'file:///selected.txt', name: 'selected.txt', size: 4, mimeType: 'text/plain' }]);
+    });
+
+    await act(() => hook.result.current.actions.submitReply());
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining('登录或访问验证页'));
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining('回复可能已发送'));
+    expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
+
+    await act(() => hook.result.current.actions.submitReply());
+    expect(alert).toHaveBeenCalledTimes(1);
+    expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
+  });
+
+  it('preserves a prior uncertain Linux.do reply upload lock after a later HTTP 422 explicit rejection', async () => {
+    mockRunLinuxDoAction.mockImplementation(runLinuxDoActionActual);
+    mockGetDocument.mockResolvedValue({
+      canceled: false,
+      assets: [{ uri: 'file:///cache/test.png', name: 'test.png', mimeType: 'image/png', size: 128, lastModified: 0 }]
+    });
+    let uploadPosts = 0;
+    const fetcher = jest.fn<typeof fetch>(async (url, init) => {
+      prepareRequestToSend(init);
+      if (new URL(String(url)).pathname === '/session/csrf') return Response.json({ csrf: 'csrf' });
+      expect(new URL(String(url)).pathname).toBe('/uploads.json');
+      uploadPosts += 1;
+      if (uploadPosts === 1) return Response.json({ errors: ['服务暂时不可用'] }, { status: 503 });
+      return Response.json({ errors: ['该文件类型不允许上传'] }, { status: 422 });
+    });
+    const notify = jest.fn();
+    const alert = jest
+      .spyOn(Alert, 'alert')
+      .mockImplementationOnce((_title, _message, buttons) => {
+        buttons?.find((button) => button.text === '已核对，重新上传')?.onPress?.();
+      })
+      .mockImplementationOnce((_title, _message, buttons) => {
+        buttons?.find((button) => button.style === 'cancel')?.onPress?.();
+      });
+    const topic = detailFor('linuxdo', { canCreatePost: true });
+    seedTopicCache(topic);
+    const hook = await renderActions({ topicDetail: topic, fetcher, notify });
+
+    await act(() => hook.result.current.actions.uploadReplyImage());
+    expect(uploadPosts).toBe(1);
+    expect(hook.result.current.actions.replyUploadUncertain).toBe(true);
+
+    await act(() => hook.result.current.actions.uploadReplyImage());
+    expect(alert).toHaveBeenCalledTimes(1);
+    expect(uploadPosts).toBe(2);
+    expect(notify).toHaveBeenCalledWith('该文件类型不允许上传');
+    expect(hook.result.current.actions.replyUploadUncertain).toBe(true);
+
+    await act(() => hook.result.current.actions.uploadReplyImage());
+    expect(alert).toHaveBeenCalledTimes(2);
+    expect(uploadPosts).toBe(2);
   });
 });

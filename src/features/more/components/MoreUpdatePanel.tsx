@@ -245,7 +245,7 @@ export function MoreUpdatePanel({ runtime }: { runtime: MoreUpdateCapabilities }
             </Text>
           </View>
         </View>
-        {!info ? (
+        {!info || !busy || checking ? (
           <IconButton
             testID="more-update-check"
             ghost

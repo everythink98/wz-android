@@ -1,10 +1,12 @@
 import { YAOHUO_BASE_URL, isYaohuoHost } from './protocol';
+import { YAOHUO_FILE_REPLY_PATH, YAOHUO_REPLY_FILE_LIMIT, type YaohuoReplyFile } from './replyFiles';
 
 export interface YaohuoActionRequest {
   path: string;
   method: 'GET' | 'POST';
   headers: Record<string, string>;
   body?: string;
+  replyFiles?: readonly YaohuoReplyFile[];
 }
 
 export const YAOHUO_MESSAGE_MAX_LENGTH = 2000;
@@ -146,7 +148,9 @@ export function buildYaohuoReplyRequest({
   content,
   face,
   replyFloor,
-  toUserId
+  toUserId,
+  notifyTopicAuthor,
+  files
 }: {
   topicId: string | number;
   classId?: string | number;
@@ -154,11 +158,23 @@ export function buildYaohuoReplyRequest({
   face?: string;
   replyFloor?: string | number;
   toUserId?: string | number;
+  notifyTopicAuthor?: boolean;
+  files?: readonly YaohuoReplyFile[];
   sid?: string;
 }): YaohuoActionRequest {
+  if (files?.length) {
+    if (replyFloor || toUserId || notifyTopicAuthor || files.length > YAOHUO_REPLY_FILE_LIMIT)
+      throw new Error('妖火附件只能随普通回复发送，且文件回复无法通知楼主');
+    const params = new URLSearchParams({
+      id: cleanPositiveInteger(topicId, '帖子 id'),
+      book_content: normalizeYaohuoContent(content)
+    });
+    if (face !== undefined) params.set('face', face.trim());
+    if (classId !== undefined) params.set('classid', cleanPositiveInteger(classId, '分区 id'));
+    return { path: YAOHUO_FILE_REPLY_PATH, method: 'POST', headers: {}, body: params.toString(), replyFiles: files };
+  }
   const params = new URLSearchParams({
     face: String(face ?? '').trim(),
-    sendmsg: '0',
     content: normalizeYaohuoReplyContent(content),
     action: 'add',
     id: cleanPositiveInteger(topicId, '帖子 id'),
@@ -166,6 +182,7 @@ export function buildYaohuoReplyRequest({
     lpage: '1',
     g: '快速回复'
   });
+  if (notifyTopicAuthor) params.set('sendmsg', '1');
   if (classId !== undefined) params.set('classid', cleanPositiveInteger(classId, '分区 id'));
   if (Boolean(replyFloor) !== Boolean(toUserId)) throw new Error('妖火定向回复目标不完整');
   if (replyFloor && toUserId) {
@@ -185,13 +202,15 @@ export function buildYaohuoReplyRequest({
 
 export function buildYaohuoDeleteReplyRequest({
   deletePath,
-  expectedTopicId
+  expectedTopicId,
+  expectedReplyId
 }: {
   deletePath: string;
   expectedTopicId: string;
+  expectedReplyId?: number;
   sid?: string;
 }): YaohuoActionRequest {
-  const { url } = yaohuoDeleteUrl(deletePath, { topicId: expectedTopicId });
+  const { url } = yaohuoDeleteUrl(deletePath, { topicId: expectedTopicId, replyId: expectedReplyId?.toString() });
   return {
     path: `${url.pathname}${url.search}`,
     method: 'GET',

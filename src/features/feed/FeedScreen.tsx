@@ -60,6 +60,7 @@ import { EmptyText, LoadingState, RecoverableEmptyState } from '@/ui/controls/Fe
 import { PillRail } from '@/ui/controls/SelectionControls';
 import { PopupMenu, PopupMenuItem } from '@/ui/controls/PopupMenu';
 import { TopicListCard, TopicListPlaceholder, TopicListSeparator } from '@/ui/topic/TopicCard';
+import { NodeSeekFeedCarousel } from './NodeSeekFeedCarousel';
 import { FEED_LIST_PERFORMANCE_PROPS } from '@/ui/list/performance';
 import { sourceLabel } from '@/domain/forum/presentation';
 import { isFeedFilterSource, isTopicCreationSource } from '@/domain/forum/sourceCatalog';
@@ -81,6 +82,7 @@ export const FeedScreen = memo(function FeedScreen({
   feedHasMore,
   feedManualContinuation,
   feedItems,
+  carouselTopics,
   feedOutcomeKind,
   feedRefreshFailed,
   feedPage,
@@ -116,6 +118,7 @@ export const FeedScreen = memo(function FeedScreen({
   feedHasMore: boolean;
   feedManualContinuation?: boolean;
   feedItems: Topic[];
+  carouselTopics?: Topic[];
   feedOutcomeKind?: SourceLoadOutcomeKind;
   feedRefreshFailed?: boolean;
   feedPage: number;
@@ -512,7 +515,15 @@ export const FeedScreen = memo(function FeedScreen({
               scrollEventThrottle={64}
               {...FEED_LIST_PERFORMANCE_PROPS}
               ListHeaderComponent={
-                feedSource === 'all' && (onVerifyLinuxDo || failedFeedSources?.length) ? (
+                feedSource === 'nodeseek' && !allSourcesDisabled && carouselTopics?.length ? (
+                  <NodeSeekFeedCarousel
+                    key={`${categoryFilter}:${carouselTopics.map(({ id }) => id).join(',')}`}
+                    topics={carouselTopics}
+                    topicStateIndex={topicStateIndex}
+                    width={pagerWidth}
+                    onOpenTopic={onOpenTopic}
+                  />
+                ) : feedSource === 'all' && (onVerifyLinuxDo || failedFeedSources?.length) ? (
                   <View style={styles.feedListFooter}>
                     {onVerifyLinuxDo ? (
                       <AppButton
@@ -619,6 +630,8 @@ export const FeedScreen = memo(function FeedScreen({
       bottomBarHeight,
       allSourcesDisabled,
       canChangeFeedSelection,
+      carouselTopics,
+      categoryFilter,
       changeFeedSourceValue,
       failedFeedSources,
       feedEmptyText,
@@ -640,8 +653,10 @@ export const FeedScreen = memo(function FeedScreen({
       showList,
       showLoadingCover,
       onManageContentSources,
+      onOpenTopic,
       onRefresh,
       onVerifyLinuxDo,
+      pagerWidth,
       refreshing,
       renderFeedLoadingScene,
       renderTopicItem,
@@ -650,6 +665,7 @@ export const FeedScreen = memo(function FeedScreen({
       sourceHeaderHeight,
       secondaryHeaderHeight,
       theme,
+      topicStateIndex,
       visibleFeedItems
     ]
   );

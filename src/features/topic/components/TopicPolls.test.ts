@@ -25,4 +25,15 @@ describe('TopicPolls', () => {
       })
     ).toBe('7 票');
   });
+
+  it('does not report a total from partially hidden counts', () => {
+    expect(
+      pollParticipationLabel({
+        options: [
+          { id: 'a', label: 'A', count: 1 },
+          { id: 'b', label: 'B' }
+        ]
+      })
+    ).toBeUndefined();
+  });
 });

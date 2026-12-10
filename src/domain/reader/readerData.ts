@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { parseForumUserLink } from '@/domain/forum/links';
+import { shouldUseFallbackAccessRequirement, yaohuoProfileName } from '@/domain/forum/userNavigation';
 import { accessRequirementFromPlainText } from '@/domain/forum/accessRequirements';
 import { isRecord } from '@/domain/forum/html';
 import { sourceCatalog, sourceValues } from '@/domain/forum/sourceCatalog';
@@ -72,6 +73,7 @@ type ReaderRecords = Omit<ReaderData, 'settings'>;
 type ReaderBackupContent = ReaderRecords & {
   settings: Partial<ReaderSettings>;
   legacyUiFontScale?: number;
+  privateTopicKeys?: ReadonlySet<string>;
 };
 
 function createDefaultReaderSettings(): ReaderSettings {
@@ -335,7 +337,9 @@ export function topicSummaryForStorage(topic: Topic, ...known: (Topic | undefine
     summary.replyWatermark ??= other.replyWatermark;
     summary.viewCount ??= other.viewCount;
     summary.excerpt ??= other.excerpt;
-    summary.accessRequirement ??= other.accessRequirement;
+    if (!summary.accessRequirement && shouldUseFallbackAccessRequirement(topic, other)) {
+      summary.accessRequirement = other.accessRequirement;
+    }
   }
   if (!isTopic(summary)) throw new Error('本机主题记录缺少必填字段，未修改原资料。');
   return summary;
@@ -351,29 +355,67 @@ export function hasMissingStoredTopicTitle(
   );
 }
 
-function isPrivateTopic(topic: unknown) {
-  return isRecord(topic) && topic.isPrivateMessage === true;
+function storedTopicKey(topic: Record<string, unknown>) {
+  return typeof topic.source === 'string' &&
+    Object.hasOwn(sourceCatalog, topic.source) &&
+    typeof topic.id === 'string' &&
+    topic.id
+    ? `${topic.source}:${topic.id}`
+    : undefined;
 }
 
-export function isPrivateTopicRecord(record: unknown) {
-  return isRecord(record) && isPrivateTopic(record.topic);
+function isPrivateTopic(topic: unknown, privateKeys?: ReadonlySet<string>) {
+  if (!isRecord(topic)) return false;
+  return topic.isPrivateMessage === true || Boolean(privateKeys?.size && privateKeys.has(storedTopicKey(topic) ?? ''));
 }
 
-export function hasPrivateFollowedTopics(record: unknown) {
-  return (
-    isRecord(record) &&
-    isRecord(record.user) &&
-    Array.isArray(record.user.topics) &&
-    record.user.topics.some(isPrivateTopic)
-  );
+export function isPrivateTopicRecord(
+  record: unknown
+): record is { topic: Record<string, unknown> & { isPrivateMessage: true } } {
+  return isRecord(record) && isRecord(record.topic) && record.topic.isPrivateMessage === true;
 }
 
-export function privateReaderTopicKeys({ favorites, history }: { favorites?: unknown; history?: unknown }) {
-  const keys = new Set<string>();
+function followedTopics(record: unknown): unknown[] {
+  return isRecord(record) && isRecord(record.user) && Array.isArray(record.user.topics) ? record.user.topics : [];
+}
+
+export function hasPrivateFollowedTopics(record: unknown, privateKeys?: ReadonlySet<string>) {
+  return followedTopics(record).some((topic) => isPrivateTopic(topic, privateKeys));
+}
+
+function withoutPrivateFollowedTopics(
+  record: FollowedUserRecord,
+  privateKeys?: ReadonlySet<string>
+): FollowedUserRecord {
+  if (!hasPrivateFollowedTopics(record, privateKeys)) return record;
+  return {
+    ...record,
+    user: { ...record.user, topics: record.user.topics.filter((topic) => !isPrivateTopic(topic, privateKeys)) }
+  };
+}
+
+function privateKeysFromTopics(topics: readonly unknown[], keys = new Set<string>()) {
+  for (const topic of topics) {
+    if (!isRecord(topic) || topic.isPrivateMessage !== true) continue;
+    const key = storedTopicKey(topic);
+    if (key) keys.add(key);
+  }
+  return keys;
+}
+
+export function privateReaderTopicKeys(value: unknown, known?: ReadonlySet<string>) {
+  const keys = new Set(known);
+  if (!isRecord(value)) return keys;
+  const { favorites, history, followedUsers } = value;
   for (const collection of [favorites, history]) {
     if (!isRecord(collection)) continue;
     for (const [key, record] of Object.entries(collection)) {
-      if (isPrivateTopicRecord(record)) keys.add(key);
+      if (isPrivateTopicRecord(record) && storedTopicKey(record.topic) === key) keys.add(key);
+    }
+  }
+  if (isRecord(followedUsers)) {
+    for (const record of Object.values(followedUsers)) {
+      privateKeysFromTopics(followedTopics(record), keys);
     }
   }
   return keys;
@@ -391,7 +433,10 @@ function repairStoredTopicTitle(
   return { ...record, topic: { ...record.topic, title: storedTitle(identity.data, undefined, [topic]) } };
 }
 
-export function userSummary(user: UserDetails & Partial<UserTopicsPage>): UserProfile {
+export function userSummary(
+  user: UserDetails & Partial<UserTopicsPage>,
+  privateKeys: ReadonlySet<string> = privateKeysFromTopics(Array.isArray(user.topics) ? user.topics : [])
+): UserProfile {
   const id = cleanString(user.id || user.username).trim();
   const username = cleanString(user.username || user.displayName);
   const displayName = cleanUserDisplayName(user);
@@ -402,11 +447,11 @@ export function userSummary(user: UserDetails & Partial<UserTopicsPage>): UserPr
     user.source === 'yaohuo' ? derivedPostCount : (cleanUserStat(user.source, user.postCount) ?? derivedPostCount);
   const topics = Array.isArray(user.topics)
     ? user.topics
-        .filter((topic) => isTopic(topic) && topic.isPrivateMessage !== true)
+        .filter((topic) => isTopic(topic) && !isPrivateTopic(topic, privateKeys))
         .map(topicSummary)
         .filter(hasPortableUrl)
         .map((topic) =>
-          user.source === 'yaohuo' && isPollutedYaohuoUserText(topic.author)
+          user.source === 'yaohuo' && !yaohuoProfileName(topic.author)
             ? { ...topic, author: displayName || username || id }
             : topic
         )
@@ -439,7 +484,7 @@ function createEmptyDeletedRecords(): DeletedRecords {
 
 function cleanUserDisplayName(user: UserDetails) {
   const displayName = cleanString(user.displayName).trim();
-  if (user.source === 'yaohuo' && isPollutedYaohuoUserText(displayName)) {
+  if (user.source === 'yaohuo' && !yaohuoProfileName(displayName)) {
     return user.username || user.id;
   }
   return displayName || undefined;
@@ -453,11 +498,6 @@ function cleanUserStat(source: Source, value: unknown) {
     return undefined;
   }
   return value;
-}
-
-function isPollutedYaohuoUserText(value: unknown) {
-  const text = String(value || '').trim();
-  return !text || text.length > 32 || /正在论坛|查看更多|动态|人气|留言板|小时前|分钟前|今天|昨天/.test(text);
 }
 
 export function createEmptyReaderData(): ReaderData {
@@ -505,7 +545,13 @@ function normalizeRecordMap(
       if (mode !== 'sanitize') throw new Error('本机主题记录包含保留键，未修改原资料。');
       continue;
     }
-    if (privateKeys?.has(key) || isPrivateTopicRecord(raw)) continue;
+    if (isPrivateTopicRecord(raw)) {
+      if (mode !== 'sanitize' && storedTopicKey(raw.topic) !== key) {
+        throw new Error('本机私信记录的主题标识不匹配，未修改原资料。');
+      }
+      continue;
+    }
+    if (privateKeys?.has(key)) continue;
     const record =
       mode !== 'sanitize' && hasMissingStoredTopicTitle(raw)
         ? repairStoredTopicTitle(key, raw, counterparts[key])
@@ -557,7 +603,11 @@ function limitRecordMap<T>(records: Record<string, T>, limit: number, getTime: (
   );
 }
 
-function normalizeFollowedUsers(value: unknown, mode: ReaderDecodeMode): Record<string, FollowedUserRecord> {
+function normalizeFollowedUsers(
+  value: unknown,
+  mode: ReaderDecodeMode,
+  privateKeys?: ReadonlySet<string>
+): Record<string, FollowedUserRecord> {
   const records = recordMap(value, mode);
   const next: Record<string, FollowedUserRecord> = {};
   for (const [key, record] of Object.entries(records)) {
@@ -570,17 +620,11 @@ function normalizeFollowedUsers(value: unknown, mode: ReaderDecodeMode): Record<
     if (mode !== 'sanitize') {
       if (key !== userKey(candidate.user)) throw new Error('本机关注记录无法完整迁移，未修改原资料。');
       if (mode === 'migration') {
-        const stored = record as FollowedUserRecord;
-        next[key] = hasPrivateFollowedTopics(stored)
-          ? {
-              ...stored,
-              user: { ...stored.user, topics: stored.user.topics.filter((topic) => !isPrivateTopic(topic)) }
-            }
-          : stored;
+        next[key] = withoutPrivateFollowedTopics(record as FollowedUserRecord, privateKeys);
         continue;
       }
     }
-    const user = userSummary(candidate.user);
+    const user = userSummary(candidate.user, privateKeys);
     if (!user.id || !hasPortableUrl(user)) continue;
     next[userKey(user)] = { user, followedAt: candidate.followedAt };
   }
@@ -669,7 +713,11 @@ function readerSettingsPatch(value: unknown): Partial<ReaderSettings> {
   return patch;
 }
 
-function decodeReaderData(value: unknown, mode: ReaderDecodeMode): ReaderRecords & { settings: unknown } {
+function decodeReaderData(
+  value: unknown,
+  mode: ReaderDecodeMode,
+  privateKeys = privateReaderTopicKeys(value)
+): ReaderRecords & { settings: unknown } {
   const parsed = readerDataSchema.safeParse(value);
   if (!parsed.success) {
     if (mode === 'sanitize') return createEmptyReaderData();
@@ -678,13 +726,12 @@ function decodeReaderData(value: unknown, mode: ReaderDecodeMode): ReaderRecords
   const data = parsed.data;
   const favorites = recordMap(data.favorites, mode);
   const history = recordMap(data.history, mode);
-  const privateKeys = privateReaderTopicKeys({ favorites, history });
   const deleted = recordMap(data.deletedRecords, mode);
   return {
     version: readerDataVersion,
     favorites: normalizeRecordMap(favorites, mode, history, privateKeys),
     history: normalizeRecordMap(history, mode, favorites, privateKeys),
-    followedUsers: normalizeFollowedUsers(data.followedUsers, mode),
+    followedUsers: normalizeFollowedUsers(data.followedUsers, mode, privateKeys),
     deletedRecords: {
       favorites: normalizeDeletedRecordMap(deleted.favorites, mode, privateKeys),
       history: normalizeDeletedRecordMap(deleted.history, mode, privateKeys),
@@ -695,7 +742,8 @@ function decodeReaderData(value: unknown, mode: ReaderDecodeMode): ReaderRecords
 }
 
 export function readReaderBackupContent(value: unknown): ReaderBackupContent {
-  const data = decodeReaderData(value, 'backup');
+  const privateKeys = privateReaderTopicKeys(value);
+  const data = decodeReaderData(value, 'backup', privateKeys);
   const settings = readerSettingsPatch(data.settings);
   // Decoding validates the record maps but fills absent groups with empty ones.
   const completeOldBackup =
@@ -713,19 +761,25 @@ export function readReaderBackupContent(value: unknown): ReaderBackupContent {
   return {
     ...data,
     settings,
+    ...(privateKeys.size ? { privateTopicKeys: privateKeys } : {}),
     ...(completeOldBackup && settings.fontScale !== undefined ? { legacyUiFontScale: settings.fontScale } : {})
   };
 }
 
-export function sanitizeReaderData(value: unknown): ReaderData {
-  const data = decodeReaderData(value, 'sanitize');
+export function sanitizeReaderData(value: unknown, privateKeys = privateReaderTopicKeys(value)): ReaderData {
+  const data = decodeReaderData(value, 'sanitize', privateKeys);
   return { ...data, settings: sanitizeReaderSettings(data.settings) };
 }
 
 // Migration validates the persisted representation without rewriting summaries, keys or retention.
 export function validateStoredReaderData(value: unknown): ReaderData {
-  const data = decodeReaderData(value, 'migration');
-  return { ...data, settings: sanitizeReaderSettings(data.settings) };
+  return readStoredReaderSnapshot(value).data;
+}
+
+export function readStoredReaderSnapshot(value: unknown, knownPrivateKeys?: ReadonlySet<string>) {
+  const privateTopicKeys = privateReaderTopicKeys(value, knownPrivateKeys);
+  const decoded = decodeReaderData(value, 'migration', privateTopicKeys);
+  return { data: { ...decoded, settings: sanitizeReaderSettings(decoded.settings) }, privateTopicKeys };
 }
 
 export function validateStoredReaderRecords(
@@ -776,10 +830,15 @@ function mergeTimedMapWithDeleted<T>(
   localDeleted: Record<string, string>,
   remoteDeleted: Record<string, string>,
   getTime: (record: T) => string | undefined,
-  mergeFields?: (preferred: T, fallback: T) => T
+  mergeFields?: (preferred: T, fallback: T) => T,
+  privateKeys?: ReadonlySet<string>
 ) {
   const records = mergeTimedMap(local, remote, getTime, mergeFields);
   const deleted = mergeDeletedMap(localDeleted, remoteDeleted);
+  for (const key of privateKeys ?? []) {
+    delete records[key];
+    delete deleted[key];
+  }
   for (const [key, record] of Object.entries(records)) {
     if (dateValue(deleted[key]) >= dateValue(getTime(record))) {
       delete records[key];
@@ -790,8 +849,14 @@ function mergeTimedMapWithDeleted<T>(
   return { records, deleted };
 }
 
-export function mergeReaderData(localValue: unknown, remote: ReaderBackupContent): ReaderData {
-  const local = sanitizeReaderData(localValue);
+export function mergeReaderData(
+  localValue: unknown,
+  remote: ReaderBackupContent,
+  knownLocalKeys?: ReadonlySet<string>
+): ReaderData {
+  const privateKeys = privateReaderTopicKeys(localValue, remote.privateTopicKeys ?? privateReaderTopicKeys(remote));
+  for (const key of knownLocalKeys ?? []) privateKeys.add(key);
+  const local = sanitizeReaderData(localValue, privateKeys);
   const mergeTopic = (preferred: TopicRecord, fallback: TopicRecord) => ({
     ...preferred,
     visitCount: preferred.visitCount ?? fallback.visitCount,
@@ -803,7 +868,8 @@ export function mergeReaderData(localValue: unknown, remote: ReaderBackupContent
     local.deletedRecords.favorites,
     remote.deletedRecords.favorites,
     (record) => record.savedAt,
-    mergeTopic
+    mergeTopic,
+    privateKeys
   );
   const history = mergeTimedMapWithDeleted(
     local.history,
@@ -811,7 +877,8 @@ export function mergeReaderData(localValue: unknown, remote: ReaderBackupContent
     local.deletedRecords.history,
     remote.deletedRecords.history,
     (record) => record.savedAt,
-    mergeTopic
+    mergeTopic,
+    privateKeys
   );
   const followedUsers = mergeTimedMapWithDeleted(
     local.followedUsers,
@@ -820,6 +887,11 @@ export function mergeReaderData(localValue: unknown, remote: ReaderBackupContent
     remote.deletedRecords.followedUsers,
     (record) => record.followedAt
   );
+  if (privateKeys.size) {
+    for (const [key, record] of Object.entries(followedUsers.records)) {
+      followedUsers.records[key] = withoutPrivateFollowedTopics(record, privateKeys);
+    }
+  }
 
   return {
     version: readerDataVersion,

@@ -1,4 +1,5 @@
 import { fetchWithTimeout, withAbortableTimeout, type Fetcher } from '@/platform/network/request';
+import { restoreYaohuoChoice } from '@/platform/storage/yaohuoPollChoice';
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
 import { normalizeMediaReferrerPolicyHeader } from '@/domain/forum/mediaReferrer';
 import { elementText, forumNodeText, parseHtml, parsePositiveInteger } from '@/domain/forum/html';
@@ -340,10 +341,15 @@ export async function getYaohuoTopicDirect({
   const topicUrl = topic.url || `${YAOHUO_BASE_URL}/bbs-${id}.html`;
   const topicPage = await fetchYaohuoHtml(topicUrl, yaohuoFetcher, { signal, timeoutMs });
   assertYaohuoTopicIdentity(topicPage.url, id);
-  const detail = parseYaohuoTopicHtml(topicPage.html, {
+  let detail = parseYaohuoTopicHtml(topicPage.html, {
     id,
     url: topicPage.url
   });
+  if (detail.polls?.[0]?.voted && detail.polls[0].viewerId) {
+    const pagePoll = detail.polls[0];
+    const restored = await restoreYaohuoChoice(id, pagePoll);
+    if (restored !== pagePoll) detail = { ...detail, polls: [restored] };
+  }
 
   const favorite = await getYaohuoFavoriteState({
     id,

@@ -46,7 +46,9 @@ function runNodeSeekLoginProbe(html: string, config?: unknown) {
 describe('NodeSeek login document hints', () => {
   afterEach(() => {
     for (const dom of loginProbeDocuments.splice(0)) {
-      Reflect.get(dom.window, '__WZ_ACCOUNT_PAGE_OBSERVER__')?.observer.disconnect();
+      const state = Reflect.get(dom.window, '__WZ_ACCOUNT_PAGE_OBSERVER__');
+      if (state && typeof state.disconnect === 'function') state.disconnect();
+      else state?.observer.disconnect();
       dom.window.close();
     }
     vi.restoreAllMocks();
@@ -161,6 +163,51 @@ describe('NodeSeek login document hints', () => {
     expect(probe.messages()).toHaveLength(1);
   });
 
+  it('observes without characterData and throttles bursts of NodeSeek DOM mutations', async () => {
+    vi.useFakeTimers();
+    try {
+      const dom = new JSDOM('<main>普通页面</main>', {
+        url: 'https://www.nodeseek.com/',
+        runScripts: 'outside-only'
+      });
+      loginProbeDocuments.push(dom);
+      const page = dom.window;
+      const postMessage = vi.fn();
+      Object.defineProperty(page, 'ReactNativeWebView', { value: { postMessage }, configurable: true });
+      const observeSpy = vi.spyOn(page.MutationObserver.prototype, 'observe');
+      const querySpy = vi.spyOn(page.document, 'querySelector');
+
+      page.eval(NODESEEK_LOGIN_PROBE_SCRIPT);
+      expect(observeSpy).toHaveBeenCalledOnce();
+      expect(observeSpy.mock.calls[0]?.[1]).not.toHaveProperty('characterData');
+      expect(postMessage).toHaveBeenCalledTimes(1);
+
+      querySpy.mockClear();
+      postMessage.mockClear();
+
+      // Burst of mutations inside the throttle window must coalesce into one trailing check.
+      page.document.body.innerHTML = '<form id="challenge-form"></form>';
+      await Promise.resolve();
+      page.document.body.innerHTML = '<a class="Username" href="/space/48872">PRIVATE_NAME</a>';
+      await Promise.resolve();
+      page.document.body.appendChild(page.document.createElement('div'));
+      await Promise.resolve();
+
+      expect(querySpy).not.toHaveBeenCalled();
+      expect(postMessage).not.toHaveBeenCalled();
+
+      vi.advanceTimersByTime(120);
+      expect(postMessage).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(postMessage.mock.calls[0]![0])).toMatchObject({
+        type: 'nodeseek-login',
+        status: 'logged-in',
+        hasChallengeMarker: false
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('replaces the observer after its document key changes', async () => {
     const probe = runNodeSeekLoginProbe('<main>普通页面</main>');
     const disconnect = vi.spyOn(probe.page.MutationObserver.prototype, 'disconnect');
@@ -182,18 +229,48 @@ describe('NodeSeek login document hints', () => {
   });
 });
 
-function runLinuxDoLoginProbe(html: string) {
-  window.history.pushState(null, '', '/latest');
-  document.body.innerHTML = html;
+function createLinuxDoProbeDocument(
+  html: string,
+  url = 'https://linux.do/latest',
+  options?: { cfChlOpt?: unknown; sessionInitialized?: boolean }
+) {
+  const dom = new JSDOM(html, {
+    url,
+    runScripts: 'outside-only'
+  });
+  loginProbeDocuments.push(dom);
+  const page = dom.window;
   const postMessage = vi.fn();
-  Object.defineProperty(window, 'ReactNativeWebView', {
+  Object.defineProperty(page, 'ReactNativeWebView', {
     configurable: true,
     value: { postMessage }
   });
+  if (options?.cfChlOpt !== undefined) {
+    Reflect.set(page, '_cf_chl_opt', options.cfChlOpt);
+  }
+  if (options?.sessionInitialized !== undefined) {
+    Reflect.set(page, '__WZ_LINUXDO_SESSION_INITIALIZED__', options.sessionInitialized);
+  }
+  const evaluate = () => page.eval(LINUXDO_WEBVIEW_PROBE_SCRIPT);
+  const messages = () => postMessage.mock.calls.map(([raw]) => JSON.parse(raw));
+  return { dom, page, postMessage, evaluate, messages };
+}
 
-  window.eval(LINUXDO_WEBVIEW_PROBE_SCRIPT);
-
-  return JSON.parse(postMessage.mock.calls[0]?.[0] || '{}');
+function runLinuxDoLoginProbe(
+  html: string,
+  options?: {
+    url?: string;
+    cfChlOpt?: unknown;
+    sessionInitialized?: boolean;
+    boundingRect?: DOMRect;
+  }
+) {
+  const probe = createLinuxDoProbeDocument(html, options?.url ?? 'https://linux.do/latest', options);
+  if (options?.boundingRect) {
+    vi.spyOn(probe.page.Element.prototype, 'getBoundingClientRect').mockReturnValue(options.boundingRect);
+  }
+  probe.evaluate();
+  return probe.messages()[0] || {};
 }
 
 function createLinuxDoSessionDocument(url = 'https://linux.do/latest') {
@@ -229,6 +306,7 @@ function createLinuxDoSessionDocument(url = 'https://linux.do/latest') {
 describe('linux.do current-document session initialization', () => {
   afterEach(() => {
     for (const dom of loginProbeDocuments.splice(0)) {
+      Reflect.get(dom.window, '__WZ_LINUXDO_PAGE_OBSERVER_CANCEL__')?.();
       Reflect.get(dom.window, '__WZ_LINUXDO_PAGE_OBSERVER__')?.disconnect();
       dom.window.close();
     }
@@ -399,24 +477,104 @@ describe('linux.do current-document session initialization', () => {
 
 describe('linux.do login WebView probe script', () => {
   afterEach(() => {
-    const pageWindow = window as typeof window & {
-      __WZ_LINUXDO_PAGE_OBSERVER__?: MutationObserver;
-      __WZ_LINUXDO_SESSION_INIT_LISTENER__?: EventListener;
-      __WZ_LINUXDO_REPORT_ROUTE__?: () => void;
-    };
-    pageWindow.__WZ_LINUXDO_PAGE_OBSERVER__?.disconnect();
-    delete pageWindow.__WZ_LINUXDO_PAGE_OBSERVER__;
-    if (pageWindow.__WZ_LINUXDO_SESSION_INIT_LISTENER__) {
-      window.removeEventListener('wz-linuxdo-session-initialization', pageWindow.__WZ_LINUXDO_SESSION_INIT_LISTENER__);
-      window.removeEventListener('popstate', pageWindow.__WZ_LINUXDO_SESSION_INIT_LISTENER__);
-      window.removeEventListener('hashchange', pageWindow.__WZ_LINUXDO_SESSION_INIT_LISTENER__);
-      delete pageWindow.__WZ_LINUXDO_SESSION_INIT_LISTENER__;
+    for (const dom of loginProbeDocuments.splice(0)) {
+      Reflect.get(dom.window, '__WZ_LINUXDO_PAGE_OBSERVER_CANCEL__')?.();
+      Reflect.get(dom.window, '__WZ_LINUXDO_PAGE_OBSERVER__')?.disconnect();
+      dom.window.close();
     }
-    delete pageWindow.__WZ_LINUXDO_REPORT_ROUTE__;
-    Reflect.deleteProperty(window, '__WZ_LINUXDO_SESSION_INITIALIZED__');
-    Reflect.deleteProperty(window, '_cf_chl_opt');
-    document.body.innerHTML = '';
     vi.restoreAllMocks();
+  });
+
+  it('emits cdk.linux.do/login completion receipt without wrapping history, reports linux.do/latest, and stays silent on github.com/login', () => {
+    // 1. cdk.linux.do/login emits the exact completion receipt contract entering `returning`, without wrapping history.
+    const cdk = createLinuxDoProbeDocument('<main>Redirecting to forum...</main>', 'https://cdk.linux.do/login');
+    const cdkPushState = cdk.page.history.pushState;
+    const cdkReplaceState = cdk.page.history.replaceState;
+    cdk.evaluate();
+    expect(cdk.messages()).toHaveLength(1);
+    const cdkReceipt = cdk.messages()[0];
+    expect(cdkReceipt).toMatchObject({
+      type: 'linuxdo-webview',
+      status: 'unknown',
+      hasChallengeMarker: false,
+      hasSessionInitialization: false
+    });
+    const prefix = 'https://cdk.linux.do/login:';
+    expect(typeof cdkReceipt.documentKey).toBe('string');
+    expect(cdkReceipt.documentKey.startsWith(prefix)).toBe(true);
+    const timeOrigin = Number(cdkReceipt.documentKey.slice(prefix.length));
+    expect(Number.isFinite(timeOrigin) && timeOrigin > 0).toBe(true);
+    expect(cdk.page.history.pushState).toBe(cdkPushState);
+    expect(cdk.page.history.replaceState).toBe(cdkReplaceState);
+    expect(Reflect.get(cdk.page, '__WZ_LINUXDO_HISTORY_PATCHED__')).toBeUndefined();
+
+    // 2. linux.do/latest reports normally and wraps history on https://linux.do.
+    const forum = createLinuxDoProbeDocument(
+      '<header class="d-header"><li class="current-user"></li></header>',
+      'https://linux.do/latest',
+      { sessionInitialized: true }
+    );
+    const forumPushState = forum.page.history.pushState;
+    const forumReplaceState = forum.page.history.replaceState;
+    forum.evaluate();
+    expect(forum.messages()).toEqual([
+      expect.objectContaining({
+        type: 'linuxdo-webview',
+        documentKey: expect.stringMatching(/^https:\/\/linux\.do\/latest:/),
+        status: 'logged-in',
+        loggedIn: true,
+        hasChallengeMarker: false,
+        hasSessionInitialization: true
+      })
+    ]);
+    expect(forum.page.history.pushState).not.toBe(forumPushState);
+    expect(forum.page.history.replaceState).not.toBe(forumReplaceState);
+
+    // 3. github.com/login emits 0 receipts, installs 0 observers, and leaves history untouched.
+    const github = createLinuxDoProbeDocument('<main>Sign in to GitHub</main>', 'https://github.com/login');
+    const githubPushState = github.page.history.pushState;
+    const githubReplaceState = github.page.history.replaceState;
+    const githubObserve = vi.spyOn(github.page.MutationObserver.prototype, 'observe');
+    github.evaluate();
+    expect(github.messages()).toHaveLength(0);
+    expect(github.page.history.pushState).toBe(githubPushState);
+    expect(github.page.history.replaceState).toBe(githubReplaceState);
+    expect(githubObserve).not.toHaveBeenCalled();
+    expect(Reflect.get(github.page, '__WZ_LINUXDO_PAGE_OBSERVER__')).toBeUndefined();
+    expect(Reflect.get(github.page, '__WZ_LINUXDO_HISTORY_PATCHED__')).toBeUndefined();
+  });
+
+  it.each([
+    'https://github.com/sessions/two-factor/app',
+    'https://challenges.cloudflare.com/cdn-cgi/challenge-platform',
+    'https://evil.example/login',
+    'http://linux.do/latest',
+    'https://www.linux.do/latest',
+    'https://evil.cdk.linux.do/login'
+  ])('emits 0 receipts and leaves history untouched on disallowed origin %s', (url) => {
+    const doc = createLinuxDoProbeDocument('<header class="d-header"><li class="current-user"></li></header>', url);
+    const originalPush = doc.page.history.pushState;
+    const originalReplace = doc.page.history.replaceState;
+    const observe = vi.spyOn(doc.page.MutationObserver.prototype, 'observe');
+    doc.evaluate();
+    expect(doc.messages()).toHaveLength(0);
+    expect(doc.page.history.pushState).toBe(originalPush);
+    expect(doc.page.history.replaceState).toBe(originalReplace);
+    expect(observe).not.toHaveBeenCalled();
+  });
+
+  it('ignores child iframes even on https://linux.do', () => {
+    const doc = createLinuxDoProbeDocument('<main>host</main>', 'https://linux.do/latest');
+    const frame = doc.page.document.createElement('iframe');
+    doc.page.document.body.appendChild(frame);
+    const frameWindow = frame.contentWindow;
+    if (!frameWindow) throw new Error('Expected iframe window');
+    const framePostMessage = vi.fn();
+    Object.defineProperty(frameWindow, 'ReactNativeWebView', { value: { postMessage: framePostMessage } });
+    const framePush = frameWindow.history.pushState;
+    Reflect.get(frameWindow, 'eval')(LINUXDO_WEBVIEW_PROBE_SCRIPT);
+    expect(framePostMessage).not.toHaveBeenCalled();
+    expect(frameWindow.history.pushState).toBe(framePush);
   });
 
   it.each([
@@ -428,65 +586,113 @@ describe('linux.do login WebView probe script', () => {
     ['invisible widget', '<div class="cf-turnstile" style="visibility:hidden"></div>'],
     ['transparent ancestor', '<div style="opacity:0"><div class="cf-turnstile"></div></div>']
   ])('does not treat a %s as an unfinished challenge on a loaded forum page', (_label, widget) => {
-    vi.spyOn(Element.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 300, 65));
-    Reflect.set(window, '__WZ_LINUXDO_SESSION_INITIALIZED__', true);
     expect(
-      runLinuxDoLoginProbe('<header class="d-header"><li class="current-user"></li></header>' + widget)
+      runLinuxDoLoginProbe('<header class="d-header"><li class="current-user"></li></header>' + widget, {
+        sessionInitialized: true,
+        boundingRect: new DOMRect(0, 0, 300, 65)
+      })
     ).toMatchObject({ status: 'logged-in', hasSessionInitialization: true, hasChallengeMarker: false });
   });
 
   it('ignores a zero-area challenge frame and observes an interactive widget becoming hidden or visible', async () => {
-    const bounds = vi.spyOn(Element.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 0, 0));
-    expect(runLinuxDoLoginProbe('<iframe src="https://challenges.cloudflare.com/widget"></iframe>')).toMatchObject({
+    expect(
+      runLinuxDoLoginProbe('<iframe src="https://challenges.cloudflare.com/widget"></iframe>', {
+        boundingRect: new DOMRect(0, 0, 0, 0)
+      })
+    ).toMatchObject({
       hasChallengeMarker: false
     });
-    bounds.mockReturnValue(new DOMRect(0, 0, 300, 65));
-    const widget = document.createElement('div');
-    widget.className = 'cf-turnstile';
-    document.body.replaceChildren(widget);
-    const postMessage = vi.fn();
-    Object.defineProperty(window, 'ReactNativeWebView', { configurable: true, value: { postMessage } });
-    window.eval(LINUXDO_WEBVIEW_PROBE_SCRIPT);
-    expect(JSON.parse(postMessage.mock.lastCall?.[0] || '{}')).toMatchObject({ hasChallengeMarker: true });
-    widget.style.display = 'none';
-    await Promise.resolve();
-    expect(JSON.parse(postMessage.mock.lastCall?.[0] || '{}')).toMatchObject({ hasChallengeMarker: false });
-    widget.style.removeProperty('display');
-    await Promise.resolve();
-    expect(JSON.parse(postMessage.mock.lastCall?.[0] || '{}')).toMatchObject({ hasChallengeMarker: true });
-    widget.hidden = true;
-    await Promise.resolve();
-    expect(JSON.parse(postMessage.mock.lastCall?.[0] || '{}')).toMatchObject({ hasChallengeMarker: false });
-    widget.hidden = false;
-    await Promise.resolve();
-    expect(JSON.parse(postMessage.mock.lastCall?.[0] || '{}')).toMatchObject({ hasChallengeMarker: true });
+
+    vi.useFakeTimers();
+    try {
+      const probe = createLinuxDoProbeDocument('<div class="cf-turnstile"></div>', 'https://linux.do/latest');
+      vi.spyOn(probe.page.Element.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 300, 65));
+      const widget = probe.page.document.querySelector('.cf-turnstile') as HTMLElement;
+      probe.evaluate();
+      expect(probe.messages().at(-1)).toMatchObject({ hasChallengeMarker: true });
+
+      widget.style.display = 'none';
+      await Promise.resolve();
+      vi.advanceTimersByTime(120);
+      expect(probe.messages().at(-1)).toMatchObject({ hasChallengeMarker: false });
+
+      widget.style.removeProperty('display');
+      await Promise.resolve();
+      vi.advanceTimersByTime(120);
+      expect(probe.messages().at(-1)).toMatchObject({ hasChallengeMarker: true });
+
+      widget.hidden = true;
+      await Promise.resolve();
+      vi.advanceTimersByTime(120);
+      expect(probe.messages().at(-1)).toMatchObject({ hasChallengeMarker: false });
+
+      widget.hidden = false;
+      await Promise.resolve();
+      vi.advanceTimersByTime(120);
+      expect(probe.messages().at(-1)).toMatchObject({ hasChallengeMarker: true });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('throttles rapid DOM mutation bursts on linux.do without delaying route history hooks', async () => {
+    vi.useFakeTimers();
+    try {
+      const probe = createLinuxDoProbeDocument('<main>公开页面</main>', 'https://linux.do/latest');
+      probe.evaluate();
+      expect(probe.postMessage).toHaveBeenCalledTimes(1);
+      probe.postMessage.mockClear();
+
+      const querySpy = vi.spyOn(probe.page.document, 'querySelector');
+      probe.page.document.body.innerHTML = '<form id="challenge-form"></form>';
+      await Promise.resolve();
+      probe.page.document.body.innerHTML =
+        '<header class="d-header"><button class="login-button">登录</button></header>';
+      await Promise.resolve();
+      probe.page.document.body.appendChild(probe.page.document.createElement('div'));
+      await Promise.resolve();
+
+      expect(querySpy).not.toHaveBeenCalled();
+      expect(probe.postMessage).not.toHaveBeenCalled();
+
+      vi.advanceTimersByTime(120);
+      expect(probe.postMessage).toHaveBeenCalledTimes(1);
+      expect(probe.messages()[0]).toMatchObject({
+        status: 'logged-out',
+        hasChallengeMarker: false
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('reports a changed account marker against the current same-document location', async () => {
-    const original = window.location.href;
+    vi.useFakeTimers();
     try {
-      runLinuxDoLoginProbe('<main>公开页面</main>');
-      const post = (window as typeof window & { ReactNativeWebView: { postMessage: ReturnType<typeof vi.fn> } })
-        .ReactNativeWebView.postMessage;
-      post.mockClear();
-      window.history.replaceState(null, '', '/next-topic');
-      expect(post).toHaveBeenCalledTimes(1);
-      expect(JSON.parse(post.mock.lastCall?.[0] || '{}')).toMatchObject({
+      const probe = createLinuxDoProbeDocument('<main>公开页面</main>', 'https://linux.do/latest');
+      probe.evaluate();
+      probe.postMessage.mockClear();
+      probe.page.history.replaceState(null, '', '/next-topic');
+      expect(probe.postMessage).toHaveBeenCalledTimes(1);
+      expect(probe.messages().at(-1)).toMatchObject({
         status: 'unknown',
         documentKey: expect.stringContaining('/next-topic:')
       });
-      document.body.appendChild(document.createElement('main'));
+      probe.page.document.body.appendChild(probe.page.document.createElement('main'));
       await Promise.resolve();
-      expect(post).toHaveBeenCalledTimes(1);
-      document.body.innerHTML = '<header class="d-header"><button class="login-button">登录</button></header>';
+      vi.advanceTimersByTime(120);
+      expect(probe.postMessage).toHaveBeenCalledTimes(1);
+      probe.page.document.body.innerHTML =
+        '<header class="d-header"><button class="login-button">登录</button></header>';
       await Promise.resolve();
-      expect(post).toHaveBeenCalledTimes(2);
-      expect(JSON.parse(post.mock.lastCall?.[0] || '{}')).toMatchObject({
+      vi.advanceTimersByTime(120);
+      expect(probe.postMessage).toHaveBeenCalledTimes(2);
+      expect(probe.messages().at(-1)).toMatchObject({
         status: 'logged-out',
         documentKey: expect.stringContaining('/next-topic:')
       });
     } finally {
-      window.history.replaceState(null, '', original);
+      vi.useRealTimers();
     }
   });
 
@@ -550,6 +756,7 @@ describe('linux.do login WebView probe script', () => {
       page.dispatchEvent(new page.HashChangeEvent('hashchange'));
       expect(messages()).toHaveLength(4);
     } finally {
+      Reflect.get(dom.window, '__WZ_LINUXDO_PAGE_OBSERVER_CANCEL__')?.();
       Reflect.get(dom.window, '__WZ_LINUXDO_PAGE_OBSERVER__')?.disconnect();
       dom.window.close();
       loginProbeDocuments.pop();
@@ -557,20 +764,30 @@ describe('linux.do login WebView probe script', () => {
   });
 
   it('reports changing challenge and login markers without forwarding page text or duplicating observers', async () => {
-    const payload = runLinuxDoLoginProbe('<form id="challenge-form">PRIVATE_CHALLENGE_TEXT</form>');
-    expect(payload).toMatchObject({ status: 'unknown', hasChallengeMarker: true });
-    window.eval(LINUXDO_WEBVIEW_PROBE_SCRIPT);
-    const postMessage = (window as typeof window & { ReactNativeWebView: { postMessage: ReturnType<typeof vi.fn> } })
-      .ReactNativeWebView.postMessage;
-    postMessage.mockClear();
-    document.body.innerHTML = '<header class="d-header"><li class="current-user">PRIVATE_ACCOUNT_TEXT</li></header>';
-    await Promise.resolve();
-    expect(postMessage).toHaveBeenCalledOnce();
-    expect(JSON.parse(postMessage.mock.calls[0][0])).toMatchObject({ status: 'logged-in', hasChallengeMarker: false });
-    document.body.appendChild(document.createElement('div'));
-    await Promise.resolve();
-    expect(postMessage).toHaveBeenCalledOnce();
-    expect(JSON.stringify(postMessage.mock.calls)).not.toContain('PRIVATE_');
+    vi.useFakeTimers();
+    try {
+      const probe = createLinuxDoProbeDocument(
+        '<form id="challenge-form">PRIVATE_CHALLENGE_TEXT</form>',
+        'https://linux.do/latest'
+      );
+      probe.evaluate();
+      expect(probe.messages()[0]).toMatchObject({ status: 'unknown', hasChallengeMarker: true });
+      probe.evaluate();
+      probe.postMessage.mockClear();
+      probe.page.document.body.innerHTML =
+        '<header class="d-header"><li class="current-user">PRIVATE_ACCOUNT_TEXT</li></header>';
+      await Promise.resolve();
+      vi.advanceTimersByTime(120);
+      expect(probe.postMessage).toHaveBeenCalledOnce();
+      expect(probe.messages()[0]).toMatchObject({ status: 'logged-in', hasChallengeMarker: false });
+      probe.page.document.body.appendChild(probe.page.document.createElement('div'));
+      await Promise.resolve();
+      vi.advanceTimersByTime(120);
+      expect(probe.postMessage).toHaveBeenCalledOnce();
+      expect(JSON.stringify(probe.postMessage.mock.calls)).not.toContain('PRIVATE_');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it.each([
@@ -587,10 +804,12 @@ describe('linux.do login WebView probe script', () => {
 
   it('detects Cloudflare managed challenge markers from _cf_chl_opt and #challenge-stage without false positives', () => {
     expect(runLinuxDoLoginProbe('<div id="challenge-stage"></div>')).toMatchObject({ hasChallengeMarker: true });
-    Reflect.set(window, '_cf_chl_opt', { cvId: '3', cType: 'managed' });
-    expect(runLinuxDoLoginProbe('<main>Just a moment</main>')).toMatchObject({ hasChallengeMarker: true });
-    Reflect.set(window, '_cf_chl_opt', null);
-    expect(runLinuxDoLoginProbe('<header class="d-header"><li class="current-user"></li></header>')).toMatchObject({
+    expect(
+      runLinuxDoLoginProbe('<main>Just a moment</main>', { cfChlOpt: { cvId: '3', cType: 'managed' } })
+    ).toMatchObject({ hasChallengeMarker: true });
+    expect(
+      runLinuxDoLoginProbe('<header class="d-header"><li class="current-user"></li></header>', { cfChlOpt: null })
+    ).toMatchObject({
       status: 'logged-in',
       hasChallengeMarker: false
     });

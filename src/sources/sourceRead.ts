@@ -251,6 +251,8 @@ export function getUserReplies(options: UserActivityReadOptions) {
 
 export function getCurrentUserIdentity({
   source,
+  browserFetchIntent,
+  onHomepageUser,
   fetcher,
   discourseAuth,
   nodeSeekAuthenticated,
@@ -265,9 +267,12 @@ export function getCurrentUserIdentity({
   nodeSeekUserAgent?: string;
   signal?: AbortSignal;
   timeoutMs?: number;
+  browserFetchIntent?: NodeSeekOptions['browserFetchIntent'];
+  onHomepageUser?: NonNullable<Parameters<typeof getNodeSeekCurrentUserIdentity>[0]>['onHomepageUser'];
 }): Promise<UserIdentity> {
   if (isDiscourseSource(source)) {
     return getLinuxDoCurrentUserIdentity({
+      browserFetchIntent,
       linuxDoUserAgent: discourseAuth?.userAgent,
       fetcher,
       signal,
@@ -277,6 +282,8 @@ export function getCurrentUserIdentity({
   return dispatchSourceRead(source, {
     nodeseek: () =>
       getNodeSeekCurrentUserIdentity({
+        browserFetchIntent,
+        onHomepageUser,
         authenticated: nodeSeekAuthenticated,
         fetcher,
         nodeSeekUserAgent,

@@ -10,7 +10,29 @@ export type Fetcher = (input: string, init?: RequestInit) => Promise<Response>;
 // Local request metadata, never an upstream field or HTTP header.
 const REQUEST_BEFORE_SEND = Symbol.for('wz.requestBeforeSend');
 const REQUEST_DISPATCH_STATE = Symbol.for('wz.requestDispatchState');
+const UPLOAD_TRANSPORT = Symbol.for('wz.uploadTransport');
 export type RequestDispatchState = { mayHaveSent: boolean };
+export const UPLOAD_SINGLE_SHOT_HEADER = 'X-WZ-Upload-Single-Shot';
+export const DEFAULT_UPLOAD_STALL_TIMEOUT_MS = 20_000;
+export const DEFAULT_UPLOAD_RESPONSE_TIMEOUT_MS = 30_000;
+
+export type UploadProgressPhase = 'preparing' | 'sending' | 'uploading' | 'waiting-response' | 'receiving';
+
+export type UploadProgressEvent = {
+  phase: UploadProgressPhase;
+  loaded?: number;
+  total?: number;
+  fraction?: number;
+  indeterminate: boolean;
+  progressRegressed?: boolean;
+};
+
+export type UploadTransportOptions = {
+  onProgress?: (event: UploadProgressEvent) => void;
+  stallTimeoutMs?: number;
+  responseTimeoutMs?: number;
+};
+
 const DEFINITIVE_HTTP_REJECTION_STATUSES = [400, 401, 403, 404, 405, 413, 415, 422, 429];
 
 export function isDefinitiveHttpRejection(status: unknown) {
@@ -20,7 +42,19 @@ export function isDefinitiveHttpRejection(status: unknown) {
 type GuardedRequestInit = RequestInit & {
   [REQUEST_BEFORE_SEND]?: () => void;
   [REQUEST_DISPATCH_STATE]?: readonly RequestDispatchState[];
+  [UPLOAD_TRANSPORT]?: UploadTransportOptions;
 };
+
+export function withUploadTransport(init: RequestInit, options: UploadTransportOptions): RequestInit {
+  return {
+    ...init,
+    [UPLOAD_TRANSPORT]: options
+  } as RequestInit;
+}
+
+export function uploadTransportFromInit(init: RequestInit | undefined): UploadTransportOptions | undefined {
+  return (init as GuardedRequestInit | undefined)?.[UPLOAD_TRANSPORT];
+}
 
 export function withRequestBeforeSend(
   fetcher: Fetcher,
@@ -52,14 +86,50 @@ export function withRequestBeforeSend(
 export function prepareRequestToSend(init?: RequestInit): RequestInit | undefined {
   if (!init) return init;
   if (init.signal?.aborted) throw new RequestCanceledError();
+  const hasUploadTransport = UPLOAD_TRANSPORT in init;
   const {
     [REQUEST_BEFORE_SEND]: beforeSend,
     [REQUEST_DISPATCH_STATE]: dispatchState,
+    [UPLOAD_TRANSPORT]: _uploadTransport,
     ...transportInit
   } = init as GuardedRequestInit;
+  void _uploadTransport;
   beforeSend?.();
+  if (init.signal?.aborted) throw new RequestCanceledError();
   for (const observer of dispatchState || []) observer.mayHaveSent = true;
-  return beforeSend || dispatchState ? transportInit : init;
+  return beforeSend || dispatchState || hasUploadTransport ? transportInit : init;
+}
+
+export type PreparedDeferredRequest = {
+  init: RequestInit | undefined;
+  commitBeforeSend: () => void;
+};
+
+export function prepareDeferredRequestToSend(init?: RequestInit): PreparedDeferredRequest {
+  if (!init) {
+    return { init, commitBeforeSend: () => undefined };
+  }
+  const signal = init.signal;
+  if (signal?.aborted) throw new RequestCanceledError();
+  const hasUploadTransport = UPLOAD_TRANSPORT in init;
+  const {
+    [REQUEST_BEFORE_SEND]: beforeSend,
+    [REQUEST_DISPATCH_STATE]: dispatchState,
+    [UPLOAD_TRANSPORT]: _uploadTransport,
+    ...transportInit
+  } = init as GuardedRequestInit;
+  void _uploadTransport;
+  beforeSend?.();
+  if (signal?.aborted) throw new RequestCanceledError();
+  return {
+    init: beforeSend || dispatchState || hasUploadTransport ? transportInit : init,
+    commitBeforeSend: () => {
+      if (signal?.aborted) throw new RequestCanceledError();
+      beforeSend?.();
+      if (signal?.aborted) throw new RequestCanceledError();
+      for (const observer of dispatchState || []) observer.mayHaveSent = true;
+    }
+  };
 }
 
 async function isLinuxDoUnauthorizedChallenge(response: Response, signal?: AbortSignal | null) {

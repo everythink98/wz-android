@@ -1,5 +1,5 @@
 import { recordUserInteraction } from '@/platform/network/userPresence';
-import { type ReactNode } from 'react';
+import { type ComponentProps, type ReactNode } from 'react';
 import { Modal, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { ActivityIndicator } from 'react-native-paper';
 import { CircleAlert, X, type LucideIcon } from 'lucide-react-native';
@@ -60,60 +60,66 @@ export function LoginWebViewAction({
 
 export type InlineLoginWebView = { presented: boolean; bottom?: number };
 
-export function LoginWebViewModal({
-  actions,
-  children,
-  error,
-  footer,
-  inline,
-  loading,
-  loadingText,
-  showContentWhileLoading = false,
-  primaryAction,
-  refreshAction,
-  title,
-  subtitle = '',
-  visible,
-  onClose
-}: {
+export type LoginWebViewSurfaceProps = {
   actions?: ReactNode;
+  backAction?: ReactNode;
   children: ReactNode;
+  closeTestID?: string;
+  containerTestID?: string;
+  edges?: ComponentProps<typeof SafeAreaView>['edges'];
   error?: string;
   footer?: ReactNode;
-  inline?: InlineLoginWebView;
+  headerTestID?: string;
   loading: boolean;
   loadingText: string;
-  showContentWhileLoading?: boolean;
   primaryAction?: ReactNode;
   refreshAction?: ReactNode;
-  title: string;
+  showContentWhileLoading?: boolean;
   subtitle?: string;
-  visible: boolean;
+  title: string;
   onClose: () => void;
-}) {
-  const { styles, theme } = useReaderThemeStyles(createLoginWebViewStyles);
+};
 
+export function LoginWebViewSurface({
+  actions,
+  backAction,
+  children,
+  closeTestID,
+  containerTestID,
+  edges,
+  error,
+  footer,
+  headerTestID,
+  loading,
+  loadingText,
+  primaryAction,
+  refreshAction,
+  showContentWhileLoading = false,
+  subtitle = '',
+  title,
+  onClose
+}: LoginWebViewSurfaceProps) {
+  const { styles, theme } = useReaderThemeStyles(createLoginWebViewStyles);
   const loadingBackground = loading && showContentWhileLoading ? { backgroundColor: 'transparent' } : undefined;
-  const page = (
+
+  return (
     <SafeAreaView
-      edges={inline?.bottom !== undefined ? ['top'] : undefined}
+      testID={containerTestID}
+      edges={edges}
       onTouchStart={recordUserInteraction}
-      onTouchMove={recordUserInteraction}
       style={[styles.loginWebViewModal, loadingBackground]}
     >
       <View style={styles.loginWebViewChrome}>
-        <View style={styles.loginWebViewHeader}>
+        <View
+          testID={headerTestID}
+          style={[styles.loginWebViewHeader, backAction ? styles.loginWebViewHeaderWithBack : undefined]}
+        >
+          {backAction}
           <View style={styles.loginWebViewTitleBlock}>
             <Text style={styles.loginWebViewTitle}>{title}</Text>
             {subtitle ? <Text style={styles.loginWebViewSubtitle}>{subtitle}</Text> : null}
           </View>
-          <LoginWebViewAction
-            label="关闭"
-            displayLabel=""
-            icon={X}
-            testID={inline ? 'linuxdo-read-recovery-close' : undefined}
-            onPress={onClose}
-          />
+          <LoginWebViewAction label="关闭" displayLabel="" icon={X} testID={closeTestID} onPress={onClose} />
         </View>
         {actions ? (
           <ScrollView
@@ -155,6 +161,61 @@ export function LoginWebViewModal({
       ) : null}
     </SafeAreaView>
   );
+}
+
+export function LoginWebViewModal({
+  actions,
+  children,
+  error,
+  footer,
+  inline,
+  loading,
+  loadingText,
+  showContentWhileLoading = false,
+  primaryAction,
+  refreshAction,
+  title,
+  subtitle = '',
+  visible,
+  onClose
+}: {
+  actions?: ReactNode;
+  children: ReactNode;
+  error?: string;
+  footer?: ReactNode;
+  inline?: InlineLoginWebView;
+  loading: boolean;
+  loadingText: string;
+  showContentWhileLoading?: boolean;
+  primaryAction?: ReactNode;
+  refreshAction?: ReactNode;
+  title: string;
+  subtitle?: string;
+  visible: boolean;
+  onClose: () => void;
+}) {
+  const { styles, theme } = useReaderThemeStyles(createLoginWebViewStyles);
+
+  const loadingBackground = loading && showContentWhileLoading ? { backgroundColor: 'transparent' } : undefined;
+  const page = (
+    <LoginWebViewSurface
+      actions={actions}
+      closeTestID={inline ? 'linuxdo-read-recovery-close' : undefined}
+      edges={inline?.bottom !== undefined ? ['top'] : undefined}
+      error={error}
+      footer={footer}
+      loading={loading}
+      loadingText={loadingText}
+      primaryAction={primaryAction}
+      refreshAction={refreshAction}
+      showContentWhileLoading={showContentWhileLoading}
+      subtitle={subtitle}
+      title={title}
+      onClose={onClose}
+    >
+      {children}
+    </LoginWebViewSurface>
+  );
   if (inline) {
     const presented = visible && inline.presented;
     return (
@@ -171,6 +232,7 @@ export function LoginWebViewModal({
   return (
     <Modal
       visible={visible}
+      hardwareAccelerated
       transparent={showContentWhileLoading}
       backdropColor={showContentWhileLoading ? undefined : theme.surface}
       animationType="slide"

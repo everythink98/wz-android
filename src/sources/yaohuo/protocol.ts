@@ -5,9 +5,9 @@ import { sourceCatalog } from '@/domain/forum/sourceCatalog';
 export const YAOHUO_BASE_URL: string = sourceCatalog.yaohuo.baseUrl;
 export const YAOHUO_LOGIN_URL = `${YAOHUO_BASE_URL}/waplogin.aspx?siteid=1000`;
 
-export function isYaohuoLoginUrl(value: string) {
+export function isYaohuoLoginUrl(value: string, baseUrl?: string) {
   try {
-    const actual = new URL(value);
+    const actual = new URL(value, baseUrl);
     const expected = new URL(YAOHUO_LOGIN_URL);
     if (!isYaohuoRequestUrl(actual.href) || actual.pathname.toLowerCase() !== expected.pathname) return false;
     const siteIds = [...actual.searchParams].filter(([name]) => name.toLowerCase() === 'siteid');
@@ -15,6 +15,17 @@ export function isYaohuoLoginUrl(value: string) {
   } catch {
     return false;
   }
+}
+
+export function isYaohuoLoginRedirect(response: Response, requestUrl: string) {
+  const location = response.headers.get('location');
+  const from = response.url || requestUrl;
+  return Boolean(
+    [301, 302, 303, 307, 308].includes(response.status) &&
+    location &&
+    isYaohuoRequestUrl(from) &&
+    isYaohuoLoginUrl(location, from)
+  );
 }
 export const YAOHUO_BBS_REFERER = `${YAOHUO_BASE_URL}/bbs/`;
 export const YAOHUO_CATEGORIES: Category[] = [
@@ -189,6 +200,24 @@ export function matchesYaohuoParameter(params: URLSearchParams, name: string, va
   return (optional && values.length === 0) || (values.length === 1 && values[0] === value);
 }
 
+export function parseYaohuoAllowedFileExtensions(scope: Pick<ReturnType<typeof parseHtml>, 'querySelector'>) {
+  const dynamicInput = scope.querySelector('input[type="file"][name="book_file"]');
+  const fileInput = dynamicInput ?? scope.querySelector('input[type="file"]');
+  const extensions = (fileInput?.getAttribute('accept') || '')
+    .split(',')
+    .map((value) => value.trim().replace(/^\./, '').toLowerCase())
+    .filter(Boolean);
+  if (!dynamicInput && fileInput?.getAttribute('id') === 'multiFileSelect' && extensions.length) {
+    // file-common.js builds the named input from a newer list than the initial picker.
+    const reconciled = extensions.filter((extension) => extension !== 'wma' && extension !== 'doc');
+    for (const extension of ['md', 'py', 'xlsx']) {
+      if (!reconciled.includes(extension)) reconciled.push(extension);
+    }
+    return reconciled;
+  }
+  return [...new Set(extensions)];
+}
+
 export function hasYaohuoRequiresCaptchaScript(root: ReturnType<typeof parseHtml>) {
   return root.querySelectorAll('script').some((script) => {
     if (script.closest('.bbscontent, .recontent, blockquote')) return false;
@@ -211,6 +240,13 @@ export function yaohuoReplyForm(
     try {
       const action = new URL(requireYaohuoRequestUrl(form.getAttribute('action') || '', baseUrl));
       const fields = new URLSearchParams();
+      const topicAuthorControls = form.querySelectorAll('[name="sendmsg"]');
+      const topicAuthorControl = topicAuthorControls[0];
+      const canNotifyTopicAuthor =
+        topicAuthorControls.length === 1 &&
+        topicAuthorControl?.getAttribute('type')?.toLowerCase() === 'checkbox' &&
+        topicAuthorControl.getAttribute('value') === '1' &&
+        !topicAuthorControl.hasAttribute('disabled');
       for (const input of form.querySelectorAll('input[type="hidden"][name]')) {
         const name = input.getAttribute('name');
         if (name && !input.hasAttribute('disabled')) fields.append(name, input.getAttribute('value') || '');
@@ -247,7 +283,7 @@ export function yaohuoReplyForm(
             Boolean(fields.get('touserid') && fields.get('touserid') !== '0'))
       )
         return [];
-      return [{ action, fields }];
+      return [{ action, fields, canNotifyTopicAuthor }];
     } catch {
       return [];
     }

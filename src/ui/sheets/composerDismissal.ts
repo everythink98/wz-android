@@ -31,7 +31,8 @@ export function createComposerDismissal() {
     close(
       save: ((signal: AbortSignal) => Promise<unknown>) | undefined,
       commit: () => void,
-      useConfirmedDraft = false
+      useConfirmedDraft = false,
+      onStart?: () => void
     ) {
       if (currentRequest()) return;
       const request: Request = {
@@ -39,6 +40,7 @@ export function createComposerDismissal() {
         next: phase.kind === 'failed' && (!phase.edited || useConfirmedDraft) ? phase.next : undefined
       };
       publish({ kind: 'saving', request });
+      onStart?.();
       const saved = () => {
         if (currentRequest() !== request) return;
         publish({ kind: 'saved', request });

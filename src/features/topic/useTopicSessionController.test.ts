@@ -218,7 +218,7 @@ describe('topic local session helpers', () => {
   const initial = {
     scope: 'linuxdo:1:alice',
     mode: { kind: 'reply', intent: { kind: 'closed' } },
-    reply: { content: 'reply draft', face: 'face', polls: [] }
+    reply: { content: 'reply draft', face: 'face', polls: [], files: [] }
   } satisfies Parameters<typeof transitionReplyComposer>[0];
 
   it('keeps an existing draft when a floor reply is opened and closed', () => {
@@ -239,8 +239,15 @@ describe('topic local session helpers', () => {
     expect(transitionReplyComposer(initial, { type: 'complete-submission' }).reply).toEqual({
       content: '',
       face: '',
-      polls: []
+      polls: [],
+      files: []
     });
+  });
+  it('keeps files staged for a topic reply when a floor reply is sent first', () => {
+    const files = [{ uri: 'file:///draft.txt', name: 'draft.txt', size: 5, mimeType: 'text/plain' }];
+    const staged = { ...initial, reply: { ...initial.reply, files } };
+    const floor = transitionReplyComposer(staged, { type: 'reply-to-floor', target: floorTarget });
+    expect(transitionReplyComposer(floor, { type: 'complete-submission' }).reply.files).toBe(files);
   });
   it('recovers poll choices even when the last confirmed edit text still matches the published reply', () => {
     const editing = transitionReplyComposer(initial, { type: 'edit', target: editTarget });

@@ -39,11 +39,10 @@ jest.mock('react-native-reanimated', () => ({
 const sites = ['nodeseek', 'linuxdo', 'yaohuo'] as const;
 const observe = () => {};
 type Rendered = Awaited<ReturnType<typeof render>>;
-async function editor(view: Rendered, source: TopicCreationSource) {
+async function editor(view: Rendered) {
   await waitFor(() => expect(view.getByLabelText('帖子标题')).toBeTruthy());
   // Deliver the Native stack's appearance event; RNTL does not execute its animation.
   await fireEvent(view.getByLabelText('帖子标题'), 'appear');
-  if (source === 'yaohuo') return null;
   await waitFor(() => expect(view.getByTestId('structured-composer-webview')).toBeTruthy());
   await fireEvent(view.getByTestId('structured-composer-webview'), 'loadEnd');
   const serialized = view
@@ -65,7 +64,6 @@ function snapshot(markdown: string, revision = 1) {
   return { markdown, revision, mode: 'rich', isEmpty: false, validationIssues: [], pendingNodeSeekPolls: [] };
 }
 async function respondToSnapshot(view: Rendered, current: Awaited<ReturnType<typeof editor>>, body: string) {
-  if (!current) return;
   const request = composerHostMessages(view).findLast((message) => message.type === 'REQUEST_SNAPSHOT');
   expect(request).toBeDefined();
   await act(() => current.send('SNAPSHOT', { requestId: request!.payload.requestId, snapshot: snapshot(body) }));
@@ -119,9 +117,8 @@ describe('large topic drafts through production create and edit screens', () => 
       try {
         await waitFor(() => expect(view.getByText('打开测试发帖')).toBeTruthy());
         await fireEvent.press(view.getByText('打开测试发帖'));
-        const old = await editor(view, source);
-        if (old) await act(() => old.send('SNAPSHOT', { snapshot: snapshot(body) }));
-        else await fireEvent.changeText(view.getByLabelText('帖子正文'), body);
+        const old = await editor(view);
+        await act(() => old.send('SNAPSHOT', { snapshot: snapshot(body) }));
         for (let index = 0; index < 100; index++)
           await fireEvent.changeText(view.getByLabelText('帖子标题'), `压力草稿标题 ${index}`);
         await fireEvent.press(view.getByLabelText('返回'));
@@ -129,15 +126,14 @@ describe('large topic drafts through production create and edit screens', () => 
         await waitFor(() => expect(view.getByText('打开测试发帖')).toBeTruthy());
         expect((await loadTopicDraft(source, identity(source)))?.body).toBe(body);
         await fireEvent.press(view.getByText('打开测试发帖'));
-        const current = await editor(view, source);
+        const current = await editor(view);
         expect(view.getByLabelText('帖子标题').props.value).toBe('压力草稿标题 99');
         if (old)
           await act(() => {
             for (let index = 0; index < 100; index++) old.send('SNAPSHOT', { snapshot: snapshot('STALE', index + 2) });
           });
         expect((await loadTopicDraft(source, identity(source)))?.body).toBe(body);
-        if (current) expect(current.initial).toBe(body);
-        else expect(view.getByLabelText('帖子正文').props.value).toBe(body);
+        expect(current.initial).toBe(body);
         for (let attempt = 0; attempt < 2; attempt++) {
           const before = current
             ? composerHostMessages(view).filter((message) => message.type === 'REQUEST_SNAPSHOT').length
@@ -217,9 +213,8 @@ describe('large topic drafts through production create and edit screens', () => 
       try {
         await waitFor(() => expect(view.getByText('编辑测试主帖')).toBeTruthy());
         await fireEvent.press(view.getByText('编辑测试主帖'));
-        let current = await editor(view, source);
-        if (current) expect(current.initial).toBe(body);
-        else expect(view.getByLabelText('帖子正文').props.value).toBe(body);
+        let current = await editor(view);
+        expect(current.initial).toBe(body);
         for (let index = 0; index < 100; index++)
           await fireEvent.changeText(view.getByLabelText('帖子标题'), `保留原文编辑标题 ${index}`);
         for (let attempt = 0; attempt < 2; attempt++) {
@@ -247,7 +242,7 @@ describe('large topic drafts through production create and edit screens', () => 
             await waitFor(() => expect(view.getByText('编辑测试主帖')).toBeTruthy());
             const old = current;
             await fireEvent.press(view.getByText('编辑测试主帖'));
-            current = await editor(view, source);
+            current = await editor(view);
             if (old)
               await act(() => {
                 for (let index = 0; index < 100; index++)
@@ -255,8 +250,7 @@ describe('large topic drafts through production create and edit screens', () => 
               });
             expect((await loadTopicDraft(source, identity, 'edit:123'))?.body).toBe(body);
             expect(view.getByLabelText('帖子标题').props.value).toBe('保留原文编辑标题 99');
-            if (current) expect(current.initial).toBe(body);
-            else expect(view.getByLabelText('帖子正文').props.value).toBe(body);
+            expect(current.initial).toBe(body);
           }
         }
         await waitFor(() => expect(view.getByText('编辑测试主帖')).toBeTruthy());

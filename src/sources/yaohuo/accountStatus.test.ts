@@ -53,7 +53,7 @@ describe('Yaohuo account status', () => {
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
 
-  it('stops after one profile read when it supplies the missing nickname', async () => {
+  it.each([false, true])('only reads a missing nickname when required (identityOnly: %s)', async (identityOnly) => {
     const fetcher = vi.fn(async (input: string) => {
       if (input === 'https://www.yaohuo.me/wapindex.aspx?sid=-2') {
         return new Response(
@@ -71,24 +71,32 @@ describe('Yaohuo account status', () => {
     const result = await readYaohuoAccountStatus({
       fetcher,
       readManagedCookieHeader,
-      signal: new AbortController().signal
+      signal: new AbortController().signal,
+      identityOnly
     });
 
     expect(result).toMatchObject({
       failed: false,
       session: {
-        currentUser: {
-          id: '7',
-          username: '火友',
-          displayName: '火友',
-          avatar: 'https://www.yaohuo.me/album/upload/7.jpg'
-        }
+        status: 'logged-in',
+        currentUser: identityOnly
+          ? { id: '7', username: '7' }
+          : {
+              id: '7',
+              username: '火友',
+              displayName: '火友',
+              avatar: 'https://www.yaohuo.me/album/upload/7.jpg'
+            }
       }
     });
-    expect(fetcher.mock.calls.map(([input]) => input)).toEqual([
-      'https://www.yaohuo.me/wapindex.aspx?sid=-2',
-      'https://www.yaohuo.me/bbs/userinfo.aspx?touserid=7&siteid=1000'
-    ]);
+    expect(fetcher.mock.calls.map(([input]) => input)).toEqual(
+      identityOnly
+        ? ['https://www.yaohuo.me/wapindex.aspx?sid=-2']
+        : [
+            'https://www.yaohuo.me/wapindex.aspx?sid=-2',
+            'https://www.yaohuo.me/bbs/userinfo.aspx?touserid=7&siteid=1000'
+          ]
+    );
   });
 
   it('uses only the first topic page as the final nickname fallback', async () => {

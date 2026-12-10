@@ -5,6 +5,7 @@ const native = vi.hoisted(() => ({
   storage: new Map<string, string>(),
   write: vi.fn(async (_key: string, _value: string) => undefined),
   channel: vi.fn(async () => undefined),
+  getChannel: vi.fn<() => Promise<{ importance: number } | null>>(async () => null),
   present: vi.fn(async (identifier: string) => identifier),
   dismiss: vi.fn(async (_identifier: string) => undefined)
 }));
@@ -22,9 +23,10 @@ vi.mock('react-native', () => ({
 vi.mock('expo-background-task', () => ({}));
 vi.mock('expo-task-manager', () => ({}));
 vi.mock('expo-notifications', () => ({
-  AndroidImportance: { DEFAULT: 'default' },
+  AndroidImportance: { DEFAULT: 5, NONE: 2 },
   AndroidNotificationVisibility: { PRIVATE: 'private' },
   getPermissionsAsync: async () => ({ granted: true }),
+  getNotificationChannelAsync: native.getChannel,
   setNotificationChannelAsync: native.channel
 }));
 
@@ -123,6 +125,15 @@ const chatPage = (messages: (ReturnType<typeof chatMessage> & { thread_id?: numb
 const forumNotifications = (
   ...notifications: { id: number; notification_type: number; data?: object; created_at?: string }[]
 ) => Response.json({ notifications, total_rows_notifications: notifications.length });
+
+it('skips inbox requests when the Android message channel is disabled for an otherwise enabled account', async () => {
+  await seedChatDelivery();
+  native.getChannel.mockResolvedValueOnce({ importance: 2 });
+  const fetcher = vi.fn<Fetcher>();
+  expect(await runChatDelivery(fetcher)).toMatchObject({ status: 'success', delivered: 0, failedSources: 0 });
+  expect(fetcher).not.toHaveBeenCalled();
+  expect(native.present).not.toHaveBeenCalled();
+});
 
 it.each(['old', 'deleted'] as const)(
   'rechecks the %s thread message after the notice disappears and native presentation fails',

@@ -258,7 +258,7 @@ describe('topic action state patches', () => {
     expect(discourseBookmarkIdFromActionResult({ success: true })).toBeUndefined();
   });
 
-  it('marks a submitted poll vote locally', () => {
+  it('marks a submitted Yaohuo poll vote without inventing its previous vote count', () => {
     const next = applyPollVoteToTopic(
       {
         ...topic,
@@ -290,7 +290,7 @@ describe('topic action state patches', () => {
         voted: true,
         options: [
           { id: '7', label: 'A', count: 1, selected: false },
-          { id: '8', label: 'B', count: 1, selected: true }
+          { id: '8', label: 'B', selected: true }
         ]
       }
     ]);
@@ -419,8 +419,7 @@ describe('topic action state patches', () => {
       },
       {
         pollId: '2443',
-        optionIds: ['71', '72'],
-        preserveUnknownCounts: true
+        optionIds: ['71', '72']
       }
     );
 

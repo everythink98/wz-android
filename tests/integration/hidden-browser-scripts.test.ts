@@ -1389,15 +1389,16 @@ describe('hidden browser fetch scripts', () => {
       expect(message).not.toContain('private site content');
       const payload = JSON.parse(message);
       expect(payload).toMatchObject({ type: 'linuxdo-browser-fetch', id: 9, challenge: false });
-      const fetcher = vi.fn(async (url: string) =>
-        url.endsWith('/latest')
-          ? forumBrowserResponse(payload.body, false)
-          : Response.json(
-              url.endsWith('/site.json')
-                ? { categories: [{ id: 4, name: '技术', permission: 1 }] }
-                : { current_user: { id: 1, trust_level: 2 } }
-            )
-      );
+      const fetcher = vi.fn(async (url: string) => {
+        if (url.endsWith('/latest')) return forumBrowserResponse(payload.body, false, undefined, url);
+        const response = Response.json(
+          url.endsWith('/site.json')
+            ? { categories: [{ id: 4, name: '技术', permission: 1 }] }
+            : { current_user: { id: 1, trust_level: 2 } }
+        );
+        Object.defineProperty(response, 'url', { value: url, configurable: true });
+        return response;
+      });
       await expect(loadLinuxDoTopicCreationContext({ fetcher, userAgent: 'test' })).resolves.toMatchObject({
         titleMin: 6,
         titleMax: 255,

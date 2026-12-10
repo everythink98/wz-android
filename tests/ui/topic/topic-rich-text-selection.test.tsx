@@ -389,73 +389,80 @@ it('opens the V2EX user from a mention and the exact reply from its compiled inl
   expect(onOpenTopic).toHaveBeenCalledTimes(1);
 });
 
-it('reports only visible production content floors after layout and pauses while an editor covers the list', async () => {
-  jest.useFakeTimers({ doNotFake: ['performance'] });
-  let clock = 0;
-  const send = jest.fn<Parameters<typeof createDiscourseReadingRuntime>[0]['send']>(async () => undefined);
-  const reading = createDiscourseReadingRuntime({
-    queryClient: new QueryClient({ defaultOptions: { queries: { gcTime: Infinity } } }),
-    scope: () => 'alice',
-    send,
-    now: () => clock
-  });
-  const topic = prepareTopicContent({
-    ...selectionTopic,
-    id: '42',
-    source: 'linuxdo',
-    contentHtml: '<p>opening body</p><pre>opening code</pre>',
-    replyCount: 100,
-    replies: [2, 100].map((floor) =>
-      prepareReplyContent(
-        { author: 'reader', floor, commentId: floor, contentHtml: `<p>reply ${floor}</p>`, createdAt: '' },
-        'linuxdo'
+it.each(['text', 'poll'] as const)(
+  'reports visible %s opening and reply floors only after layout and pauses under the editor',
+  async (opening) => {
+    jest.useFakeTimers({ doNotFake: ['performance'] });
+    let clock = 0;
+    const send = jest.fn<Parameters<typeof createDiscourseReadingRuntime>[0]['send']>(async () => undefined);
+    const reading = createDiscourseReadingRuntime({
+      queryClient: new QueryClient({ defaultOptions: { queries: { gcTime: Infinity } } }),
+      scope: () => 'alice',
+      send,
+      now: () => clock
+    });
+    const topic = prepareTopicContent({
+      ...selectionTopic,
+      id: '42',
+      source: 'linuxdo',
+      contentHtml:
+        opening === 'poll'
+          ? '<forum-discourse-poll name="choice"></forum-discourse-poll>'
+          : '<p>opening body</p><pre>opening code</pre>',
+      polls: opening === 'poll' ? [{ name: 'choice', options: [{ id: 'a', label: 'A' }] }] : [],
+      replyCount: 100,
+      replies: [2, 100].map((floor) =>
+        prepareReplyContent(
+          { author: 'reader', floor, commentId: floor, contentHtml: `<p>reply ${floor}</p>`, createdAt: '' },
+          'linuxdo'
+        )
       )
-    )
-  });
-  const tree = (paused = false) => (
-    <QueryTestWrapper>
-      <ProductionContentList topic={topic} quotedReplies={{}} readingRuntime={reading} readingPaused={paused} />
-    </QueryTestWrapper>
-  );
-  try {
-    const view = await render(tree());
-    const visible = () =>
-      mockReadingList.data.flatMap((item, index) =>
-        [1, 100].includes(topicListReadingFloor(item) || 0) ? [{ item, index, isViewable: true }] : []
-      );
-    await act(async () => {
-      mockReadingList.onViewableItemsChanged({ viewableItems: visible() });
     });
-    await act(async () => {
-      clock += 1000;
-      await jest.advanceTimersByTimeAsync(1000);
-    });
-    expect(send).not.toHaveBeenCalled();
-    await act(async () => mockReadingList.onLoad());
-    await act(async () => {
-      clock += 1000;
-      await jest.advanceTimersByTimeAsync(1000);
-    });
-    expect(send).toHaveBeenCalledWith(
-      expect.objectContaining({ topicTime: 1000, timings: { 1: 1000, 100: 1000 } }),
-      'alice',
-      expect.anything(),
-      expect.anything()
+    const tree = (paused = false) => (
+      <QueryTestWrapper>
+        <ProductionContentList topic={topic} quotedReplies={{}} readingRuntime={reading} readingPaused={paused} />
+      </QueryTestWrapper>
     );
-    expect(reading.state()['42'].readPosts[2]).toBeUndefined();
-    await view.rerender(tree(true));
-    const before = send.mock.calls.length;
-    await act(async () => {
-      clock += 10000;
-      await jest.advanceTimersByTimeAsync(10000);
-    });
-    expect(send).toHaveBeenCalledTimes(before);
-    await view.unmount();
-  } finally {
-    reading.dispose();
-    jest.useRealTimers();
+    try {
+      const view = await render(tree());
+      const visible = () =>
+        mockReadingList.data.flatMap((item, index) =>
+          [1, 100].includes(topicListReadingFloor(item) || 0) ? [{ item, index, isViewable: true }] : []
+        );
+      await act(async () => {
+        mockReadingList.onViewableItemsChanged({ viewableItems: visible() });
+      });
+      await act(async () => {
+        clock += 1000;
+        await jest.advanceTimersByTimeAsync(1000);
+      });
+      expect(send).not.toHaveBeenCalled();
+      await act(async () => mockReadingList.onLoad());
+      await act(async () => {
+        clock += 1000;
+        await jest.advanceTimersByTimeAsync(1000);
+      });
+      expect(send).toHaveBeenCalledWith(
+        expect.objectContaining({ topicTime: 1000, timings: { 1: 1000, 100: 1000 } }),
+        'alice',
+        expect.anything(),
+        expect.anything()
+      );
+      expect(reading.state()['42'].readPosts[2]).toBeUndefined();
+      await view.rerender(tree(true));
+      const before = send.mock.calls.length;
+      await act(async () => {
+        clock += 10000;
+        await jest.advanceTimersByTimeAsync(10000);
+      });
+      expect(send).toHaveBeenCalledTimes(before);
+      await view.unmount();
+    } finally {
+      reading.dispose();
+      jest.useRealTimers();
+    }
   }
-});
+);
 
 it('waits for actual pixels before recording an image-only visible content row', async () => {
   jest.useFakeTimers({ doNotFake: ['performance'] });
@@ -473,7 +480,7 @@ it('waits for actual pixels before recording an image-only visible content row',
     source: 'linuxdo',
     replyCount: 0,
     replies: [],
-    contentHtml: '<img src="https://images.invalid/reading.png" width="100" height="100">'
+    contentHtml: '<img src="https://images.invalid/reading.png" width="100" height="100" alt="晚霞">'
   });
   try {
     const view = await render(
@@ -665,6 +672,13 @@ function ProductionContentList({
         ...inactivePostInteractionActions(),
         actionBusy: false,
         replyImageUploading: false,
+        replyUploadProgress: undefined,
+        replyUploadUncertain: false,
+        uploadReplyVideoMarkup: unexpected,
+        pickReplyFiles: unexpected,
+        loadReplyEmoji: async () => [],
+        searchReplyMentions: async () => [],
+        cancelReplyUpload: () => undefined,
         decisionFor: () => ({ allowed: false, reason: 'login-required' }),
         bookmarkOnDiscourseSite: unexpected,
         collectOnNodeSeekSite: unexpected,

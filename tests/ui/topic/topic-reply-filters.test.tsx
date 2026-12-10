@@ -1008,6 +1008,13 @@ function TopicFilterHarness({
     ...inactivePostInteractionActions(),
     actionBusy: false,
     replyImageUploading: false,
+    replyUploadProgress: undefined,
+    replyUploadUncertain: false,
+    uploadReplyVideoMarkup: async () => undefined,
+    pickReplyFiles: async () => undefined,
+    loadReplyEmoji: async () => [],
+    searchReplyMentions: async () => [],
+    cancelReplyUpload: () => undefined,
     bookmarkOnDiscourseSite: async () => onDiscourseBookmark(),
     collectOnNodeSeekSite: async () => undefined,
     decisionFor: decisionForOverride || decisionFor,
@@ -3065,6 +3072,7 @@ describe('Topic reply filters', () => {
     'inactive route',
     'interrupted native scroll',
     'bottom clamp',
+    'cached startup scroll',
     'already aligned',
     'projected position',
     'late row layout'
@@ -3079,13 +3087,15 @@ describe('Topic reply filters', () => {
     let timestamp = 0;
     let precedingHeightChange = 0;
     let targetMeasured = change !== 'late row layout';
+    const cachedStartup = change === 'cached startup scroll';
+    const shortTail = change === 'bottom clamp' || cachedStartup;
     const layouts = () => {
       let y = 0;
       return lastFlashListItemKeys.map((_, index) => {
         const height =
           !targetMeasured && index === lastReplyListIndex(2)
             ? 0
-            : change === 'bottom clamp' && index >= lastReplyListIndex(2)
+            : shortTail && index >= lastReplyListIndex(2)
               ? 100
               : 900 + (index === 0 ? precedingHeightChange : 0);
         const layout = { x: 0, y, width: 320, height, isHeightMeasured: height > 0 };
@@ -3119,6 +3129,8 @@ describe('Topic reply filters', () => {
           return { data: lastFlashListProps.data, horizontal: false };
         },
         firstItemOffset: 0,
+        isInitialScrollComplete: !cachedStartup,
+        getInitialScrollIndex: () => lastFlashListProps.initialScrollIndex,
         getDataLength: () => lastFlashListProps.data.length,
         getDataKey: (index: number) => lastFlashListItemKeys[index],
         getIsFirstLayoutComplete: () => true,
@@ -3172,7 +3184,10 @@ describe('Topic reply filters', () => {
           });
         });
       }
+      if (cachedStartup) await act(() => hook.result.current.applyInitialScrollIndex());
       await act(() => lastFlashListProps.onLoad({ elapsedTimeInMs: 0 }));
+      const issuedTarget = pendingNativeTarget;
+      if (cachedStartup) await act(() => hook.result.current.applyInitialScrollIndex());
       if (change === 'already aligned') {
         expect(positioned).toHaveBeenCalledTimes(1);
         await view.rerender(tree(2, 2));
@@ -3220,8 +3235,10 @@ describe('Topic reply filters', () => {
         )?.backgroundColor
       ).toBeUndefined();
       await act(() => {
-        nativeOffset = Math.max(0, Math.min(manager.getMaxScrollOffset(), pendingNativeTarget));
-        if (hook.result.current.acceptScrollOffset(nativeOffset, ++timestamp, manager.getMaxScrollOffset())) {
+        // The native bounds include the footer, while the index command clamps to the data rows.
+        const nativeMax = manager.getMaxScrollOffset() + (cachedStartup ? 800 : 0);
+        nativeOffset = Math.max(0, Math.min(nativeMax, cachedStartup ? issuedTarget : pendingNativeTarget));
+        if (hook.result.current.acceptScrollOffset(nativeOffset, ++timestamp, nativeMax)) {
           logicalOffset = nativeOffset;
           lastFlashListProps.onScroll({
             nativeEvent: { ...replyListDragEvent.nativeEvent, contentOffset: { x: 0, y: nativeOffset } }
@@ -3231,7 +3248,7 @@ describe('Topic reply filters', () => {
       const headerY = layouts()[targetIndex].y - nativeOffset;
       expect(headerY).toBeGreaterThanOrEqual(0);
       expect(headerY).toBeLessThan(800);
-      if (change === 'bottom clamp') expect(headerY).toBeGreaterThan(0);
+      if (shortTail) expect(headerY).toBeGreaterThan(0);
       if (change === 'late row layout') {
         expect(positioned).not.toHaveBeenCalled();
         await act(() => {
@@ -8203,7 +8220,7 @@ describe('Topic reply filters', () => {
         )
       ).toBe(true);
       if (delayedInteraction === 'idle') {
-        expect(hook.result.current.endScrollInteraction('drag', 2)).toBe(true);
+        expect(hook.result.current.endScrollInteraction('drag', 2)).toBe('sync');
       }
     }
     const settleCorrection = () => {
@@ -8386,7 +8403,7 @@ describe('Topic reply filters', () => {
       nativeScrollDelta = 0;
       expect(nativeScroll(screenOffset, timestamp++)).toBe(true);
       expect(anchorScreenY()).toBe(initialScreenY);
-      expect(hook.result.current.endScrollInteraction('drag', timestamp)).toBe(true);
+      expect(hook.result.current.endScrollInteraction('drag', timestamp)).toBe('sync');
       return;
     }
     settleCorrection();
@@ -8451,15 +8468,15 @@ describe('Topic reply filters', () => {
       expect(hook.result.current.beginScrollInteraction('drag', 300, screenOffset, nativeAnchor.stamp())).toBe(true);
       hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
       // Android cancels the old fling after BeginDrag and emits its End with a newer timestamp.
-      expect(hook.result.current.endScrollInteraction('momentum', 301)).toBe(false);
-      expect(hook.result.current.endScrollInteraction('drag', 299)).toBe(false);
+      expect(hook.result.current.endScrollInteraction('momentum', 301)).toBe('ignore');
+      expect(hook.result.current.endScrollInteraction('drag', 299)).toBe('ignore');
       expect(hook.result.current.beginScrollInteraction('momentum', 302)).toBe(false);
       prefixExpansion = 60;
       settleCorrection();
       expect(
         hook.result.current.acceptScrollOffset(offset + 32, 303, manager.getMaxScrollOffset(), nativeAnchor.stamp())
       ).toBe(true);
-      expect(hook.result.current.endScrollInteraction('drag', 304)).toBe(true);
+      expect(hook.result.current.endScrollInteraction('drag', 304)).toBe('sync');
       return;
     }
     if (firstVisibleType === 'zero-distance') {
@@ -8516,9 +8533,9 @@ describe('Topic reply filters', () => {
           true
         );
         hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
-        expect(hook.result.current.endScrollInteraction('drag', 299)).toBe(false);
+        expect(hook.result.current.endScrollInteraction('drag', 299)).toBe('ignore');
         expect(hook.result.current.beginScrollInteraction('drag', 298)).toBe(false);
-        expect(hook.result.current.endScrollInteraction('drag', 302)).toBe(true);
+        expect(hook.result.current.endScrollInteraction('drag', 302)).toBe('sync');
         earlierExpansion = 80;
         settleCorrection();
       }

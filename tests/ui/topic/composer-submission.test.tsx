@@ -1,9 +1,10 @@
-import { nativeHostMocks, getNativeAnimatedStyle } from '../nativeHostMocks';
+import '../nativeHostMocks';
 import { composerHostMessages } from '../composerHostMessages';
 import { Alert } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { beforeEach, afterEach, describe, expect, it, jest } from '@jest/globals';
-import { cleanup } from '@testing-library/react-native';
+import * as DocumentPicker from 'expo-document-picker';
+import { cleanup, within } from '@testing-library/react-native';
 import { act, fireEvent, render, waitFor } from '../render';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { appQueryClient } from '@/platform/query/serverState';
@@ -27,8 +28,19 @@ jest.mock('react-native-reanimated', () => ({
   useAnimatedReaction: () => {}
 }));
 // This owner tests the production submission wiring, not native sheet geometry.
+jest.mock('@/ui/hooks/useKeyboardHandoff', () => {
+  const settled = async () => undefined;
+  return { useKeyboardHandoff: () => settled };
+});
 jest.mock('@/platform/network/managedCookies', () => ({
   readManagedCookieHeader: async () => ({ status: 'ok', header: 'sidyaohuo=synthetic' })
+}));
+jest.mock('expo-document-picker', () => ({ getDocumentAsync: jest.fn() }));
+jest.mock('@/features/topic/replyAttachmentFiles', () => ({
+  stageReplyAttachmentFile: async (asset: { uri: string; name: string; mimeType: string; size: number }) => asset,
+  assertReplyAttachmentFiles: () => {},
+  reclaimOrphanedReplyFiles: () => {},
+  removeReplyAttachmentFiles: () => {}
 }));
 jest.mock('react-native-safe-area-context', () => ({
   ...jest.requireActual<typeof import('react-native-safe-area-context')>('react-native-safe-area-context'),
@@ -107,6 +119,14 @@ async function submit(
   validationIssues: { code: string; message: string }[] = []
 ) {
   await fireEvent.press(view.getByLabelText(label));
+  await answerSubmissionSnapshot(view, markdown, revision, validationIssues);
+}
+async function answerSubmissionSnapshot(
+  view: Rendered,
+  markdown = COMPOSER_DRAFT,
+  revision = 1,
+  validationIssues: { code: string; message: string }[] = []
+) {
   const request = composerHostMessages(view).findLast((message) => message.type === 'REQUEST_SNAPSHOT');
   expect(request).toBeDefined();
   await bridge(view, 'SNAPSHOT', {
@@ -126,6 +146,28 @@ function editWithoutSnapshot(view: Rendered, markdown: string) {
   editorDocuments.set(view, {
     ...document,
     snapshot: { ...document.snapshot, revision: document.snapshot.revision + 1, markdown, isEmpty: !markdown.trim() }
+  });
+}
+async function showYaohuoReplyToolbar(view: Rendered) {
+  await bridge(view, 'TOOLBAR_STATE', {
+    state: {
+      mode: 'rich',
+      builder: null,
+      heading: 0,
+      bold: false,
+      italic: false,
+      underline: false,
+      strike: false,
+      code: false,
+      codeBlock: false,
+      blockquote: false,
+      bulletList: false,
+      orderedList: false,
+      taskList: false,
+      table: false,
+      link: false,
+      imageBusy: false
+    }
   });
 }
 function sheetOpen(view: Rendered) {
@@ -194,15 +236,7 @@ describe('composer submission through the production controller and sheet', () =
     });
     await fireEvent.press(view.getByText('填入测试草稿'));
     await fireEvent.press(view.getByText('打开测试回复'));
-    if (source === 'yaohuo') {
-      const panel = view.getByTestId('composer-bottom-sheet');
-      expect(nativeHostMocks.textInput.focus).not.toHaveBeenCalled();
-      await fireEvent(view.getByTestId('composer-bottom-sheet-content'), 'layout', {
-        nativeEvent: { layout: { x: 0, y: 0, width: 360, height: 320 } }
-      });
-      await waitFor(() => expect(nativeHostMocks.textInput.focus).toHaveBeenCalled());
-      expect(getNativeAnimatedStyle(panel).opacity).toBe(1);
-    } else await ready(view);
+    await ready(view);
     return { view, transport };
   }
   async function openMessage(
@@ -363,14 +397,12 @@ describe('composer submission through the production controller and sheet', () =
     )
   )('$source retains the draft after $outcome and permits an explicit retry', async ({ source, outcome }) => {
     const { view, transport } = await open(source, outcome);
-    if (source === 'yaohuo') await fireEvent.press(view.getByLabelText('发送回复'));
-    else await submit(view);
+    await submit(view);
     await waitFor(() => expect(view.getByTestId('composer-proof-notice').props.children).not.toBe(''));
     expect(composerProofState(view)).toEqual({ visible: true, content: COMPOSER_DRAFT, busy: false });
     expect(transport.requests).toHaveLength(1);
     transport.outcome = 'success';
-    if (source === 'yaohuo') await fireEvent.press(view.getByLabelText('发送回复'));
-    else await submit(view);
+    await submit(view);
     await waitFor(() => expect(composerProofState(view).visible).toBe(false));
     if (source === 'yaohuo') {
       await waitFor(() =>
@@ -402,15 +434,155 @@ describe('composer submission through the production controller and sheet', () =
     );
     expect(transport.requests).toHaveLength(1);
   });
-  it('settles the native Yaohuo editor after the real HTML parser confirms the response', async () => {
+  it('settles the Yaohuo UBB editor after the real HTML parser confirms the response', async () => {
     const { view, transport } = await open('yaohuo');
-    await fireEvent.press(view.getByLabelText('发送回复'));
+    expect(view.getByRole('checkbox', { name: '是否通知楼主' }).props.accessibilityState.checked).toBe(false);
+    await submit(view);
     await waitFor(() => expect(composerProofState(view)).toEqual({ visible: false, content: '', busy: false }));
     await waitFor(() =>
       expect(view.queryByTestId('composer-bottom-sheet', { includeHiddenElements: true })).toBeNull()
     );
     expect(transport.requests).toHaveLength(1);
   });
+
+  it('shows the selected classic face in the Yaohuo toolbar and submits it separately from the body', async () => {
+    const { view, transport } = await open('yaohuo');
+    await bridge(view, 'REQUEST_HOST_ACTION', {
+      requestId: 'select-classic-face',
+      action: 'select-yaohuo-face',
+      data: '淡定.gif'
+    });
+    expect(view.getByRole('button', { name: '经典表情，已选淡定' })).toBeTruthy();
+    expect(composerProofState(view).content).toBe(COMPOSER_DRAFT);
+    await submit(view);
+    await waitFor(() => expect(transport.requests).toHaveLength(1));
+    const body = new URLSearchParams(transport.requests[0].body);
+    expect(body.get('face')).toBe('淡定.gif');
+    expect(body.get('content')).toBe(COMPOSER_DRAFT);
+  });
+
+  it('does not show sending while the Yaohuo attachment picker is open', async () => {
+    const { view } = await open('yaohuo');
+    await showYaohuoReplyToolbar(view);
+    const picker = Promise.withResolvers<DocumentPicker.DocumentPickerResult>();
+    jest.mocked(DocumentPicker.getDocumentAsync).mockReturnValueOnce(picker.promise);
+    try {
+      await fireEvent.press(view.getByLabelText('添加附件'));
+      await waitFor(() => expect(DocumentPicker.getDocumentAsync).toHaveBeenCalledTimes(1));
+      const send = view.getByLabelText('发送回复');
+      expect(send).toBeDisabled();
+      expect(send.props.accessibilityState.busy).toBe(false);
+      expect(view.getByText('发送回复')).toBeTruthy();
+    } finally {
+      await act(() => picker.resolve({ canceled: true, assets: null }));
+    }
+  });
+
+  it.each(['snapshot', 'rapid removal', 'remove then submit'] as const)(
+    'stages an attachment locally and uses the file reply route only when the user sends (%s)',
+    async (scenario) => {
+      const { view, transport } = await open('yaohuo');
+      const options = () => within(view.getByTestId('structured-composer-reply-options'));
+      const checkbox = () => options().getByRole('checkbox', { name: '是否通知楼主' });
+      expect(
+        within(view.getByTestId('structured-composer-header')).getByRole('header', { name: '回复主题' })
+      ).toBeTruthy();
+      expect(options().queryByRole('button', { name: '添加附件' })).toBeNull();
+      await showYaohuoReplyToolbar(view);
+      await fireEvent.press(checkbox());
+      jest.mocked(DocumentPicker.getDocumentAsync).mockResolvedValueOnce({
+        canceled: false,
+        assets: (scenario === 'rapid removal' ? ['本地附件', '附件一', '附件二'] : ['本地附件']).map((name, index) => ({
+          uri: `file:///local-draft-${index}.txt`,
+          name: name + '.txt',
+          size: 12,
+          lastModified: 1,
+          mimeType: 'text/plain'
+        }))
+      });
+      await fireEvent.press(within(view.getByTestId('composer-toolbar')).getByRole('button', { name: '添加附件' }));
+      await waitFor(() => expect(view.getByText('本地附件.txt')).toBeTruthy());
+      if (scenario === 'rapid removal') {
+        const removeFirst = view.getByLabelText('移除附件 附件一.txt').props.onClick;
+        const removeSecond = view.getByLabelText('移除附件 附件二.txt').props.onClick;
+        await act(() => {
+          const press = { target: 1, currentTarget: 1, nativeEvent: {} };
+          removeFirst(press);
+          removeSecond(press);
+        });
+        expect(view.queryByText('附件一.txt')).toBeNull();
+        expect(view.queryByText('附件二.txt')).toBeNull();
+      }
+      expect(checkbox().props.accessibilityState).toMatchObject({ checked: false, disabled: true });
+      expect(composerProofState(view).content).toBe(COMPOSER_DRAFT);
+      expect(transport.requests).toHaveLength(0);
+      if (scenario === 'remove then submit') {
+        const remove = view.getByLabelText('移除附件 本地附件.txt').props.onClick;
+        const send = view.getByLabelText('发送回复').props.onClick;
+        await act(() => {
+          const press = { target: 1, currentTarget: 1, nativeEvent: {} };
+          remove(press);
+          send(press);
+        });
+        expect(view.queryByText('本地附件.txt')).toBeNull();
+      } else await fireEvent.press(view.getByLabelText('发送回复'));
+      if (scenario === 'snapshot') {
+        expect(view.getByLabelText('移除附件 本地附件.txt').props.accessibilityState.disabled).toBe(true);
+      }
+      await answerSubmissionSnapshot(view);
+      await waitFor(() => expect(composerProofState(view).visible).toBe(false));
+      expect(transport.requests).toHaveLength(1);
+      expect(transport.requests[0]).toMatchObject({
+        path: scenario === 'remove then submit' ? '/bbs/book_re.aspx' : '/bbs/book_re_addfile.aspx',
+        method: 'POST'
+      });
+      if (scenario === 'remove then submit')
+        expect(new URLSearchParams(transport.requests[0].body).get('sendmsg')).toBe('1');
+    }
+  );
+
+  it.each([
+    { entry: 'new', checked: true },
+    { entry: 'new', checked: false },
+    { entry: 'floor', checked: true },
+    { entry: 'floor', checked: false }
+  ] as const)(
+    'sends the Yaohuo topic notification only when selected in a $entry reply ($checked)',
+    async ({ entry, checked }) => {
+      const floor = entry === 'floor';
+      const { view, transport } = await open('yaohuo', 'success', false, floor ? 'floor' : undefined);
+      const checkbox = () => view.getByRole('checkbox', { name: '是否通知楼主' });
+      expect(checkbox().props.accessibilityState.checked).toBe(false);
+      if (checked) await fireEvent.press(checkbox());
+      expect(checkbox().props.accessibilityState.checked).toBe(checked);
+      expect(composerProofState(view).content).toBe(COMPOSER_DRAFT);
+      await fireEvent.press(view.getByLabelText('发送回复'));
+      expect(checkbox().props.accessibilityState.disabled).toBe(true);
+      await answerSubmissionSnapshot(view);
+      await waitFor(() => expect(composerProofState(view).visible).toBe(false));
+      expect(transport.requests).toHaveLength(1);
+      const body = new URLSearchParams(transport.requests[0].body);
+      expect(body.get('sendmsg')).toBe(checked ? '1' : null);
+      expect(body.get('sendmsg2')).toBe(floor ? '1' : null);
+      expect(body.get('reply')).toBe(floor ? '2' : null);
+      expect(body.get('touserid')).toBe(floor ? '123' : null);
+    }
+  );
+  it('submits the notification option toggled in the same frame as Send', async () => {
+    const { view, transport } = await open('yaohuo');
+    const toggle = view.getByRole('checkbox', { name: '是否通知楼主' }).props.onClick;
+    const send = view.getByLabelText('发送回复').props.onClick;
+    await act(() => {
+      const press = { target: 1, currentTarget: 1, nativeEvent: {} };
+      toggle(press);
+      send(press);
+    });
+    expect(view.getByRole('checkbox', { name: '是否通知楼主' }).props.accessibilityState.checked).toBe(true);
+    await answerSubmissionSnapshot(view);
+    await waitFor(() => expect(transport.requests).toHaveLength(1));
+    expect(new URLSearchParams(transport.requests[0].body).get('sendmsg')).toBe('1');
+  });
+
   it('does not restore a submitted draft from a late bridge snapshot', async () => {
     const { view, transport } = await open();
     const documentEpoch = composerHostMessages(view).findLast((message) => message.type === 'INIT')!.payload

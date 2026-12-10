@@ -1240,6 +1240,7 @@ it('invalidates a proof APK when native code, resources or its build input chang
       'tests/ui/composerMessageFixture.tsx',
       'tests/ui/topicCreationFixture.tsx',
       'tests/helpers/topicCreationTransport.ts',
+      'tests/helpers/uploadReceipt.ts',
       'tests/helpers/topicEditingTransport.ts',
       'tests/helpers/jsonResponse.ts',
       'tests/helpers/accountSessions.ts',

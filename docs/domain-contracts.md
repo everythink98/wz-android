@@ -12,11 +12,17 @@
 
 - **V2EX 公开只读**：无登录/通知/写操作；搜索经 SOV2EX（须隐私披露）。
 - **匿名 L/NS 搜索**：仅站点限定 Google Custom Tab；禁抓 HTML、隐藏 WebView、登录失效隐式降级、第三方域名 App Links/`intent-filter`。
-- **未核实写能力省略**：NodeSeek 删回复、妖火编回复、L/妖火新建私信不提供（妖火私信支持经 `aapi.helioho.st/upload.php` 传图插入 `[img]`，不含其他私信附件）；主帖编辑仅限本人帖。
-- **第三方隔离**：SOV2EX、NodeImage、妖火图床（`aapi.helioho.st/upload.php`）、LDC 等 401/错误不影响论坛登录态；禁自动点 OAuth 授权/条款/支付密码；图床结果未知禁切第二图床重传。
+- **未核实写能力省略**：NodeSeek 删回复、妖火编回复、L/妖火新建私信不提供。妖火已有私信支持上传图片并插入 `[img]`，附件类型仅限图片。主帖编辑仅限本人帖。
+- **第三方隔离**：SOV2EX、NodeImage、妖火图床（`aapi.helioho.st/upload.php`、`tc.qdqqd.com/uploadmt`）、LDC 等 401/错误不影响论坛登录态；禁自动点 OAuth 授权/条款/支付密码；图床结果未知禁切第二图床重传。
+- **妖火图片自动选源**：用同源、无文件的 `OPTIONS` 回执确认图床允许上传。主图床的检查未确认上传能力或发出后遇到网络故障时，检查备用图床。认证、限流、安全验证和回执来源异常会终止本次操作。每次自动选源最多发出一次图片上传请求。
+- **上传结果核对**：发帖、编帖的待核对记录随 SQLite 草稿保存。主题和私信回复的锁仅存于同账号、同会话的进程内，linux.do 私信两种入口按原站会话 ID 共用该锁。妖火图片可在人工核对后手动改选备用图床。视频仅用于发帖、编帖和主题回复，妖火私信保留原生输入和 2000 字上限。
 - **不静默降级**：首页保完整卡片层级；净化后安全正文不因分类丢弃；单账号缺入口或空响应记 `NOT_VERIFIED`。
 
 ## 3. 核心语义
+
+- **Android 上传**。带 `withUploadTransport` 标记的请求由 XHR 发送。实际发送后交给上传停滞和等待响应计时器。原生层消费并移除内部的 `X-WZ-Upload-Single-Shot` 标记，`OneShotRequestBody` 和 `SingleShotUploadNetworkGuard` 共同限制请求只发送一次。跳转本身不能确认附件或帖子已创建。
+
+- **回复重发确认**。主题回复和私信发送后若回执不明，进程内按站点、账号、登录会话、目标和发送内容的摘要保留记录。退出再进入仍需核对，linux.do 同一私信的主题页和消息页共用记录。收到成功回执后清除记录。
 
 - **未知 != 0 / 1 楼 / 现在**：缺失时间/计数/楼层/状态保未知，保留显式 `0`。
 - **登录与挑战**：`logged-in` 须来自权威当前用户接口（禁凭 Cookie/缓存 userId/公开页推断）；NodeSeek 无 `/api/account/getInfo?readme=1`；LDC 用数字 UID 匹配；NodeSeek `verified` 为游客 CF 通行证（`isLoggedIn=false`）；`unknown` 禁清 Cookie 或覆写已确认身份。CF 挑战凭协议头/挑战 DOM（`cf-mitigated: challenge`），普通 `403`/`429`/`404` 非挑战。
@@ -26,6 +32,10 @@
 - **本地库与兼容**：本地收藏/关注/历史与原站分离，停用源仅隐藏不删；Cookie/token/密码/代理/私信正文禁入 `reader-data.db`、备份、AsyncStorage、诊断与摘要通知；改备份 v2、SecureStore key、签名或更新清单可信字段须带迁移与回退方案。
 
 ## 4. 原站实测事实
+
+- 2026-12-08 从 App「我的」进入已登录的妖火原站。附件发帖和附件回复表单分别向 `book_view_addfile.aspx` 和 `book_re_addfile.aspx` 提交 multipart POST，文件与说明字段为 `book_file` 和 `book_file_info`。真实发布后的回执及跳转仍待现场确认。
+- 同次核对中，妖火五类 `UbbEmoji/cat-*.json` 目录均可不带 Cookie 读取。`/bbs/usersuggest.aspx` 带会话返回用户列表，未带会话返回 HTTP 401 和「请先登录」。原站图片脚本先选 `tc.qdqqd.com`，再选 `aapi.helioho.st`。App 按前述单次上传约定先检查图床能力。
+- 同次核对中，linux.do 的 `/latest` 预载 `siteSettings` 返回了图片上限 `max_image_size_kb`（当时为 4096）与 `authorized_extensions`。`/site.json` 未返回该上限。客户端按当前会话读取设置。该站部署版本的 `/uploads.json` 对文件校验失败返回 HTTP 422 和 `errors` 数组，客户端保留其中的原因。单独的状态码无法确认上传结果。[对应版本的上传控制器](https://github.com/discourse/discourse/blob/95c67cb0c644be53a4d78d76deca59f6f3471967/app/controllers/uploads_controller.rb)
 
 - **NodeSeek**：列表忽略 `pageSize`/`limit`/`page=2`，仅 `/page-N` 分页（~95–99 条/页），单页本地切片；通知为完整快照；投票 `x-dynamic-sign` 为 40 个 `'a'`，将来 403 先立新 bug，不猜签名/不引加密/不走隐藏 WebView。
 - **linux.do（Discourse）**：已有帖 `POST /posts` 拒 `archetype=private_message`（私信转公开存双请求竞态）；私信已读用 `POST /topics/timings`（按 `post_number`）非 `track_visit`；公告确认独立于通知已读；`post_types` `4`=whisper（不计公开进度/分享）；`can_create_tag` 在 `/site.json` 顶层；摘要 `post_count` 不含主楼；`UsersController.summary` 缓存 ~1h，勿破缓存。

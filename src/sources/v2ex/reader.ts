@@ -1166,6 +1166,14 @@ function mergeV2exReplyMeta(replies: Reply[], detail: V2exHtmlDetail | null) {
   });
 }
 
+function requestedV2exTopic(data: unknown, id: string) {
+  const raw = Array.isArray(data) ? data[0] : undefined;
+  const topic = normalizeApiTopic(raw);
+  if (!isRecord(raw) || !topic) throw new Error('V2EX 主题不存在');
+  if (topic.id !== normalizeTopicId(id)) throw new Error('V2EX 返回的主题与请求不符');
+  return { topic, raw };
+}
+
 export async function getV2exTopic(
   id: string,
   options: V2exOptions & { replyLimit?: number } = {}
@@ -1178,11 +1186,7 @@ export async function getV2exTopic(
       return '';
     })
   ]);
-  const topic = normalizeApiTopic(Array.isArray(topicData) ? topicData[0] : null);
-  if (!topic) {
-    throw new Error('V2EX 主题不存在');
-  }
-  const rawTopic = Array.isArray(topicData) && isRecord(topicData[0]) ? topicData[0] : {};
+  const { topic, raw: rawTopic } = requestedV2exTopic(topicData, id);
   const htmlDetail = detailHtml ? parseV2exHtmlDetail(detailHtml, id) : null;
   const preparedContent = prepareSanitizedForumContent(
     appendV2exSupplementHtml(v2exApiContentHtml(rawTopic), htmlDetail?.supplementHtml || ''),
@@ -1210,7 +1214,7 @@ export async function getV2exTopic(
     ...topic,
     mediaReferrer: { documentUrl: topic.url },
     ...(typeof htmlDetail?.upvoteCount === 'number' ? { upvoteCount: htmlDetail.upvoteCount } : {}),
-    ...(htmlDetail?.viewCount ? { viewCount: htmlDetail.viewCount } : {}),
+    ...(typeof htmlDetail?.viewCount === 'number' ? { viewCount: htmlDetail.viewCount } : {}),
     ...(htmlDetail?.tags.length ? { tags: htmlDetail.tags } : {}),
     replyCount,
     ...(replyWindowComplete && replyCount !== undefined ? { replyWatermark: replyCount } : {}),
@@ -1394,8 +1398,7 @@ export async function getV2exReplies(
     `${BASE_URL}/api/topics/show.json?id=${encodeURIComponent(id)}`,
     options
   );
-  const topic = normalizeApiTopic(Array.isArray(topicData) ? topicData[0] : null);
-  if (!topic) throw new Error('V2EX 主题不存在');
+  const { topic } = requestedV2exTopic(topicData, id);
   const replyData = await fetchJson<unknown>(
     `${BASE_URL}/api/replies/show.json?topic_id=${encodeURIComponent(id)}&page=1`,
     options

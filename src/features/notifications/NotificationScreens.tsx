@@ -5,6 +5,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -68,6 +69,7 @@ import {
 } from './notificationPresentation';
 import { createNotificationStyles } from './styles';
 import { MessageReplyComposerSheet } from './MessageReplyComposerSheet';
+import type { UploadProgressEvent } from '@/platform/network/request';
 import { createComposerDismissal } from '@/ui/sheets/composerDismissal';
 import type { ComposerCloseRequest } from '@/ui/sheets/useComposerDismissal';
 import type { LinuxDoTemplate } from '@/sources/linuxdo/templates';
@@ -710,7 +712,9 @@ export function NotificationSettingsScreen({
       {state.globalEnabled && permission === 'denied' ? (
         <View style={styles.permissionBox} accessibilityLiveRegion="polite">
           <Text style={styles.stateTitle}>系统通知权限未开启</Text>
-          <Text style={styles.stateText}>消息中心仍可使用；授权前不会注册后台检查，也不会显示 Android 通知。</Text>
+          <Text style={styles.stateText}>
+            请在系统设置中开启应用通知和「消息通知」类别，以恢复后台检查。消息中心仍可使用。
+          </Text>
           {canContinuePermissionRequest && onRequestPermission ? (
             <AppButton label="继续申请权限" disabled={busy} onPress={onRequestPermission} />
           ) : (
@@ -1052,6 +1056,8 @@ export function NotificationDetailScreen({
   nodeSeekMemberId,
   replyBusy = false,
   replyUploading = false,
+  replyUploadProgress,
+  onCancelReplyUpload,
   replyCloseRequestRef,
   pendingReplyTarget,
   replySessionEpoch,
@@ -1109,6 +1115,8 @@ export function NotificationDetailScreen({
   nodeSeekMemberId?: string;
   replyBusy?: boolean;
   replyUploading?: boolean;
+  replyUploadProgress?: UploadProgressEvent;
+  onCancelReplyUpload?: () => void;
   replyCloseRequestRef?: Ref<ComposerCloseRequest>;
   pendingReplyTarget?: {
     id: string;
@@ -1172,7 +1180,8 @@ export function NotificationDetailScreen({
   );
   const previewScope = `${conversationIdentity}:${mediaContext.sessionIdentity}`;
   const [imagePreview, setImagePreview] = useState<{ scope: string; gallery: ImagePreviewList } | null>(null);
-  const automaticScrollAllowedRef = useCommittedRef(routeActive && imagePreview?.scope !== previewScope);
+  const automaticScrollAllowed = routeActive && imagePreview?.scope !== previewScope;
+  const automaticScrollAllowedRef = useCommittedRef(automaticScrollAllowed);
   const imageCatalog = useMemo(
     () =>
       projectImagePreviewCatalog(
@@ -1202,7 +1211,11 @@ export function NotificationDetailScreen({
   useEffect(() => {
     setImagePreview(null);
   }, [previewScope, routeActive]);
-  const conversationAutoScroll = useRef(createConversationAutoScrollController()).current;
+  const [conversationAutoScroll] = useState(createConversationAutoScrollController);
+  useLayoutEffect(
+    () => conversationAutoScroll.cancelPendingFollow,
+    [automaticScrollAllowed, conversationAutoScroll, previewScope]
+  );
   const [showLatestMessage, setShowLatestMessage] = useState(false);
   useEffect(() => {
     conversationAutoScroll.reset();
@@ -1352,6 +1365,8 @@ export function NotificationDetailScreen({
       editorEpoch={replySessionEpoch}
       busy={replyBusy}
       uploadingImage={replyUploading}
+      uploadProgress={replyUploadProgress}
+      onCancelUpload={onCancelReplyUpload}
       closeRequestRef={replyCloseRequestRef}
       content={replyContent}
       conversationId={composerTarget.id}
@@ -1461,14 +1476,16 @@ export function NotificationDetailScreen({
               : undefined
           }
           onContentSizeChange={() => {
-            if (!automaticScrollAllowedRef.current || !conversationAutoScroll.contentChanged(conversationKey)) return;
+            if (!automaticScrollAllowedRef.current) return;
+            const follow = conversationAutoScroll.requestFollow(conversationKey);
+            if (!follow) return;
             if (messageAnchorScope && handledMessageAnchor.current !== messageAnchorScope) {
+              conversationAutoScroll.cancelPendingFollow();
               requestAnimationFrame(positionMessageAnchor);
               return;
             }
             requestAnimationFrame(() => {
-              if (automaticScrollAllowedRef.current && conversationAutoScroll.contentChanged(conversationKey))
-                scrollRef.current?.scrollToEnd({ animated: false });
+              if (follow() && automaticScrollAllowedRef.current) scrollRef.current?.scrollToEnd({ animated: false });
             });
           }}
           onScrollBeginDrag={() => {
@@ -1719,13 +1736,15 @@ export function NotificationDetailScreen({
                 numberOfLines={1}
                 style={[styles.replyLauncherTitle, hasDraft && !replyBusy && styles.replyLauncherDraftText]}
               >
-                {replyBusy
-                  ? '发送中'
-                  : hasDraft
-                    ? replyContent.replace(/\s+/g, ' ').trim()
-                    : emptyConversation && !chatConversation
-                      ? `发私信给 ${item.actor.name}`
-                      : `回复 ${item.actor.name}`}
+                {replyUploading
+                  ? '上传中'
+                  : replyBusy
+                    ? '发送中'
+                    : hasDraft
+                      ? replyContent.replace(/\s+/g, ' ').trim()
+                      : emptyConversation && !chatConversation
+                        ? `发私信给 ${item.actor.name}`
+                        : `回复 ${item.actor.name}`}
               </Text>
               <SquarePen
                 size={16}

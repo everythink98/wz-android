@@ -55,6 +55,17 @@ const topic: Topic = {
 };
 
 describe('Topic card visible behavior', () => {
+  it('displays an explicit zero view count and omits an unavailable count', async () => {
+    const props = {
+      readerState: { favorite: false, listDensity: 'standard' as const, read: true },
+      onOpenTopic: jest.fn()
+    };
+    const view = await render(<TopicCard {...props} topic={{ ...topic, viewCount: 0 }} />);
+    expect(view.getByRole('button', { name: /浏览 0/ })).toBeTruthy();
+    expect(view.getByLabelText('浏览 0')).toBeTruthy();
+    await view.rerender(<TopicCard {...props} topic={{ ...topic, viewCount: undefined }} />);
+    expect(view.queryByRole('button', { name: /浏览/ })).toBeNull();
+  });
   it('restores the read title color and shows a dot only while a recycled list card is unread', async () => {
     const open = jest.fn();
     const unread = { favorite: false, listDensity: 'standard' as const, read: false };

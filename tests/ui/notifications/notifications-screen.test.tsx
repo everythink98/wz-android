@@ -893,8 +893,12 @@ describe('notification screens', () => {
       expect(scrollToEnd).toHaveBeenLastCalledWith({ animated: false });
       scrollToEnd.mockClear();
 
+      await fireEvent(scroll, 'contentSizeChange', 360, 1200);
       await fireEvent(scroll, 'scrollBeginDrag');
       await fireEvent.scroll(scroll, nearBottom);
+      await flushFrames();
+      expect(scrollToEnd).not.toHaveBeenCalled();
+
       await fireEvent(scroll, 'contentSizeChange', 360, 1200);
       await flushFrames();
       expect(scrollToEnd).toHaveBeenCalledTimes(1);
@@ -1125,6 +1129,30 @@ describe('notification screens', () => {
     expect(view.getByText('还没写完的回复')).toBeTruthy();
     await fireEvent.press(view.getByRole('button', { name: '继续编辑私信草稿' }));
     expect(onOpenReply).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { uploading: true, status: '上传中' },
+    { uploading: false, status: '发送中' }
+  ])('shows $status in the collapsed private reply launcher', async ({ uploading, status }) => {
+    const view = await render(
+      <NotificationDetailScreen
+        contentWidth={360}
+        detail={{
+          notification,
+          title: '会话',
+          messages: [],
+          reply: { format: 'plain-text' }
+        }}
+        loading={false}
+        replyBusy
+        replyUploading={uploading}
+        replyContent="还没写完的回复"
+        onOpenTopic={jest.fn()}
+        onRetry={jest.fn()}
+      />
+    );
+    expect(view.getByText(status)).toBeTruthy();
   });
 
   it('reuses visible items across loading changes and equivalent source membership', async () => {
@@ -1630,6 +1658,34 @@ describe('notification screens', () => {
     mockSafeAreaTop = 0;
   });
 
+  it.each(['linuxdo', 'nodeseek'] as const)(
+    'does not show sending during a %s private reply upload',
+    async (source) => {
+      const view = await render(
+        <NotificationDetailScreen
+          contentWidth={360}
+          detail={{
+            notification: { ...notification, source, kind: 'private-message' },
+            title: '与 Bob 的私信',
+            messages: [],
+            reply: { format: 'markdown' }
+          }}
+          loading={false}
+          replyBusy
+          replyUploading
+          replyContent="待发送的私信"
+          replyVisible
+          onOpenTopic={jest.fn()}
+          onRetry={jest.fn()}
+        />
+      );
+      const send = view.getByLabelText('发送回复');
+      expect(send).toBeDisabled();
+      expect(send.props.accessibilityState.busy).toBe(false);
+      expect(view.getByText('发送回复')).toBeTruthy();
+    }
+  );
+
   it('accepts chat reply text in a native editor and submits the current draft', async () => {
     const onReplyContentChange = jest.fn();
     const onSubmitReply = jest.fn();
@@ -2103,6 +2159,7 @@ describe('notification screens', () => {
   );
 
   it('snapshots exactly once before route blur closes the structured composer', async () => {
+    const onCancelReplyUpload = jest.fn();
     const onReplyClose = jest.fn();
     const onReplySnapshot = jest.fn();
     const closeRequest = React.createRef<() => void>();
@@ -2119,6 +2176,7 @@ describe('notification screens', () => {
         loading={false}
         replyContent="路由切换前草稿"
         replyCloseRequestRef={closeRequest}
+        onCancelReplyUpload={onCancelReplyUpload}
         replyVisible
         routeActive
         onOpenTopic={jest.fn()}
@@ -2161,6 +2219,13 @@ describe('notification screens', () => {
       .filter((message: { type: string }) => message.type === 'REQUEST_SNAPSHOT');
     expect(requests).toHaveLength(1);
     expect(onReplyClose).not.toHaveBeenCalled();
+    const snapshotCall = webView.props.postMessageMock.mock.calls.findIndex(
+      ([raw]: [string]) => JSON.parse(raw).type === 'REQUEST_SNAPSHOT'
+    );
+    expect(onCancelReplyUpload).toHaveBeenCalledTimes(1);
+    expect(onCancelReplyUpload.mock.invocationCallOrder[0]).toBeLessThan(
+      webView.props.postMessageMock.mock.invocationCallOrder[snapshotCall]
+    );
 
     await fireEvent(webView, 'message', {
       nativeEvent: {
@@ -2425,6 +2490,7 @@ describe('notification screens', () => {
     );
 
     expect(view.getByText('系统通知权限未开启')).toBeTruthy();
+    expect(view.getByText(/开启应用通知和「消息通知」类别/)).toBeTruthy();
     await fireEvent.press(view.getByText('打开系统设置'));
     expect(onOpenSystemSettings).toHaveBeenCalledTimes(1);
   });

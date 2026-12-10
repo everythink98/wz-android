@@ -12,6 +12,9 @@ const attachmentFileName = /^attachment--?[a-z0-9]+-[a-z0-9]*-[a-z0-9]*\.[a-z0-9
 const restoredAccounts = new Map<string, Promise<void>>();
 let attachmentSequence = 0;
 
+export const UNKNOWN_UPLOAD_FILE_MISSING =
+  '上传结果尚未确认，本机文件已丢失或变化。请核对远端后移出记录，再重新选择文件';
+
 function accountDirectory(draft: DraftOwner) {
   if (
     !['nodeseek', 'linuxdo', 'yaohuo'].includes(draft.source) ||
@@ -131,11 +134,15 @@ export async function verifyTopicDraftAttachments(draft: TopicDraft): Promise<To
     if (attachment.kind !== 'yaohuo-file' && attachment.status === 'uploaded' && attachment.markup?.trim())
       return attachment;
     const file = ownedFile(draft, attachment);
-    if (!file?.exists || file.size !== attachment.size || file.size <= 0) {
-      return { ...attachment, status: 'failed', error: '本机附件已丢失或变化，请重新选择文件' };
+    const intact = file?.exists && file.size === attachment.size && file.size > 0;
+    if (attachment.status === 'uploading' || attachment.status === 'unknown') {
+      if (!intact) return { ...attachment, status: 'unknown', error: UNKNOWN_UPLOAD_FILE_MISSING };
+      if (attachment.status === 'uploading')
+        return { ...attachment, status: 'unknown', error: '上次附件上传结果尚未确认，请先核实' };
+      return attachment;
     }
-    if (attachment.status === 'uploading') {
-      return { ...attachment, status: 'unknown', error: '上次附件上传结果尚未确认，请先核实' };
+    if (!intact) {
+      return { ...attachment, status: 'failed', error: '本机附件已丢失或变化，请重新选择文件' };
     }
     return attachment;
   });

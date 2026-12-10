@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { WebViewHttpError } from 'react-native-webview/lib/WebViewTypes';
 import * as SecureStore from 'expo-secure-store';
 import { sanitizeWebViewUserAgent } from '@/platform/android/userAgent';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
@@ -515,9 +516,29 @@ export function useSessionController({
     []
   );
 
-  const markLinuxDoBrowserFetchHttpError = useCallback((requestId: number, statusCode?: number) => {
-    browserQueuesRef.current.linuxDo.markHttpError(requestId, statusCode);
-  }, []);
+  const markLinuxDoBrowserFetchHttpError = useCallback(
+    (requestId: number, error?: WebViewHttpError) => {
+      const current = browserQueuesRef.current.linuxDo.markHttpError(requestId, error?.statusCode);
+      if (!current || !error) return;
+      markDiagnosticStage(current.diagnosticTrace, 'transport', {
+        source: 'linuxdo',
+        channel: 'webview',
+        status: error.statusCode,
+        hasCfMitigatedChallenge: error.hasCfMitigatedChallenge
+      });
+      if (error.hasCfMitigatedChallenge && isLinuxDoBrowserRequestPair(error.url, current.url)) {
+        void completeLinuxDoBrowserFetch({ id: requestId, url: error.url, challenge: true });
+      } else if (
+        error.statusCode === 404 &&
+        error.hasEmptyResponseBody === true &&
+        error.url === 'https://linux.do/session/current.json' &&
+        current.url === error.url
+      ) {
+        void completeLinuxDoBrowserFetch({ id: requestId, url: error.url, body: '' });
+      }
+    },
+    [completeLinuxDoBrowserFetch]
+  );
 
   const clearManagedLoginState = useCallback(
     async (source: 'linuxdo' | 'nodeseek' | 'yaohuo', isAccountCurrent: () => boolean = () => true) => {

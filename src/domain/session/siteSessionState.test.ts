@@ -17,6 +17,22 @@ import {
 import type { UserIdentity } from '@/domain/forum/models';
 
 describe('site session state', () => {
+  it('keeps an uncertain logout across cookie events and releases it on confirmed identity events', () => {
+    const proof = { type: 'cookie-loaded' as const, loggedIn: true, currentUser: testAccountUser('linuxdo') };
+    const previous = {
+      ...accountSessionSnapshotFromEvent(createAccountSessionSnapshot('linuxdo'), proof),
+      logoutPending: true as const
+    };
+    const pending = accountSessionSnapshotFromEvent(previous, { type: 'cookie-loaded', cookieSummary: ['_t'] });
+    expect(createAccountSessionViewModel(pending)).toMatchObject({ summaryLabel: '退出待确认', canWrite: false });
+    const retained = accountSessionSnapshotFromEvent(pending, proof);
+    expect(retained.logoutPending).toBeUndefined();
+    expect(accountSessionAccess(retained).canWrite).toBe(true);
+    const expired = accountSessionSnapshotFromEvent(pending, { type: 'login-expired' });
+    expect(expired.logoutPending).toBeUndefined();
+    expect(accountSessionAccess(expired).identityTrust).toBe('none');
+  });
+
   it.each(['verification-started', 'authorization-started'] as const)('ends %s when the attempt fails', (type) => {
     const pending = accountSessionSnapshotFromEvent(
       { ...createAccountSessionSnapshot('linuxdo'), handoffPending: true },

@@ -1020,6 +1020,40 @@ describe('Account site panels', () => {
     expect(mockLoginWebViewProps.source.uri).toBe('https://cdk.linux.do/');
   });
 
+  it.each(['start', 'finish'] as const)(
+    'shows a Linux.do HTTP failure when the next document first reports its %s',
+    async (firstEvent) => {
+      const props = linuxDoVerifyProps({
+        recoveryPanel: { phase: 'web', dedicated: true, results: [{ kind: 'reading', outcome: 'pending' }] }
+      });
+      await render(<LinuxDoVerifyModal {...props} />);
+      const firstUrl = 'https://cdk.linux.do/';
+      const nextUrl = 'https://cdk.linux.do/login';
+      const errorText = '页面返回 HTTP 502，可以重新打开后再试。';
+      await act(() => {
+        mockLoginWebViewProps.onLoadStart({ nativeEvent: { url: firstUrl } });
+        mockLoginWebViewProps.onLoadEnd({ nativeEvent: { url: firstUrl } });
+        mockLoginWebViewProps.onHttpError({ nativeEvent: { url: nextUrl, statusCode: 502 } });
+      });
+      expect(props.onSetLinuxDoWebViewError).not.toHaveBeenCalledWith(errorText, 1, 5);
+
+      await act(() => {
+        if (firstEvent === 'start') mockLoginWebViewProps.onLoadStart({ nativeEvent: { url: nextUrl } });
+        mockLoginWebViewProps.onLoadEnd({ nativeEvent: { url: nextUrl } });
+      });
+      expect(props.onSetLinuxDoWebViewError).toHaveBeenLastCalledWith(errorText, 1, 5);
+
+      await act(() => {
+        if (firstEvent === 'finish') mockLoginWebViewProps.onLoadStart({ nativeEvent: { url: nextUrl } });
+        mockLoginWebViewProps.onLoadEnd({ nativeEvent: { url: nextUrl } });
+      });
+      expect(props.onSetLinuxDoWebViewError).toHaveBeenLastCalledWith(errorText, 1, 5);
+
+      await act(() => mockLoginWebViewProps.onLoadStart({ nativeEvent: { url: nextUrl, loading: true } }));
+      expect(props.onSetLinuxDoWebViewError).toHaveBeenLastCalledWith('', 1, 5);
+    }
+  );
+
   it('reopens the real verification page when the connection closes before the document loads', async () => {
     const props = linuxDoVerifyProps({
       recoveryPanel: { phase: 'web', dedicated: true, results: [{ kind: 'reading', outcome: 'pending' }] }

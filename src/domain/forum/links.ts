@@ -26,6 +26,13 @@ const YAOHUO_CATEGORY_NAMES: Record<string, string> = {
 };
 const YAOHUO_BASE_URL = sourceCatalog.yaohuo.baseUrl;
 
+export function yaohuoOriginalFloorUrl(topic: Pick<Topic, 'id' | 'categoryId'>, floor?: number) {
+  if (!floor || !Number.isSafeInteger(floor) || floor < 1) return YAOHUO_BASE_URL + '/bbs-' + topic.id + '.html';
+  const query = new URLSearchParams({ id: topic.id, tofloor: String(floor) });
+  if (topic.categoryId && /^[1-9]\d*$/.test(topic.categoryId)) query.set('classid', topic.categoryId);
+  return YAOHUO_BASE_URL + '/bbs/book_re.aspx?' + query;
+}
+
 function forumLinkUrl(value: string, baseUrl?: string) {
   try {
     return new URL(value, baseUrl);

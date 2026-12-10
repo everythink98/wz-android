@@ -5,7 +5,16 @@ import { createKeyedSerialRunner } from '@/platform/concurrency/keyedSerialRunne
 import { setDefaultAvatarFetcher } from '@/platform/media/avatarImages';
 import { withNativeForumReadIntent } from './browserFetchIntent';
 import { applyForegroundNetworkProxy, registerAppNetworkProxy } from './networkProxyAuthority';
-import { prepareRequestToSend, RequestTimeoutError, withAbortableTimeout, type Fetcher } from './request';
+import {
+  cancelRequestTimeoutForFallback,
+  prepareDeferredRequestToSend,
+  prepareRequestToSend,
+  RequestTimeoutError,
+  uploadTransportFromInit,
+  withAbortableTimeout,
+  type Fetcher
+} from './request';
+import { sendUploadViaXhr } from './uploadTransport';
 import { errorMessage } from './errors';
 import {
   beginDiagnosticTrace,
@@ -42,6 +51,12 @@ type ProxyApplyPhase =
   | { kind: 'applying'; operation: ProxyApplyOperation }
   | { kind: 'failed'; cause: 'storage' | 'damaged' | 'apply'; error: string };
 type ProxyApplyState = ProxyApplyPhase & { confirmed?: NetworkProxyState };
+export type NetworkProxyApplyState = ProxyApplyState;
+export type CurrentNetworkProxyStatus = {
+  mode: NetworkMode;
+  applyKind: NetworkProxyApplyState['kind'];
+  blockMessage: string;
+};
 const RESOLVED_VOID_PROMISE: Promise<void> = Promise.resolve();
 const NETWORK_PROXY_LOAD_TIMEOUT_MS = 3_000;
 const NETWORK_PROXY_RUNTIME_ENDED_MESSAGE = '代理运行时已结束';
@@ -97,10 +112,12 @@ function networkProxyApplyKey(state: NetworkProxyState) {
 
 export function useNetworkProxyRuntime({
   notify,
-  baseFetcher = fetch
+  baseFetcher = fetch,
+  decorateTransport
 }: {
   notify: (message: string) => void;
   baseFetcher?: Fetcher;
+  decorateTransport?: (transport: Fetcher) => Fetcher;
 }) {
   const [proxyState, setProxyState] = useState<NetworkProxyState>(() => createEmptyNetworkProxyState());
   const [applyState, setApplyStateValue] = useState<ProxyApplyState>({ kind: 'loading' });
@@ -484,19 +501,54 @@ export function useNetworkProxyRuntime({
     );
   }, []);
 
+  const defaultTransport = useMemo(
+    () => (baseFetcher === fetch && decorateTransport ? decorateTransport(baseFetcher) : baseFetcher),
+    [baseFetcher, decorateTransport]
+  );
+
   const networkProxyFetcher: Fetcher = useCallback(
     async (input, init) => {
       const owner = requireNetworkProxyOwner(ownerRef.current);
       await ensureNetworkProxyReady();
       requireNetworkProxyOwner(owner);
       const requestInit = Platform.OS === 'android' ? withNativeDiagnosticRequest(init) : init;
-      return baseFetcher(input, prepareRequestToSend(withNativeForumReadIntent(input, requestInit)));
+      const withReadIntent = withNativeForumReadIntent(input, requestInit);
+      const uploadSpec = baseFetcher === fetch ? uploadTransportFromInit(withReadIntent) : undefined;
+      if (uploadSpec) {
+        const prepared = prepareDeferredRequestToSend(withReadIntent);
+        const uploadTransport: Fetcher = (url, transportInit) =>
+          sendUploadViaXhr(url, transportInit, uploadSpec, undefined, {
+            onBeforeSend: () => {
+              requireNetworkProxyOwner(owner);
+              prepared.commitBeforeSend();
+              cancelRequestTimeoutForFallback(withReadIntent);
+            }
+          });
+        const dispatch = decorateTransport ? decorateTransport(uploadTransport) : uploadTransport;
+        return dispatch(input, prepared.init);
+      }
+      const preparedInit = prepareRequestToSend(withReadIntent);
+      return defaultTransport(input, preparedInit);
     },
-    [baseFetcher, ensureNetworkProxyReady]
+    [baseFetcher, decorateTransport, defaultTransport, ensureNetworkProxyReady]
   );
 
   useLayoutEffect(() => registerAppNetworkProxy(ensureNetworkProxyReady), [ensureNetworkProxyReady]);
   useEffect(() => setDefaultAvatarFetcher(networkProxyFetcher), [networkProxyFetcher]);
+
+  const readCurrentNetworkProxyStatus = useCallback((): CurrentNetworkProxyStatus => {
+    const current = proxyStateRef.current;
+    const apply = applyStateRef.current;
+    const mode = networkMode(current);
+    const applyKind = apply.kind;
+    const blockMessage = networkProxyWebViewBlockMessage({
+      applyError: apply.kind === 'failed' ? apply.error : '',
+      applyStatus: applyKind,
+      enabled: mode !== 'system',
+      loaded: applyKind !== 'loading'
+    });
+    return { mode, applyKind, blockMessage };
+  }, []);
 
   const webViewBlockMessage = networkProxyWebViewBlockMessage({
     applyError,
@@ -516,6 +568,7 @@ export function useNetworkProxyRuntime({
     loaded,
     networkProxyFetcher,
     proxyState,
+    readCurrentNetworkProxyStatus,
     summary,
     webViewBlockMessage,
     deleteProxyProfile,

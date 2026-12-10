@@ -2051,7 +2051,13 @@ describe('Android topic content splitting', () => {
       'terminalTab',
       'details'
     ]);
+    for (const row of rows.slice(1, -1)) {
+      expect(row.ancestorFrames.find((frame) => frame.kind === 'terminalTab')).not.toHaveProperty(
+        'singleTerminalBlock'
+      );
+    }
     expect(rows.at(-1)).toMatchObject({
+      ancestorFrames: [expect.objectContaining({ singleTerminalBlock: true, part: 'last' })],
       runs: [expect.objectContaining({ style: { backgroundColor: '#000087', color: '#00ff00' }, text: 'done' })],
       type: 'codeBlock',
       variant: 'terminal'

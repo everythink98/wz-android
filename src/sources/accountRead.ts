@@ -14,13 +14,17 @@ export function readAccountStatus(
     linuxDoUserAgent,
     nodeSeekUserAgent,
     readManagedCookieHeader,
-    signal
+    signal,
+    yaohuoIdentityOnly,
+    foreground
   }: {
     fetcher: Fetcher;
     linuxDoUserAgent: string;
     nodeSeekUserAgent: string;
     readManagedCookieHeader: (exactUrl: string) => Promise<ManagedCookieReadResult>;
     signal: AbortSignal;
+    yaohuoIdentityOnly?: boolean;
+    foreground?: boolean;
   }
 ): Promise<AccountStatusObservation> {
   const read = () => {
@@ -34,6 +38,7 @@ export function readAccountStatus(
               fetcher: scopedFetcher,
               readManagedCookieHeader,
               signal,
+              foreground,
               userAgent: linuxDoUserAgent
             }),
           () => !signal.aborted
@@ -47,12 +52,13 @@ export function readAccountStatus(
               fetcher: scopedFetcher,
               readManagedCookieHeader,
               signal,
+              foreground,
               userAgent: nodeSeekUserAgent
             }),
           () => !signal.aborted
         );
       case 'yaohuo':
-        return readYaohuoAccountStatus({ fetcher, readManagedCookieHeader, signal });
+        return readYaohuoAccountStatus({ fetcher, readManagedCookieHeader, signal, identityOnly: yaohuoIdentityOnly });
     }
   };
   return read().catch((error) => {

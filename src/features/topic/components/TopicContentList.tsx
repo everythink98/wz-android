@@ -111,6 +111,7 @@ import { AcceptedAnswerPreview } from './AcceptedAnswerPreview';
 import { DetailActionButton } from './TopicActionBar';
 import { TopicBodyQuoteCard } from './TopicBodyQuoteCard';
 import { MemoizedTopicContentBlock } from './TopicContentBlock';
+import { prepareTerminalText, type TerminalDocument } from '../rendering/TerminalText';
 import { DiscourseReactionPill, MemoizedReplyItem, NodeSeekStatPill, nodeSeekTopicReactionStats } from './ReplyItem';
 import { TopicCopySurface } from './TopicCopySurface';
 import { topicStatusBadges } from '../model/topicHeaderModel';
@@ -1143,7 +1144,46 @@ export const TopicContentList = memo(function TopicContentList({
     [topicOpeningListItems]
   );
   const firstOpeningRowStartedAt = topicResponseReadyCandidate;
-  const disclosureStore = useTopicSplitDisclosureStore(detailTopicStateKey);
+  const prepareTerminalTab = useCallback(
+    (scope: string, reportId: string, tabId: string, publish?: (doc: TerminalDocument) => void) => {
+      const pending: Promise<void>[] = [];
+      const prepare = (row: CompiledForumContentRow | null) => {
+        if (row?.type !== 'codeBlock' || row.variant !== 'terminal') return;
+        const tab = row.ancestorFrames.find(
+          (frame) => frame.kind === 'terminalTab' && frame.reportSemanticId === reportId && frame.tabId === tabId
+        );
+        if (!tab) return;
+        const ready = prepareTerminalText(
+          {
+            row,
+            query: scope === 'opening' ? '' : replyHighlightQuery,
+            highlightColor: theme.primarySoft,
+            fontScale: settings.fontScale
+          },
+          tab.kind === 'terminalTab' && tab.singleTerminalBlock ? publish : undefined
+        );
+        if (ready) pending.push(ready);
+      };
+      if (scope === 'accepted-answer') {
+        const items = acceptedAnswerFullVisible ? acceptedAnswerContent.fullItems : acceptedAnswerContent.previewItems;
+        for (const item of items) if (item.type === 'content') prepare(item.row);
+      } else {
+        const items = scope === 'opening' || scope.startsWith('topic-quote:') ? topicOpeningListItems : replyListItems;
+        for (const item of items) if (topicListContentScope(item) === scope) prepare(topicListCompiledRow(item));
+      }
+      return pending.length ? Promise.all(pending) : undefined;
+    },
+    [
+      acceptedAnswerContent,
+      acceptedAnswerFullVisible,
+      replyHighlightQuery,
+      replyListItems,
+      settings.fontScale,
+      theme.primarySoft,
+      topicOpeningListItems
+    ]
+  );
+  const disclosureStore = useTopicSplitDisclosureStore(detailTopicStateKey, prepareTerminalTab);
   const acceptedFloor = acceptedAnswer?.floor;
   const acceptedAnswerListItems = useMemo<TopicListItem[]>(() => {
     if (acceptedFloor === undefined || topicShowsAccessNotice) return [];
@@ -1172,6 +1212,7 @@ export const TopicContentList = memo(function TopicContentList({
     topicShowsAccessNotice
   ]);
   const topicPostludeVisible = Boolean(
+    topic?.editHistory?.length ||
     legacyTopicPollsVisible ||
     topicHasPostActions ||
     (!topicShowsAccessNotice && topic?.source === 'linuxdo' && topic.policy)
@@ -1862,6 +1903,7 @@ export const TopicContentList = memo(function TopicContentList({
               mediaContext={mediaContext}
               nodeSeekMediaUserAgent={nodeSeekMediaUserAgent}
               poster={contentItem.row.poster}
+              contentType={contentItem.row.contentType}
               referrerPolicy={contentItem.row.referrerPolicy}
               src={contentItem.row.src}
               theme={theme}
@@ -1923,6 +1965,23 @@ export const TopicContentList = memo(function TopicContentList({
     const policySubmission = policy ? policySubmissions[policy.postId] : undefined;
     return (
       <>
+        {topic?.editHistory?.length
+          ? renderTopicListItemFrame(
+              <View style={[styles.editHistory, topicColumnStyle]}>
+                <Text accessibilityRole="header" style={styles.pollMetaSummary}>
+                  修改记录
+                </Text>
+                <View style={styles.editHistoryEntries}>
+                  {topic.editHistory.map((entry, index) => (
+                    <Text key={index} style={styles.editHistoryEntry}>
+                      <Text style={styles.editHistoryAuthor}>{entry.author}</Text> · {entry.time}
+                    </Text>
+                  ))}
+                </View>
+              </View>,
+              'topic-edit-history'
+            )
+          : null}
         {policy
           ? renderTopicListItemFrame(
               <View style={[styles.replyListItem, topicColumnStyle]}>

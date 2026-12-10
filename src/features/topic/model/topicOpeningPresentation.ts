@@ -171,29 +171,23 @@ export function buildAcceptedAnswerContentItems({
   source: Source;
 }) {
   const fullItems = plannedReplyContentItems(reply, source, `accepted-answer-${floor}`, 'accepted-answer').contentItems;
-  const firstItem = fullItems[0];
-  const terminalDefaultTabId =
-    firstItem?.type === 'content' && firstItem.row.type === 'terminalReportHeader' ? firstItem.row.defaultTabId : '';
-  const firstTerminalBody = terminalDefaultTabId
-    ? fullItems
-        .slice(1)
-        .find(
-          (item) =>
-            'row' in item &&
-            item.row.ancestorFrames.some(
-              (frame) => frame.kind === 'terminalTab' && frame.tabId === terminalDefaultTabId
-            )
-        )
-    : undefined;
-  const firstAdditionalPoll = fullItems.slice(1).find((item) => item.type === 'poll');
-  return {
-    fullItems,
-    previewItems: Array.from(
-      new Set(
-        [firstItem, firstTerminalBody, firstAdditionalPoll].filter((item): item is TopicContentItem => Boolean(item))
-      )
-    )
-  };
+  const [firstItem, ...remainingItems] = fullItems;
+  const previewItems = firstItem ? [firstItem] : [];
+  const header = firstItem?.type === 'content' ? firstItem.row : undefined;
+  if (header?.type === 'terminalReportHeader') {
+    const remainingTabIds = new Set(header.tabs.map((tab) => tab.id));
+    for (const item of remainingItems) {
+      if (!('row' in item)) continue;
+      const frame = item.row.ancestorFrames.find(
+        (frame) => frame.kind === 'terminalTab' && frame.reportSemanticId === header.semanticId
+      );
+      if (frame?.kind === 'terminalTab' && remainingTabIds.delete(frame.tabId)) previewItems.push(item);
+      if (!remainingTabIds.size) break;
+    }
+  }
+  const firstAdditionalPoll = remainingItems.find((item) => item.type === 'poll');
+  if (firstAdditionalPoll && !previewItems.includes(firstAdditionalPoll)) previewItems.push(firstAdditionalPoll);
+  return { fullItems, previewItems };
 }
 
 function acceptedAnswerForTopic(

@@ -850,6 +850,44 @@ describe('Yaohuo notifications', () => {
 });
 
 describe('Yaohuo unread snapshot scan', () => {
+  it('checks the new last page when the original inbox page no longer exists', async () => {
+    const pages: number[] = [];
+    const access = {
+      identityKey: 'yaohuo:7',
+      userId: '7',
+      fetcher: async (input: string) => {
+        pages.push(Number(new URL(input).searchParams.get('page')));
+        const first = pages.length === 1;
+        return html(messageListRow({ unread: first }) + `<div class="showpage">${first ? '3/3' : '2/2'} 页</div>`);
+      }
+    };
+    const [item] = (await yaohuoNotificationAdapter.listPage({ ...access, cursor: '3' })).items;
+    await expect(
+      yaohuoNotificationAdapter.markRead(item!, { notification: item!, title: item!.title }, access)
+    ).resolves.toEqual({ confirmed: true });
+    expect(pages).toEqual([3, 3, 2]);
+  });
+
+  it.each([1, 3])('finds a previously opened row after it moves from page two to page %i', async (movedPage) => {
+    const pages: number[] = [];
+    const access = {
+      identityKey: 'yaohuo:7',
+      userId: '7',
+      fetcher: async (input: string) => {
+        const page = Number(new URL(input).searchParams.get('page'));
+        pages.push(page);
+        const initiallyUnread = pages.length === 1;
+        const id = initiallyUnread || page === movedPage ? '41' : String(100 + page);
+        return html(messageListRow({ id, unread: initiallyUnread }) + `<div class="showpage">${page}/3 页</div>`);
+      }
+    };
+    const [item] = (await yaohuoNotificationAdapter.listPage({ ...access, cursor: '2' })).items;
+    await expect(
+      yaohuoNotificationAdapter.markRead(item!, { notification: item!, title: item!.title }, access)
+    ).resolves.toEqual({ confirmed: true });
+    expect(pages.at(-1)).toBe(movedPage);
+  });
+
   it('checks the second inbox page for the clicked row even when the terminal page omits its marker', async () => {
     const pages: string[] = [];
     const fetcher = async (input: string) => {

@@ -1,3 +1,4 @@
+import { FakeUploadXhr } from '../../helpers/fakeUploadXhr';
 import type { DiagnosticEvent } from '@/platform/diagnostics/diagnosticPolicy';
 import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { checkForumConnectivity } from '@/features/more/forumConnectivity';
@@ -6,11 +7,24 @@ import { createRoot } from 'test-renderer';
 import { QueryClientProvider, useQuery } from '@tanstack/react-query';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { act, renderHook, waitFor, type RenderHookResult } from '@testing-library/react-native';
-import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
+import {
+  beginDiagnosticTrace,
+  finishDiagnosticTrace,
+  setDiagnosticWriter,
+  withDiagnosticFetcher
+} from '@/platform/diagnostics/diagnostics';
 import { useNetworkProxyRuntime } from '@/platform/network/useNetworkProxyRuntime';
 import type { NetworkProxyProfile, NetworkProxyState } from '@/platform/network/networkProxy';
 import { withBrowserFetchIntent } from '@/platform/network/browserFetchIntent';
-import { fetchWithTimeout, RequestCanceledError, withRequestBeforeSend } from '@/platform/network/request';
+import {
+  fetchWithTimeout,
+  RequestCanceledError,
+  RequestTimeoutError,
+  UPLOAD_SINGLE_SHOT_HEADER,
+  withRequestBeforeSend,
+  withUploadTransport,
+  type UploadProgressEvent
+} from '@/platform/network/request';
 import { createAppQueryClient } from '@/platform/query/serverState';
 import * as SecureStore from 'expo-secure-store';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
@@ -1705,6 +1719,451 @@ describe('network proxy child observer ownership', () => {
         await Promise.allSettled(requests);
       });
       await act(() => root.unmount());
+    }
+  });
+});
+
+describe('network proxy upload transport handoff', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockLoadNetworkProxyState.mockResolvedValue({ enabled: false, activeId: null, profiles: [] });
+    mockSaveNetworkProxyState.mockImplementation(async (state) => state);
+    mockApplyNetworkProxy.mockResolvedValue({ ok: true });
+  });
+
+  afterEach(() => {
+    setDiagnosticWriter(null);
+    jest.useRealTimers();
+  });
+
+  it('hands off outer timeout to XHR on default transport, preserves credentials, and applies decorateTransport on linux.do uploads', async () => {
+    jest.useFakeTimers();
+    const previousState = AppState.currentState;
+    AppState.currentState = 'active';
+    recordUserInteraction();
+    const OriginalXhr = globalThis.XMLHttpRequest;
+    const xhrs: FakeUploadXhr[] = [];
+    globalThis.XMLHttpRequest = function FakeXhrCtor() {
+      const instance = new FakeUploadXhr();
+      xhrs.push(instance);
+      return instance;
+    } as unknown as typeof XMLHttpRequest;
+
+    const hook = await renderHook(() =>
+      useNetworkProxyRuntime({ notify: jest.fn(), decorateTransport: withLinuxDoPresence })
+    );
+    try {
+      await waitFor(() => expect(hook.result.current.loaded).toBe(true));
+
+      const dispatchState = { mayHaveSent: false };
+      const progressEvents: UploadProgressEvent[] = [];
+      const guardedFetcher = withRequestBeforeSend(hook.result.current.networkProxyFetcher, () => {}, dispatchState);
+
+      const linuxDoUpload = fetchWithTimeout(
+        'https://linux.do/uploads.json',
+        withUploadTransport(
+          {
+            method: 'POST',
+            credentials: 'include',
+            headers: { 'X-Requested-With': 'XMLHttpRequest', 'X-CSRF-Token': 'csrf-fixture' },
+            body: 'image-bytes'
+          },
+          { onProgress: (event) => progressEvents.push(event), stallTimeoutMs: 4_000, responseTimeoutMs: 4_000 }
+        ),
+        { fetcher: guardedFetcher, timeoutMs: 2_000 }
+      );
+
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(0);
+      });
+      expect(xhrs).toHaveLength(1);
+      const xhr = xhrs[0];
+      expect(dispatchState.mayHaveSent).toBe(true);
+      expect(xhr.timeout).toBe(0);
+      expect(xhr.responseType).toBe('text');
+      expect(xhr.withCredentials).toBe(true);
+      expect(xhr.requestHeaders[UPLOAD_SINGLE_SHOT_HEADER.toLowerCase()]).toBe('1');
+      expect(xhr.requestHeaders['discourse-present']).toBe('true');
+      expect(xhr.requestHeaders['x-csrf-token']).toBe('csrf-fixture');
+
+      // Advance past outer fetchWithTimeout(2000ms) while upload makes steady progress.
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(1_500);
+        xhr.emitUploadProgress(500, 1000);
+        await jest.advanceTimersByTimeAsync(1_500);
+        xhr.emitUploadProgress(1000, 1000);
+        xhr.completeWith(200, '{"url":"/uploads/a.webp"}', 'https://linux.do/uploads.json');
+      });
+
+      const response = await linuxDoUpload;
+      expect(response.status).toBe(200);
+      expect(response.url).toBe('https://linux.do/uploads.json');
+      expect(progressEvents.map((event) => event.phase)).toEqual([
+        'sending',
+        'uploading',
+        'waiting-response',
+        'receiving'
+      ]);
+
+      // Third-party upload with credentials: 'omit' sets withCredentials=false and skips Discourse-Present.
+      const thirdPartyUpload = fetchWithTimeout(
+        'https://tc.qdqqd.com/uploadmt',
+        withUploadTransport(
+          {
+            method: 'POST',
+            credentials: 'omit',
+            headers: { 'X-API-Key': 'key-fixture' },
+            body: 'img-bytes'
+          },
+          { stallTimeoutMs: 4_000, responseTimeoutMs: 4_000 }
+        ),
+        { fetcher: hook.result.current.networkProxyFetcher, timeoutMs: 2_000 }
+      );
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(0);
+      });
+      expect(xhrs).toHaveLength(2);
+      const thirdPartyXhr = xhrs[1];
+      expect(thirdPartyXhr.withCredentials).toBe(false);
+      expect(thirdPartyXhr.requestHeaders['discourse-present']).toBeUndefined();
+      expect(thirdPartyXhr.requestHeaders[UPLOAD_SINGLE_SHOT_HEADER.toLowerCase()]).toBe('1');
+      thirdPartyXhr.completeWith(200, '{"data":"https://cdn.example/a.png"}', 'https://tc.qdqqd.com/uploadmt');
+      await expect(thirdPartyUpload).resolves.toMatchObject({ status: 200, url: 'https://tc.qdqqd.com/uploadmt' });
+    } finally {
+      globalThis.XMLHttpRequest = OriginalXhr;
+      AppState.currentState = previousState;
+      await hook.unmount();
+    }
+  });
+
+  it('keeps custom mock baseFetcher isolated from XHR, single-shot header, upload symbol, and timeout handoff', async () => {
+    jest.useFakeTimers();
+    const OriginalXhr = globalThis.XMLHttpRequest;
+    const xhrCtor = jest.fn();
+    globalThis.XMLHttpRequest = xhrCtor as unknown as typeof XMLHttpRequest;
+
+    const observedCalls: { url: string; init?: RequestInit }[] = [];
+    const customBaseFetcher = jest.fn<import('@/platform/network/request').Fetcher>((url, init) => {
+      observedCalls.push({ url, init });
+      return new Promise<Response>(() => {});
+    });
+
+    const hook = await renderHook(() =>
+      useNetworkProxyRuntime({
+        notify: jest.fn(),
+        baseFetcher: customBaseFetcher,
+        decorateTransport: withLinuxDoPresence
+      })
+    );
+    try {
+      await waitFor(() => expect(hook.result.current.loaded).toBe(true));
+
+      const request = fetchWithTimeout(
+        'https://linux.do/uploads.json',
+        withUploadTransport(
+          {
+            method: 'POST',
+            credentials: 'omit',
+            headers: { 'X-Requested-With': 'XMLHttpRequest' },
+            body: 'fixture'
+          },
+          { stallTimeoutMs: 10_000, responseTimeoutMs: 10_000 }
+        ),
+        { fetcher: hook.result.current.networkProxyFetcher, timeoutMs: 1_000 }
+      );
+      const assertion = expect(request).rejects.toBeInstanceOf(RequestTimeoutError);
+
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(0);
+      });
+      expect(customBaseFetcher).toHaveBeenCalledTimes(1);
+      expect(xhrCtor).not.toHaveBeenCalled();
+
+      const receivedInit = observedCalls[0]?.init;
+      expect(Object.getOwnPropertySymbols(receivedInit ?? {}).map(String)).not.toContain('Symbol(wz.uploadTransport)');
+      const headers = new Headers(receivedInit?.headers);
+      expect(headers.has(UPLOAD_SINGLE_SHOT_HEADER)).toBe(false);
+      expect(headers.has('Discourse-Present')).toBe(false);
+
+      // Fixed fetchWithTimeout(1000ms) MUST still fire because custom baseFetcher never hands off timeout.
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(1_000);
+      });
+      await assertion;
+    } finally {
+      globalThis.XMLHttpRequest = OriginalXhr;
+      await hook.unmount();
+    }
+  });
+
+  it('keeps uploads fail-closed at mayHaveSent=false when proxy readiness fails or times out before dispatch', async () => {
+    jest.useFakeTimers();
+    const OriginalXhr = globalThis.XMLHttpRequest;
+    const xhrCtor = jest.fn();
+    globalThis.XMLHttpRequest = xhrCtor as unknown as typeof XMLHttpRequest;
+
+    const load = deferred<NetworkProxyState>();
+    mockLoadNetworkProxyState.mockReturnValueOnce(load.promise);
+    const hook = await renderHook(() => useNetworkProxyRuntime({ notify: jest.fn() }));
+    try {
+      const dispatchState = { mayHaveSent: false };
+      const guardedFetcher = withRequestBeforeSend(hook.result.current.networkProxyFetcher, () => {}, dispatchState);
+      const request = fetchWithTimeout(
+        'https://tc.qdqqd.com/uploadmt',
+        withUploadTransport({ method: 'POST', credentials: 'omit', body: 'fixture' }, { stallTimeoutMs: 10_000 }),
+        { fetcher: guardedFetcher, timeoutMs: 1_000 }
+      );
+      const assertion = expect(request).rejects.toBeInstanceOf(RequestTimeoutError);
+
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(1_000);
+      });
+      await assertion;
+      expect(dispatchState.mayHaveSent).toBe(false);
+      expect(xhrCtor).not.toHaveBeenCalled();
+
+      // Even after proxy load resolves late, the already-aborted upload must stay unsent.
+      await act(async () => {
+        load.resolve({ enabled: false, activeId: null, profiles: [] });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(dispatchState.mayHaveSent).toBe(false);
+      expect(xhrCtor).not.toHaveBeenCalled();
+    } finally {
+      load.resolve({ enabled: false, activeId: null, profiles: [] });
+      globalThis.XMLHttpRequest = OriginalXhr;
+      await hook.unmount();
+    }
+  });
+
+  it('rejects an upload at mayHaveSent=false when proxy readiness fails closed', async () => {
+    const OriginalXhr = globalThis.XMLHttpRequest;
+    const xhrCtor = jest.fn();
+    globalThis.XMLHttpRequest = xhrCtor as unknown as typeof XMLHttpRequest;
+
+    mockLoadNetworkProxyState.mockRejectedValueOnce(new Error('proxy storage unavailable'));
+    const hook = await renderHook(() => useNetworkProxyRuntime({ notify: jest.fn() }));
+    try {
+      await waitFor(() => expect(hook.result.current.applyStatus).toBe('failed'));
+      const dispatchState = { mayHaveSent: false };
+      const guardedFetcher = withRequestBeforeSend(hook.result.current.networkProxyFetcher, () => {}, dispatchState);
+      await expect(
+        fetchWithTimeout(
+          'https://tc.qdqqd.com/uploadmt',
+          withUploadTransport({ method: 'POST', credentials: 'omit', body: 'fixture' }, { stallTimeoutMs: 10_000 }),
+          { fetcher: guardedFetcher, timeoutMs: 5_000 }
+        )
+      ).rejects.toThrow('代理配置读取失败');
+      expect(dispatchState.mayHaveSent).toBe(false);
+      expect(xhrCtor).not.toHaveBeenCalled();
+    } finally {
+      globalThis.XMLHttpRequest = OriginalXhr;
+      await hook.unmount();
+    }
+  });
+
+  it('defers mayHaveSent until immediately before xhr.send across sending abort, identity change, local prep throw, and post-send abort', async () => {
+    const previousState = AppState.currentState;
+    AppState.currentState = 'active';
+    recordUserInteraction();
+    const OriginalXhr = globalThis.XMLHttpRequest;
+    const xhrs: FakeUploadXhr[] = [];
+    let throwInXhrCtor: Error | null = null;
+    globalThis.XMLHttpRequest = function FakeXhrCtor() {
+      if (throwInXhrCtor) throw throwInXhrCtor;
+      const instance = new FakeUploadXhr();
+      xhrs.push(instance);
+      return instance;
+    } as unknown as typeof XMLHttpRequest;
+
+    const hook = await renderHook(() =>
+      useNetworkProxyRuntime({ notify: jest.fn(), decorateTransport: withLinuxDoPresence })
+    );
+    try {
+      await waitFor(() => expect(hook.result.current.loaded).toBe(true));
+
+      // Case 1A: Synchronously abort inside onProgress('sending') -> xhr.send 0x, xhr.abort 0x, mayHaveSent=false, RequestCanceledError.
+      {
+        const controller = new AbortController();
+        const dispatchState = { mayHaveSent: false };
+        const guardedFetcher = withRequestBeforeSend(hook.result.current.networkProxyFetcher, () => {}, dispatchState);
+        const request = fetchWithTimeout(
+          'https://linux.do/uploads.json',
+          withUploadTransport(
+            {
+              method: 'POST',
+              credentials: 'include',
+              headers: { 'X-Requested-With': 'XMLHttpRequest' },
+              body: 'image-bytes'
+            },
+            {
+              onProgress: (event) => {
+                if (event.phase === 'sending') controller.abort();
+              },
+              stallTimeoutMs: 4_000,
+              responseTimeoutMs: 4_000
+            }
+          ),
+          { fetcher: guardedFetcher, signal: controller.signal, timeoutMs: 2_000 }
+        );
+        await expect(request).rejects.toBeInstanceOf(RequestCanceledError);
+        expect(xhrs).toHaveLength(1);
+        expect(xhrs[0]?.sendCount).toBe(0);
+        expect(xhrs[0]?.abortCount).toBe(0);
+        expect(dispatchState.mayHaveSent).toBe(false);
+      }
+
+      // Case 1B: Mutate identity inside onProgress('sending') -> final beforeSend throws original identity error, xhr.send 0x, mayHaveSent=false.
+      {
+        let currentIdentity = 'alice';
+        const identityError = new Error('账号状态已变化');
+        const dispatchState = { mayHaveSent: false };
+        const guardedFetcher = withRequestBeforeSend(
+          hook.result.current.networkProxyFetcher,
+          () => {
+            if (currentIdentity !== 'alice') throw identityError;
+          },
+          dispatchState
+        );
+        const request = fetchWithTimeout(
+          'https://linux.do/uploads.json',
+          withUploadTransport(
+            {
+              method: 'POST',
+              credentials: 'include',
+              headers: { 'X-Requested-With': 'XMLHttpRequest' },
+              body: 'image-bytes'
+            },
+            {
+              onProgress: (event) => {
+                if (event.phase === 'sending') currentIdentity = 'bob';
+              },
+              stallTimeoutMs: 4_000,
+              responseTimeoutMs: 4_000
+            }
+          ),
+          { fetcher: guardedFetcher, timeoutMs: 2_000 }
+        );
+        await expect(request).rejects.toBe(identityError);
+        expect(xhrs).toHaveLength(2);
+        expect(xhrs[1]?.sendCount).toBe(0);
+        expect(xhrs[1]?.abortCount).toBe(0);
+        expect(dispatchState.mayHaveSent).toBe(false);
+      }
+
+      // Case 1C: Abort AFTER xhr.send is called -> xhr.send 1x, xhr.abort 1x, mayHaveSent=true, RequestCanceledError.
+      {
+        const controller = new AbortController();
+        const dispatchState = { mayHaveSent: false };
+        const guardedFetcher = withRequestBeforeSend(hook.result.current.networkProxyFetcher, () => {}, dispatchState);
+        const request = fetchWithTimeout(
+          'https://tc.qdqqd.com/uploadmt',
+          withUploadTransport(
+            { method: 'POST', credentials: 'omit', body: 'image-bytes' },
+            { stallTimeoutMs: 4_000, responseTimeoutMs: 4_000 }
+          ),
+          { fetcher: guardedFetcher, signal: controller.signal, timeoutMs: 2_000 }
+        );
+        await waitFor(() => expect(xhrs).toHaveLength(3));
+        expect(xhrs[2]?.sendCount).toBe(1);
+        expect(dispatchState.mayHaveSent).toBe(true);
+        controller.abort();
+        await expect(request).rejects.toBeInstanceOf(RequestCanceledError);
+        expect(xhrs[2]?.sendCount).toBe(1);
+        expect(xhrs[2]?.abortCount).toBe(1);
+        expect(dispatchState.mayHaveSent).toBe(true);
+      }
+
+      // Local XHR prep failure keeps mayHaveSent=false, while sync throw inside xhr.send keeps mayHaveSent=true.
+      {
+        const prepDispatchState = { mayHaveSent: false };
+        const prepFetcher = withRequestBeforeSend(hook.result.current.networkProxyFetcher, () => {}, prepDispatchState);
+        throwInXhrCtor = new Error('xhr init failed');
+        await expect(
+          fetchWithTimeout(
+            'https://tc.qdqqd.com/uploadmt',
+            withUploadTransport({ method: 'POST', credentials: 'omit', body: 'image-bytes' }, {}),
+            { fetcher: prepFetcher, timeoutMs: 2_000 }
+          )
+        ).rejects.toBeInstanceOf(TypeError);
+        throwInXhrCtor = null;
+        expect(prepDispatchState.mayHaveSent).toBe(false);
+
+        const sendThrowDispatchState = { mayHaveSent: false };
+        const sendThrowFetcher = withRequestBeforeSend(
+          hook.result.current.networkProxyFetcher,
+          () => {},
+          sendThrowDispatchState
+        );
+        await expect(
+          fetchWithTimeout(
+            'https://tc.qdqqd.com/uploadmt',
+            withUploadTransport(
+              { method: 'POST', credentials: 'omit', body: 'image-bytes' },
+              {
+                onProgress: (event) => {
+                  if (event.phase === 'sending') {
+                    const current = xhrs[xhrs.length - 1];
+                    if (current) current.throwOnSend = new Error('native send boom');
+                  }
+                }
+              }
+            ),
+            { fetcher: sendThrowFetcher, timeoutMs: 2_000 }
+          )
+        ).rejects.toBeInstanceOf(TypeError);
+        expect(xhrs).toHaveLength(4);
+        expect(xhrs[3]?.sendCount).toBe(1);
+        expect(sendThrowDispatchState.mayHaveSent).toBe(true);
+      }
+
+      // Preserves DIAGNOSTIC_REQUEST trace symbol through deferred prep so withLinuxDoPresence records transport stage.
+      {
+        const diagnosticEvents = captureDiagnosticEvents();
+        const trace = beginDiagnosticTrace('media', 'image-upload', { source: 'linuxdo' });
+        const dispatchState = { mayHaveSent: false };
+        const tracedFetcher = withDiagnosticFetcher(
+          trace,
+          withRequestBeforeSend(hook.result.current.networkProxyFetcher, () => {}, dispatchState)
+        );
+        try {
+          const request = fetchWithTimeout(
+            'https://linux.do/uploads.json',
+            withUploadTransport(
+              {
+                method: 'POST',
+                credentials: 'include',
+                headers: { 'X-Requested-With': 'XMLHttpRequest' },
+                body: 'image-bytes'
+              },
+              { stallTimeoutMs: 4_000, responseTimeoutMs: 4_000 }
+            ),
+            { fetcher: tracedFetcher, timeoutMs: 2_000 }
+          );
+          await waitFor(() => expect(xhrs).toHaveLength(5));
+          xhrs[4]?.completeWith(200, '{"url":"/uploads/trace.webp"}', 'https://linux.do/uploads.json');
+          await expect(request).resolves.toMatchObject({ status: 200 });
+          expect(dispatchState.mayHaveSent).toBe(true);
+          expect(
+            diagnosticEvents.some(
+              (event) =>
+                event.traceId === trace.traceId &&
+                event.phase === 'transport' &&
+                event.source === 'linuxdo' &&
+                event.state === 'applied' &&
+                event.hasDiscoursePresent === true
+            )
+          ).toBe(true);
+        } finally {
+          finishDiagnosticTrace(trace, 'success');
+          setDiagnosticWriter(null);
+        }
+      }
+    } finally {
+      globalThis.XMLHttpRequest = OriginalXhr;
+      AppState.currentState = previousState;
+      await hook.unmount();
     }
   });
 });

@@ -384,6 +384,38 @@ describe('Android local sources', () => {
     ]);
   });
 
+  it('delivers the declared NodeSeek carousel independently of the ordinary list and its cursor', async () => {
+    const payload = Buffer.from(
+      JSON.stringify({
+        rotateTopics: [
+          { postId: 91, titleText: '轮播一', titleLink: '/post-91-1', category: 'tech', comments: 2 },
+          { postId: 90, titleText: '轮播二', titleLink: '/post-90-1', category: 'dev', comments: 1 }
+        ]
+      })
+    ).toString('base64');
+    const fetcher = vi.fn(async () =>
+      html(`<script>${payload}</script><div id="topic-carousel"></div><ul class="post-list">
+        <li class="post-list-item"><a href="/post-201-1">普通主题一</a></li>
+        <li class="post-list-item"><a href="/post-200-1">普通主题二</a></li></ul>`)
+    );
+    const feed = await getFeed({ source: 'nodeseek', limit: 1, fetcher });
+    expect(feed.items.map(({ id }) => id)).toEqual(['201']);
+    expect(feed.carouselTopics?.map(({ id, replyCount, categoryId }) => [id, replyCount, categoryId])).toEqual([
+      ['91', 1, 'tech'],
+      ['90', 0, 'dev']
+    ]);
+    const tail = await getFeed({
+      source: 'nodeseek',
+      limit: 1,
+      fetcher,
+      page: feed.nextPage ?? undefined,
+      cursor: feed.nextCursor ?? undefined
+    });
+    expect(tail.items.map(({ id }) => id)).toEqual(['200']);
+    expect(tail.carouselTopics).toBeUndefined();
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
   it('delivers the rest of the NodeSeek origin page without requesting it again', async () => {
     const exactPagePayload = Buffer.from(
       JSON.stringify({
@@ -2561,6 +2593,32 @@ describe('Android local sources', () => {
 
     expect(result.items.map(({ commentId }) => commentId)).toEqual([30004, 30003, 30002, 30001, 30000]);
     expect(result).toMatchObject({ currentPage: 5, completeness: 'partial' });
+  });
+
+  it('keeps the embedded floor when matching rendered NodeSeek comments by id', async () => {
+    const embedded = Buffer.from(
+      JSON.stringify({
+        postData: {
+          postId: 42,
+          postPage: 1,
+          postPageCount: 1,
+          title: '主题',
+          replyCount: 1,
+          comments: [
+            { floorIndex: 0, commentId: 10, poster: { name: 'OP' }, markdown: '主帖' },
+            { floorIndex: 7, commentId: 77, poster: { name: 'alice' }, markdown: '回帖' }
+          ]
+        }
+      })
+    ).toString('base64');
+    const page = `<script>${embedded}</script><a class="post-title" href="/post-42-1">主题</a>
+      <li class="content-item" data-comment-id="10"><article class="post-content">主帖</article></li>
+      <li class="content-item" data-comment-id="77"><a class="author-name" href="/space/7">alice</a><article class="post-content">回帖</article></li>`;
+    const options = { fetcher: async () => html(page) };
+    const topic = await getNodeSeekTopic('42', options);
+    expect(topic.replies).toMatchObject([{ commentId: 77, floor: 7 }]);
+    const replies = await getNodeSeekReplies('42', { ...options, order: 'oldest', position: { kind: 'start' } });
+    expect(replies.items).toMatchObject([{ commentId: 77, floor: 7 }]);
   });
 
   it('does not fill normal NodeSeek replies from following origin pages', async () => {

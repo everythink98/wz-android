@@ -66,6 +66,7 @@ const UNMANAGED_MEDIA_ADMISSION: ForumContentMediaAdmission = {
 };
 
 type ForumContentVideoProps = {
+  contentType?: 'hls';
   admission?: ForumContentMediaAdmission;
   boundarySpacing?: StyleProp<ViewStyle>;
   mediaContext: ForumMediaRequestContext;
@@ -97,7 +98,10 @@ class VideoRuntimeLease {
   constructor(
     readonly key: string,
     private generation: number,
-    private profile: Pick<ForumContentVideoProps, 'mediaContext' | 'nodeSeekMediaUserAgent' | 'referrerPolicy' | 'src'>,
+    private profile: Pick<
+      ForumContentVideoProps,
+      'mediaContext' | 'nodeSeekMediaUserAgent' | 'referrerPolicy' | 'src' | 'contentType'
+    >,
     private admission: ForumContentMediaAdmission,
     private requestKey: string,
     private publish: (snapshot: VideoRuntimeLeaseSnapshot) => void,
@@ -143,6 +147,7 @@ class VideoRuntimeLease {
       this.phase = 'resolving';
       const source = await forumMediaPlayerSourceFromUrl(this.profile.src, {
         kind: 'video',
+        contentType: this.profile.contentType,
         mediaContext: this.profile.mediaContext,
         nodeSeekUserAgent: this.profile.nodeSeekMediaUserAgent,
         referrerPolicy: this.profile.referrerPolicy,
@@ -224,6 +229,7 @@ function UnmanagedForumContentVideo({
 
 function ForumContentVideoRuntime({
   admission,
+  contentType,
   boundarySpacing,
   mediaContext,
   nodeSeekMediaUserAgent,
@@ -233,7 +239,10 @@ function ForumContentVideoRuntime({
   src,
   theme
 }: Required<Pick<ForumContentVideoProps, 'admission' | 'mediaContext' | 'src' | 'theme'>> &
-  Pick<ForumContentVideoProps, 'boundarySpacing' | 'nodeSeekMediaUserAgent' | 'poster' | 'referrerPolicy'> & {
+  Pick<
+    ForumContentVideoProps,
+    'boundarySpacing' | 'nodeSeekMediaUserAgent' | 'poster' | 'referrerPolicy' | 'contentType'
+  > & {
     runtimeSnapshot: ReadNetworkRuntimeSnapshot | null;
   }) {
   const retryRuntimeGeneration =
@@ -241,8 +250,8 @@ function ForumContentVideoRuntime({
   const [playerGeneration, setPlayerGeneration] = useState(() => getReadNetworkRuntimeSnapshot().generation);
   const [playerStatus, setPlayerStatus] = useState('idle');
   const [runtimeLease, setRuntimeLease] = useState<VideoRuntimeLeaseSnapshot | null>(null);
-  const requestKey = JSON.stringify([mediaContext, nodeSeekMediaUserAgent, referrerPolicy, src]);
-  const request = useCommittedRef({ mediaContext, nodeSeekMediaUserAgent, referrerPolicy, src });
+  const requestKey = JSON.stringify([mediaContext, nodeSeekMediaUserAgent, referrerPolicy, src, contentType]);
+  const request = useCommittedRef({ mediaContext, nodeSeekMediaUserAgent, referrerPolicy, src, contentType });
   const pendingRetryGeneration = useRef(0);
   const acquiredAttempt = useRef(admission.attemptId);
   const hasBeenReady = useRef(false);

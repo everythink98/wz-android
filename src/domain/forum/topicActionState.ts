@@ -126,7 +126,6 @@ type PollVotePatch = {
   pollPostId?: string;
   optionIds: string[];
   confirmedPoll?: TopicPoll;
-  preserveUnknownCounts?: boolean;
 };
 
 function applyPollVoteToPolls(polls: TopicDetail['polls'], patch: PollVotePatch) {
@@ -167,12 +166,8 @@ function applyPollVoteToPolls(polls: TopicDetail['polls'], patch: PollVotePatch)
           ...option,
           selected
         };
-        if (selected && !wasSelected) {
-          if (typeof option.count === 'number') {
-            nextOption.count = nextCount(option.count, 1);
-          } else if (!patch.preserveUnknownCounts) {
-            nextOption.count = 1;
-          }
+        if (selected && !wasSelected && typeof option.count === 'number') {
+          nextOption.count = nextCount(option.count, 1);
         }
         return nextOption;
       })

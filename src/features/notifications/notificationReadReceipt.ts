@@ -1,8 +1,15 @@
 import type { PrivateTopicTimings } from '@/domain/notifications/models';
 
 type Attempt = Readonly<{ controller: AbortController }>;
+type ViewportReading = { topicTime: number; timings: Record<number, number> };
 type Mark =
-  { phase: 'idle' | 'confirmed' | 'retryable' } | { phase: 'pending'; attempt: Attempt; messageIds: string[] };
+  | { phase: 'idle' | 'confirmed' | 'retryable' }
+  | {
+      phase: 'pending';
+      attempt: Attempt;
+      messageIds: string[];
+      privateReading?: ViewportReading & { through: number };
+    };
 
 export function createNotificationReadReceipt() {
   let state: Mark = { phase: 'idle' };
@@ -12,10 +19,13 @@ export function createNotificationReadReceipt() {
   let viewport: { floors: readonly number[]; at: number } | undefined;
   let topicTime = 0;
   let timings: Record<number, number> = {};
+  let confirmedPrivateFloor = 0;
+  let reportedReading: ViewportReading | undefined;
   const clearViewport = () => {
     viewport = undefined;
     topicTime = 0;
     timings = {};
+    reportedReading = undefined;
   };
   const owns = (attempt: Attempt) =>
     state.phase === 'pending' && state.attempt === attempt && !attempt.controller.signal.aborted;
@@ -41,19 +51,27 @@ export function createNotificationReadReceipt() {
       viewport = { floors, at };
     },
     privateTopicTimings(lastRead: number | undefined): PrivateTopicTimings | undefined {
-      const visited = Object.entries(timings).filter(
-        ([floor, dwell]) => Number(floor) > (lastRead ?? 0) && dwell >= 1000
-      );
-      return visited.length ? { topicTime, timings: Object.fromEntries(visited) } : undefined;
+      const readThrough = Math.max(lastRead ?? 0, confirmedPrivateFloor);
+      const duration = topicTime - (reportedReading?.topicTime ?? 0);
+      const visited = Object.entries(timings).flatMap(([floor, dwell]) => {
+        const elapsed = dwell - (reportedReading?.timings[Number(floor)] ?? 0);
+        return Number(floor) > readThrough && dwell >= 1000 && elapsed > 0 ? [[floor, elapsed]] : [];
+      });
+      return visited.length ? { topicTime: duration, timings: Object.fromEntries(visited) } : undefined;
     },
     hasNewMessages(ids: readonly string[] | undefined) {
       return Boolean(ids?.some((id) => !attemptedIds.has(id) && !confirmedIds.has(id)));
     },
-    begin() {
+    begin(privateTimings?: PrivateTopicTimings) {
       if (state.phase === 'pending') return null;
       const attempt = { controller: new AbortController() };
       visit = 'attempted';
-      state = { phase: 'pending', attempt, messageIds: [] };
+      const privateReading = privateTimings && {
+        through: Math.max(...Object.keys(privateTimings.timings).map(Number)),
+        topicTime,
+        timings: { ...timings }
+      };
+      state = { phase: 'pending', attempt, messageIds: [], privateReading };
       return attempt;
     },
     select(attempt: Attempt, ids: readonly string[] | undefined, explicitRetry: boolean) {
@@ -73,6 +91,11 @@ export function createNotificationReadReceipt() {
       if (state.phase !== 'pending' || !owns(attempt)) return false;
       if (confirmed) state.messageIds.forEach((id) => confirmedIds.add(id));
       const remaining = serverUnread || unconfirmed(remainingIds);
+      if (confirmed && state.privateReading) {
+        confirmedPrivateFloor = Math.max(confirmedPrivateFloor, state.privateReading.through);
+        reportedReading = state.privateReading;
+        visit = 'unattempted';
+      }
       state = { phase: confirmed && !remaining ? 'confirmed' : 'retryable' };
       return remaining;
     },

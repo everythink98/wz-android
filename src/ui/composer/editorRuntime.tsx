@@ -24,7 +24,7 @@ import { Image } from '@tiptap/extension-image';
 import { Link } from '@tiptap/extension-link';
 import { Paragraph } from '@tiptap/extension-paragraph';
 import { EditorState, StateEffect, StateField, Transaction as CodeMirrorTransaction } from '@codemirror/state';
-import { Decoration as SourceDecoration, EditorView, WidgetType, keymap } from '@codemirror/view';
+import { Decoration as SourceDecoration, EditorView, WidgetType, keymap, placeholder } from '@codemirror/view';
 import { markdown as markdownLanguage } from '@codemirror/lang-markdown';
 import { parser as markdownParser } from '@lezer/markdown';
 import { defaultKeymap, history, historyKeymap, indentWithTab, redo, undo } from '@codemirror/commands';
@@ -60,9 +60,40 @@ import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import './editorRuntime.css';
-import { createEditorRuntimeDocument } from './editorRuntimeDocument';
+import {
+  createEditorRuntimeDocument,
+  editorRuntimeDocumentSite,
+  type EditorRuntimeDocument,
+  type EditorRuntimeDocumentState
+} from './editorRuntimeDocument';
 import { createEditorRuntimePanels } from './editorRuntimePanels';
 import { createEditorPollCapabilities, createEditorTemplateCatalog } from './editorRuntimeCatalogs';
+import {
+  insertYaohuoRich,
+  replaceYaohuoRich,
+  serializeYaohuoRich,
+  serializeYaohuoSource,
+  yaohuoLineBreaksField,
+  yaohuoRichExtensions,
+  yaohuoSourceChange,
+  yaohuoSourceRange,
+  yaohuoSourceExtensions
+} from './yaohuoUbbEditors';
+import {
+  normalizeYaohuoEmoji,
+  yaohuoUbbAtoms,
+  type YaohuoEmoji,
+  type YaohuoLineBreak,
+  type YaohuoMention
+} from '@/domain/forum/yaohuoUbbDocument';
+import {
+  YaohuoEmojiPanel,
+  YaohuoFacePanel,
+  YaohuoMediaPanel,
+  YaohuoMentionPanel,
+  YaohuoToolsPanel,
+  type YaohuoPanelRequest
+} from './yaohuoUbbPanels';
 import {
   MAX_COMPOSER_MARKDOWN_LENGTH,
   composerMarkdownIsEmpty,
@@ -70,6 +101,7 @@ import {
   MAX_COMPOSER_VALIDATION_ISSUES,
   generateNodeSeekPendingPollId,
   generateNodeSeekStardustRefId,
+  isTopicReplyIntent,
   nodeSeekPendingPollIdFromToken,
   nodeSeekPendingPollToken,
   nodeSeekPendingPollTokenRanges,
@@ -163,6 +195,18 @@ function renderExpressionNode(dom: HTMLSpanElement, raw: string, config: Runtime
 
 function rawMarkdownAttributes() {
   return { raw: { default: '' } };
+}
+
+function discourseDateMarkup() {
+  const timeZone = 'Asia/Shanghai';
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).formatToParts(new Date());
+  const { year, month, day } = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
+  return `[date=${year}-${month}-${day} time=12:00:00 timezone="${timeZone}"]`;
 }
 
 function footnoteMarkdownAttributes() {
@@ -259,7 +303,7 @@ function expressionPreview(config: RuntimeConfig | null, raw: string): Expressio
 }
 
 function setExpressionConfig(editor: TiptapEditor | null, config: RuntimeConfig | null) {
-  if (!editor) return;
+  if (!editor || editor.schema.nodes.yaohuoVideo) return;
   ((editor.storage as unknown as Record<string, unknown>).image as { config: RuntimeConfig | null }).config = config;
   const storage = (editor.storage as unknown as Record<string, unknown>).forumExpression as ExpressionStorage;
   const previous = storage.config;
@@ -274,6 +318,10 @@ function setExpressionConfig(editor: TiptapEditor | null, config: RuntimeConfig 
 
 function replaceRichMarkdownDocument(editor: TiptapEditor | null, markdown: string) {
   if (!editor) return;
+  if (editor.schema.nodes.yaohuoVideo) {
+    replaceYaohuoRich(editor, markdown);
+    return;
+  }
   editor
     .chain()
     .setMeta('addToHistory', false)
@@ -333,6 +381,12 @@ async function requestHostAction(
     | 'upload-image'
     | 'preview-topic'
     | 'prepare-panel'
+    | 'upload-video'
+    | 'cancel-upload'
+    | 'load-yaohuo-emoji'
+    | 'remember-yaohuo-emoji'
+    | 'load-yaohuo-mentions'
+    | 'select-yaohuo-face'
     | 'load-linuxdo-templates'
     | 'use-linuxdo-template'
     | 'load-linuxdo-poll-capabilities'
@@ -350,9 +404,13 @@ async function requestHostAction(
 }
 
 function replaceCodeMirrorDocument(view: EditorView, value: string) {
+  const { state } = view;
+  const insert = state.toText(value);
   view.dispatch({
-    changes: { from: 0, to: view.state.doc.length, insert: value },
-    selection: { anchor: Math.min(value.length, view.state.selection.main.head) },
+    ...(state.field(yaohuoLineBreaksField, false)
+      ? yaohuoSourceChange(state, 0, state.doc.length, value)
+      : { changes: { from: 0, to: state.doc.length, insert } }),
+    selection: { anchor: Math.min(insert.length, state.selection.main.head) },
     annotations: CodeMirrorTransaction.addToHistory.of(false)
   });
 }
@@ -1148,15 +1206,56 @@ const ComposerImage = Image.extend({
   }
 });
 
-type UploadRange = { id: string; from: number; to: number; visible: boolean };
+type UploadFeedback = { label: string; fraction?: number; cancel?: () => Promise<unknown> };
+type UploadRange = {
+  id: string;
+  from: number;
+  to: number;
+  placeholder?: ReturnType<typeof createUploadPlaceholder>;
+};
 
-function uploadPlaceholder() {
+function createUploadPlaceholder(inline: boolean) {
   const element = document.createElement('span');
-  element.className = 'composer-image-upload composer-image-feedback';
+  element.className = `composer-image-upload ${inline ? 'composer-inline-upload' : 'composer-image-feedback'}`;
   element.contentEditable = 'false';
-  element.setAttribute('role', 'status');
-  element.textContent = '上传中…';
-  return element;
+  const label = document.createElement('span');
+  label.setAttribute('role', 'status');
+  label.textContent = inline ? '准备上传…' : '上传中…';
+  const progress = document.createElement('progress');
+  progress.max = 1;
+  progress.hidden = !inline;
+  progress.setAttribute('aria-label', '上传进度');
+  const cancelButton = document.createElement('button');
+  cancelButton.type = 'button';
+  cancelButton.textContent = '取消上传';
+  cancelButton.hidden = true;
+  if (inline) {
+    const content = document.createElement('span');
+    content.className = 'composer-upload-content';
+    content.append(label, progress);
+    element.append(content, cancelButton);
+  } else element.append(label, progress, cancelButton);
+  return {
+    element,
+    update({ label: text, fraction, cancel }: UploadFeedback) {
+      if (label.textContent !== text) label.textContent = text;
+      progress.hidden = false;
+      if (fraction === undefined) progress.removeAttribute('value');
+      else progress.value = fraction;
+      cancelButton.hidden = !cancel;
+      cancelButton.onclick = cancel
+        ? () => {
+            if (cancelButton.disabled) return;
+            cancelButton.disabled = true;
+            cancelButton.textContent = '取消中…';
+            void cancel().catch(() => {
+              cancelButton.disabled = false;
+              cancelButton.textContent = '取消上传';
+            });
+          }
+        : null;
+    }
+  };
 }
 
 // Decorations are deliberately outside the document: a pending upload must never
@@ -1184,9 +1283,14 @@ const ComposerImageUpload = Extension.create({
         props: {
           decorations(state) {
             const pending = imageUploadKey.getState(state);
-            return pending?.visible
+            const placeholder = pending?.placeholder;
+            return pending && placeholder
               ? DecorationSet.create(state.doc, [
-                  Decoration.widget(pending.from, uploadPlaceholder, { key: pending.id, side: 1 })
+                  Decoration.widget(pending.from, () => placeholder.element, {
+                    key: pending.id,
+                    stopEvent: () => true,
+                    side: 1
+                  })
                 ])
               : null;
           }
@@ -1197,8 +1301,14 @@ const ComposerImageUpload = Extension.create({
 });
 
 class SourceUploadWidget extends WidgetType {
+  constructor(private readonly placeholder: NonNullable<UploadRange['placeholder']>) {
+    super();
+  }
+  eq(other: SourceUploadWidget) {
+    return this.placeholder === other.placeholder;
+  }
   toDOM() {
-    return uploadPlaceholder();
+    return this.placeholder.element;
   }
 }
 const sourceUploadEffect = StateEffect.define<UploadRange | null>();
@@ -1289,9 +1399,11 @@ const sourceUploadField = StateField.define<UploadRange | null>({
   },
   provide: (field) =>
     EditorView.decorations.from(field, (pending) =>
-      pending?.visible
+      pending?.placeholder
         ? SourceDecoration.set([
-            SourceDecoration.widget({ widget: new SourceUploadWidget(), side: 1 }).range(pending.from)
+            SourceDecoration.widget({ widget: new SourceUploadWidget(pending.placeholder), side: 1 }).range(
+              pending.from
+            )
           ])
         : SourceDecoration.none
     )
@@ -1398,12 +1510,23 @@ function currentAtom(editor: TiptapEditor | null, type: string) {
   return selection?.node?.type.name === type ? selection.node : null;
 }
 
+function insertionRange(selection: Selection) {
+  return selection instanceof NodeSelection && selection.node.isAtom
+    ? { from: selection.to, to: selection.to }
+    : selection;
+}
+
 function insertMarkdown(editor: TiptapEditor, markdown: string) {
   const selection = editor.state.selection;
-  const target = selection instanceof NodeSelection && selection.node.isAtom ? selection.to : undefined;
+  const range = insertionRange(selection);
+  if (editor.schema.nodes.yaohuoVideo) {
+    insertYaohuoRich(editor, markdown, range);
+    editor.commands.focus(undefined, { scrollIntoView: false });
+    return;
+  }
   const chain = editor.chain().focus(undefined, { scrollIntoView: false });
-  if (target === undefined) chain.insertContent(markdown, { contentType: 'markdown' }).run();
-  else chain.insertContentAt(target, markdown, { contentType: 'markdown', updateSelection: true }).run();
+  if (range === selection) chain.insertContent(markdown, { contentType: 'markdown' }).run();
+  else chain.insertContentAt(range.to, markdown, { contentType: 'markdown', updateSelection: true }).run();
   ensureTextSelectionAfterBlock(editor);
 }
 
@@ -1427,7 +1550,7 @@ function insertBlockContent(editor: TiptapEditor, type: string, attrs: Record<st
   const sameNode =
     selected?.type.name === type &&
     (type !== 'forumPrivateBlock' || String(selected.attrs.kind || '') === String(attrs.kind || ''));
-  const chain = editor.chain().focus(undefined, { scrollIntoView: false });
+  const chain = editor.chain();
   if (sameNode) chain.updateAttributes(type, attrs).run();
   else if (selected?.isAtom) chain.insertContentAt(selection.to, { type, attrs }, { updateSelection: true }).run();
   else chain.insertContent({ type, attrs }).run();
@@ -1492,6 +1615,20 @@ export function sanitizePastedHtml(html: string) {
 }
 
 function analyzeMarkdown(markdown: string, site: RuntimeConfig['site'] | undefined) {
+  if (site === 'yaohuo') {
+    const issues: ComposerValidationIssue[] =
+      markdown.length > MAX_COMPOSER_MARKDOWN_LENGTH ? [{ code: 'too-long', message: '正文超过允许长度' }] : [];
+    return {
+      markdown,
+      site,
+      issues,
+      activePolls: [],
+      stardust: [],
+      sourcePolls: [],
+      hasPollMarker: false,
+      isEmpty: !markdown.trim()
+    };
+  }
   const hasPollMarker = markdown.includes(pendingPollPrefix);
   const hasStardust = site === 'nodeseek' && markdown.includes(stardustPrefix);
   const hasPrivateTags = /\[(?:poll|details|spoiler)/i.test(markdown);
@@ -1970,6 +2107,8 @@ function BuilderPanel({
   actions,
   children,
   expanded = false,
+  expression = false,
+  floatingExpressions = false,
   navigation,
   onClose,
   title
@@ -1977,6 +2116,8 @@ function BuilderPanel({
   actions?: React.ReactNode;
   children: React.ReactNode;
   expanded?: boolean;
+  expression?: boolean;
+  floatingExpressions?: boolean;
   navigation?: React.ReactNode;
   onClose: () => void;
   title: string;
@@ -1985,7 +2126,8 @@ function BuilderPanel({
     <div
       className="builder-backdrop"
       data-expanded={expanded || undefined}
-      data-expression={navigation ? true : undefined}
+      data-expression={Boolean(navigation) || expression || undefined}
+      data-floating-expressions={floatingExpressions || undefined}
       role="presentation"
     >
       <EditorCard aria-label={title} aria-modal={expanded || undefined} className="builder-panel" role="dialog">
@@ -2175,7 +2317,34 @@ function linuxDoPollCloseIso(date: string, time: string) {
   return Number.isNaN(value.getTime()) ? '' : value.toISOString();
 }
 
+function initialRuntimeSite(): RuntimeConfig['site'] | undefined {
+  const site = document.getElementById('root')?.dataset.site;
+  return site === 'yaohuo' || site === 'linuxdo' || site === 'nodeseek' ? site : undefined;
+}
+
 export function ComposerEditorRuntime() {
+  const [runtimeDocument] = useState(() => createEditorRuntimeDocument(initialRuntimeSite()));
+  const [documentState, setDocumentState] = useState(runtimeDocument.state);
+  const publishDocument = useCallback(() => setDocumentState(runtimeDocument.state), [runtimeDocument]);
+  if (documentState.kind === 'destroyed') return null;
+  return (
+    <ActiveComposerEditorRuntime
+      documentState={documentState}
+      publishDocument={publishDocument}
+      runtimeDocument={runtimeDocument}
+    />
+  );
+}
+
+function ActiveComposerEditorRuntime({
+  documentState,
+  publishDocument,
+  runtimeDocument
+}: {
+  documentState: Exclude<EditorRuntimeDocumentState, { kind: 'destroyed' }>;
+  publishDocument: () => void;
+  runtimeDocument: EditorRuntimeDocument;
+}) {
   useEffect(() => {
     const onInput = (event: Event) => {
       if (event.isTrusted) postMessage('USER_INTERACTION', {});
@@ -2183,12 +2352,15 @@ export function ComposerEditorRuntime() {
     document.addEventListener('input', onInput, { capture: true, passive: true });
     return () => document.removeEventListener('input', onInput, true);
   }, []);
-  const [runtimeDocument] = useState(createEditorRuntimeDocument);
-  const [config, setConfig] = useState(runtimeDocument.renderConfig);
-  const publishDocument = useCallback(() => setConfig(runtimeDocument.renderConfig), [runtimeDocument]);
+  const config = documentState.kind === 'ready' ? documentState.config : null;
+  const yaohuoSchema = editorRuntimeDocumentSite(documentState) === 'yaohuo';
   const submissionLockedRef = useRef(false);
   const markdownAnalysisRef = useRef<ReturnType<typeof analyzeMarkdown> | null>(null);
-  const sourceMarkdownRef = useRef<{ document: EditorState['doc']; markdown: string } | null>(null);
+  const sourceMarkdownRef = useRef<{
+    document: EditorState['doc'];
+    breaks?: readonly YaohuoLineBreak[];
+    markdown: string;
+  } | null>(null);
   const richMarkdownRef = useRef<{
     editor: TiptapEditor;
     document: TiptapEditor['state']['doc'];
@@ -2235,9 +2407,19 @@ export function ComposerEditorRuntime() {
     runtimePanels.close();
     publishPanel();
   }, [runtimePanels, publishPanel]);
+  const yaohuoReply = config?.site === 'yaohuo' && config.intentKind === 'reply';
   const expandedPanel =
-    builder === 'link' || builder === 'nodeseek-poll' || builder === 'linuxdo-poll' || builder === 'stardust';
-  const expressionPanel = builder === 'emoji' || builder === 'stickers';
+    builder === 'link' ||
+    builder === 'nodeseek-poll' ||
+    builder === 'linuxdo-poll' ||
+    builder === 'stardust' ||
+    (!yaohuoReply &&
+      (builder === 'yaohuo-image' ||
+        builder === 'yaohuo-video' ||
+        builder === 'yaohuo-mention' ||
+        builder === 'yaohuo-tools'));
+  const expressionPanel =
+    builder === 'emoji' || builder === 'stickers' || builder === 'yaohuo-emoji' || builder === 'yaohuo-face';
   const [expressionsOpened, setExpressionsOpened] = useState(false);
   const [pageVisible, setPageVisible] = useState(() => document.visibilityState !== 'hidden');
   useEffect(() => {
@@ -2253,13 +2435,13 @@ export function ComposerEditorRuntime() {
     });
   }, [builder, config?.documentEpoch, expandedPanel, expressionPanel, panelPending]);
   useEffect(() => {
-    if (!topicEditor && builder !== 'emoji' && builder !== 'stickers') return;
+    if (!builder || expandedPanel || (!topicEditor && !yaohuoReply && !expressionPanel)) return;
     const closePanel = (event: FocusEvent) => {
       if ((event.target as HTMLElement)?.closest('.ProseMirror, .cm-content')) closeBuilder();
     };
     document.addEventListener('focusin', closePanel);
     return () => document.removeEventListener('focusin', closePanel);
-  }, [builder, closeBuilder, topicEditor]);
+  }, [builder, closeBuilder, expandedPanel, expressionPanel, topicEditor, yaohuoReply]);
   const [builderError, setBuilderError] = useState('');
   const [imageBusy, setImageBusy] = useState(false);
   const publishToolbarState = useCallback(
@@ -2311,9 +2493,38 @@ export function ComposerEditorRuntime() {
   const visibleEmoji = filteredEmoji.slice(0, emojiLimit);
   const loadMoreEmoji = () => setEmojiLimit((limit) => Math.min(limit + 120, filteredEmoji.length));
 
+  const emojiPreviews = useMemo(() => {
+    const urls = new Set<string>();
+    const categories = new Map<string, YaohuoEmoji[]>();
+    const read = async (category: string) => {
+      const known = categories.get(category);
+      if (known) return known;
+      const result = await requestHostAction(runtimeDocument.config, 'load-yaohuo-emoji', category);
+      const items: YaohuoEmoji[] = Array.isArray(result)
+        ? result.flatMap((entry) => normalizeYaohuoEmoji(entry) ?? [])
+        : [];
+      for (const emoji of items) for (const url of emoji.urls) urls.add(url);
+      if (category !== 'recent') categories.set(category, items);
+      return items;
+    };
+    let recent: Promise<unknown> | undefined;
+    return {
+      read,
+      matches(src: string) {
+        if (urls.has(src)) return true;
+        // Restore previously used CDN images without fetching public catalogs.
+        recent ??= read('recent').catch(() => {
+          recent = undefined;
+        });
+        return recent.then(() => urls.has(src));
+      }
+    };
+  }, [runtimeDocument]);
   const extensions = useMemo(
     () => [
-      ...composerEditorExtensions(() => runtimeDocument.config?.site),
+      ...(yaohuoSchema
+        ? [...yaohuoRichExtensions(emojiPreviews.matches), ComposerImageUpload]
+        : composerEditorExtensions(() => runtimeDocument.config?.site)),
       Extension.create({
         name: 'submissionLock',
         addProseMirrorPlugins: () => [
@@ -2326,50 +2537,57 @@ export function ComposerEditorRuntime() {
         ]
       })
     ],
-    [runtimeDocument]
+    [emojiPreviews, runtimeDocument, yaohuoSchema]
   );
-  const editor = useEditor({
-    extensions,
-    content: '',
-    contentType: 'markdown',
-    injectNonce: 'wz-composer-runtime',
-    editorProps: {
-      transformPastedHTML: sanitizePastedHtml,
-      handlePaste: (_view, event) => {
-        const html = event.clipboardData?.getData('text/html') || '';
-        if (!html || !htmlHasMergedTableCells(html)) return false;
-        event.preventDefault();
-        window.alert('合并单元格无法无损发布为 GFM，已拒绝粘贴该表格。');
-        return true;
-      },
-      handleClickOn: (_view, _pos, _node, _nodePos, event) => {
-        if ((event.target as HTMLElement | null)?.closest('a')) {
+  const editor = useEditor(
+    {
+      extensions,
+      ...(yaohuoSchema
+        ? { content: { type: 'doc', content: [{ type: 'paragraph' }] } }
+        : { content: '', contentType: 'markdown' as const }),
+      enableInputRules: !yaohuoSchema,
+      enablePasteRules: !yaohuoSchema,
+      injectNonce: 'wz-composer-runtime',
+      editorProps: {
+        transformPastedHTML: yaohuoSchema ? () => '' : sanitizePastedHtml,
+        handlePaste: (_view, event) => {
+          if (yaohuoSchema) return false;
+          const html = event.clipboardData?.getData('text/html') || '';
+          if (!html || !htmlHasMergedTableCells(html)) return false;
           event.preventDefault();
+          window.alert('合并单元格无法无损发布为 GFM，已拒绝粘贴该表格。');
           return true;
-        }
-        return false;
+        },
+        handleClickOn: (_view, _pos, _node, _nodePos, event) => {
+          if ((event.target as HTMLElement | null)?.closest('a')) {
+            event.preventDefault();
+            return true;
+          }
+          return false;
+        },
+        attributes: ({ doc }) => ({
+          class: yaohuoSchema ? 'ProseMirror composer-document yaohuo-ubb' : 'ProseMirror composer-document',
+          'data-empty':
+            doc.childCount === 1 && doc.firstChild?.isTextblock && doc.firstChild.content.size === 0 ? 'true' : 'false',
+          'aria-label':
+            runtimeDocument.config?.intentKind === 'create-topic' || runtimeDocument.config?.intentKind === 'edit-topic'
+              ? '主题正文富文本编辑器'
+              : '回复正文富文本编辑器',
+          'data-placeholder':
+            runtimeDocument.config?.intentKind === 'create-topic' || runtimeDocument.config?.intentKind === 'edit-topic'
+              ? '输入正文内容…'
+              : '输入回复内容…',
+          spellcheck: 'true'
+        })
       },
-      attributes: ({ doc }) => ({
-        class: 'ProseMirror composer-document',
-        'data-empty':
-          doc.childCount === 1 && doc.firstChild?.isTextblock && doc.firstChild.content.size === 0 ? 'true' : 'false',
-        'aria-label':
-          runtimeDocument.config?.intentKind === 'create-topic' || runtimeDocument.config?.intentKind === 'edit-topic'
-            ? '主题正文富文本编辑器'
-            : '回复正文富文本编辑器',
-        'data-placeholder':
-          runtimeDocument.config?.intentKind === 'create-topic' || runtimeDocument.config?.intentKind === 'edit-topic'
-            ? '输入正文内容…'
-            : '输入回复内容…',
-        spellcheck: 'true'
-      })
+      onUpdate: () => {
+        if (suppressChangesRef.current) return;
+        revisionRef.current += 1;
+        scheduleSignalsRef.current();
+      }
     },
-    onUpdate: () => {
-      if (suppressChangesRef.current) return;
-      revisionRef.current += 1;
-      scheduleSignalsRef.current();
-    }
-  });
+    [yaohuoSchema]
+  );
   const richHistory = useEditorState({
     editor,
     selector: ({ editor: currentEditor }) => {
@@ -2385,15 +2603,22 @@ export function ComposerEditorRuntime() {
     const document = current.state.doc;
     // Programmatic replacements may change the document without advancing the host revision.
     if (richMarkdownRef.current?.editor !== current || richMarkdownRef.current.document !== document) {
-      richMarkdownRef.current = { editor: current, document, markdown: current.getMarkdown() };
+      const markdown = current.schema.nodes.yaohuoVideo ? serializeYaohuoRich(document.content) : current.getMarkdown();
+      richMarkdownRef.current = { editor: current, document, markdown };
     }
     return richMarkdownRef.current.markdown;
   }, [editorRef]);
 
   const getSourceMarkdown = useCallback((document = sourceViewRef.current?.state.doc) => {
     if (!document) return '';
-    if (sourceMarkdownRef.current?.document !== document) {
-      sourceMarkdownRef.current = { document, markdown: document.toString() };
+    const state = sourceViewRef.current?.state;
+    const breaks = state?.doc === document ? state.field(yaohuoLineBreaksField, false) : undefined;
+    if (sourceMarkdownRef.current?.document !== document || sourceMarkdownRef.current.breaks !== breaks) {
+      sourceMarkdownRef.current = {
+        document,
+        breaks,
+        markdown: breaks ? serializeYaohuoSource(document, breaks) : document.toString()
+      };
     }
     return sourceMarkdownRef.current.markdown;
   }, []);
@@ -2554,14 +2779,15 @@ export function ComposerEditorRuntime() {
       const host = sourceHostRef.current;
       if (!host) return null;
       const sourcePollProtectionField = createSourcePollProtectionField(getSourceMarkdown);
+      const yaohuo = runtimeDocument.config?.site === 'yaohuo';
       const state =
         sourceStateHandoffRef.current ??
         EditorState.create({
           doc: initialMarkdown,
           extensions: [
-            markdownLanguage(),
+            ...(yaohuo ? yaohuoSourceExtensions(initialMarkdown) : [markdownLanguage(), sourcePollProtectionField]),
+            ...(yaohuo && runtimeDocument.config?.intentKind === 'reply' ? [placeholder('输入回复内容…')] : []),
             history(),
-            sourcePollProtectionField,
             sourceUploadField,
             sourceKeyboardPolicyField,
             keymap.of([...defaultKeymap, ...historyKeymap, indentWithTab]),
@@ -2578,6 +2804,7 @@ export function ComposerEditorRuntime() {
               if (sourceProgrammaticRef.current || !transaction.docChanged) return true;
               if (!runtimeDocument.initialized || runtimeDocument.config?.readOnly || submissionLockedRef.current)
                 return false;
+              if (yaohuo) return true;
               const { ranges } = transaction.startState.field(sourcePollProtectionField);
               let allowed = true;
               transaction.changes.iterChangedRanges((fromA, toA) => {
@@ -2615,7 +2842,7 @@ export function ComposerEditorRuntime() {
         return;
       }
       const view = ensureSourceView();
-      if (!view || (view.state.doc.length === value.length && getSourceMarkdown() === value)) return;
+      if (!view || getSourceMarkdown() === value) return;
       sourceProgrammaticRef.current = true;
       try {
         replaceCodeMirrorDocument(view, value);
@@ -2645,7 +2872,7 @@ export function ComposerEditorRuntime() {
         modeRef.current === 'rich' && editor
           ? imageUploadKey.getState(editor.state)
           : source?.state.field(sourceUploadField);
-      if (imageBusyRef.current && (!visible || pending?.id !== id || pending.visible)) return false;
+      if (imageBusyRef.current && (!visible || pending?.id !== id || pending.placeholder)) return false;
       const input = modeRef.current === 'rich' ? editor?.view.dom : source?.contentDOM;
       if (!input) return false;
       if (!visible) {
@@ -2659,16 +2886,21 @@ export function ComposerEditorRuntime() {
           input.blur();
           restoreImageKeyboardPolicy(id);
         }
+        const placeholder = visible
+          ? createUploadPlaceholder(isTopicReplyIntent(runtimeDocument.config?.intentKind))
+          : undefined;
         // The hidden anchor maps through IME edits without content/selection writes.
         // Only the host's acknowledged activation may blur and render its widget.
         if (modeRef.current === 'rich' && editor) {
-          const { from, to } = pending?.id === id ? pending : editor.state.selection;
-          editor.view.dispatch(editor.state.tr.setMeta(imageUploadKey, { id, from, to, visible }));
+          const range = pending?.id === id ? pending : insertionRange(editor.state.selection);
+          editor.view.dispatch(
+            editor.state.tr.setMeta(imageUploadKey, { id, from: range.from, to: range.to, placeholder })
+          );
         } else if (source) {
           const { from, to } = pending?.id === id ? pending : source.state.selection.main;
           source.dispatch({
             effects: [
-              sourceUploadEffect.of({ id, from, to, visible }),
+              sourceUploadEffect.of({ id, from, to, placeholder }),
               ...(!visible ? [sourceKeyboardPolicyEffect.of('manual')] : [])
             ]
           });
@@ -2701,28 +2933,36 @@ export function ComposerEditorRuntime() {
       if (modeRef.current === 'rich' && editor) {
         if (markdown) {
           try {
-            editor
-              .chain()
-              .insertContentAt({ from: pending.from, to: pending.to }, markdown, { contentType: 'markdown' })
-              .command(({ tr }) => {
-                tr.setMeta(imageUploadKey, null);
-                return true;
-              })
-              .run();
+            if (editor.schema.nodes.yaohuoVideo) {
+              insertYaohuoRich(editor, markdown, pending);
+              editor.view.dispatch(editor.state.tr.setMeta(imageUploadKey, null));
+            } else
+              editor
+                .chain()
+                .insertContentAt({ from: pending.from, to: pending.to }, markdown, { contentType: 'markdown' })
+                .command(({ tr }) => {
+                  tr.setMeta(imageUploadKey, null);
+                  return true;
+                })
+                .run();
           } catch (error) {
             editor.view.dispatch(editor.state.tr.setMeta(imageUploadKey, null));
             throw error;
           }
-          ensureTextSelectionAfterBlock(editor);
+          if (!editor.schema.nodes.yaohuoVideo) ensureTextSelectionAfterBlock(editor);
         } else editor.view.dispatch(editor.state.tr.setMeta(imageUploadKey, null));
       } else if (source) {
         const previous = source.state.doc;
+        const ubb =
+          markdown && source.state.field(yaohuoLineBreaksField, false)
+            ? yaohuoSourceChange(source.state, pending.from, pending.to, markdown)
+            : undefined;
         source.dispatch({
-          effects: sourceUploadEffect.of(null),
+          effects: ubb ? [sourceUploadEffect.of(null), ubb.effects] : sourceUploadEffect.of(null),
           ...(markdown
             ? {
-                changes: { from: pending.from, to: pending.to, insert: markdown },
-                selection: { anchor: pending.from + markdown.length }
+                changes: ubb?.changes ?? { from: pending.from, to: pending.to, insert: markdown },
+                selection: { anchor: pending.from + source.state.toText(markdown).length }
               }
             : {})
         });
@@ -2741,7 +2981,7 @@ export function ComposerEditorRuntime() {
       runtimePanels.cancelPending();
       publishPanel();
       if (runtimeDocument.config?.readOnly || submissionLockedRef.current) return;
-      closeBuilder();
+      flushSync(closeBuilder);
       if (nextMode === modeRef.current) {
         postSnapshot(undefined, nextMode);
         return;
@@ -2845,7 +3085,6 @@ export function ComposerEditorRuntime() {
       publishDocument();
       sourceStateHandoffRef.current = null;
       submissionLockedRef.current = false;
-      cancelHostActions();
       markdownAnalysisRef.current = null;
       sourceMarkdownRef.current = null;
       richMarkdownRef.current = null;
@@ -2876,6 +3115,9 @@ export function ComposerEditorRuntime() {
         if (existingSource && existingSource.state === sourceState && previous?.intentKind !== next.intentKind) {
           existingSource.dispatch({});
         }
+      } catch {
+        runtimeError('document-init-failed', '编辑器无法加载这份草稿');
+        return;
       } finally {
         suppressChangesRef.current = false;
       }
@@ -2887,13 +3129,13 @@ export function ComposerEditorRuntime() {
       postState();
     },
     [
-      cancelHostActions,
       closeBuilder,
       editorRef,
       ensureSourceView,
       postState,
       setSource,
       runtimeDocument,
+      runtimeError,
       publishDocument,
       pollCapabilities,
       publishPollCapabilities,
@@ -2906,11 +3148,36 @@ export function ComposerEditorRuntime() {
   const handleHostMessage = useCallback(
     (message: ComposerHostMessage) => {
       if (message.type === 'INIT') {
-        applyInit(message.payload);
+        if (!runtimeDocument.queue(message.payload)) return;
+        cancelHostActions();
+        publishDocument();
+        const current = editorRef.current;
+        if (
+          current &&
+          !current.isDestroyed &&
+          Boolean(current.schema.nodes.yaohuoVideo) === (message.payload.site === 'yaohuo')
+        )
+          applyInit(message.payload);
         return;
       }
       if (message.type === 'REQUEST_SNAPSHOT' && message.payload.closeDocumentEpoch !== undefined) {
         postCloseSnapshot(message.payload.requestId, message.payload.closeDocumentEpoch);
+        return;
+      }
+      if (message.type === 'DESTROY') {
+        const panelWasOpen = runtimePanels.snapshot.builder !== null || runtimePanels.snapshot.pending;
+        const epoch = runtimeDocument.config?.documentEpoch ?? 0;
+        runtimeDocument.destroyed();
+        publishDocument();
+        sourceStateHandoffRef.current = null;
+        cancelHostActions();
+        if (panelWasOpen) postMessage('PANEL_CHANGED', { documentEpoch: epoch, open: false });
+        markdownAnalysisRef.current = null;
+        sourceMarkdownRef.current = null;
+        richMarkdownRef.current = null;
+        editorRef.current?.destroy();
+        sourceViewRef.current?.destroy();
+        sourceViewRef.current = null;
         return;
       }
       if (!runtimeDocument.initialized) return;
@@ -2925,6 +3192,14 @@ export function ComposerEditorRuntime() {
       }
       if (message.type === 'SET_NODESEEK_MEMBER') {
         if (runtimeDocument.nodeSeekMemberChanged(message.payload.documentEpoch, message.payload.memberId))
+          publishDocument();
+        return;
+      }
+      if (message.type === 'SET_YAOHUO_FACE') {
+        if (
+          message.payload.documentEpoch === (runtimeDocument.config?.documentEpoch ?? 0) &&
+          runtimeDocument.yaohuoFaceChanged(message.payload.face)
+        )
           publishDocument();
         return;
       }
@@ -2991,19 +3266,6 @@ export function ComposerEditorRuntime() {
         postSnapshot(message.payload.requestId);
         return;
       }
-      if (message.type === 'DESTROY') {
-        runtimeDocument.destroyed();
-        publishDocument();
-        sourceStateHandoffRef.current = null;
-        cancelHostActions();
-        markdownAnalysisRef.current = null;
-        sourceMarkdownRef.current = null;
-        richMarkdownRef.current = null;
-        editorRef.current?.destroy();
-        sourceViewRef.current?.destroy();
-        sourceViewRef.current = null;
-        return;
-      }
       const command = message.payload;
       if (command.name === 'toolbar-action') {
         const current = runtimeDocument.config;
@@ -3032,8 +3294,29 @@ export function ComposerEditorRuntime() {
         if (modeRef.current === 'rich' && editorRef.current) insertMarkdown(editorRef.current, command.markdown);
         else {
           const view = sourceViewRef.current;
-          if (view) view.dispatch(view.state.replaceSelection(command.markdown));
+          if (view && view.state.field(yaohuoLineBreaksField, false)) {
+            const { from, to } = view.state.selection.main;
+            const change = yaohuoSourceChange(view.state, from, to, command.markdown);
+            view.dispatch({ ...change, selection: { anchor: from + change.changes.insert.length } });
+          } else if (view) view.dispatch(view.state.replaceSelection(command.markdown));
         }
+      } else if (command.name === 'upload-feedback') {
+        const current = runtimeDocument.config;
+        if (!current || command.documentEpoch !== (current.documentEpoch ?? 0)) return;
+        const currentEditor = editorRef.current;
+        const source = sourceViewRef.current;
+        const pending =
+          modeRef.current === 'rich' && currentEditor
+            ? imageUploadKey.getState(currentEditor.state)
+            : source?.state.field(sourceUploadField);
+        if (!pending?.placeholder || pending.id !== command.uploadId) return;
+        pending.placeholder.update({
+          label: command.label,
+          fraction: command.fraction,
+          cancel: command.cancelable
+            ? () => requestHostAction(current, 'cancel-upload', { uploadId: pending.id })
+            : undefined
+        });
       } else if (command.name === 'begin-image-upload' || command.name === 'finish-image-upload') {
         const accepted =
           command.documentEpoch === (runtimeDocument.config?.documentEpoch ?? 0) &&
@@ -3081,6 +3364,7 @@ export function ComposerEditorRuntime() {
       postSnapshot,
       runtimeDocument,
       runtimeError,
+      runtimePanels,
       publishDocument
     ]
   );
@@ -3128,11 +3412,22 @@ export function ComposerEditorRuntime() {
     try {
       const message = composerHostMessageSchema.parse(JSON.parse(serialized || 'null'));
       if (message.type !== 'INIT') throw new Error('Expected initial document');
-      applyInit(message.payload);
+      handleHostMessage(message);
     } catch {
       runtimeError('bridge-invalid-initial-document', '编辑器收到无效初始草稿');
     }
-  }, [applyInit, editor, runtimeError]);
+  }, [editor, handleHostMessage, runtimeError]);
+
+  useEffect(() => {
+    const current = runtimeDocument.state;
+    if (
+      current.kind === 'queued' &&
+      editor &&
+      !editor.isDestroyed &&
+      Boolean(editor.schema.nodes.yaohuoVideo) === (current.next.site === 'yaohuo')
+    )
+      applyInit(current.next);
+  }, [applyInit, documentState, editor, runtimeDocument]);
 
   const showBuilder = (next: Exclude<ComposerBuilder, null>) => {
     const current = runtimeDocument.config;
@@ -3171,7 +3466,7 @@ export function ComposerEditorRuntime() {
 
   const returnToEditor = () => {
     postMessage('RETURN_TO_EDITOR', { documentEpoch: runtimeDocument.config?.documentEpoch ?? 0 });
-    closeBuilder();
+    flushSync(closeBuilder);
     if (modeRef.current === 'rich') editorRef.current?.commands.focus();
     else sourceViewRef.current?.focus();
   };
@@ -3227,7 +3522,7 @@ export function ComposerEditorRuntime() {
       selection: { anchor: from + replacement.length },
       scrollIntoView: true
     });
-    if (builder !== 'format') view.focus();
+    if (builder !== 'format' && !expandedPanel) view.focus();
   };
 
   const insertSourceBlock = (markdown: string) => transformSourceSelection(() => markdown, true);
@@ -3295,23 +3590,27 @@ export function ComposerEditorRuntime() {
     }
   };
 
-  const uploadImage = async () => {
+  const uploadImage = async (kind: 'image' | 'video' = 'image') => {
     if (imageBusyRef.current) return;
     const documentGeneration = runtimeDocument.generation;
     const isCurrentDocument = () => runtimeDocument.generation === documentGeneration;
     const uploadId = `reply-upload-${documentGeneration}-${++uploadSequenceRef.current}`;
     if (!beginImageUpload(uploadId, false)) return;
     try {
-      const result = await requestHostAction(runtimeDocument.config, 'upload-image', {
-        uploadId,
-        documentEpoch: runtimeDocument.config?.documentEpoch ?? 0
-      });
+      const result = await requestHostAction(
+        runtimeDocument.config,
+        kind === 'video' ? 'upload-video' : 'upload-image',
+        {
+          uploadId,
+          documentEpoch: runtimeDocument.config?.documentEpoch ?? 0
+        }
+      );
       const markdown = typeof result === 'string' ? result : (result as { markdown?: string })?.markdown;
       if (isCurrentDocument() && !finishImageUpload(uploadId, markdown) && markdown)
-        runtimeError('image-insert-failed', '无法在此位置插入图片，请移到正文后重试');
+        runtimeError('image-insert-failed', '无法在此位置插入媒体，请移到正文后重试');
     } catch (error) {
       if (isCurrentDocument())
-        runtimeError('image-upload-failed', error instanceof Error ? error.message : '图片上传失败');
+        runtimeError('image-upload-failed', error instanceof Error ? error.message : '媒体上传失败');
     } finally {
       if (isCurrentDocument()) {
         finishImageUpload(uploadId);
@@ -3396,7 +3695,7 @@ export function ComposerEditorRuntime() {
       const attrs = { ...poll, options: JSON.stringify(poll.options) };
       if (modeRef.current === 'source') insertSourceBlock(nodeSeekPendingPollToken(poll.localId));
       else if (editor) insertBlockContent(editor, 'pendingNodeSeekPoll', attrs);
-      closeBuilder();
+      returnToEditor();
     } catch (error) {
       setBuilderError(error instanceof Error ? error.message : '投票内容不正确');
     }
@@ -3426,7 +3725,7 @@ export function ComposerEditorRuntime() {
       const attrs = { ...receive, modified: true, rawMarker: marker };
       if (modeRef.current === 'source') insertSourceBlock(marker);
       else if (editor) insertBlockContent(editor, 'nodeSeekStardust', attrs);
-      closeBuilder();
+      returnToEditor();
     } catch (error) {
       setBuilderError(error instanceof Error ? error.message : '收款卡片不正确');
     }
@@ -3490,7 +3789,7 @@ export function ComposerEditorRuntime() {
       );
       if (modeRef.current === 'source') insertSourceBlock(raw);
       else if (editor) insertBlockContent(editor, 'forumPrivateBlock', { kind: 'linuxdo-poll', raw });
-      closeBuilder();
+      returnToEditor();
     } catch (error) {
       setBuilderError(error instanceof Error ? error.message : '投票内容不正确');
     }
@@ -3501,7 +3800,6 @@ export function ComposerEditorRuntime() {
       details: '[details="详情"]\n在这里输入内容\n[/details]',
       spoiler: '[spoiler]\n在这里输入隐藏内容\n[/spoiler]',
       footnote: '正文[^1]\n\n[^1]: 脚注内容',
-      date: `[date=${new Date().toISOString().slice(0, 10)} time=12:00:00 timezone="Asia/Shanghai"]`,
       formula: '$$\nE = mc^2\n$$',
       toc: '[toc]',
       scrolling: '[wrap=scroll]\n滚动内容\n[/wrap]',
@@ -3510,7 +3808,7 @@ export function ComposerEditorRuntime() {
       graphviz: '```graphviz\ndigraph G { A -> B }\n```',
       hardbreak: '\\\n'
     };
-    const value = values[kind];
+    const value = kind === 'date' ? discourseDateMarkup() : values[kind];
     if (kind === 'hardbreak' && modeRef.current === 'rich') editor?.chain().focus().setHardBreak().run();
     else if (value && modeRef.current === 'source' && kind !== 'date' && kind !== 'hardbreak') insertSourceBlock(value);
     else if (value) insertAtSelection(value);
@@ -3566,10 +3864,75 @@ export function ComposerEditorRuntime() {
     if (!current.isActive('table')) chain.insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run();
   };
 
+  const requestYaohuoPanel = useCallback<YaohuoPanelRequest>(
+    async (action, data) => {
+      const generation = runtimeDocument.generation;
+      const panel = runtimePanels.snapshot;
+      if (action === 'load-yaohuo-emoji' && typeof data === 'string') return emojiPreviews.read(data);
+      const result = await requestHostAction(runtimeDocument.config, action, data);
+      if (
+        action === 'select-yaohuo-face' &&
+        typeof data === 'string' &&
+        generation === runtimeDocument.generation &&
+        runtimeDocument.yaohuoFaceChanged(data)
+      ) {
+        publishDocument();
+        if (panel.builder === 'yaohuo-face' && runtimePanels.snapshot === panel) closeBuilder();
+      }
+      return result;
+    },
+    [emojiPreviews, runtimeDocument, runtimePanels, publishDocument, closeBuilder]
+  );
+  const transformYaohuoSelection = (value: string | ((selected: string) => string), emptyPrefix?: string) => {
+    if (modeRef.current === 'rich') {
+      const current = editorRef.current;
+      if (!current) return;
+      const range = typeof value === 'string' ? insertionRange(current.state.selection) : current.state.selection;
+      const raw =
+        typeof value === 'string'
+          ? value
+          : value(serializeYaohuoRich(current.state.doc.slice(range.from, range.to).content));
+      insertYaohuoRich(current, raw, range, range.from === range.to ? emptyPrefix : undefined);
+    } else {
+      const source = sourceViewRef.current;
+      if (!source) return;
+      const { from, to } = source.state.selection.main;
+      const raw = typeof value === 'string' ? value : value(yaohuoSourceRange(source.state, from, to));
+      const change = yaohuoSourceChange(source.state, from, to, raw);
+      const offset =
+        from === to && emptyPrefix ? source.state.toText(emptyPrefix).length : change.changes.insert.length;
+      source.dispatch({ ...change, selection: { anchor: from + offset }, scrollIntoView: true });
+    }
+    returnToEditor();
+  };
+  const mentionIds = () => {
+    const raw = modeRef.current === 'rich' ? getRichMarkdown() : getSourceMarkdown();
+    return new Set(yaohuoUbbAtoms(raw).flatMap((atom) => (atom.kind === 'mention' ? [atom.id] : [])));
+  };
+  const insertYaohuoMention = ({ id, nick }: YaohuoMention) => {
+    const ids = mentionIds();
+    if (ids.size >= 5 && !ids.has(id)) return false;
+    transformYaohuoSelection('[url=/bbs/userinfo.aspx?touserid=' + id + ']@' + nick + '[/url] ');
+    return true;
+  };
+
   useCommitRefValue(toolbarActionRef, (action) => {
     const current = runtimeDocument.config;
     if (!runtimeDocument.initialized || !current || current.readOnly || submissionLockedRef.current) return;
     const isTopic = current.intentKind === 'create-topic' || current.intentKind === 'edit-topic';
+    if (current.site === 'yaohuo') {
+      if (action === 'upload-image' && !imageBusyRef.current) showBuilder('yaohuo-image');
+      else if (action === 'upload-video' && !imageBusyRef.current && current.intentKind !== 'private-message')
+        showBuilder('yaohuo-video');
+      else if (action === 'emoji') showBuilder('yaohuo-emoji');
+      else if (action === 'yaohuo-face') showBuilder('yaohuo-face');
+      else if (action === 'mention' && !isTopic && current.intentKind !== 'private-message')
+        showBuilder('yaohuo-mention');
+      else if (action === 'format' || action === 'more' || action === 'link') showBuilder('yaohuo-tools');
+      else if (action === 'toggle-mode') changeMode(modeRef.current === 'rich' ? 'source' : 'rich');
+      else if (action === 'focus-editor') returnToEditor();
+      return;
+    }
     switch (action) {
       case 'emoji':
         showBuilder(current.site === 'linuxdo' ? 'emoji' : 'stickers');
@@ -3636,7 +3999,7 @@ export function ComposerEditorRuntime() {
   });
 
   const toolbar = (() => {
-    if (!editor || !config) return null;
+    if (!editor || !config || builder !== 'format') return null;
     const rich = mode === 'rich';
     return (
       <ComposerToolbarState editor={editor}>
@@ -3843,7 +4206,7 @@ export function ComposerEditorRuntime() {
 
   return (
     <main
-      className={`runtime${topicEditor ? ' topic-runtime' : ''}${expandedPanel ? ' form-open' : ''}${expressionPanel ? ' expression-open' : ''}`}
+      className={`runtime${topicEditor ? ' topic-runtime' : ''}${yaohuoReply ? ' yaohuo-reply-runtime' : ''}${expandedPanel ? ' form-open' : ''}${expressionPanel && !yaohuoReply ? ' expression-open' : ''}`}
       onInputCapture={() => builderError && setBuilderError('')}
     >
       {editor && config ? <ComposerToolbarState editor={editor} onChange={publishToolbarState} /> : null}
@@ -3902,6 +4265,65 @@ export function ComposerEditorRuntime() {
               重做
             </EditorButton>
           </div>
+        </BuilderPanel>
+      ) : null}
+
+      {builder === 'yaohuo-image' || builder === 'yaohuo-video' ? (
+        <BuilderPanel
+          expanded={expandedPanel}
+          title={builder === 'yaohuo-video' ? '视频' : '图片'}
+          onClose={() => closeBuilder()}
+        >
+          <YaohuoMediaPanel
+            key={builder}
+            kind={builder === 'yaohuo-video' ? 'video' : 'image'}
+            insert={transformYaohuoSelection}
+            upload={() => {
+              const kind = builder === 'yaohuo-video' ? 'video' : 'image';
+              closeBuilder();
+              void uploadImage(kind);
+            }}
+          />
+        </BuilderPanel>
+      ) : null}
+      {builder === 'yaohuo-emoji' ? (
+        <BuilderPanel
+          expression={!yaohuoReply}
+          floatingExpressions={yaohuoReply}
+          title="正文表情"
+          onClose={closeBuilder}
+        >
+          <YaohuoEmojiPanel insert={transformYaohuoSelection} request={requestYaohuoPanel} floating={yaohuoReply} />
+        </BuilderPanel>
+      ) : null}
+      {builder === 'yaohuo-face' ? (
+        <BuilderPanel
+          expression={!yaohuoReply}
+          floatingExpressions={yaohuoReply}
+          title="经典表情"
+          onClose={closeBuilder}
+        >
+          <YaohuoFacePanel
+            face={config?.yaohuoFace}
+            insert={transformYaohuoSelection}
+            request={requestYaohuoPanel}
+            topic={topicEditor}
+          />
+        </BuilderPanel>
+      ) : null}
+      {builder === 'yaohuo-mention' ? (
+        <BuilderPanel expanded={expandedPanel} title="提及用户" onClose={() => closeBuilder()}>
+          <YaohuoMentionPanel request={requestYaohuoPanel} insert={insertYaohuoMention} getRaw={mentionIds} />
+        </BuilderPanel>
+      ) : null}
+      {builder === 'yaohuo-tools' ? (
+        <BuilderPanel expanded={expandedPanel} title="UBB 工具" onClose={() => closeBuilder()}>
+          <YaohuoToolsPanel
+            topic={topicEditor}
+            transform={transformYaohuoSelection}
+            undo={() => handleHostMessage({ type: 'COMMAND', payload: { name: 'undo' } })}
+            redo={() => handleHostMessage({ type: 'COMMAND', payload: { name: 'redo' } })}
+          />
         </BuilderPanel>
       ) : null}
 

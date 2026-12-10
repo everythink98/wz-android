@@ -1,5 +1,6 @@
 type ConversationAutoScrollController = {
-  contentChanged: (contentKey: string) => boolean;
+  requestFollow: (contentKey: string) => (() => boolean) | null;
+  cancelPendingFollow: () => void;
   userScrolled: () => void;
   viewportChanged: (distanceFromEnd: number) => void;
   reset: () => void;
@@ -11,16 +12,30 @@ type ConversationFollowPhase = 'initial-following' | 'initial-reader-controlled'
 
 export function createConversationAutoScrollController(): ConversationAutoScrollController {
   let phase: ConversationFollowPhase = 'initial-following';
+  let pendingFollow: object | null = null;
+  const cancelPendingFollow = () => {
+    pendingFollow = null;
+  };
 
   return {
-    contentChanged(contentKey) {
-      return Boolean(contentKey) && (phase === 'initial-following' || phase === 'following');
+    requestFollow(contentKey) {
+      if (!contentKey || (phase !== 'initial-following' && phase !== 'following')) return null;
+      const request = {};
+      pendingFollow = request;
+      return () => {
+        if (pendingFollow !== request) return false;
+        cancelPendingFollow();
+        return true;
+      };
     },
+    cancelPendingFollow,
     userScrolled() {
+      cancelPendingFollow();
       phase = 'reader-controlled';
     },
     viewportChanged(distanceFromEnd) {
       const away = distanceFromEnd > 80;
+      if (away) cancelPendingFollow();
       const observing = phase === 'following' || phase === 'reader-controlled';
       phase = away
         ? observing
@@ -31,6 +46,7 @@ export function createConversationAutoScrollController(): ConversationAutoScroll
           : 'initial-following';
     },
     reset() {
+      cancelPendingFollow();
       phase = 'initial-following';
     },
     observesViewport() {

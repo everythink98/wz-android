@@ -3,6 +3,7 @@ import { LinuxDoCreditError } from '@/domain/forum/linuxDoCredit';
 import { LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
 import { RequestCanceledError, type Fetcher } from '@/platform/network/request';
 import { getLinuxDoCreditAccount, getLinuxDoCreditTransactions } from './credit';
+import { createLinuxDoWebViewFallbackFetcher } from './browserFallback';
 import * as webViewAgent from '@/platform/android/androidWebViewUserAgent';
 
 const account = {
@@ -171,6 +172,28 @@ describe('LDC account and transaction reads', () => {
         }
       })
     );
+  });
+
+  it('keeps a slow Credit API read on the direct channel past the forum fallback deadline', async () => {
+    vi.useFakeTimers();
+    try {
+      const defaultFetcher = vi.fn<Fetcher>((url) =>
+        url === 'https://linux.do/session/current.json'
+          ? Promise.resolve(Response.json({ current_user: { id: 42, username: 'alice' } }))
+          : new Promise((resolve) => setTimeout(() => resolve(json(account)), 9_000))
+      );
+      const webViewFetcher = vi.fn(async () => json({ ...account, available_balance: '0' }));
+      const fetcher = createLinuxDoWebViewFallbackFetcher({ defaultFetcher, webViewFetcher });
+      const read = expect(getLinuxDoCreditAccount({ userId: '42', userAgent: 'test', fetcher })).resolves.toMatchObject(
+        {
+          availableBalance: account.available_balance
+        }
+      );
+      await Promise.all([vi.advanceTimersByTimeAsync(9_000), read]);
+      expect(webViewFetcher).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('accepts the current username-based forum identity only when the explicit username matches', async () => {

@@ -32,6 +32,9 @@ export function createLoginWebViewStyles(theme: ReaderTheme, settings: ReaderSty
       paddingVertical: 8,
       backgroundColor: theme.surface
     },
+    loginWebViewHeaderWithBack: {
+      paddingLeft: 8
+    },
     loginWebViewTitle: {
       color: theme.ink,
       fontFamily: appFontFamily,

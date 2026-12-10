@@ -1,16 +1,25 @@
 import { useCallback, useRef, useState } from 'react';
-import type { RequestDispatchState } from '@/platform/network/request';
+import type { RequestDispatchState, UploadProgressEvent } from '@/platform/network/request';
+import type { prepareForumReplySubmission } from '@/platform/query/forumReplySubmission';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 
 type Scope = { identityKey: string; itemId: string; replySessionEpoch: number };
+type Submission = ReturnType<typeof prepareForumReplySubmission>;
 type Operation =
   | { phase: 'idle' }
-  | { phase: 'uploading' | 'confirmed'; controller: AbortController; scope: Scope }
+  | { phase: 'confirmed'; controller: AbortController; scope: Scope }
+  | {
+      phase: 'uploading';
+      controller: AbortController;
+      scope: Scope;
+      dispatchState: RequestDispatchState;
+      progress?: UploadProgressEvent;
+    }
   | {
       phase: 'sending';
       controller: AbortController;
       scope: Scope;
-      content: string;
+      settle: NonNullable<ReturnType<Submission['begin']>>;
       dispatchState: RequestDispatchState;
     };
 type Confirmation = {
@@ -26,7 +35,6 @@ export function useNotificationReplyOperation(getScope: () => Scope & { canAcces
   const getScopeRef = useCommittedRef(getScope);
   const operation = useRef<Operation>({ phase: 'idle' });
   const confirmation = useRef<Confirmation | null>(null);
-  const uncertain = useRef(new Set<string>());
   const [snapshot, setSnapshot] = useState(operation.current);
   const publish = useCallback((next: Operation) => {
     operation.current = next;
@@ -45,7 +53,6 @@ export function useNotificationReplyOperation(getScope: () => Scope & { canAcces
     [getScopeRef]
   );
   const hasOperation = useCallback(() => operation.current.phase !== 'idle', []);
-  const isSending = useCallback(() => operation.current.phase === 'sending', []);
   const owns = useCallback(
     (controller: AbortController) => {
       const current = operation.current;
@@ -59,12 +66,14 @@ export function useNotificationReplyOperation(getScope: () => Scope & { canAcces
     [scopeCurrent]
   );
   const beginSend = useCallback(
-    (content: string, scope: Scope) => {
+    (scope: Scope, submission: Submission) => {
       if (operation.current.phase !== 'idle' || !scopeCurrent(scope)) return null;
+      const settle = submission.begin();
+      if (!settle) return null;
       const controller = new AbortController();
       const dispatchState: RequestDispatchState = { mayHaveSent: false };
-      publish({ phase: 'sending', controller, content, dispatchState, scope });
-      return { controller, dispatchState };
+      publish({ phase: 'sending', controller, settle, dispatchState, scope });
+      return { controller, dispatchState, settle };
     },
     [publish, scopeCurrent]
   );
@@ -72,16 +81,23 @@ export function useNotificationReplyOperation(getScope: () => Scope & { canAcces
     (scope: Scope) => {
       if (operation.current.phase !== 'idle' || !scopeCurrent(scope)) return null;
       const controller = new AbortController();
-      publish({ phase: 'uploading', controller, scope });
-      return { controller };
+      const dispatchState: RequestDispatchState = { mayHaveSent: false };
+      publish({ phase: 'uploading', controller, scope, dispatchState });
+      return { controller, dispatchState };
     },
     [publish, scopeCurrent]
   );
+  const reportUploadProgress = useCallback(
+    (controller: AbortController, progress: UploadProgressEvent) => {
+      const current = operation.current;
+      if (current.phase === 'uploading' && owns(controller)) publish({ ...current, progress });
+    },
+    [owns, publish]
+  );
   const confirmed = useCallback(
-    (controller: AbortController, content: string) => {
+    (controller: AbortController) => {
       const current = operation.current;
       if (current.phase === 'idle' || !owns(controller)) return;
-      uncertain.current.delete(content);
       publish({ phase: 'confirmed', controller, scope: current.scope });
     },
     [owns, publish]
@@ -93,13 +109,6 @@ export function useNotificationReplyOperation(getScope: () => Scope & { canAcces
     },
     [publish]
   );
-  const markUncertain = useCallback((content: string) => {
-    uncertain.current.add(content);
-  }, []);
-  const isUncertain = useCallback((content: string) => uncertain.current.has(content), []);
-  const forgetUncertain = useCallback(() => {
-    uncertain.current.clear();
-  }, []);
   const cancelConfirmation = useCallback(() => {
     const current = confirmation.current;
     confirmation.current = null;
@@ -142,28 +151,30 @@ export function useNotificationReplyOperation(getScope: () => Scope & { canAcces
     },
     [scopeCurrent]
   );
-  const cancel = useCallback(() => {
-    const current = operation.current;
-    if (current.phase === 'sending' && current.dispatchState.mayHaveSent) uncertain.current.add(current.content);
-    if (current.phase !== 'idle') {
-      current.controller.abort();
-      publish({ phase: 'idle' });
-    }
-    cancelConfirmation();
-  }, [cancelConfirmation, publish]);
+  const cancel = useCallback(
+    (phase?: 'sending' | 'uploading') => {
+      const current = operation.current;
+      if (phase && phase !== current.phase) return;
+      if (current.phase === 'sending') current.settle(current.dispatchState.mayHaveSent ? 'uncertain' : 'failed');
+      if (current.phase !== 'idle') {
+        current.controller.abort();
+        if (current.phase !== 'uploading') publish({ phase: 'idle' });
+      }
+      cancelConfirmation();
+    },
+    [cancelConfirmation, publish]
+  );
   return {
     busy: snapshot.phase !== 'idle',
     uploading: snapshot.phase === 'uploading',
+    uploadProgress: snapshot.phase === 'uploading' ? snapshot.progress : undefined,
     hasOperation,
-    isSending,
     owns,
     beginSend,
     beginUpload,
+    reportUploadProgress,
     confirmed,
     finish,
-    markUncertain,
-    isUncertain,
-    forgetUncertain,
     beginConfirmation,
     cancelChangedDraft,
     consumeConfirmation,

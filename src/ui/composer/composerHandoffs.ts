@@ -1,12 +1,12 @@
 export type ComposerImageHandoff = Readonly<{ uploadId: string; epoch: number }>;
 type Panel = { kind: 'idle' } | { kind: 'claimed' | 'waiting'; request: object };
 type Image = { kind: 'idle' } | { kind: 'preparing' | 'picker-open' | 'invalidated'; request: ComposerImageHandoff };
-type Snapshot = Readonly<{ imagePending: boolean; panelPending: boolean }>;
+type Snapshot = Readonly<{ image: ComposerImageHandoff | null; panelPending: boolean }>;
 
 export function createComposerHandoffs() {
   let panel: Panel = { kind: 'idle' };
   let image: Image = { kind: 'idle' };
-  let snapshot: Snapshot = { imagePending: false, panelPending: false };
+  let snapshot: Snapshot = { image: null, panelPending: false };
   return {
     get panel() {
       return panel.kind === 'idle' ? null : panel.request;
@@ -14,11 +14,14 @@ export function createComposerHandoffs() {
     get image() {
       return image.kind === 'idle' ? null : image.request;
     },
+    get imagePickerOpen() {
+      return image.kind === 'picker-open';
+    },
     get snapshot() {
-      const imagePending = image.kind !== 'idle';
+      const currentImage = image.kind === 'idle' ? null : image.request;
       const panelPending = panel.kind === 'waiting';
-      if (snapshot.imagePending !== imagePending || snapshot.panelPending !== panelPending)
-        snapshot = { imagePending, panelPending };
+      if (snapshot.image !== currentImage || snapshot.panelPending !== panelPending)
+        snapshot = { image: currentImage, panelPending };
       return snapshot;
     },
     claimPanel() {

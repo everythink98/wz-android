@@ -12,7 +12,7 @@ import {
   writeFileSync
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { shareTopicImageFile } from './shareTopicImageFile';
 
@@ -30,6 +30,8 @@ const boundary = vi.hoisted(() => ({
 vi.mock('@/platform/android/secureRandom', () => ({
   nativeSecureRandomHex: async () => (++boundary.randomSequence).toString(16).padStart(32, '0')
 }));
+vi.mock('react-native', () => ({ Image: {} }));
+vi.mock('@/sources/composerGateway', () => ({ validateYaohuoReplyFile: vi.fn() }));
 vi.mock('expo-sharing', () => ({
   isAvailableAsync: async () => {
     boundary.onAvailable();
@@ -77,6 +79,9 @@ vi.mock('expo-file-system', async () => {
     create() {
       fs.mkdirSync(fileURLToPath(this.uri), { recursive: true });
     }
+    get exists() {
+      return fs.existsSync(fileURLToPath(this.uri));
+    }
     list() {
       return fs
         .readdirSync(fileURLToPath(this.uri), { withFileTypes: true })
@@ -117,6 +122,28 @@ beforeEach(() => {
 afterEach(() => {
   vi.restoreAllMocks();
   rmSync(boundary.directory, { recursive: true, force: true });
+});
+
+it('reclaims only prior-process reply files and keeps current picks, originals and unrelated cache entries', async () => {
+  const replies = await import('./replyAttachmentFiles');
+  const picked = { uri: image(), name: 'note.txt', mimeType: 'text/plain' };
+  const first = await replies.stageReplyAttachmentFile(picked);
+  const unrelated = join(dirname(fileURLToPath(first.uri)), 'untouched.txt');
+  writeFileSync(unrelated, 'keep');
+  const second = await replies.stageReplyAttachmentFile(picked);
+  replies.assertReplyAttachmentFiles([first, second]);
+  vi.resetModules();
+  const reopened = await import('./replyAttachmentFiles');
+  reopened.reclaimOrphanedReplyFiles();
+  expect([first, second].map((file) => existsSync(fileURLToPath(file.uri)))).toEqual([false, false]);
+  const current = await reopened.stageReplyAttachmentFile({ ...picked, name: 'new.zip' });
+  reopened.reclaimOrphanedReplyFiles();
+  reopened.assertReplyAttachmentFiles([current]);
+  reopened.removeReplyAttachmentFiles([current, picked]);
+  expect(existsSync(fileURLToPath(current.uri))).toBe(false);
+  expect(existsSync(fileURLToPath(picked.uri))).toBe(true);
+  expect(readFileSync(unrelated, 'utf8')).toBe('keep');
+  expect(() => reopened.assertReplyAttachmentFiles([second])).toThrow('本机附件已丢失');
 });
 
 describe('topic image sharing', () => {

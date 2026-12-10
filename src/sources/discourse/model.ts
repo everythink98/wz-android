@@ -393,14 +393,40 @@ function discoursePoll(
   };
 }
 
-export function discourseVoteReceipt(payload: unknown, target: { postId: string; pollName: string }) {
+export function discourseVoteReceipt(
+  payload: unknown,
+  target: { postId: string; pollName: string; pollId?: string; optionIds?: string[] }
+) {
   if (!isRecord(payload) || !isRecord(payload.poll) || payload.poll.name !== target.pollName) {
     return undefined;
   }
+  if (
+    (target.pollId && target.pollId !== target.pollName && String(payload.poll.id) !== target.pollId) ||
+    (payload.poll.post_id !== undefined && String(payload.poll.post_id) !== target.postId)
+  )
+    return undefined;
   const selectedIds = new Set(stringArray(payload.vote));
-  if (!selectedIds.size) return undefined;
+  if (
+    !selectedIds.size ||
+    (target.optionIds &&
+      (selectedIds.size !== target.optionIds.length || !target.optionIds.every((id) => selectedIds.has(id))))
+  )
+    return undefined;
   const poll = discoursePoll(payload.poll, { postId: target.postId, selectedIds });
   return poll?.options.filter((option) => option.selected).length === selectedIds.size ? poll : undefined;
+}
+
+export function discourseLikeReceipt(body: unknown, postId: number, active: boolean, status?: number) {
+  if (!active && status === 204) return { liked: false, currentUserReaction: null };
+  const post = discoursePostFields(body);
+  if (!post || post.commentId !== postId || post.liked !== active) return;
+  return {
+    liked: post.liked,
+    ...(post.likeCount === undefined ? {} : { likeCount: post.likeCount }),
+    ...(post.canLike === undefined ? {} : { canLike: post.canLike }),
+    ...('currentUserReaction' in post ? { currentUserReaction: post.currentUserReaction } : {}),
+    ...(post.reactionSummary ? { reactionSummary: post.reactionSummary } : {})
+  };
 }
 
 export function discoursePolls(

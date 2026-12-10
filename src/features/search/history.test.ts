@@ -25,6 +25,15 @@ describe('search history helpers', () => {
     expect(normalizeSearchHistory(history).at(-1)).toBe(`query ${MAX_RECENT_SEARCHES - 1}`);
   });
 
+  it('keeps complete characters at the length limit and repairs older truncated entries', () => {
+    const prefix = 'x'.repeat(MAX_SEARCH_HISTORY_QUERY_LENGTH - 1);
+    const complete = 'y'.repeat(MAX_SEARCH_HISTORY_QUERY_LENGTH - 2) + '🌙';
+    const raw = JSON.stringify([prefix + '🌙', prefix + '\uD83C', complete, 'a\uDC00b']);
+    const history = searchHistoryFromRaw(raw);
+    expect(history).toEqual([prefix, complete, 'ab']);
+    expect(() => history.map(encodeURIComponent)).not.toThrow();
+  });
+
   it('treats malformed stored history as empty', () => {
     expect(searchHistoryFromRaw('{bad json')).toEqual([]);
     expect(searchHistoryFromRaw(JSON.stringify({ query: 'AI' }))).toEqual([]);

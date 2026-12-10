@@ -3,6 +3,7 @@ import * as BackgroundTask from 'expo-background-task';
 import {
   AndroidImportance,
   AndroidNotificationVisibility,
+  getNotificationChannelAsync,
   getPermissionsAsync,
   requestPermissionsAsync,
   setNotificationChannelAsync,
@@ -57,6 +58,13 @@ export async function ensureMessageNotificationChannel() {
 
 let pendingAndroidPermissionRequest: Promise<boolean> | null = null;
 
+async function canDeliverMessages(permissions: NotificationPermissionsStatus) {
+  if (!permissions.granted || permissions.status === 'denied') return false;
+  if (Platform.OS !== 'android') return true;
+  const channel = await getNotificationChannelAsync(NOTIFICATION_CHANNEL_ID);
+  return !channel || channel.importance !== AndroidImportance.NONE;
+}
+
 function requestOsNotificationPermissionSingleFlight(): Promise<boolean> {
   if (pendingAndroidPermissionRequest) return pendingAndroidPermissionRequest;
   const trace = beginDiagnosticTrace('app', 'notification-permission', { mode: 'manual' });
@@ -67,12 +75,13 @@ function requestOsNotificationPermissionSingleFlight(): Promise<boolean> {
     osCall = Promise.reject(error);
   }
   const request = osCall
-    .then((permissions) => {
-      finishDiagnosticTrace(trace, permissions.granted ? 'success' : 'blocked', {
-        isGranted: permissions.granted,
-        ...(!permissions.granted ? { reason: 'permission_denied' } : {})
+    .then(canDeliverMessages)
+    .then((granted) => {
+      finishDiagnosticTrace(trace, granted ? 'success' : 'blocked', {
+        isGranted: granted,
+        ...(!granted ? { reason: 'permission_denied' } : {})
       });
-      return permissions.granted;
+      return granted;
     })
     .catch((error) => {
       finishDiagnosticTrace(trace, 'failure', { reason: normalizeDiagnosticReason(error) });
@@ -88,12 +97,12 @@ function requestOsNotificationPermissionSingleFlight(): Promise<boolean> {
 export async function notificationPermissionGranted() {
   const trace = beginDiagnosticTrace('app', 'notification-permission', { mode: 'silent' });
   try {
-    const permissions = await getPermissionsAsync();
-    finishDiagnosticTrace(trace, permissions.granted ? 'success' : 'blocked', {
-      isGranted: permissions.granted,
-      ...(!permissions.granted ? { reason: 'permission_denied' } : {})
+    const granted = await canDeliverMessages(await getPermissionsAsync());
+    finishDiagnosticTrace(trace, granted ? 'success' : 'blocked', {
+      isGranted: granted,
+      ...(!granted ? { reason: 'permission_denied' } : {})
     });
-    return permissions.granted;
+    return granted;
   } catch (error) {
     finishDiagnosticTrace(trace, 'failure', { reason: normalizeDiagnosticReason(error) });
     throw error;

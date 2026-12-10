@@ -24,10 +24,12 @@ import {
 import { createSiteSessionViewModel, type SiteSessionViewModels } from '@/domain/session/siteSessionState';
 import type { StructuredReplyComposer, StructuredReplyComposerHandle } from '@/ui/composer/StructuredReplyComposer';
 import type { ComposerSnapshot } from '@/domain/forum/structuredComposer';
+import type { ComposerHostMessage } from '@/ui/composer/structuredComposerBridge';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import { ReaderStyleProvider } from '@/ui/theme/ReaderStyleProvider';
 import { resolveReaderStyleSettings, createTheme } from '@/ui/theme/tokens';
+import { focusManager } from '@tanstack/react-query';
 import { act, fireEvent, render, waitFor, within } from '../render';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 
@@ -41,7 +43,7 @@ const mockRouteSessions = () => sessions;
 const ComposerStack = createNativeStackNavigator<RootStackParamList>();
 jest.mock('@/features/topic-composer/TopicComposerRouteRuntime', () => ({
   useTopicComposerRouteRuntime: () => ({
-    enabledSources: ['linuxdo'],
+    enabledSources: ['linuxdo', 'nodeseek', 'yaohuo'],
     sessions: mockRouteSessions(),
     appActive: (require('react') as typeof import('react')).useContext(mockComposerAppActive),
     openAccount: () => {}
@@ -93,7 +95,7 @@ jest.mock('@/ui/composer/StructuredReplyComposer', () => ({
         );
       return require('react').createElement(
         require('react-native').View,
-        { testID: 'topic-rich-editor' },
+        { testID: 'topic-rich-editor', accessibilityLabel: '帖子正文' },
         props.footerActions
       );
     }
@@ -251,7 +253,10 @@ function controllerFor(draft: TopicDraft, overrides: Partial<Controller> = {}): 
     contextLoading: false,
     busy: false,
     traveling: false,
-    uploading: false,
+    attachmentPhase: 'idle',
+    attachmentProgress: null,
+    isAttachmentUploadInProgress: () => false,
+    cancelAttachmentUpload: () => undefined,
     error: '',
     contextError: '',
     contextNeedsVerification: false,
@@ -261,7 +266,6 @@ function controllerFor(draft: TopicDraft, overrides: Partial<Controller> = {}): 
     draftSites: {},
     emojiUrls: {},
     editorRef: { current: null },
-    yaohuoImagePending: { current: null },
     replacementDocument: undefined,
     enabled: true,
     session: sessions[draft.source],
@@ -279,6 +283,7 @@ function controllerFor(draft: TopicDraft, overrides: Partial<Controller> = {}): 
     removeAttachment: jest.fn(async () => undefined),
     insertMarkup: jest.fn(async () => undefined),
     editorServices: {
+      loadYaohuoEmoji: async () => [],
       loadPollCapabilities: async () => ({ groups: [], canUseStaffResults: false }),
       loadTemplates: async () => [],
       resolveUpload: async () => '',
@@ -656,7 +661,12 @@ describe('Create topic screen', () => {
     mockKeyboardStyles.clear();
     mockQueuedJS = null;
   });
-  function composerNavigationHarness() {
+  function composerNavigationHarness(options?: {
+    initialRouteName?: 'MainTabs' | 'TopicComposer';
+    initialSource?: TopicCreationSource;
+  }) {
+    const initialRouteName = options?.initialRouteName ?? 'MainTabs';
+    const initialSource = options?.initialSource ?? 'linuxdo';
     const subscription = ReactNative.Linking.addEventListener('url', () => {});
     const addEventListener = jest.fn<typeof ReactNative.Linking.addEventListener>(() => subscription);
     const linking = { addEventListener, getInitialURL: async () => null };
@@ -671,16 +681,23 @@ describe('Create topic screen', () => {
         >
           <mockComposerAppActive.Provider value={appActive}>
             <NavigationContainer ref={navigationRef} onReady={ready}>
-              <ComposerStack.Navigator screenOptions={{ headerShown: false, animation: 'none' }}>
+              <ComposerStack.Navigator
+                initialRouteName={initialRouteName}
+                screenOptions={{ headerShown: false, animation: 'none' }}
+              >
                 <ComposerStack.Screen name="MainTabs">
                   {({ navigation }) => (
                     <ReactNative.Button
                       title="从首页发布"
-                      onPress={() => navigation.push('TopicComposer', { kind: 'create', initialSource: 'linuxdo' })}
+                      onPress={() => navigation.push('TopicComposer', { kind: 'create', initialSource })}
                     />
                   )}
                 </ComposerStack.Screen>
-                <ComposerStack.Screen name="TopicComposer" component={TopicComposerRoute} />
+                <ComposerStack.Screen
+                  name="TopicComposer"
+                  component={TopicComposerRoute}
+                  initialParams={{ kind: 'create', initialSource }}
+                />
                 <ComposerStack.Screen name="Topic">
                   {({ route }) => <Text>深链主题 {route.params.topic.id}</Text>}
                 </ComposerStack.Screen>
@@ -769,6 +786,384 @@ describe('Create topic screen', () => {
     await openTopicMore(view);
     await press(view.getByLabelText('附件 1'));
     expect(view.getByLabelText('移出草稿 proof.pdf')).toBeTruthy();
+  });
+
+  it.each(['upload-before-visible-true', 'stale-visible-false-after-resume', 'route-blur', 'owner-obscured'] as const)(
+    'handles Yaohuo WebView upload-video foreground/visibility timing cleanly: %s',
+    async (scenario) => {
+      mockUseRealEditor = true;
+      const draft = draftFor('yaohuo');
+      const markup = '[movie]https://proof.invalid/clip.mp4[/movie]';
+      const pendingUpload = Promise.withResolvers<string>();
+      let uploads = 0;
+      const acceptSnapshot = jest.fn<Controller['acceptSnapshot']>();
+      const pickAttachments = jest.fn<Controller['pickAttachments']>(async (_kind, _hostInsert, onPickerOpening) => {
+        onPickerOpening?.();
+        uploads += 1;
+        return await pendingUpload.promise;
+      });
+      mockRouteController = controllerFor(draft, { pickAttachments, acceptSnapshot });
+      const previousAppStateCalls = jest.mocked(ReactNative.AppState.addEventListener).mock.calls.length;
+      const initialAppState = ReactNative.AppState.currentState;
+      const { NativeStackHarness, addEventListener } = composerNavigationHarness({
+        initialRouteName: 'TopicComposer',
+        initialSource: 'yaohuo'
+      });
+      let editorBody = draft.body;
+      const view = await render(
+        scenario === 'owner-obscured' ? (
+          <Harness initialDraft={draft} overrides={{ pickAttachments, acceptSnapshot }} />
+        ) : (
+          <NativeStackHarness appActive />
+        ),
+        { wrapper: QueryTestWrapper }
+      );
+      try {
+        const webView = view.getByTestId('structured-composer-webview');
+        const emit = (type: string, payload: object) =>
+          fireEvent(webView, 'message', { nativeEvent: { data: JSON.stringify({ type, payload }) } });
+        const sent = (): ComposerHostMessage[] => postedMessages(webView);
+        const setAppForeground = async (active: boolean) => {
+          const next = active ? 'active' : 'background';
+          const listeners = jest
+            .mocked(ReactNative.AppState.addEventListener)
+            .mock.calls.slice(previousAppStateCalls)
+            .filter(([event]) => event === 'change')
+            .map(([, callback]) => callback);
+          await act(() => {
+            ReactNative.AppState.currentState = next;
+            listeners.forEach((callback) => callback(next));
+            focusManager.setFocused(active);
+          });
+        };
+
+        await fireEvent(webView, 'loadEnd');
+        await emit('READY', { documentEpoch: 0, revision: 0 });
+        webView.props.postMessageMock.mockClear();
+
+        await completeKeyboardAction(() =>
+          emit('REQUEST_HOST_ACTION', {
+            requestId: 'video-upload-1',
+            action: 'upload-video',
+            data: { uploadId: 'video-anchor', documentEpoch: 0 }
+          })
+        );
+        expect(sent()).toContainEqual({
+          type: 'COMMAND',
+          payload: { name: 'begin-image-upload', uploadId: 'video-anchor', documentEpoch: 0 }
+        });
+        await emit('UPLOAD_COMMAND_RESULT', {
+          command: 'begin-image-upload',
+          uploadId: 'video-anchor',
+          documentEpoch: 0,
+          accepted: true
+        });
+        await waitFor(() => expect(pickAttachments).toHaveBeenCalledWith('video', true, expect.any(Function)));
+        expect(uploads).toBe(1);
+
+        if (scenario === 'upload-before-visible-true') {
+          await setAppForeground(false);
+          await view.rerender(<NativeStackHarness appActive={false} />);
+          await setAppForeground(true);
+          // Upload resolves right after AppState/focusManager resume, BEFORE React commits appActive=true.
+          await act(() => pendingUpload.resolve(markup));
+        } else if (scenario === 'stale-visible-false-after-resume') {
+          await setAppForeground(false);
+          await setAppForeground(true);
+          // Stale queued appActive=false commits AFTER AppState/focusManager already resumed.
+          await view.rerender(<NativeStackHarness appActive={false} />);
+          await view.rerender(<NativeStackHarness appActive />);
+          await act(() => pendingUpload.resolve(markup));
+        } else if (scenario === 'owner-obscured') {
+          await view.rerender(
+            <Harness
+              initialDraft={draft}
+              sessionModels={{
+                ...sessions,
+                yaohuo: {
+                  ...sessions.yaohuo,
+                  currentUser: { ...sessions.yaohuo.currentUser!, id: '8', username: 'next-account' }
+                }
+              }}
+              overrides={{ pickAttachments, acceptSnapshot }}
+            />
+          );
+          expect(view.getByTestId('draft-owner-overlay')).toBeTruthy();
+          await act(() => pendingUpload.resolve(markup));
+        } else {
+          const [[, onUrl]] = addEventListener.mock.calls;
+          await act(() => onUrl({ url: 'https://linux.do/t/176543' }));
+          expect(navigationRef.getCurrentRoute()?.name).toBe('Topic');
+          await act(() => navigationRef.goBack());
+          expect(navigationRef.getCurrentRoute()?.name).toBe('TopicComposer');
+          await act(() => pendingUpload.resolve(markup));
+        }
+
+        const finishWithMarkup = sent().filter(
+          (entry) =>
+            entry.type === 'COMMAND' &&
+            entry.payload.name === 'finish-image-upload' &&
+            typeof entry.payload.markdown === 'string' &&
+            entry.payload.markdown.length > 0
+        );
+        const hostResults = sent().flatMap((entry) =>
+          entry.type === 'COMMAND' &&
+          entry.payload.name === 'host-action-result' &&
+          entry.payload.requestId === 'video-upload-1'
+            ? [{ type: entry.type, payload: entry.payload }]
+            : []
+        );
+
+        if (scenario === 'route-blur' || scenario === 'owner-obscured') {
+          expect(finishWithMarkup).toHaveLength(0);
+          expect(hostResults).toContainEqual({
+            type: 'COMMAND',
+            payload: {
+              name: 'host-action-result',
+              requestId: 'video-upload-1',
+              error: '编辑文档已变化，请重新选择'
+            }
+          });
+          expect(editorBody).toBe(draft.body);
+          expect(acceptSnapshot).not.toHaveBeenCalled();
+          return;
+        }
+
+        expect(uploads).toBe(1);
+        expect({
+          finishWithMarkup,
+          errors: hostResults.map((entry) => entry.payload.error).filter(Boolean)
+        }).toEqual({
+          finishWithMarkup: [
+            {
+              type: 'COMMAND',
+              payload: {
+                name: 'finish-image-upload',
+                uploadId: 'video-anchor',
+                documentEpoch: 0,
+                markdown: markup
+              }
+            }
+          ],
+          errors: []
+        });
+
+        // Editor applies finish-image-upload, inserts video markup into the body, and emits ACK + snapshot.
+        const insertedMarkup =
+          finishWithMarkup[0]?.type === 'COMMAND' && finishWithMarkup[0].payload.name === 'finish-image-upload'
+            ? finishWithMarkup[0].payload.markdown
+            : undefined;
+        editorBody = `${editorBody}\n${insertedMarkup ?? ''}`;
+        await emit('UPLOAD_COMMAND_RESULT', {
+          command: 'finish-image-upload',
+          uploadId: 'video-anchor',
+          documentEpoch: 0,
+          accepted: true
+        });
+        await emit('SNAPSHOT', {
+          documentEpoch: 0,
+          snapshot: {
+            revision: 1,
+            markdown: editorBody,
+            mode: 'rich',
+            isEmpty: false,
+            validationIssues: [],
+            pendingNodeSeekPolls: []
+          }
+        });
+        expect(sent()).toContainEqual({
+          type: 'COMMAND',
+          payload: { name: 'host-action-result', requestId: 'video-upload-1' }
+        });
+        expect(editorBody).toContain(markup);
+        expect(acceptSnapshot).toHaveBeenCalledWith(expect.objectContaining({ markdown: editorBody }), draft.id);
+
+        if (scenario === 'upload-before-visible-true') {
+          await view.rerender(<NativeStackHarness appActive />);
+          expect(uploads).toBe(1);
+          expect(
+            sent().filter(
+              (entry) =>
+                entry.type === 'COMMAND' &&
+                entry.payload.name === 'finish-image-upload' &&
+                typeof entry.payload.markdown === 'string' &&
+                entry.payload.markdown.length > 0
+            )
+          ).toHaveLength(1);
+        }
+      } finally {
+        ReactNative.AppState.currentState = initialAppState;
+        focusManager.setFocused(undefined);
+        await view.unmount();
+      }
+    }
+  );
+
+  it('blocks queued toolbar actions throughout a request started from the attachment panel', async () => {
+    mockUseRealEditor = true;
+    const draft = draftFor('nodeseek');
+    let inProgress = false;
+    const overrides: Partial<Controller> = {
+      isAttachmentUploadInProgress: () => inProgress
+    };
+    const view = await render(<Harness initialDraft={draft} overrides={overrides} />);
+    const webView = view.getByTestId('structured-composer-webview');
+    const emit = (type: string, payload: object) =>
+      fireEvent(webView, 'message', {
+        nativeEvent: { data: JSON.stringify({ type, payload }) }
+      });
+    await fireEvent(webView, 'loadEnd');
+    await emit('READY', { documentEpoch: 0, revision: 0 });
+    await emit('TOOLBAR_STATE', {
+      documentEpoch: 0,
+      state: {
+        blockquote: false,
+        bold: false,
+        bulletList: false,
+        code: false,
+        codeBlock: false,
+        heading: 0,
+        italic: false,
+        orderedList: false,
+        strike: false,
+        table: false,
+        taskList: false,
+        underline: false,
+        link: false,
+        imageBusy: false,
+        builder: null,
+        mode: 'rich'
+      }
+    });
+    const imageButton = view.getByLabelText('图片');
+    expect(imageButton).toBeEnabled();
+    webView.props.postMessageMock.mockClear();
+
+    // The upload reservation is already owned even before React renders attachmentPhase.
+    inProgress = true;
+    await fireEvent.press(imageButton);
+    await completeKeyboardAction(() =>
+      emit('REQUEST_HOST_ACTION', {
+        requestId: 'queued-toolbar-upload',
+        action: 'upload-image',
+        data: { documentEpoch: 0, uploadId: 'other-image' }
+      })
+    );
+    const commands = postedMessages(webView);
+    expect(commands).toContainEqual({
+      type: 'COMMAND',
+      payload: {
+        name: 'host-action-result',
+        requestId: 'queued-toolbar-upload',
+        error: '请等待当前上传完成'
+      }
+    });
+    expect(commands).not.toContainEqual({
+      type: 'COMMAND',
+      payload: {
+        name: 'toolbar-action',
+        documentEpoch: 0,
+        action: 'upload-image'
+      }
+    });
+    expect(commands).not.toContainEqual({
+      type: 'COMMAND',
+      payload: {
+        name: 'begin-image-upload',
+        documentEpoch: 0,
+        uploadId: 'other-image'
+      }
+    });
+
+    await view.rerender(<Harness initialDraft={draft} overrides={{ ...overrides, attachmentPhase: 'uploading' }} />);
+    expect(view.getByLabelText('图片')).toBeDisabled();
+    expect(mockStructuredProps.readOnly).toBe(false);
+    inProgress = false;
+    await view.rerender(<Harness initialDraft={draft} overrides={overrides} />);
+    expect(view.getByLabelText('图片')).toBeEnabled();
+
+    await openTopicMore(view);
+    inProgress = true;
+    await view.rerender(<Harness initialDraft={draft} overrides={{ ...overrides, attachmentPhase: 'picking' }} />);
+    await press(view.getByLabelText('关闭发帖选项'));
+    expect(view.getByLabelText('图片')).toBeDisabled();
+    expect(mockStructuredProps.readOnly).toBe(false);
+
+    inProgress = false;
+    await view.rerender(<Harness initialDraft={draft} overrides={overrides} />);
+    expect(view.getByLabelText('图片')).toBeEnabled();
+    await view.unmount();
+  });
+
+  it('resolves an inserted LinuxDo image URL while its attachment panel upload is still in progress', async () => {
+    mockUseRealEditor = true;
+    const draft = draftFor('linuxdo');
+    const url = 'https://cdn.example.invalid/image.png';
+    const shortUrl = 'upload://panel-photo.png';
+    const resolveUpload = jest.fn<Controller['editorServices']['resolveUpload']>(async () => url);
+    const overrides: Partial<Controller> = {
+      attachmentPhase: 'uploading',
+      isAttachmentUploadInProgress: () => true,
+      editorServices: { ...controllerFor(draft).editorServices, resolveUpload }
+    };
+    const view = await render(<Harness initialDraft={draft} overrides={overrides} />);
+    const webView = view.getByTestId('structured-composer-webview');
+    const emit = (type: string, payload: object) =>
+      fireEvent(webView, 'message', { nativeEvent: { data: JSON.stringify({ type, payload }) } });
+    await fireEvent(webView, 'loadEnd');
+    await emit('READY', { documentEpoch: 0, revision: 0 });
+    await emit('REQUEST_HOST_ACTION', {
+      requestId: 'panel-image-url',
+      action: 'resolve-linuxdo-upload',
+      documentEpoch: 0,
+      data: { shortUrl }
+    });
+    expect(postedMessages(webView)).toContainEqual({
+      type: 'COMMAND',
+      payload: { name: 'host-action-result', requestId: 'panel-image-url', result: { url } }
+    });
+    expect(resolveUpload).toHaveBeenCalledWith(shortUrl);
+  });
+
+  it('reports unavailable posting rules before opening the keyboard handoff or media placeholder', async () => {
+    mockUseRealEditor = true;
+    const draft = draftFor('yaohuo');
+    const pickAttachments = jest.fn<Controller['pickAttachments']>();
+    const view = await render(<Harness initialDraft={draft} overrides={{ context: null, pickAttachments }} />);
+    const webView = view.getByTestId('structured-composer-webview');
+    const emit = (type: string, payload: object) =>
+      fireEvent(webView, 'message', {
+        nativeEvent: { data: JSON.stringify({ type, payload }) }
+      });
+    await fireEvent(webView, 'loadEnd');
+    await emit('READY', { documentEpoch: 0, revision: 0 });
+    webView.props.postMessageMock.mockClear();
+    jest.mocked(ReactNative.UIManager.dispatchViewManagerCommand).mockClear();
+
+    await emit('REQUEST_HOST_ACTION', {
+      requestId: 'video-without-rules',
+      action: 'upload-video',
+      data: { documentEpoch: 0, uploadId: 'without-rules' }
+    });
+    expect(postedMessages(webView)).toContainEqual({
+      type: 'COMMAND',
+      payload: {
+        name: 'host-action-result',
+        requestId: 'video-without-rules',
+        error: '请先加载当前站点的发帖设置'
+      }
+    });
+    expect(jest.mocked(ReactNative.UIManager.dispatchViewManagerCommand)).not.toHaveBeenCalled();
+    expect(postedMessages(webView)).not.toContainEqual({
+      type: 'COMMAND',
+      payload: {
+        name: 'begin-image-upload',
+        documentEpoch: 0,
+        uploadId: 'without-rules'
+      }
+    });
+    expect(pickAttachments).not.toHaveBeenCalled();
+    await view.unmount();
   });
 
   it('places posting options before the title and body', async () => {
@@ -944,69 +1339,36 @@ describe('Create topic screen', () => {
     expect(mockKeyboardStreams.size).toBe(1);
     expect(padding()).toBe(0);
   });
-  it('closes Yaohuo body tools when opening page settings and keeps the draft on return', async () => {
+  it('closes the Yaohuo UBB panel when opening settings and retains the body on return', async () => {
     const view = await render(<Harness initialDraft={draftFor('yaohuo')} />);
-    expect(view.queryByLabelText('更多编辑工具')).toBeNull();
-    await press(view.getByLabelText('文字格式'));
-    expect(view.getByLabelText('粗体')).toBeTruthy();
+    expect(mockStructuredProps.intent.site).toBe('yaohuo');
+    await act(() => mockStructuredProps.onPanelChange?.(true));
+    expect(view.getByLabelText('查看标题与标签')).toBeTruthy();
     await press(view.getByRole('button', { name: '帖子设置' }));
+    expect(mockStructuredProps.dismissPanels).toBe(true);
     expect(view.getByLabelText('悬赏妖晶（选填，至少 1000）')).toBeTruthy();
     await press(view.getByLabelText('关闭发帖选项'));
-    expect(view.queryByLabelText('粗体')).toBeNull();
-    expect(view.getByLabelText('帖子正文').props.value).toBe('正文');
+    await act(() => mockStructuredProps.onPanelChange?.(false));
+    expect(mockStructuredProps.content).toBe('正文');
     expect(view.getByLabelText('帖子标题').props.value).toBe('草稿标题');
   });
-  it.each([
-    { label: '表情', item: '淡定' },
-    { label: '文字格式', item: '粗体' }
-  ])('opens Yaohuo $label from title editing and closes it on the next title focus', async ({ label, item }) => {
+
+  it('lets title editing take focus from the Yaohuo UBB panel', async () => {
     const view = await render(<Harness initialDraft={draftFor('yaohuo')} />);
-    const title = view.getByLabelText('帖子标题');
-    await fireEvent(title, 'focus');
-    await press(view.getByLabelText(label));
-    expect(view.getByLabelText(item)).toBeTruthy();
+    await act(() => mockStructuredProps.onPanelChange?.(true));
     expect(view.queryByLabelText('帖子标题')).toBeNull();
-    const focus = jest.mocked(nativeHostMocks.textInput.focus);
-    const previousCalls = focus.mock.contexts.length;
-    await fireEvent.press(view.getByRole('button', { name: '查看标题与标签' }));
-    await waitFor(() =>
-      expect(focus.mock.contexts.slice(previousCalls)).toContainEqual(
-        expect.objectContaining({ props: expect.objectContaining({ accessibilityLabel: '帖子标题' }) })
-      )
-    );
-    expect(view.queryByLabelText(item)).toBeNull();
-    expect(view.getByLabelText('帖子标题').props.value).toBe('草稿标题');
-    expect(view.getByLabelText('帖子正文').props.value).toBe('正文');
-  });
-  it('keeps a title takeover when an earlier Yaohuo body tool handoff settles', async () => {
-    const frames: FrameRequestCallback[] = [];
-    const frame = jest.spyOn(globalThis, 'requestAnimationFrame').mockImplementation((callback) => {
-      frames.push(callback);
-      return frames.length;
-    });
-    const blurredInputs: string[] = [];
-    const blur = jest.spyOn(nativeHostMocks.textInput, 'blur').mockImplementation(function (
-      this: typeof nativeHostMocks.textInput
-    ) {
-      blurredInputs.push(this.props.accessibilityLabel || '');
-    });
-    const view = await render(<Harness initialDraft={draftFor('yaohuo')} />);
+    const focus = jest.spyOn(nativeHostMocks.textInput, 'focus');
     try {
-      const firstCommand = jest.mocked(ReactNative.UIManager.dispatchViewManagerCommand).mock.calls.length;
-      await fireEvent.press(view.getByLabelText('表情'));
-      await fireEvent.press(view.getByRole('button', { name: '查看标题与标签' }));
-      await act(() => acknowledgeKeyboardHidesSince(firstCommand));
-      blurredInputs.length = 0;
-      for (let index = 0; index < 2; index++) await act(() => frames.splice(0).forEach((callback) => callback(index)));
-      expect(blurredInputs).not.toContain('帖子标题');
-      expect(view.queryByLabelText('淡定')).toBeNull();
-      expect(view.getByLabelText('帖子标题').props.value).toBe('草稿标题');
+      await press(view.getByRole('button', { name: '查看标题与标签' }));
+      await waitFor(() => expect(mockStructuredProps.dismissPanels).toBe(true));
+      await waitFor(() => expect(focus).toHaveBeenCalled());
     } finally {
-      blur.mockRestore();
-      frame.mockRestore();
-      await view.unmount();
+      focus.mockRestore();
     }
+    expect(view.getByLabelText('帖子标题').props.value).toBe('草稿标题');
+    expect(mockStructuredProps.content).toBe('正文');
   });
+
   it('waits for the embedded viewport native hide completion before dispatching an image picker', async () => {
     const frames: FrameRequestCallback[] = [];
     const frame = jest.spyOn(globalThis, 'requestAnimationFrame').mockImplementation((callback) => {
@@ -1142,39 +1504,6 @@ describe('Create topic screen', () => {
     expect(view.getByTestId('structured-composer-webview')).toBe(editor);
   });
   it.each([
-    { label: '文字格式', item: '粗体' },
-    { label: '表情', item: '淡定' }
-  ])('keeps topic metadata compact between native hide and Yaohuo $label readiness', async ({ label, item }) => {
-    const view = await render(<Harness initialDraft={draftFor('yaohuo')} />);
-    await keyboardFrame(283, KeyboardState.OPEN);
-    const queuedFrames: FrameRequestCallback[] = [];
-    const frame = jest.spyOn(globalThis, 'requestAnimationFrame').mockImplementation((callback) => {
-      queuedFrames.push(callback);
-      return queuedFrames.length;
-    });
-    try {
-      const firstCommand = jest.mocked(ReactNative.UIManager.dispatchViewManagerCommand).mock.calls.length;
-      await fireEvent.press(view.getByLabelText(label));
-      expect(view.queryByLabelText(item)).toBeNull();
-      await keyboardFrame(0, KeyboardState.CLOSED);
-      await act(() => acknowledgeKeyboardHidesSince(firstCommand));
-      // Native IME is already gone, but the handoff still owes its two UI-frame checks.
-      expect(view.queryByLabelText(item)).toBeNull();
-      expect(view.queryByLabelText('帖子标题')).toBeNull();
-      expect(view.getByLabelText('查看标题与标签')).toBeTruthy();
-      for (let index = 0; index < 2; index += 1) {
-        await act(() => queuedFrames.splice(0).forEach((callback) => callback(index)));
-      }
-      expect(view.getByLabelText(item)).toBeTruthy();
-      expect(view.queryByLabelText('帖子标题')).toBeNull();
-      expect(view.getByLabelText('查看标题与标签')).toBeTruthy();
-      expect(view.getByLabelText('帖子正文').props.value).toBe('正文');
-    } finally {
-      frame.mockRestore();
-      await view.unmount();
-    }
-  });
-  it.each([
     { source: 'linuxdo', finishesHide: true },
     { source: 'linuxdo', finishesHide: false },
     { source: 'yaohuo', finishesHide: true },
@@ -1184,31 +1513,18 @@ describe('Create topic screen', () => {
     async ({ source, finishesHide }) => {
       mockUseRealEditor = true;
       const view = await render(<Harness initialDraft={draftFor(source)} />);
-      const editor =
-        source === 'yaohuo' ? view.getByLabelText('帖子正文') : view.getByTestId('structured-composer-webview');
+      const editor = view.getByTestId('structured-composer-webview');
       const send = async (type: string, payload: object) => {
         await fireEvent(editor, 'message', { nativeEvent: { data: JSON.stringify({ type, payload }) } });
       };
-      if (source !== 'yaohuo') await send('READY', { documentEpoch: 0, revision: 0 });
+      await send('READY', { documentEpoch: 0, revision: 0 });
       await keyboardFrame(283, KeyboardState.OPEN);
-      if (source === 'yaohuo') {
-        await press(view.getByLabelText('文字格式'));
-        expect(view.queryByLabelText('粗体')).toBeNull();
-        // The native tool now opens only after the controlled hide has settled.
-        // Exercise return from an open panel, not cancellation of its pending entry.
-        await keyboardFrame(0, KeyboardState.CLOSED);
-        await waitFor(() => expect(view.getByLabelText('粗体')).toBeTruthy());
-      } else await send('PANEL_CHANGED', { documentEpoch: 0, open: true });
+      await send('PANEL_CHANGED', { documentEpoch: 0, open: true });
       // A return intent can reach JS before the old hide has reached zero.
       await keyboardFrame(240, KeyboardState.CLOSING);
-      if (source === 'yaohuo') {
-        await press(view.getByLabelText('输入正文'));
-        await fireEvent(editor, 'focus');
-      } else {
-        await send('RETURN_TO_EDITOR', { documentEpoch: 0 });
-        await send('PANEL_CHANGED', { documentEpoch: 0, open: false });
-        await send('RETURN_TO_EDITOR', { documentEpoch: 0 });
-      }
+      await send('RETURN_TO_EDITOR', { documentEpoch: 0 });
+      await send('PANEL_CHANGED', { documentEpoch: 0, open: false });
+      await send('RETURN_TO_EDITOR', { documentEpoch: 0 });
       expect(view.getByLabelText('查看标题与标签')).toBeTruthy();
       if (finishesHide) {
         await keyboardFrame(0, KeyboardState.CLOSED);
@@ -1224,32 +1540,23 @@ describe('Create topic screen', () => {
       await keyboardFrame(0, KeyboardState.CLOSED);
       expect(view.getByLabelText('帖子标题').props.value).toBe('草稿标题');
       expect(view.queryByLabelText('查看标题与标签')).toBeNull();
-      expect(
-        source === 'yaohuo' ? view.getByLabelText('帖子正文') : view.getByTestId('structured-composer-webview')
-      ).toBe(editor);
+      expect(view.getByTestId('structured-composer-webview')).toBe(editor);
       expect(JSON.parse(view.getByTestId('draft-state').props.children).body).toBe('正文');
     }
   );
-  it('keeps metadata compact when a Yaohuo tool returns focus before the first keyboard frame', async () => {
+  it('keeps metadata compact when the UBB panel returns focus before the first keyboard frame', async () => {
     const view = await render(<Harness initialDraft={draftFor('yaohuo')} />);
-    await press(view.getByLabelText('文字格式'));
+    await act(() => mockStructuredProps.onPanelChange?.(true));
     expect(view.getByLabelText('查看标题与标签')).toBeTruthy();
-    await press(view.getByLabelText('输入正文'));
-    await fireEvent(view.getByLabelText('帖子正文'), 'focus');
+    await act(() => {
+      mockStructuredProps.onReturnToEditor?.();
+      mockStructuredProps.onPanelChange?.(false);
+    });
     expect(view.queryByLabelText('帖子标题')).toBeNull();
-    expect(view.getByLabelText('查看标题与标签')).toBeTruthy();
-    for (const height of [283, 0]) {
-      await act(() => {
-        mockKeyboardStreams.forEach((keyboard) => {
-          keyboard.height.value = height;
-          keyboard.state.value = height > 0 ? KeyboardState.OPEN : KeyboardState.CLOSED;
-        });
-        mockKeyboardFrames.forEach((frame) => frame());
-      });
-    }
+    await keyboardFrame(283, KeyboardState.OPEN);
+    await keyboardFrame(0, KeyboardState.CLOSED);
     expect(view.getByLabelText('帖子标题').props.value).toBe('草稿标题');
-    expect(view.queryByLabelText('查看标题与标签')).toBeNull();
-    expect(view.getByLabelText('帖子正文').props.value).toBe('正文');
+    expect(mockStructuredProps.content).toBe('正文');
   });
   it.each(['title', 'inactive', 'read-only', 'new-draft', 'panel', 'preview'] as const)(
     'cancels an unstarted body keyboard handoff when the %s takes ownership',
@@ -1334,34 +1641,27 @@ describe('Create topic screen', () => {
         expect(view.getByText('当前账号和站点规则不支持普通附件。')).toBeTruthy();
         await press(view.getByLabelText('关闭发帖选项'));
       }
-      if (source === 'yaohuo') {
-        await press(view.getByLabelText('图片'));
-        expect(pickAttachments).toHaveBeenCalledWith('image', true);
-      } else {
-        const onPickerOpening = jest.fn();
-        await completeKeyboardAction(() => mockStructuredProps.onUploadImage?.(onPickerOpening));
-        expect(pickAttachments).toHaveBeenCalledWith('image', true, onPickerOpening);
-      }
+      const onPickerOpening = jest.fn();
+      await completeKeyboardAction(() => mockStructuredProps.onUploadImage?.(onPickerOpening));
+      expect(pickAttachments).toHaveBeenCalledWith('image', true, onPickerOpening);
       await openTopicMore(view);
-      await press(view.getByLabelText('图片上传记录'));
-      expect(view.getByText('还没有图片上传记录')).toBeTruthy();
+      const label = source === 'yaohuo' ? '图片与视频上传记录' : '图片上传记录';
+      await press(view.getByLabelText(label));
+      expect(view.getByText('还没有' + label)).toBeTruthy();
       expect(view.queryByLabelText('选择附件')).toBeNull();
       expect(view.queryByLabelText('选择本地文件')).toBeNull();
       expect(view.queryByLabelText('选择图片')).toBeNull();
     }
   );
 
-  it('inserts a returned Yaohuo image between the surrounding text through its editor callback', async () => {
-    const draft = { ...draftFor('yaohuo'), body: '前文后文' };
-    const markup = '[img]https://example.com/photo.png[/img]';
+  it('routes Yaohuo video selection and returns confirmed UBB to the shared editor', async () => {
+    const draft = draftFor('yaohuo');
+    const markup = '[movie]https://example.com/video.mp4[/movie]';
     const pickAttachments = jest.fn<Controller['pickAttachments']>(async () => markup);
-    const view = await render(<Harness initialDraft={draft} overrides={{ pickAttachments }} />);
-    await fireEvent(view.getByLabelText('帖子正文'), 'selectionChange', {
-      nativeEvent: { selection: { start: 2, end: 2 } }
-    });
-    await press(view.getByLabelText('图片'));
-    await waitFor(() => expect(view.getByLabelText('帖子正文').props.value).toBe(`前文${markup}后文`));
-    expect(pickAttachments).toHaveBeenCalledWith('image', true);
+    await render(<Harness initialDraft={draft} overrides={{ pickAttachments }} />);
+    const onPickerOpening = jest.fn();
+    expect(await mockStructuredProps.onUploadVideo?.(onPickerOpening)).toBe(markup);
+    expect(pickAttachments).toHaveBeenCalledWith('video', true, onPickerOpening);
   });
 
   it('keeps uploaded images out of the LinuxDo file panel while retaining both records', async () => {
@@ -1404,7 +1704,7 @@ describe('Create topic screen', () => {
     expect(view.getByLabelText('插入正文 photo.png')).toBeTruthy();
   });
 
-  it.each(['image-only', 'image-mixed', 'file-mixed'] as const)(
+  it.each(['image-only', 'image-mixed', 'file-mixed', 'unknown-file'] as const)(
     'locates %s rule failures in the affected media panel',
     async (kind) => {
       const draft = draftFor('linuxdo');
@@ -1437,12 +1737,20 @@ describe('Create topic screen', () => {
             ])
       ];
       const context = { ...linuxdoContext, allowedExtensions: kind === 'file-mixed' ? ['png'] : ['pdf'] };
+      if (kind === 'unknown-file') {
+        draft.attachments[0]!.status = 'queued';
+        draft.attachments[1]!.status = 'unknown';
+        const view = await render(<Harness initialDraft={draft} />);
+        await press(view.getByRole('button', { name: '上传结果待核对，查看记录' }));
+        expect(view.getByText('a.pdf')).toBeTruthy();
+        return;
+      }
       const errors = { attachments: '附件格式或大小不符合当前站点限制' };
       const view = await render(<Harness initialDraft={draft} overrides={{ context, errors }} />);
       expect(view.getByText(kind === 'file-mixed' ? 'a.pdf' : 'photo.png')).toBeTruthy();
       expect(view.queryByText(kind === 'file-mixed' ? 'photo.png' : 'a.pdf')).toBeNull();
       if (kind !== 'image-only') {
-        await press(view.getByLabelText(kind === 'file-mixed' ? '查看图片记录' : '查看附件'));
+        await press(view.getByLabelText(kind === 'file-mixed' ? '查看图片上传记录' : '查看附件'));
         expect(view.getByText(kind === 'file-mixed' ? 'photo.png' : 'a.pdf')).toBeTruthy();
       }
     }
@@ -1454,7 +1762,7 @@ describe('Create topic screen', () => {
     await openTopicMore(view);
     await press(view.getByLabelText('图片上传记录'));
     expect(view.getByText('还没有图片上传记录')).toBeTruthy();
-    await view.rerender(<Harness initialDraft={draft} overrides={{ uploading: true }} />);
+    await view.rerender(<Harness initialDraft={draft} overrides={{ attachmentPhase: 'uploading' }} />);
     expect(view.queryByText('还没有图片上传记录')).toBeNull();
     await openTopicMore(view);
     await press(view.getByLabelText('图片上传记录'));
@@ -1478,14 +1786,14 @@ describe('Create topic screen', () => {
     const errors = { attachments: '请先完成附件上传，或移除未完成的附件' };
     const view = await render(<Harness initialDraft={draft} overrides={{ errors }} />);
     expect(view.getByText('图片上传记录')).toBeTruthy();
-    await view.rerender(<Harness initialDraft={draft} overrides={{ errors, uploading: true }} />);
+    await view.rerender(<Harness initialDraft={draft} overrides={{ errors, attachmentPhase: 'uploading' }} />);
     expect(view.queryByLabelText('关闭发帖选项')).toBeNull();
     await view.rerender(
       <Harness
         initialDraft={draft}
         overrides={{
           errors,
-          uploading: false,
+          attachmentPhase: 'idle',
           draft: {
             ...draft,
             attachments: draft.attachments.map((file) => ({
@@ -1522,7 +1830,7 @@ describe('Create topic screen', () => {
     expect(view.queryByLabelText('上传并插入 uploaded.png')).toBeNull();
     expect(view.queryByLabelText('上传并插入 uploading.png')).toBeNull();
     expect(view.getByLabelText('重试上传 failed.png')).toBeTruthy();
-    expect(view.getByText(/上传结果待核对/)).toBeTruthy();
+    expect(view.getAllByText(/上传结果待核对/)).toHaveLength(2);
     await press(view.getByLabelText('核对后重传 unknown.png'));
     expect(uploadFiles).toHaveBeenCalledWith([draft.attachments[3]]);
     await press(view.getByLabelText('上传并插入 queued.png'));
@@ -2091,13 +2399,13 @@ describe('Create topic screen', () => {
     expect(view.getByLabelText('悬赏妖晶（选填，至少 1000）').props.editable).toBe(false);
     expect(view.getByRole('radio', { name: '派币' })).toBeDisabled();
     expect(view.getByLabelText('帖子标题', { includeHiddenElements: true }).props.editable).toBe(false);
-    expect(view.getByLabelText('帖子正文', { includeHiddenElements: true }).props.editable).toBe(false);
+    expect(mockStructuredProps.readOnly).toBe(true);
     expect(view.getByLabelText('发布', { includeHiddenElements: true })).toBeDisabled();
   });
 
   it('keeps editing enabled during uploads, restores preview afterward and locks the editor during publication', async () => {
     const draft = draftFor('linuxdo');
-    const view = await render(<Harness initialDraft={draft} overrides={{ uploading: true }} />);
+    const view = await render(<Harness initialDraft={draft} overrides={{ attachmentPhase: 'uploading' }} />);
     expect(view.getByLabelText('预览')).toBeDisabled();
     await press(view.getByLabelText('预览'));
     expect(mockStructuredProps.readOnly).toBe(false);
@@ -2113,6 +2421,16 @@ describe('Create topic screen', () => {
     expect(mockStructuredProps.readOnly).toBe(true);
     expect(view.getByLabelText('预览')).toBeDisabled();
   });
+
+  it.each(['picking', 'reviewing'] as const)(
+    'blocks publication and discard during attachment %s',
+    async (attachmentPhase) => {
+      const view = await render(<Harness initialDraft={draftFor('linuxdo')} overrides={{ attachmentPhase }} />);
+      expect(view.getByRole('button', { name: '发布' })).toBeDisabled();
+      await openTopicMore(view);
+      expect(view.getByLabelText('丢弃草稿')).toBeDisabled();
+    }
+  );
 
   it('returns from preview to editing before the file picker can start', async () => {
     const pickAttachments = jest.fn<Controller['pickAttachments']>(async () => {

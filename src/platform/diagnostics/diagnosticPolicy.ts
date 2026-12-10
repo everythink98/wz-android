@@ -131,6 +131,7 @@ const operationValues = closedValues(
   'egress-probe',
   'reading-recovery',
   'account-reconcile',
+  'site-logout',
   'account-restore',
   'account-migration',
   'account-refresh',
@@ -703,6 +704,9 @@ const categoricalFieldValues = {
   transport: closedValues('direct', 'managed', 'native', 'webview'),
   accountCheckTrigger: closedValues('read-failure', 'surface-close', 'explicit-refresh'),
   accountEvidence: closedValues(
+    'discourse-logout',
+    'nodeseek-response',
+    'yaohuo-login-form',
     'current-user',
     'session-404',
     'null-user',

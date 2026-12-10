@@ -210,7 +210,7 @@ class ImageDownloadTest {
       assertThrows(IOException::class.java) { streamImageDownload(call, directory) {} }
       assertEquals(0, directory.listFiles()!!.size)
     }
-    val svg = """<s:svg xmlns:s="http://www.w3.org/2000/svg"/>"""
+    val svg = "\uFEFF" + """<?xml version="1.0"?><s:svg xmlns:s="http://www.w3.org/2000/svg"/>"""
     withDownload(MockResponse().setHeader("Content-Type", "image/svg+xml").setBody(svg)) { server, directory ->
       val call = OkHttpClient().newCall(Request.Builder().url(server.url("/original.svg")).build())
       assertEquals(svg, streamImageDownload(call, directory) {}.file.readText())

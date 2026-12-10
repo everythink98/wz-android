@@ -41,9 +41,11 @@ import { NativeListIcon } from '@/ui/list/NativeListIcon';
 const TOPIC_CARD_TAG_LIMIT = 3;
 const TOPIC_OPEN_GUARD_MS = 500;
 const TOPIC_CARD_INSET = 16;
+const TOPIC_CARD_AVATAR_SIZE = 24;
 const UNREAD_DOT_SIZE = 6;
 
 type TopicCardProps = {
+  carouselLayout?: ReturnType<typeof useTopicCarouselCardLayout>;
   highlightQuery?: string;
   hideReplyCount?: boolean;
   matchedReplyAuthor?: SearchTopic['matchedReplyAuthor'];
@@ -59,6 +61,7 @@ type TopicCardProps = {
 
 function topicCardPropsAreEqual(previous: TopicCardProps, next: TopicCardProps) {
   return (
+    previous.carouselLayout === next.carouselLayout &&
     previous.highlightQuery === next.highlightQuery &&
     previous.hideReplyCount === next.hideReplyCount &&
     previous.matchedReplyAuthor === next.matchedReplyAuthor &&
@@ -76,7 +79,10 @@ function topicCardPropsAreEqual(previous: TopicCardProps, next: TopicCardProps) 
   );
 }
 
-type HighlightedTextProps = Pick<ComponentProps<typeof Text>, 'numberOfLines' | 'onTextLayout' | 'style'> & {
+type HighlightedTextProps = Pick<
+  ComponentProps<typeof Text>,
+  'ellipsizeMode' | 'numberOfLines' | 'onTextLayout' | 'style'
+> & {
   highlightStyle: ComponentProps<typeof Text>['style'];
   query: string;
   text: string;
@@ -145,6 +151,7 @@ function UnreadTopicTitle({
 }
 
 export function TopicCard({
+  carouselLayout,
   highlightQuery = '',
   hideReplyCount = false,
   matchedReplyAuthor,
@@ -191,12 +198,21 @@ export function TopicCard({
   const time = topicListDisplayTimeText(topic);
   const pinned = showPinned && topic.pinned === true;
   const showMetadata = Boolean(
-    showSource || pinned || topic.isAiGenerated || category || accessRequirementText || distinctTags.length
+    carouselLayout ||
+    showSource ||
+    pinned ||
+    topic.isAiGenerated ||
+    category ||
+    accessRequirementText ||
+    distinctTags.length
   );
   const showReplyCount = !hideReplyCount && typeof topic.replyCount === 'number';
-  const showStats = Boolean(readerState.hasNewReplies || showReplyCount || topic.viewCount);
+  const showViewCount = typeof topic.viewCount === 'number';
+  const showStats = Boolean(readerState.hasNewReplies || showReplyCount || showViewCount);
   const trailingAction = renderTrailingAction?.(topic);
-  const showExcerpt = readerState.listDensity === 'loose';
+  const showExcerpt = !carouselLayout && readerState.listDensity === 'loose';
+  const metadataItemStyle = carouselLayout && styles.topicCarouselMetadataItem;
+  const metadataLines = carouselLayout ? 1 : undefined;
   const cardLabel = [
     topic.title,
     readerState.read ? '已读' : '未读',
@@ -213,21 +229,22 @@ export function TopicCard({
     duplicateSourceText,
     readerState.hasNewReplies ? '有新回复' : '',
     showReplyCount ? '回复 ' + topic.replyCount : '',
-    topic.viewCount ? '浏览 ' + topic.viewCount : ''
+    showViewCount ? '浏览 ' + topic.viewCount : ''
   ]
     .filter(Boolean)
     .join('，');
   const readTitle = (scene === 'history' || (scene === 'list' && readerState.read)) && styles.cardTitleRead;
   const titleProps = {
-    style: [styles.cardTitle, readTitle],
+    style: [styles.cardTitle, readTitle, carouselLayout?.title],
     highlightStyle: styles.highlightText,
-    numberOfLines: showExcerpt ? 3 : 2,
+    numberOfLines: carouselLayout ? 1 : showExcerpt ? 3 : 2,
+    ellipsizeMode: carouselLayout ? ('tail' as const) : undefined,
     text: topic.title,
     query: highlightQuery
   };
   const useNativeStatsIcons = Platform.OS === 'android' && scene === 'history';
   const footer = (
-    <View style={styles.topicFooterRow}>
+    <View style={[styles.topicFooterRow, carouselLayout?.footer]}>
       <View style={styles.topicAuthorChip}>
         <Avatar contentSource={topic.source} name={displayedAuthor.author} uri={displayedAuthor.authorAvatar} tiny />
         <View style={styles.topicAuthorTextGroup}>
@@ -241,7 +258,7 @@ export function TopicCard({
               </Text>
             ) : null}
           </View>
-          {duplicateSourceText ? (
+          {duplicateSourceText && !carouselLayout ? (
             <Text style={styles.topicDuplicateSources} numberOfLines={1}>
               {duplicateSourceText}
             </Text>
@@ -249,7 +266,10 @@ export function TopicCard({
         </View>
       </View>
       {showStats ? (
-        <View renderToHardwareTextureAndroid style={styles.topicStatGroup}>
+        <View
+          renderToHardwareTextureAndroid
+          style={[styles.topicStatGroup, carouselLayout && styles.topicCarouselStats]}
+        >
           {readerState.hasNewReplies ? (
             <Text style={styles.topicStatText} numberOfLines={1}>
               有新回复
@@ -267,7 +287,7 @@ export function TopicCard({
               </Text>
             </View>
           ) : null}
-          {topic.viewCount ? (
+          {showViewCount ? (
             <View style={styles.topicStatItem}>
               {useNativeStatsIcons ? (
                 <NativeListIcon accessible={false} icon="view" color={theme.muted} style={styles.topicStatIcon} />
@@ -289,7 +309,7 @@ export function TopicCard({
         testID={testID}
         accessibilityRole="button"
         accessibilityLabel={cardLabel}
-        style={trailingAction ? [styles.topicCardPressable, styles.topicCardAboveAction] : styles.topicCardPressable}
+        style={[styles.topicCardPressable, carouselLayout?.card, trailingAction ? styles.topicCardAboveAction : null]}
         onPress={openTopicPress}
       >
         {settings.showUnreadDot && scene === 'list' && !readerState.read ? (
@@ -298,7 +318,7 @@ export function TopicCard({
           <HighlightedText {...titleProps} />
         )}
         {showMetadata ? (
-          <View style={styles.topicMetadata}>
+          <View style={[styles.topicMetadata, carouselLayout?.metadata]}>
             {pinned ? (
               <View style={styles.topicPinnedBadge}>
                 <Pin size={12} color={styles.topicPinnedLabel.color} strokeWidth={1.9} accessible={false} />
@@ -316,15 +336,19 @@ export function TopicCard({
               </Text>
             ) : null}
             {category ? (
-              <Text style={styles.topicCategoryBadge} numberOfLines={1}>
+              <Text style={[styles.topicCategoryBadge, metadataItemStyle]} numberOfLines={1}>
                 {category}
               </Text>
             ) : null}
-            {accessRequirementText ? <Text style={styles.topicAccessBadge}>{accessRequirementText}</Text> : null}
+            {accessRequirementText ? (
+              <Text style={[styles.topicAccessBadge, metadataItemStyle]} numberOfLines={metadataLines}>
+                {accessRequirementText}
+              </Text>
+            ) : null}
             {visibleTopicTags.map((tag, index) => {
               const colors = tagColors(tag);
               return (
-                <View key={getMappingKey(tag, index)} style={[styles.topicTagPill, colors]}>
+                <View key={getMappingKey(tag, index)} style={[styles.topicTagPill, metadataItemStyle, colors]}>
                   <Text style={[styles.topicTagText, { color: colors?.color }]} numberOfLines={1}>
                     {tag.trim()}
                   </Text>
@@ -382,6 +406,29 @@ export const TopicListCard = memo(function TopicListCard({
 export function TopicListSeparator() {
   const { styles } = useReaderThemeStyles(createStyles);
   return <View testID="topic-list-separator" style={styles.topicListSeparator} />;
+}
+
+export function useTopicCarouselCardLayout() {
+  const { styles } = useReaderThemeStyles(createStyles);
+  const { fontScale } = useWindowDimensions();
+  return useMemo(() => {
+    const { paddingTop, paddingBottom } = styles.topicCardCarouselInsets;
+    const { gap } = styles.topicCardPressable;
+    const badge = styles.topicAccessBadge;
+    const titleHeight = Math.ceil(styles.cardTitle.lineHeight * fontScale);
+    const metadataHeight = Math.ceil(badge.lineHeight * fontScale + 2 * (badge.paddingVertical + badge.borderWidth));
+    const footerHeight = Math.max(TOPIC_CARD_AVATAR_SIZE, Math.ceil(styles.topicAuthorName.lineHeight * fontScale));
+    return {
+      card: {
+        height: paddingTop + titleHeight + gap + metadataHeight + gap + footerHeight + paddingBottom,
+        paddingTop,
+        paddingBottom
+      },
+      title: { height: titleHeight },
+      metadata: { height: metadataHeight, flexWrap: 'nowrap', overflow: 'hidden' },
+      footer: { height: footerHeight, flexWrap: 'nowrap' }
+    } as const;
+  }, [fontScale, styles]);
 }
 
 const placeholderTitleWidths = ['88%', '69%', '93%'] as const;
@@ -454,7 +501,11 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
     placeholderTitleSlot: { height: readingFontSize(23), justifyContent: 'center' },
     placeholderTitle: { height: readingFontSize(14) },
     placeholderTag: { height: fontSize(16) },
-    placeholderAvatar: { width: 24, height: 24, borderRadius: 12 },
+    placeholderAvatar: {
+      width: TOPIC_CARD_AVATAR_SIZE,
+      height: TOPIC_CARD_AVATAR_SIZE,
+      borderRadius: TOPIC_CARD_AVATAR_SIZE / 2
+    },
     placeholderByline: { height: fontSize(9), flexShrink: 1 },
     topicRowShell: { position: 'relative', overflow: 'hidden', width: '100%' },
     topicRowSurface: { backgroundColor: theme.surface },
@@ -464,6 +515,7 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
       paddingTop: densityPadding + 2,
       paddingBottom: densityPadding
     },
+    topicCardCarouselInsets: { paddingTop: densityPadding - 4, paddingBottom: densityPadding - 8 },
     topicCardAboveAction: { paddingBottom: 0 },
     topicMetadata: {
       alignItems: 'center',
@@ -472,6 +524,7 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
       columnGap: 8,
       rowGap: 4
     },
+    topicCarouselMetadataItem: { flexShrink: 1 },
     topicSourceBadge: {
       maxWidth: '100%',
       overflow: 'hidden',
@@ -606,6 +659,7 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
       flexDirection: 'row',
       gap: 10
     },
+    topicCarouselStats: { maxWidth: '65%' },
     topicStatItem: { flexShrink: 1, minWidth: 0, alignItems: 'center', flexDirection: 'row', gap: 4 },
     topicStatIcon: { width: 14, height: 14 },
     topicStatText: {

@@ -1,6 +1,7 @@
 import { fromByteArray } from 'base64-js';
 import type { TopicCreationSource } from '@/domain/forum/topicComposer';
 import { prepareRequestToSend, type Fetcher } from '@/platform/network/request';
+import { mockUploadReceipt } from './uploadReceipt';
 
 export type TopicProofOutcome = 'success' | 'rejected' | 'unconfirmed' | 'network-error' | 'enqueued';
 export const TOPIC_PROOF_SOURCES: TopicCreationSource[] = ['nodeseek', 'linuxdo', 'yaohuo'];
@@ -29,7 +30,7 @@ export function createTopicProofTransport(outcome: TopicProofOutcome, allowUploa
     if (allowUploads && method === 'POST' && url.origin === 'https://linux.do' && url.pathname === '/uploads.json') {
       prepareRequestToSend(init);
       uploads++;
-      return json({ url: `https://example.invalid/proof-${uploads}.png` });
+      return mockUploadReceipt(json({ url: `https://example.invalid/proof-${uploads}.png` }), url.href);
     }
     if (method === 'GET') {
       reads.push(`${url.origin}${url.pathname}`);
@@ -42,35 +43,43 @@ export function createTopicProofTransport(outcome: TopicProofOutcome, allowUploa
         return new Response(`<script>decode('${config}')</script>`);
       }
       if (url.origin === 'https://linux.do') {
+        const withUrl = (response: Response) => {
+          Object.defineProperty(response, 'url', { value: url.href, configurable: true });
+          return response;
+        };
         if (url.pathname === '/session/csrf') return json({ csrf: 'synthetic-only' });
         if (url.pathname === '/session/current.json')
-          return json({
-            current_user: {
-              id: 42,
-              username: linuxDoUsername,
-              trust_level: allowUploads ? 0 : 2,
-              can_create_topic: true,
-              can_create_poll: true
-            }
-          });
+          return withUrl(
+            json({
+              current_user: {
+                id: 42,
+                username: linuxDoUsername,
+                trust_level: allowUploads ? 0 : 2,
+                can_create_topic: true,
+                can_create_poll: true
+              }
+            })
+          );
         if (url.pathname === '/site.json')
-          return json({
-            categories: [{ id: 4, name: '技术', permission: 1 }],
-            site_settings: {
-              min_topic_title_length: 6,
-              max_topic_title_length: 255,
-              min_first_post_length: 20,
-              max_post_length: 64000,
-              authorized_extensions: 'jpg|png|pdf',
-              max_image_size_kb: 4096,
-              max_attachment_size_kb: 4096,
-              max_tags_per_topic: 8,
-              post_voting_enabled: true,
-              poll_enabled: true,
-              poll_minimum_trust_level_to_create: 1
-            }
-          });
-        if (url.pathname === '/latest') return new Response('<html></html>');
+          return withUrl(
+            json({
+              categories: [{ id: 4, name: '技术', permission: 1 }],
+              site_settings: {
+                min_topic_title_length: 6,
+                max_topic_title_length: 255,
+                min_first_post_length: 20,
+                max_post_length: 64000,
+                authorized_extensions: 'jpg|png|pdf',
+                max_image_size_kb: 4096,
+                max_attachment_size_kb: 4096,
+                max_tags_per_topic: 8,
+                post_voting_enabled: true,
+                poll_enabled: true,
+                poll_minimum_trust_level_to_create: 1
+              }
+            })
+          );
+        if (url.pathname === '/latest') return withUrl(new Response('<html></html>'));
         if (url.pathname === '/tags/filter/search') return json({ results: [] });
       }
       if (url.origin === 'https://www.yaohuo.me') {

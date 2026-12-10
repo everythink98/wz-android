@@ -8,14 +8,16 @@ import type {
   YaohuoTopicKind
 } from '@/domain/forum/topicComposer';
 import { validateTopicDraft } from '@/domain/forum/topicComposer';
-import { fetchWithTimeout, type Fetcher } from '@/platform/network/request';
+import { fetchWithTimeout, withUploadTransport, type Fetcher } from '@/platform/network/request';
 import { withBrowserFetchIntent } from '@/platform/network/browserFetchIntent';
 import { appendFileToFormData } from '@/sources/imageUpload';
 import { YAOHUO_ACTION_HEADERS } from './actionClient';
 import {
   YAOHUO_BASE_URL,
+  isYaohuoLoginRedirect,
   isYaohuoRequestUrl,
   matchesYaohuoParameter,
+  parseYaohuoAllowedFileExtensions,
   requireYaohuoRequestUrl,
   yaohuoReceiptTip
 } from './protocol';
@@ -54,27 +56,6 @@ async function readPage(path: string, { fetcher, userAgent, signal }: Options) {
   if (!response.ok) throw new Error(`妖火发帖表单读取失败：HTTP ${response.status}`);
   if (response.url) requireYaohuoRequestUrl(response.url);
   return { root: parseHtml(html), url };
-}
-
-const YAOHUO_DYNAMIC_BOOK_FILE_ADDED_EXTENSIONS = ['md', 'py', 'xlsx'] as const;
-const YAOHUO_DYNAMIC_BOOK_FILE_DROPPED_EXTENSIONS = new Set(['wma', 'doc']);
-
-function parseYaohuoAllowedFileExtensions(scope: ReturnType<typeof parseHtml>) {
-  const dynamicInput = scope.querySelector('input[type="file"][name="book_file"]');
-  const fileInput = dynamicInput ?? scope.querySelector('input[type="file"]');
-  const accept = fileInput?.getAttribute('accept') || '';
-  const extensions = accept
-    .split(',')
-    .map((value) => value.trim().replace(/^\./, '').toLowerCase())
-    .filter(Boolean);
-  if (!dynamicInput && fileInput?.getAttribute('id') === 'multiFileSelect' && extensions.length) {
-    const reconciled = extensions.filter((extension) => !YAOHUO_DYNAMIC_BOOK_FILE_DROPPED_EXTENSIONS.has(extension));
-    for (const extension of YAOHUO_DYNAMIC_BOOK_FILE_ADDED_EXTENSIONS) {
-      if (!reconciled.includes(extension)) reconciled.push(extension);
-    }
-    return reconciled;
-  }
-  return [...new Set(extensions)];
 }
 
 function numberAttribute(root: ReturnType<typeof parseHtml>, selector: string, attribute: string) {
@@ -144,12 +125,13 @@ export async function loadYaohuoTopicCreationContext(options: Options): Promise<
 }
 
 function postingResult(html: string, response: Response, input: CreateTopicInput, action: string): CreateTopicResult {
-  if (yaohuoLoginRequirementReason(html, response.url))
+  if (isYaohuoLoginRedirect(response, action) || yaohuoLoginRequirementReason(html, response.url))
     return { status: 'unknown', message: '妖火返回登录或访问验证页，发布结果待核对。请到原站核对后再操作。' };
   const root = parseHtml(html);
   const receipt = new URL(response.url || action);
   const target = new URL(action);
   if (
+    (response.status >= 300 && response.status < 400) ||
     !isYaohuoRequestUrl(receipt.href) ||
     receipt.pathname.toLowerCase() !== target.pathname.toLowerCase() ||
     !matchesYaohuoParameter(receipt.searchParams, 'classid', input.draft.categoryId, true)
@@ -161,12 +143,10 @@ function postingResult(html: string, response: Response, input: CreateTopicInput
     'a[href], nav, form, article, blockquote, .bbscontent, .recontent, .listdata'
   );
   const message = tip ? elementText(tip) : plainReceipt && fullText.length <= 120 ? fullText : '';
-  const explicitlyRejected = Boolean(
-    message &&
-    message.length <= 200 &&
-    /失败|权限不足|请勿重复|重复提交|错误|禁止|无权|不允许|不能为空|不足|最少|最多/.test(message)
-  );
-  if (explicitlyRejected && (response.ok || tip)) return { status: 'rejected', message };
+  const hasRejection = /失败|权限不足|请勿重复|重复提交|错误|禁止|无权|不允许|不能为空|不足|最少|最多/.test(message);
+  if (hasRejection && /(?:发表|发帖|发布)(?:新帖|帖子|主题)?成功|等待审核|待审核/.test(message))
+    return { status: 'unknown', message: UNKNOWN };
+  if (hasRejection && message.length <= 200 && (response.ok || tip)) return { status: 'rejected', message };
   if (!response.ok) return { status: 'unknown', message: `妖火返回 HTTP ${response.status}，请到原站核对发布结果` };
   if (message && /^(?:发表|发帖|发布)(?:新帖|帖子|主题)?成功[！!。\s]*(?:.*等待审核.*|.*待审核.*)$/.test(message))
     return { status: 'enqueued', message };
@@ -284,22 +264,23 @@ export async function createYaohuoTopic({
     }
     requestBody = multipart;
   }
+  const init = withBrowserFetchIntent(
+    {
+      method: 'POST',
+      headers: {
+        ...YAOHUO_ACTION_HEADERS,
+        'user-agent': await resolveWebViewUserAgent(options.userAgent, options.signal),
+        referer: page.url,
+        ...(typeof requestBody === 'string' ? { 'content-type': 'application/x-www-form-urlencoded' } : {})
+      },
+      body: requestBody
+    },
+    { owner: 'write', priority: 'write' }
+  );
   const response = await fetchWithTimeout(
     action,
-    withBrowserFetchIntent(
-      {
-        method: 'POST',
-        headers: {
-          ...YAOHUO_ACTION_HEADERS,
-          'user-agent': await resolveWebViewUserAgent(options.userAgent, options.signal),
-          referer: page.url,
-          ...(typeof requestBody === 'string' ? { 'content-type': 'application/x-www-form-urlencoded' } : {})
-        },
-        body: requestBody
-      },
-      { owner: 'write', priority: 'write' }
-    ),
-    { fetcher: options.fetcher, signal: options.signal }
+    typeof requestBody === 'string' ? init : withUploadTransport(init, {}),
+    options
   );
   const html = await response.text();
   if (response.url) {

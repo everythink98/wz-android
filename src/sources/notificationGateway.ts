@@ -33,9 +33,9 @@ import type { NotificationAdapter, NotificationAdapterAccess } from './notificat
 import { errorRequiresAccountRecheck, sourceErrorFromUnknown } from './sourceErrors';
 import { notificationAdapters } from './notificationAdapters';
 import type { NormalizedReplyImageAsset } from './imageUpload';
-import { replyImageMarkupForSource } from './imageUpload';
+import { MAX_REPLY_IMAGE_UPLOAD_BYTES, normalizeReplyImageAsset, replyImageMarkupForSource } from './imageUpload';
 import { uploadNodeSeekReplyImage } from '@/sources/nodeimage/upload';
-import { uploadYaohuoReplyImage } from '@/sources/yaohuo/imageUpload';
+import { uploadYaohuoReplyImage, type YaohuoImageBed } from '@/sources/yaohuo/imageUpload';
 import { readLinuxDoReplyTarget } from '@/sources/linuxdo/reader';
 import { buildDiscourseActionRequest, discourseImageUrlFromUploadResponse } from '@/sources/discourse/actionRequest';
 import { runLinuxDoAction } from '@/sources/linuxdo/actionClient';
@@ -51,7 +51,8 @@ import {
   withFetchGuard,
   withRequestBeforeSend,
   type Fetcher,
-  type RequestDispatchState
+  type RequestDispatchState,
+  type UploadProgressEvent
 } from '@/platform/network/request';
 
 export type NotificationAccessReader = (
@@ -529,15 +530,26 @@ export function createNotificationGateway({
         expectedIdentityKey: string;
         file: NormalizedReplyImageAsset;
         nodeImageApiKey?: string;
+        yaohuoBed?: YaohuoImageBed;
         beforeSend?: () => void;
         privateConversationId?: string;
         expectedSessionEpoch?: number;
         signal?: AbortSignal;
+        dispatchState?: RequestDispatchState;
+        onProgress?: (event: UploadProgressEvent) => void;
       }
     ) {
       return runWithAccess(source, 'notification-upload', options, async (access) => {
         assertNotAborted(options.signal);
-        const fetcher = options.beforeSend ? withRequestBeforeSend(access.fetcher, options.beforeSend) : access.fetcher;
+        const fetcher: Fetcher = (input, init) =>
+          withRequestBeforeSend(
+            access.fetcher,
+            () => {
+              assertNotAborted(options.signal);
+              options.beforeSend?.();
+            },
+            init?.method === 'POST' ? options.dispatchState : undefined
+          )(input, init);
         let imageUrl: string;
         if (source === 'nodeseek') {
           imageUrl = await uploadNodeSeekReplyImage({
@@ -545,33 +557,58 @@ export function createNotificationGateway({
             file: options.file,
             fetcher,
             signal: options.signal,
+            onProgress: options.onProgress,
             timeoutMs: access.timeoutMs
           });
         } else if (source === 'yaohuo') {
           imageUrl = await uploadYaohuoReplyImage({
             file: options.file,
+            bed: options.yaohuoBed,
             fetcher,
             signal: options.signal,
+            onProgress: options.onProgress,
             timeoutMs: access.timeoutMs
           });
         } else {
           if (!options.privateConversationId) throw new Error('无法确认私信上传目标');
-          await readLinuxDoReplyTarget(options.privateConversationId, {
+          options.onProgress?.({ phase: 'preparing', indeterminate: true });
+          const [{ loadLinuxDoUploadRules, prepareLinuxDoUploadImage }, { validateUploadArtifact }] = await Promise.all(
+            [import('@/sources/linuxdo/imageUpload'), import('@/platform/media/boundedUploadImage')]
+          );
+          const rules = await loadLinuxDoUploadRules({
             fetcher,
+            userAgent: access.userAgent,
             signal: options.signal,
-            timeoutMs: access.timeoutMs,
-            linuxDoAccess: { authenticated: true, identityKey: access.identityKey, userAgent: access.userAgent },
-            expectPrivateMessage: true
+            expectedIdentityKey: access.identityKey,
+            sessionEpoch: options.expectedSessionEpoch ?? currentEpoch(source)
           });
-          const request = buildDiscourseActionRequest({ type: 'upload', file: options.file, privateMessage: true });
-          const data = await runLinuxDoAction({
-            fetcher,
-            request,
-            signal: options.signal,
-            timeoutMs: access.timeoutMs,
-            userAgent: access.userAgent
-          });
-          imageUrl = discourseImageUrlFromUploadResponse(data, LINUXDO_BASE_URL, 'linux.do');
+          const prepared = await prepareLinuxDoUploadImage(
+            normalizeReplyImageAsset(options.file, Math.max(MAX_REPLY_IMAGE_UPLOAD_BYTES, rules.maxImageBytes)),
+            rules,
+            options.signal
+          );
+          try {
+            await readLinuxDoReplyTarget(options.privateConversationId, {
+              fetcher,
+              signal: options.signal,
+              timeoutMs: access.timeoutMs,
+              linuxDoAccess: { authenticated: true, identityKey: access.identityKey, userAgent: access.userAgent },
+              expectPrivateMessage: true
+            });
+            validateUploadArtifact(prepared.file, rules.maxImageBytes, rules);
+            const request = buildDiscourseActionRequest({ type: 'upload', file: prepared.file, privateMessage: true });
+            const data = await runLinuxDoAction({
+              fetcher,
+              request,
+              signal: options.signal,
+              onUploadProgress: options.onProgress,
+              timeoutMs: access.timeoutMs,
+              userAgent: access.userAgent
+            });
+            imageUrl = discourseImageUrlFromUploadResponse(data, LINUXDO_BASE_URL, 'linux.do');
+          } finally {
+            prepared.cleanup();
+          }
         }
         assertNotAborted(options.signal);
         return { markup: replyImageMarkupForSource(source, imageUrl, options.file.name) };

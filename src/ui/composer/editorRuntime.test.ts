@@ -16,6 +16,7 @@ import {
   sanitizePastedHtml,
   setGfmColumnAlignment
 } from './editorRuntime';
+import { createEditorRuntimeDocument, editorRuntimeDocumentSite } from './editorRuntimeDocument';
 import { composerEditorMessageSchema, type ComposerToolbarAction } from './structuredComposerBridge';
 import {
   MAX_COMPOSER_MARKDOWN_LENGTH,
@@ -52,6 +53,7 @@ async function mountRuntime({
   onReady,
   pendingNodeSeekPolls = [],
   readOnly,
+  rootSite = false,
   runtimeStyle = false,
   site = 'linuxdo',
   strict = false,
@@ -69,8 +71,9 @@ async function mountRuntime({
   onReady?: (host: HTMLDivElement) => void;
   pendingNodeSeekPolls?: PendingNodeSeekPoll[];
   readOnly?: boolean;
+  rootSite?: boolean;
   runtimeStyle?: boolean;
-  site?: 'linuxdo' | 'nodeseek';
+  site?: 'linuxdo' | 'nodeseek' | 'yaohuo';
   strict?: boolean;
   theme?: typeof TEST_THEME;
   waitForFrame?: boolean;
@@ -123,6 +126,10 @@ async function mountRuntime({
       theme
     }
   };
+  if ((initialDocument || rootSite) && site === 'yaohuo') {
+    host.id = 'root';
+    host.dataset.site = 'yaohuo';
+  }
   if (initialDocument) {
     const data = document.createElement('script');
     data.id = 'composer-initial-document';
@@ -166,6 +173,703 @@ function activateToolbarUpload(
 }
 
 describe('Composer editor runtime codec', () => {
+  it('inserts the calendar date in the time zone written to the Discourse markup', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2026-12-10T17:15:00Z'));
+      const { host, send, postMessage, toolbarAction } = await mountRuntime({ site: 'linuxdo', mode: 'source' });
+      await toolbarAction('private');
+      const button = [...host.querySelectorAll('button')].find((item) => item.textContent === '日期/时间');
+      expect(button).toBeDefined();
+      await act(async () => button!.click());
+      await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'shanghai-date' } });
+      const reply = postMessage.mock.calls
+        .map(([raw]) => JSON.parse(String(raw)))
+        .findLast((message) => message.payload?.requestId === 'shanghai-date');
+      expect(reply.payload.snapshot.markdown).toContain('[date=2026-12-11 time=12:00:00 timezone="Asia/Shanghai"]');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('boots a local Yaohuo draft with one editor instance', async () => {
+    const mount = vi.spyOn(Editor.prototype, 'mount');
+    try {
+      const { host } = await mountRuntime({ site: 'yaohuo', initialDocument: true, markdown: '冷启动草稿' });
+      expect(host.querySelector('.yaohuo-ubb')?.textContent).toBe('冷启动草稿');
+      expect(new Set(mount.mock.contexts).size).toBe(1);
+    } finally {
+      mount.mockRestore();
+    }
+  });
+
+  it('retires the old document immediately on a schema switch and honors a following destroy', async () => {
+    const mount = vi.spyOn(Editor.prototype, 'mount');
+    try {
+      const { host, postMessage } = await mountRuntime({ site: 'linuxdo', documentEpoch: 1 });
+      const initialEditor = host.querySelector<HTMLElement & { editor: Editor }>('.composer-document')!.editor;
+      expect(new Set(mount.mock.contexts).size).toBe(1);
+      const before = postMessage.mock.calls.length;
+      await act(async () => {
+        for (const message of [
+          {
+            type: 'INIT',
+            payload: {
+              site: 'yaohuo',
+              intentKind: 'reply',
+              markdown: '新草稿',
+              mode: 'rich',
+              pendingNodeSeekPolls: [],
+              theme: TEST_THEME,
+              documentEpoch: 2
+            }
+          },
+          { type: 'REQUEST_SNAPSHOT', payload: { requestId: 'replaced' } },
+          { type: 'DESTROY' }
+        ])
+          window.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(message) }));
+        await new Promise(requestAnimationFrame);
+      });
+      const events = postMessage.mock.calls.slice(before).map(([raw]) => JSON.parse(raw));
+      expect(events.filter(({ type }) => type === 'READY' || type === 'SNAPSHOT')).toEqual([]);
+      expect(initialEditor.isDestroyed).toBe(true);
+      expect(new Set(mount.mock.contexts).size).toBe(1);
+    } finally {
+      mount.mockRestore();
+    }
+  });
+
+  it('does not create a throwaway Markdown editor when DESTROY arrives during a cold Yaohuo boot', async () => {
+    const mount = vi.spyOn(Editor.prototype, 'mount');
+    try {
+      const { host, send } = await mountRuntime({ site: 'yaohuo', initialize: false, rootSite: true });
+      const editor = host.querySelector<HTMLElement & { editor: Editor }>('.yaohuo-ubb')!.editor;
+      expect(new Set(mount.mock.contexts).size).toBe(1);
+      await send({ type: 'DESTROY' });
+      expect(editor.isDestroyed).toBe(true);
+      expect(new Set(mount.mock.contexts).size).toBe(1);
+      expect(host.querySelector('.ProseMirror')).toBeNull();
+    } finally {
+      mount.mockRestore();
+    }
+  });
+
+  it('retains the active Yaohuo site when editorRuntimeDocument transitions from empty or queued to destroyed', () => {
+    const coldYaohuo = createEditorRuntimeDocument('yaohuo');
+    expect(editorRuntimeDocumentSite(coldYaohuo.state)).toBe('yaohuo');
+    coldYaohuo.destroyed();
+    expect(coldYaohuo.state.kind).toBe('destroyed');
+    expect(editorRuntimeDocumentSite(coldYaohuo.state)).toBe('yaohuo');
+
+    const queuedYaohuo = createEditorRuntimeDocument('linuxdo');
+    expect(
+      queuedYaohuo.queue({
+        site: 'yaohuo',
+        intentKind: 'reply',
+        markdown: '新草稿',
+        mode: 'rich',
+        pendingNodeSeekPolls: [],
+        discourseEmoji: [],
+        theme: TEST_THEME,
+        documentEpoch: 2
+      })
+    ).toBe(true);
+    expect(editorRuntimeDocumentSite(queuedYaohuo.state)).toBe('yaohuo');
+    queuedYaohuo.destroyed();
+    expect(queuedYaohuo.state.kind).toBe('destroyed');
+    expect(editorRuntimeDocumentSite(queuedYaohuo.state)).toBe('yaohuo');
+  });
+
+  it.each(
+    (['rich', 'source'] as const).flatMap((mode) => [
+      { mode, label: '粗体', prefix: '[b]', value: '[b][/b]', richPos: 4 },
+      { mode, label: '代码', prefix: '[code]\n', value: '[code]\n\n[/code]', richPos: 9 }
+    ])
+  )(
+    'places the empty Yaohuo $label cursor inside its tags in $mode mode',
+    async ({ mode, label, prefix, value, richPos }) => {
+      const { host, toolbarAction } = await mountRuntime({ site: 'yaohuo', intentKind: 'create-topic', mode });
+      await toolbarAction('format');
+      const tool = [...host.querySelectorAll<HTMLButtonElement>('button')].find(
+        (button) => button.textContent === label
+      )!;
+      await act(async () => tool.click());
+      const input = host.querySelector<HTMLElement & { editor: Editor }>('.yaohuo-ubb')!;
+      if (mode === 'rich') {
+        expect(input.editor.state.selection.from).toBe(richPos);
+      } else {
+        const view = EditorView.findFromDOM(host.querySelector('.cm-editor')!)!;
+        expect(view.state.doc.toString()).toBe(value);
+        expect(view.state.selection.main.from).toBe(prefix.length);
+      }
+    }
+  );
+
+  it('keeps a selected UBB atom when inserting a face and completing an upload beside it', async () => {
+    const { host, send, toolbarAction } = await mountRuntime({
+      site: 'yaohuo',
+      intentKind: 'create-topic',
+      markdown: '[movie]https://example.com/test.mp4[/movie]'
+    });
+    const editor = host.querySelector<HTMLElement & { editor: Editor }>('.yaohuo-ubb')!.editor;
+    await act(async () => editor.commands.setNodeSelection(1));
+    await toolbarAction('yaohuo-face');
+    expect(host.querySelector('[data-expression="true"]')).toBeTruthy();
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="淡定"]')!.click());
+    expect(editor.state.doc.firstChild?.content.content.map((node) => node.type.name)).toEqual([
+      'yaohuoVideo',
+      'yaohuoImage'
+    ]);
+    await act(async () => editor.commands.setNodeSelection(1));
+    await send({
+      type: 'COMMAND',
+      payload: { name: 'begin-image-upload', uploadId: 'beside-video', documentEpoch: 0 }
+    });
+    await send({
+      type: 'COMMAND',
+      payload: {
+        name: 'finish-image-upload',
+        uploadId: 'beside-video',
+        documentEpoch: 0,
+        markdown: '[img]https://example.com/new.jpg[/img]'
+      }
+    });
+    expect(editor.state.doc.firstChild?.content.content.map((node) => node.type.name)).toEqual([
+      'yaohuoVideo',
+      'yaohuoImage',
+      'yaohuoImage'
+    ]);
+  });
+
+  it('sets a classic reply face separately from inserting a body expression', async () => {
+    const { host, send, postMessage, toolbarAction, toolbarState } = await mountRuntime({
+      site: 'yaohuo',
+      markdown: '回复'
+    });
+    const message = (kind: string, name: string) =>
+      postMessage.mock.calls
+        .map(([raw]) => JSON.parse(String(raw)))
+        .findLast(
+          (entry) => entry.type === kind && (entry.payload.action === name || entry.payload.requestId === name)
+        );
+    await toolbarAction('yaohuo-face');
+    const face = host.querySelector<HTMLButtonElement>('button[aria-label="淡定"]')!;
+    await act(async () => face.click());
+    const faceRequest = message('REQUEST_HOST_ACTION', 'select-yaohuo-face');
+    expect(faceRequest.payload.data).toBe('淡定.gif');
+    await send({
+      type: 'COMMAND',
+      payload: { name: 'host-action-result', requestId: faceRequest.payload.requestId }
+    });
+    expect(host.querySelector('button[aria-label="淡定"]')).toBeNull();
+    expect(toolbarState()?.builder).toBeNull();
+    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'classic-face' } });
+    expect(message('SNAPSHOT', 'classic-face')?.payload.snapshot.markdown).toBe('回复');
+
+    await toolbarAction('yaohuo-face');
+    expect(host.querySelector('button[aria-label="淡定"]')?.getAttribute('aria-pressed')).toBe('true');
+    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="无表情"]')!.click());
+    const clearFaceRequest = message('REQUEST_HOST_ACTION', 'select-yaohuo-face');
+    await toolbarAction('emoji');
+    await send({
+      type: 'COMMAND',
+      payload: { name: 'host-action-result', requestId: clearFaceRequest.payload.requestId }
+    });
+    expect(toolbarState()?.builder).toBe('yaohuo-emoji');
+    expect(host.querySelector('button[aria-label="淡定"]')).toBeNull();
+    const packRequest = message('REQUEST_HOST_ACTION', 'load-yaohuo-emoji');
+    const url = 'https://www.yaohuo.me/NetCSS/Emoji/example.gif';
+    const fallback = 'https://cdn.example.com/working.gif';
+    await send({
+      type: 'COMMAND',
+      payload: {
+        name: 'host-action-result',
+        requestId: packRequest.payload.requestId,
+        result: [{ label: '测试表情', urls: [url, fallback] }]
+      }
+    });
+    const packButton = host.querySelector<HTMLButtonElement>('button[aria-label="测试表情"]')!;
+    await act(async () => packButton.querySelector('img')!.dispatchEvent(new Event('error')));
+    await act(async () => packButton.click());
+    expect(host.querySelector('.yaohuo-inline-expression img')?.getAttribute('src')).toBe(fallback);
+    expect(host.querySelector('.builder-panel')).toBeNull();
+    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'body-emoji' } });
+    expect(message('SNAPSHOT', 'body-emoji')?.payload.snapshot.markdown).toContain('[img]' + fallback + '[/img]');
+    await toolbarAction('emoji');
+    expect(host.querySelector('button[aria-label="测试表情"]')).not.toBeNull();
+    expect(message('REQUEST_HOST_ACTION', 'load-yaohuo-emoji')?.payload.requestId).toBe(packRequest.payload.requestId);
+  });
+
+  it('shows uploaded photos without a badge and preserves inline UBB expressions', async () => {
+    const photo = '[img]https://cdn.example.com/photo.png[/img]';
+    const emoji = '[img]https://www.yaohuo.me/NetCSS/Emoji/example.gif[/img]';
+    const { host, send, postMessage } = await mountRuntime({
+      site: 'yaohuo',
+      mode: 'rich',
+      markdown: photo + '\n喜爱' + emoji
+    });
+    const photoView = host.querySelector<HTMLElement>('.yaohuo-image-card')!;
+    const inlineEmoji = host.querySelector<HTMLImageElement>('.yaohuo-inline-expression img')!;
+    const image = photoView.querySelector<HTMLImageElement>('img')!;
+    expect(inlineEmoji.getAttribute('src')).toContain('/NetCSS/Emoji/');
+    expect(inlineEmoji.parentElement?.textContent).toBe('');
+    await act(async () => inlineEmoji.dispatchEvent(new Event('error')));
+    expect(host.querySelector('.yaohuo-inline-expression')?.textContent).toBe('表情');
+    await act(async () => image.dispatchEvent(new Event('load')));
+    expect(photoView.querySelector<HTMLElement>('[role="status"]')?.hidden).toBe(true);
+    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'yaohuo-media-preview' } });
+    const snapshot = postMessage.mock.calls
+      .map(([raw]) => JSON.parse(String(raw)))
+      .findLast((message) => message.payload?.requestId === 'yaohuo-media-preview')?.payload.snapshot;
+    expect(snapshot.markdown).toBe(photo + '\n喜爱' + emoji);
+  });
+
+  it('recognizes a restored CDN emoji by exact recent URL and preserves a photo from the same host', async () => {
+    const fallback = 'https://cdn.example.com/working.gif';
+    const photo = 'https://cdn.example.com/photo.gif';
+    const { host, send, postMessage } = await mountRuntime({
+      site: 'yaohuo',
+      markdown: '[img]' + fallback + '[/img][img]' + photo + '[/img]'
+    });
+    const reads = postMessage.mock.calls
+      .map(([raw]) => JSON.parse(raw))
+      .filter((entry) => entry.payload?.data === 'recent');
+    expect(reads).toHaveLength(1);
+    await send({
+      type: 'COMMAND',
+      payload: {
+        name: 'host-action-result',
+        requestId: reads[0].payload.requestId,
+        result: [{ label: '已选表情', urls: [fallback] }]
+      }
+    });
+    expect(host.querySelector('.yaohuo-inline-expression img')?.getAttribute('src')).toBe(fallback);
+    expect(host.querySelector('.yaohuo-image-card img')?.getAttribute('src')).toBe(photo);
+  });
+
+  it.each([
+    ['emoji', 'load-yaohuo-emoji'],
+    ['mention', 'load-yaohuo-mentions']
+  ] as const)('shows the original %s loading error and retries the current query', async (tool, action) => {
+    const { host, send, toolbarAction, postMessage } = await mountRuntime({ site: 'yaohuo' });
+    await toolbarAction(tool);
+    const requests = () =>
+      postMessage.mock.calls.map(([raw]) => JSON.parse(raw)).filter((entry) => entry.payload?.action === action);
+    await send({
+      type: 'COMMAND',
+      payload: {
+        name: 'host-action-result',
+        requestId: requests()[0].payload.requestId,
+        error: '妖火登录已失效，请重新登录'
+      }
+    });
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain('妖火登录已失效，请重新登录');
+    await act(async () => host.querySelector<HTMLButtonElement>('[role="alert"] button')!.click());
+    expect(requests().map(({ payload }) => payload.data)).toEqual([
+      requests()[0].payload.data,
+      requests()[0].payload.data
+    ]);
+  });
+
+  it('applies external classic-face changes only to their active Yaohuo document', async () => {
+    const { host, send, toolbarAction } = await mountRuntime({ site: 'yaohuo', documentEpoch: 7 });
+    await toolbarAction('yaohuo-face');
+    const face = host.querySelector<HTMLButtonElement>('button[aria-label="淡定"]')!;
+    await send({ type: 'SET_YAOHUO_FACE', payload: { documentEpoch: 6, face: '淡定.gif' } });
+    expect(face.getAttribute('aria-pressed')).toBe('false');
+    await send({ type: 'SET_YAOHUO_FACE', payload: { documentEpoch: 7, face: '淡定.gif' } });
+    expect(face.getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it.each([false, true])(
+    'preserves a one-character UBB source edit through both editors (initial HTML: %s)',
+    async (initialDocument) => {
+      const movie = '[movie]https://example.invalid/a.mp4|https://example.invalid/a.png[/movie]';
+      const original = 'A \t\r\nB\rC\ninline ' + movie + ' end\r\n' + movie + '\n[code]\r' + movie + '\r[/code]\r\n\n';
+      const { host, send, postMessage, toolbarAction } = await mountRuntime({
+        site: 'yaohuo',
+        mode: 'source',
+        markdown: original,
+        initialDocument
+      });
+      const snapshot = async (id: string) => {
+        await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: id } });
+        return postMessage.mock.calls.map(([raw]) => JSON.parse(raw)).findLast((msg) => msg.payload?.requestId === id)
+          ?.payload.snapshot.markdown;
+      };
+      expect(await snapshot('initial-ubb')).toBe(original);
+      const source = EditorView.findFromDOM(host)!;
+      await act(async () => source.dispatch({ changes: { from: 0, to: 1, insert: 'Z' }, selection: { anchor: 1 } }));
+      const expected = 'Z' + original.slice(1);
+      for (const mode of ['rich', 'source', 'rich']) {
+        await toolbarAction('toggle-mode');
+        expect(await snapshot('ubb-as-' + mode)).toBe(expected);
+      }
+      expect(host.querySelectorAll('[data-composer-node="yaohuo-video"]')).toHaveLength(2);
+      expect(host.querySelector('video')).toBeNull();
+      expect(host.querySelector('.yaohuo-video-card img')?.getAttribute('referrerpolicy')).toBe('no-referrer');
+      const editor = host.querySelector<HTMLElement & { editor: Editor }>('.composer-document')!.editor;
+      expect(editor.extensionManager.extensions.some((extension) => extension.name === 'markdown')).toBe(false);
+      await act(async () => editor.view.dispatch(editor.state.tr.insertText('Y', 1, 2)));
+      expect(await snapshot('rich-edited-ubb')).toBe('Y' + original.slice(1));
+    }
+  );
+
+  it.each(['rich', 'source'] as const)(
+    'retains end-of-line ownership through %s line deletion, undo and redo',
+    async (mode) => {
+      const raw = 'A\r\nB\rC\nD';
+      const { host, send, postMessage } = await mountRuntime({ site: 'yaohuo', mode, markdown: raw });
+      if (mode === 'source') {
+        const source = EditorView.findFromDOM(host)!;
+        await act(async () => source.dispatch({ changes: { from: 1, to: 2 } }));
+      } else {
+        const editor = host.querySelector<HTMLElement & { editor: Editor }>('.composer-document')!.editor;
+        await act(async () => editor.view.dispatch(editor.state.tr.delete(2, 4)));
+      }
+      const state = async () => {
+        await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'ubb-history' } });
+        return postMessage.mock.calls
+          .map(([json]) => JSON.parse(json))
+          .findLast((msg) => msg.payload?.requestId === 'ubb-history')?.payload.snapshot.markdown;
+      };
+      expect(await state()).toBe('AB\rC\nD');
+      await send({ type: 'COMMAND', payload: { name: 'undo' } });
+      expect(await state()).toBe(raw);
+      await send({ type: 'COMMAND', payload: { name: 'redo' } });
+      expect(await state()).toBe('AB\rC\nD');
+    }
+  );
+
+  it.each(['rich', 'source'] as const)('round-trips mixed UBB through the %s clipboard', async (mode) => {
+    const movie = '[movie]https://example.invalid/a.mp4[/movie]';
+    const text = 'A\r\n\r' + movie + ' \t\rB\n';
+    const { host, send, postMessage } = await mountRuntime({ site: 'yaohuo', mode, markdown: '' });
+    const input = host.querySelector<HTMLElement>(mode === 'rich' ? '.composer-document' : '.cm-content')!;
+    const sendClipboard = async (
+      type: 'copy' | 'paste',
+      getData: () => string,
+      setData: (type: string, text: string) => void
+    ) => {
+      await act(async () => {
+        const event = new Event(type, { bubbles: true, cancelable: true });
+        Object.defineProperty(event, 'clipboardData', { value: { getData, setData, clearData: () => undefined } });
+        input.dispatchEvent(event);
+      });
+    };
+    const noWrite = () => undefined;
+    await sendClipboard('paste', () => text, noWrite);
+    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'ubb-paste' } });
+    expect(
+      postMessage.mock.calls.map(([json]) => JSON.parse(json)).findLast((msg) => msg.payload?.requestId === 'ubb-paste')
+        ?.payload.snapshot.markdown
+    ).toBe(text);
+    if (mode === 'source') {
+      const source = EditorView.findFromDOM(host)!;
+      await act(async () => {
+        source.focus();
+        source.dispatch({ selection: { anchor: 0, head: source.state.doc.length } });
+      });
+    } else {
+      const editor = (input as HTMLElement & { editor: Editor }).editor;
+      await act(async () => editor.commands.setTextSelection({ from: 1, to: editor.state.doc.content.size - 1 }));
+    }
+    const copied = vi.fn();
+    await sendClipboard('copy', () => '', copied);
+    expect(copied).toHaveBeenCalledWith('text/plain', text);
+    await act(async () => {
+      const paste = new Event('paste', { bubbles: true, cancelable: true });
+      Object.defineProperty(paste, 'clipboardData', { value: { types: ['image/png'], getData: () => '' } });
+      input.dispatchEvent(paste);
+    });
+    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'image-only-paste' } });
+    expect(
+      postMessage.mock.calls
+        .map(([json]) => JSON.parse(json))
+        .findLast((msg) => msg.payload?.requestId === 'image-only-paste')?.payload.snapshot.markdown
+    ).toBe(text);
+  });
+
+  it('copies a selected video atom as raw UBB and wraps a partial text selection', async () => {
+    const movie = '[movie]https://example.invalid/a.mp4[/movie]';
+    const { host, send, postMessage, toolbarAction } = await mountRuntime({
+      site: 'yaohuo',
+      markdown: 'AB' + movie + 'C'
+    });
+    const input = host.querySelector<HTMLElement & { editor: Editor }>('.yaohuo-ubb')!;
+    const { editor } = input;
+    await act(async () => editor.commands.setNodeSelection(3));
+    const copy = vi.fn();
+    const event = new Event('copy', { bubbles: true, cancelable: true });
+    Object.defineProperty(event, 'clipboardData', { value: { clearData: () => undefined, setData: copy } });
+    await act(async () => input.dispatchEvent(event));
+    expect(copy).toHaveBeenCalledWith('text/plain', movie);
+    await act(async () => editor.commands.setTextSelection({ from: 1, to: 3 }));
+    await toolbarAction('format');
+    const bold = [...host.querySelectorAll<HTMLButtonElement>('button')].find(
+      (button) => button.textContent === '粗体'
+    );
+    expect(bold).toBeDefined();
+    await act(async () => bold!.click());
+    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'ubb-format' } });
+    expect(
+      postMessage.mock.calls
+        .map(([json]) => JSON.parse(json))
+        .findLast((msg) => msg.payload?.requestId === 'ubb-format')?.payload.snapshot.markdown
+    ).toBe('[b]AB[/b]' + movie + 'C');
+  });
+
+  it.each(['rich', 'source'] as const)('inserts a confirmed video at the %s reply cursor', async (mode) => {
+    const movie = '[movie]https://example.invalid/a.mp4[/movie]';
+    const { host, send, postMessage, toolbarAction } = await mountRuntime({ site: 'yaohuo', mode, markdown: 'AB' });
+    if (mode === 'rich') {
+      const editor = host.querySelector<HTMLElement & { editor: Editor }>('.yaohuo-ubb')!.editor;
+      await act(async () => editor.commands.setTextSelection(2));
+    } else {
+      const view = EditorView.findFromDOM(host.querySelector('.cm-editor')!)!;
+      await act(async () => view.dispatch({ selection: { anchor: 1 } }));
+    }
+    await toolbarAction('upload-video');
+    const upload = [...host.querySelectorAll<HTMLButtonElement>('button')].find((button) =>
+      button.textContent?.startsWith('上传视频')
+    );
+    expect(upload).toBeDefined();
+    await act(async () => upload!.click());
+    const request = postMessage.mock.calls
+      .map(([raw]) => JSON.parse(raw))
+      .findLast((msg) => msg.payload?.action === 'upload-video');
+    expect(request).toBeDefined();
+    await activateToolbarUpload(send, request);
+    const uploadId = request.payload.data.uploadId;
+    await send({
+      type: 'COMMAND',
+      payload: {
+        name: 'upload-feedback',
+        documentEpoch: 0,
+        uploadId,
+        label: '已发送 20%',
+        fraction: 0.2,
+        cancelable: true
+      }
+    });
+    expect(host.querySelector('progress')?.value).toBe(0.2);
+    expect(host.querySelector('.composer-image-upload button')?.textContent).toBe('取消上传');
+    const cancel = host.querySelector('.composer-image-upload button');
+    await send({
+      type: 'COMMAND',
+      payload: {
+        name: 'upload-feedback',
+        documentEpoch: 0,
+        uploadId,
+        label: '等待服务器响应…',
+        fraction: 1,
+        cancelable: true
+      }
+    });
+    expect(host.querySelector('.composer-image-upload button')).toBe(cancel);
+    expect(host.querySelector('.composer-image-upload [role="status"]')?.textContent).toBe('等待服务器响应…');
+    await send({
+      type: 'COMMAND',
+      payload: {
+        name: 'upload-feedback',
+        documentEpoch: 0,
+        uploadId: 'previous',
+        label: '已发送 10%',
+        fraction: 0.1,
+        cancelable: true
+      }
+    });
+    expect(host.querySelector('progress')?.value).toBe(1);
+    await send({
+      type: 'COMMAND',
+      payload: { name: 'host-action-result', requestId: request.payload.requestId, result: { markdown: movie } }
+    });
+    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'ubb-upload' } });
+    expect(
+      postMessage.mock.calls
+        .map(([json]) => JSON.parse(json))
+        .findLast((msg) => msg.payload?.requestId === 'ubb-upload')?.payload.snapshot.markdown
+    ).toBe('A' + movie + 'B');
+    expect(host.querySelector('.composer-image-upload')).toBeNull();
+  });
+
+  it.each(['rich', 'source'] as const)('keeps %s reply text visible while the Yaohuo tools are open', async (mode) => {
+    const { host, toolbarAction, postMessage } = await mountRuntime({ site: 'yaohuo', mode, markdown: '保留正文' });
+    const editor = host.querySelector(mode === 'rich' ? '.editor-pane' : '.source-pane')!;
+    for (const action of ['yaohuo-face', 'emoji', 'upload-image', 'upload-video', 'mention', 'format'] as const) {
+      await toolbarAction(action);
+      expect(editor.classList.contains('active')).toBe(true);
+      expect(editor.getAttribute('aria-hidden')).not.toBe('true');
+      const panel = host.querySelector<HTMLElement>('.builder-panel')!;
+      expect(panel).toBeTruthy();
+      expect(panel.hasAttribute('aria-modal')).toBe(false);
+      expect(panel.parentElement?.hasAttribute('data-expanded')).toBe(false);
+      const expressions = action === 'yaohuo-face' || action === 'emoji';
+      expect(panel.parentElement?.hasAttribute('data-floating-expressions')).toBe(expressions);
+      const notification = postMessage.mock.calls
+        .map(([raw]) => JSON.parse(raw))
+        .findLast((entry) => entry.type === 'PANEL_CHANGED');
+      expect(notification?.payload).toEqual({
+        documentEpoch: 0,
+        open: true,
+        ...(expressions ? { layout: 'expression' } : {})
+      });
+      await act(async () => editor.querySelector<HTMLElement>('.ProseMirror, .cm-content')!.focus());
+      expect(host.querySelector('.builder-panel')).toBeNull();
+    }
+  });
+
+  it('lets Yaohuo reply photos use their full height while retaining the separate video cover layout', async () => {
+    const { host } = await mountRuntime({
+      site: 'yaohuo',
+      runtimeStyle: true,
+      markdown:
+        '[img]https://example.invalid/tall.png[/img]\n[movie]https://example.invalid/a.mp4|https://example.invalid/cover.png[/movie]'
+    });
+    const photo = host.querySelector<HTMLImageElement>('.yaohuo-image-card img')!;
+    const cover = host.querySelector<HTMLImageElement>('.yaohuo-video-card img')!;
+    expect(getComputedStyle(photo).maxHeight).toBe('none');
+    expect(getComputedStyle(cover).maxHeight).toContain('280px');
+  });
+
+  it.each([
+    {
+      tool: '链接',
+      address: 'https://example.invalid/page',
+      markup: '[url=https://example.invalid/page]https://example.invalid/page[/url]'
+    },
+    { tool: '音频', address: 'https://example.invalid/a.mp3', markup: '[audio]https://example.invalid/a.mp3[/audio]' }
+  ])('inserts the Yaohuo $tool from the floating reply form', async ({ tool, address, markup }) => {
+    const { host, send, postMessage, toolbarAction } = await mountRuntime({ site: 'yaohuo', markdown: 'AB' });
+    const editor = host.querySelector<HTMLElement & { editor: Editor }>('.yaohuo-ubb')!.editor;
+    await act(async () => editor.commands.setTextSelection(2));
+    await toolbarAction('format');
+    const panel = host.querySelector('.builder-panel')!;
+    const button = [...panel.querySelectorAll<HTMLButtonElement>('button')].find((item) => item.textContent === tool)!;
+    await act(async () => button.click());
+    const form = panel.querySelector<HTMLFormElement>('form.yaohuo-link-fields')!;
+    expect(form).toBeTruthy();
+    expect(host.querySelector('.editor-pane.active')?.getAttribute('aria-hidden')).not.toBe('true');
+    const input = form.querySelector<HTMLInputElement>('input')!;
+    await act(async () => form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+    expect(form.querySelector('[role="alert"]')?.textContent).toBe(
+      tool === '链接' ? '请输入有效的链接地址' : '请输入有效的音频地址'
+    );
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, address);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(form.querySelector('[role="alert"]')).toBeNull();
+    await act(async () => button.click());
+    expect(input.value).toBe(address);
+    await act(async () => form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'yaohuo-floating-link' } });
+    expect(host.querySelector('.builder-panel')).toBeNull();
+    expect(
+      postMessage.mock.calls
+        .map(([raw]) => JSON.parse(raw))
+        .findLast((entry) => entry.payload?.requestId === 'yaohuo-floating-link')?.payload.snapshot.markdown
+    ).toBe('A' + markup + 'B');
+  });
+
+  it('starts another Yaohuo link tool without the previous address or error', async () => {
+    const { host, toolbarAction } = await mountRuntime({ site: 'yaohuo' });
+    await toolbarAction('format');
+    const buttons = [...host.querySelectorAll<HTMLButtonElement>('.yaohuo-panel-actions button')];
+    await act(async () => buttons.find((item) => item.textContent === '链接')!.click());
+    const previous = host.querySelector<HTMLInputElement>('[aria-label="链接地址"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(previous, '旧地址');
+      previous.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => previous.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+    await act(async () => buttons.find((item) => item.textContent === '音频')!.click());
+    expect(host.querySelector<HTMLInputElement>('[aria-label="音频地址"]')!.value).toBe('');
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it.each([
+    {
+      tool: '音频',
+      value: 'https://example.invalid/song.mp3',
+      markup: '[audio]https://example.invalid/song.mp3[/audio]',
+      error: '请输入有效的音频地址'
+    },
+    {
+      tool: '网易云音乐',
+      value: '123456',
+      markup: '[wymusic]123456[/wymusic]',
+      error: '请输入有效的歌曲 ID 或链接'
+    }
+  ])(
+    'keeps a selected UBB atom when inserting Yaohuo $tool and shows a field-specific error',
+    async ({ tool, value, markup, error }) => {
+      const movie = '[movie]https://example.invalid/a.mp4[/movie]';
+      const { host, send, postMessage, toolbarAction } = await mountRuntime({
+        site: 'yaohuo',
+        intentKind: 'create-topic',
+        markdown: movie
+      });
+      const editor = host.querySelector<HTMLElement & { editor: Editor }>('.yaohuo-ubb')!.editor;
+      await act(async () => editor.commands.setNodeSelection(1));
+      await toolbarAction('format');
+      const panel = host.querySelector('.builder-panel')!;
+      const button = [...panel.querySelectorAll<HTMLButtonElement>('button')].find(
+        (item) => item.textContent === tool
+      )!;
+      await act(async () => button.click());
+      const form = panel.querySelector<HTMLFormElement>('form.yaohuo-link-fields')!;
+      const input = form.querySelector<HTMLInputElement>('input')!;
+      await act(async () => form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+      expect(form.querySelector('[role="alert"]')?.textContent).toBe(error);
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await act(async () => form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+      await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'yaohuo-tool-beside-atom' } });
+      expect(
+        postMessage.mock.calls
+          .map(([raw]) => JSON.parse(raw))
+          .findLast((entry) => entry.payload?.requestId === 'yaohuo-tool-beside-atom')?.payload.snapshot.markdown
+      ).toBe(movie + markup);
+    }
+  );
+
+  it.each(
+    (['yaohuo', 'nodeseek', 'linuxdo'] as const).flatMap((site) =>
+      (['rich', 'source'] as const).map((mode) => ({ site, mode }))
+    )
+  )('cancels a $site $mode reply upload once without adding upload feedback to the draft', async ({ site, mode }) => {
+    const { host, send, postMessage } = await mountRuntime({ site, mode, markdown: '原草稿' });
+    const uploadId = 'cancel-local-upload';
+    await send({ type: 'COMMAND', payload: { name: 'begin-image-upload', documentEpoch: 0, uploadId } });
+    await send({
+      type: 'COMMAND',
+      payload: { name: 'upload-feedback', label: '正在上传…', documentEpoch: 0, uploadId, cancelable: true }
+    });
+    const button = host.querySelector<HTMLButtonElement>('.composer-inline-upload button:not([hidden])')!;
+    await act(async () => {
+      button.click();
+      button.click();
+    });
+    const cancels = postMessage.mock.calls
+      .map(([raw]) => JSON.parse(raw))
+      .filter((entry) => entry.payload?.action === 'cancel-upload');
+    expect(cancels).toHaveLength(1);
+    expect(cancels[0].payload.data).toEqual({ uploadId });
+    expect(button.disabled).toBe(true);
+    await send({ type: 'COMMAND', payload: { name: 'host-action-result', requestId: cancels[0].payload.requestId } });
+    await send({ type: 'COMMAND', payload: { name: 'finish-image-upload', documentEpoch: 0, uploadId } });
+    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'cancel-upload-snapshot' } });
+    expect(host.querySelector('.composer-image-upload')).toBeNull();
+    expect(
+      postMessage.mock.calls
+        .map(([raw]) => JSON.parse(raw))
+        .findLast((entry) => entry.payload?.requestId === 'cancel-upload-snapshot')?.payload.snapshot.markdown
+    ).toBe('原草稿');
+  });
+
   it('updates the complete rich link around a caret', async () => {
     const { host, toolbarAction } = await mountRuntime({ markdown: '[abcdef](https://old.example/)' });
     const editor = host.querySelector<HTMLElement & { editor: Editor }>('.composer-document')!.editor;
@@ -1655,6 +2359,152 @@ describe('Composer editor runtime codec', () => {
     }
   );
 
+  it('shows the source editor before restoring focus from the link panel', async () => {
+    const { host, toolbarAction } = await mountRuntime({
+      intentKind: 'create-topic',
+      mode: 'source',
+      runtimeStyle: true
+    });
+    const body = host.querySelector<HTMLElement>('.cm-content')!;
+    const pane = body.closest<HTMLElement>('.source-pane')!;
+    await toolbarAction('link');
+    expect(getComputedStyle(pane).visibility).toBe('hidden');
+
+    const focusBody = body.focus.bind(body);
+    const visibilityAtFocus: string[] = [];
+    const focus = vi.spyOn(body, 'focus').mockImplementation((options) => {
+      visibilityAtFocus.push(getComputedStyle(pane).visibility);
+      focusBody(options);
+    });
+    try {
+      await toolbarAction('focus-editor');
+      expect(visibilityAtFocus).toContain('visible');
+      expect(visibilityAtFocus).not.toContain('hidden');
+      expect(document.activeElement).toBe(body);
+    } finally {
+      focus.mockRestore();
+    }
+  });
+
+  describe.each(['source', 'rich'] as const)('%s expanded editor forms', (mode) => {
+    it.each([
+      { site: 'nodeseek', action: 'poll', title: 'NodeSeek 投票', marker: '<!-- wz:nodeseek-poll:' },
+      { site: 'nodeseek', action: 'stardust', title: 'Stardust 收款卡片', marker: 'nsapp://stardust-receive?' },
+      { site: 'linuxdo', action: 'poll', title: 'LinuxDo 投票', marker: '[poll' }
+    ] as const)('focuses the visible body after saving $title', async ({ site, action, title, marker }) => {
+      const { host, postMessage, send, toolbarAction } = await mountRuntime({
+        site,
+        mode,
+        intentKind: 'create-topic',
+        markdown: '保留正文',
+        runtimeStyle: true
+      });
+      await toolbarAction(action);
+      if (site === 'linuxdo') {
+        const request = postMessage.mock.calls
+          .map(([raw]) => composerEditorMessageSchema.parse(JSON.parse(String(raw))))
+          .findLast(
+            (entry) => entry.type === 'REQUEST_HOST_ACTION' && entry.payload.action === 'load-linuxdo-poll-capabilities'
+          );
+        if (!request || request.type !== 'REQUEST_HOST_ACTION') throw new Error('Missing poll capabilities request');
+        await send({
+          type: 'COMMAND',
+          payload: {
+            name: 'host-action-result',
+            requestId: request.payload.requestId,
+            result: {
+              groups: [],
+              canUseStaffResults: false,
+              maxOptions: 10,
+              defaultPublic: false,
+              canCreate: true,
+              minTrust: 1
+            }
+          }
+        });
+      }
+      const panel = host.querySelector<HTMLElement>(`[role="dialog"][aria-label="${title}"]`)!;
+      const pollTitle = panel.querySelector<HTMLInputElement>('input[aria-label="投票标题"]');
+      if (pollTitle && site === 'nodeseek') {
+        await act(async () => {
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(pollTitle, '验收投票');
+          pollTitle.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+      }
+
+      const pane = host.querySelector<HTMLElement>(mode === 'rich' ? '.editor-pane' : '.source-pane')!;
+      const body = pane.querySelector<HTMLElement>(mode === 'rich' ? '.ProseMirror' : '.cm-content')!;
+      expect(getComputedStyle(pane).visibility).toBe('hidden');
+      vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Android');
+      const focusBody = body.focus.bind(body);
+      const visibilityAtFocus: string[] = [];
+      vi.spyOn(body, 'focus').mockImplementation((options) => {
+        visibilityAtFocus.push(getComputedStyle(pane).visibility);
+        focusBody(options);
+      });
+      postMessage.mockClear();
+      await act(async () => {
+        panel.querySelector<HTMLButtonElement>('button.primary')!.click();
+        await new Promise(requestAnimationFrame);
+      });
+
+      expect(visibilityAtFocus).toContain('visible');
+      expect(visibilityAtFocus).not.toContain('hidden');
+      expect(document.activeElement).toBe(body);
+      expect(panel.isConnected).toBe(false);
+      await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'saved-form' } });
+      const messages = postMessage.mock.calls.map(([raw]) =>
+        composerEditorMessageSchema.parse(JSON.parse(String(raw)))
+      );
+      const focusIntent = messages.findIndex((entry) => entry.type === 'RETURN_TO_EDITOR');
+      const closed = messages.findIndex((entry) => entry.type === 'PANEL_CHANGED' && !entry.payload.open);
+      expect(focusIntent).toBeGreaterThanOrEqual(0);
+      expect(closed).toBeGreaterThan(focusIntent);
+      const snapshot = messages.findLast(
+        (entry) => entry.type === 'SNAPSHOT' && entry.payload.requestId === 'saved-form'
+      );
+      expect(snapshot).toMatchObject({
+        payload: { snapshot: { markdown: expect.stringContaining(marker) } }
+      });
+      expect(snapshot).toMatchObject({
+        payload: { snapshot: { markdown: expect.stringContaining('保留正文') } }
+      });
+    });
+  });
+
+  it('shows the source editor before focusing a Markdown error from an open form', async () => {
+    const markdown = '正文\n\n[poll';
+    const { host, send, postMessage, toolbarAction } = await mountRuntime({
+      mode: 'source',
+      markdown,
+      intentKind: 'create-topic',
+      runtimeStyle: true
+    });
+    await toolbarAction('link');
+    const pane = host.querySelector<HTMLElement>('.source-pane')!;
+    const body = pane.querySelector<HTMLElement>('.cm-content')!;
+    expect(getComputedStyle(pane).visibility).toBe('hidden');
+    const focusBody = body.focus.bind(body);
+    const visibilityAtFocus: string[] = [];
+    vi.spyOn(body, 'focus').mockImplementation((options) => {
+      visibilityAtFocus.push(getComputedStyle(pane).visibility);
+      focusBody(options);
+    });
+
+    await send({ type: 'SET_MODE', payload: { mode: 'rich' } });
+    expect(visibilityAtFocus).toContain('visible');
+    expect(visibilityAtFocus).not.toContain('hidden');
+    expect(document.activeElement).toBe(body);
+    const source = EditorView.findFromDOM(pane.querySelector('.cm-editor')!)!;
+    expect(source.state.selection.main.from).toBe(markdown.indexOf('[poll'));
+    expect(source.state.doc.toString()).toBe(markdown);
+    expect(
+      postMessage.mock.calls.map(([raw]) => composerEditorMessageSchema.parse(JSON.parse(String(raw))))
+    ).toContainEqual(
+      expect.objectContaining({ type: 'ERROR', payload: expect.objectContaining({ code: 'markdown-invalid' }) })
+    );
+  });
+
   it.each(['reply', 'create-topic', 'edit-topic'] as const)(
     'defers expression panels and unused categories in %s',
     async (intentKind) => {
@@ -2100,7 +2950,7 @@ describe('Composer editor runtime codec', () => {
       expect(focusedAtAck).toBe(false);
       expect(policyAtBlur).toBe('manual');
       expect(policyAtAck).toBeNull();
-      expect(host.querySelector('.composer-image-upload')?.textContent).toBe('上传中…');
+      expect(host.querySelector('.composer-image-upload [role="status"]')?.textContent).toBe('准备上传…');
       await send({
         type: 'COMMAND',
         payload: {
@@ -2202,7 +3052,7 @@ describe('Composer editor runtime codec', () => {
         .findLast((event) => event.payload?.action === 'upload-image');
       expect(request).toBeDefined();
       await activateToolbarUpload(send, request);
-      expect(host.querySelector('.composer-image-upload')?.textContent).toBe('上传中…');
+      expect(host.querySelector('.composer-image-upload [role="status"]')?.textContent).toBe('上传中…');
       // Moving the cursor while the native picker is active must not move its insertion anchor.
       await act(async () => editor.commands.setTextSelection(editor.state.doc.content.size - 1));
       await send({
@@ -2501,7 +3351,7 @@ describe('Composer editor runtime codec', () => {
     expect(blur).not.toHaveBeenCalled();
     expect(host.querySelector('.composer-image-upload')).toBeNull();
     await activateToolbarUpload(send, request);
-    expect(host.querySelector('.composer-image-upload')?.textContent).toBe('上传中…');
+    expect(host.querySelector('.composer-image-upload [role="status"]')?.textContent).toBe('准备上传…');
     expect(blur).toHaveBeenCalledTimes(1);
     expect(document.activeElement).not.toBe(input);
     await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'pending-image' } });

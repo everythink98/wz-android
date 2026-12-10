@@ -90,11 +90,11 @@ describe('topic opening presentation', () => {
     expect(rowTypes(opening.contentItems)).toEqual(['terminalReportHeader', 'codeBlock', 'codeBlock']);
     expect(rowTypes(quote)).toEqual(['terminalReportHeader', 'codeBlock', 'codeBlock']);
     expect(rowTypes(accepted.fullItems)).toEqual(['terminalReportHeader', 'codeBlock', 'codeBlock']);
-    expect(rowTypes(accepted.previewItems)).toEqual(['terminalReportHeader', 'codeBlock']);
-    expect(accepted.previewItems[1]).toMatchObject({
-      type: 'content',
-      row: expect.objectContaining({ text: 'overview result', type: 'codeBlock' })
-    });
+    expect(rowTypes(accepted.previewItems)).toEqual(['terminalReportHeader', 'codeBlock', 'codeBlock']);
+    expect(accepted.previewItems.slice(1)).toMatchObject([
+      { type: 'content', row: { text: 'overview result' } },
+      { type: 'content', row: { text: 'benchmark result' } }
+    ]);
   });
 
   it('keeps an element referrer policy on a native opening video', () => {

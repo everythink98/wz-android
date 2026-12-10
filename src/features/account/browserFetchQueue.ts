@@ -296,6 +296,7 @@ export function createBrowserFetchQueue<T extends BrowserFetchQueueRequest>({
       if (slot.phase !== 'active' || slot.entry.request.id !== id) return;
       if (status === undefined) delete slot.entry.request.httpErrorStatus;
       else slot.entry.request.httpErrorStatus = status;
+      return slot.entry.request;
     },
     dispose() {
       const wasActive = slot.phase === 'active';

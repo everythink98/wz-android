@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Alert, AppState, Image } from 'react-native';
-import { useQueryClient } from '@tanstack/react-query';
+import { focusManager, useQueryClient } from '@tanstack/react-query';
 import { forumQueryKeys, linuxDoPollCapabilitiesQuery } from '@/platform/query/serverState';
+import { isRecord } from '@/domain/forum/html';
 import { withPickedAttachmentCopies } from '@/platform/media/pickedAttachmentCopies';
 import type { Topic } from '@/domain/forum/models';
 import {
@@ -40,11 +41,16 @@ import type { WritableSessionTicket } from '@/domain/session/writableSessionGate
 import type { ReadRecovery } from '@/platform/query/readRecovery';
 import { errorMessage } from '@/platform/network/errors';
 import {
+  isConfirmedUploadRejection,
+  UNKNOWN_UPLOAD_MESSAGE,
+  uploadOutcomeIsUnknown
+} from '@/platform/network/uploadOutcome';
+import {
   RequestCanceledError,
-  isDefinitiveHttpRejection,
   withRequestBeforeSend,
   type Fetcher,
-  type RequestDispatchState
+  type RequestDispatchState,
+  type UploadProgressEvent
 } from '@/platform/network/request';
 import {
   acknowledgeTopicSubmissionAttempt,
@@ -59,12 +65,20 @@ import {
 } from '@/platform/persistence/topicDrafts';
 import {
   knownTopicDraftAttachmentSize,
+  UNKNOWN_UPLOAD_FILE_MISSING,
   persistTopicDraftAttachment,
   removeTopicDraftAttachmentFile
 } from '@/platform/media/topicDraftAttachments';
 import { createNodeSeekTopic, loadNodeSeekTopicCreationContext } from '@/sources/nodeseek/topicCreation';
 import { createLinuxDoTopic, searchLinuxDoTopicTags } from '@/sources/linuxdo/topicCreation';
 import { createYaohuoTopic, loadYaohuoTopicCreationContext } from '@/sources/yaohuo/topicCreation';
+import {
+  loadYaohuoEmoji,
+  MAX_YAOHUO_VIDEO_UPLOAD_BYTES,
+  normalizeYaohuoVideoAsset,
+  prepareLinuxDoUploadImage
+} from '@/sources/composerGateway';
+import { confirmUploadRetry, confirmVideoCompatibility } from '@/ui/composer/UploadFeedback';
 import { materializePendingNodeSeekPolls } from '@/sources/nodeseek/pendingPolls';
 import { buildNodeSeekPollCreateRequest } from '@/sources/nodeseek/actionRequest';
 import { runNodeSeekAction } from '@/sources/nodeseek/actionClient';
@@ -90,12 +104,10 @@ import {
 } from './useTopicDraftHydration';
 import { useTopicDraftContext } from './useTopicDraftContext';
 
-type UploadJob = { abort: AbortController; promise: Promise<string | undefined> };
-type AttachmentWork =
-  | { kind: 'idle' }
-  | { kind: 'picking' }
-  | { kind: 'upload'; upload: UploadJob }
-  | { kind: 'picking-upload'; upload: UploadJob };
+type AttachmentWork = {
+  picker?: { abort: AbortController; phase: 'preparing' | 'selecting'; hostInsert: boolean };
+  upload?: { abort: AbortController; phase: 'reviewing' | 'uploading'; promise: Promise<string | undefined> };
+};
 
 type RemoteEditReplacement = {
   previous: TopicDraft;
@@ -112,13 +124,6 @@ type RemoteEditReplacementState = {
   phase: 'awaiting-editor' | 'checking-storage';
   request: RemoteEditReplacement;
 };
-
-function isPicking(work: AttachmentWork) {
-  return work.kind === 'picking' || work.kind === 'picking-upload';
-}
-function getUploadJob(work: AttachmentWork) {
-  return 'upload' in work ? work.upload : null;
-}
 
 const SOURCES: TopicCreationSource[] = ['nodeseek', 'linuxdo', 'yaohuo'];
 function confirm(title: string, message: string, label = '确定', cancelLabel = '取消') {
@@ -202,6 +207,8 @@ export function useTopicComposerController({
   const targetRef = useCommittedRef(target);
   const runtimeRef = useCommittedRef(runtime);
   const activeRef = useCommittedRef(active);
+  const appFocused = useSyncExternalStore(focusManager.subscribe, () => focusManager.isFocused());
+  const pageFocused = active && appFocused;
   const confirmationFocusOwner = useRef<object | null>(null);
   useLayoutEffect(() => {
     if (!active) return;
@@ -222,15 +229,26 @@ export function useTopicComposerController({
     [captureConfirmationFocus]
   );
   const editorRef = useRef<StructuredReplyComposerHandle>(null);
-  const yaohuoImagePending = useRef<(() => boolean) | null>(null);
   const [source, setSource] = useState<TopicCreationSource | null>(initialSource || null);
   const sourceRef = useCommittedRef(source);
   const [draft, setDraft] = useState<TopicDraft | null>(null);
   const draftRef = useRef<TopicDraft | null>(null);
   const completedSubmission = useRef<TopicSubmissionAttempt | null>(null);
 
-  const [uploading, setUploading] = useState(false);
-  const attachmentWork = useRef<AttachmentWork>({ kind: 'idle' });
+  const mounted = useRef(true);
+  const attachmentWork = useRef<AttachmentWork>({});
+  const [attachmentPhase, setAttachmentPhase] = useState<
+    'idle' | 'picking' | 'editor-picking' | 'reviewing' | 'uploading'
+  >('idle');
+  const updateAttachmentWork = useCallback((work: AttachmentWork) => {
+    attachmentWork.current = work;
+    if (!mounted.current) return;
+    const pickerPhase = work.picker?.hostInsert ? 'editor-picking' : 'picking';
+    setAttachmentPhase(work.upload?.phase ?? (work.picker ? pickerPhase : 'idle'));
+  }, []);
+  const [attachmentProgress, setAttachmentProgress] = useState<{ uri: string; event: UploadProgressEvent } | null>(
+    null
+  );
   const [error, setError] = useState('');
 
   const [errors, setErrors] = useState<Record<string, string>>({});
@@ -238,7 +256,6 @@ export function useTopicComposerController({
   const [attempt, setAttempt] = useState<TopicSubmissionAttempt | null>(null);
   const attemptRef = useRef<TopicSubmissionAttempt | null>(null);
   const untouchedEditBaselineRef = useRef<UntouchedEditBaseline | null>(null);
-  const mounted = useRef(true);
   const [remoteLift, setRemoteLift] = useState<RemoteEditReplacementState | null>(null);
   const currentRemoteLift = useRef<RemoteEditReplacementState | null>(null);
   const publishRemoteLift = useCallback((state: RemoteEditReplacementState | null) => {
@@ -289,6 +306,7 @@ export function useTopicComposerController({
     isSubmitting: operationSubmitting,
     canChangeDraft,
     begin: beginOperation,
+    travelAfterUploads,
     release: releaseOperation
   } = useTopicComposerOperation(mounted);
   const {
@@ -322,13 +340,12 @@ export function useTopicComposerController({
       draft?.edit &&
       attempt.draftId === draft.id &&
       attempt.revision === draft.revision &&
-      active &&
-      runtime.appActive &&
+      pageFocused &&
       enabled &&
       draft.identityKey === identityKey
     )
       onEdited?.(draft.source, draft.edit.topicId);
-  }, [attempt, draft, active, runtime.appActive, enabled, identityKey, onEdited]);
+  }, [attempt, draft, pageFocused, enabled, identityKey, onEdited]);
 
   const readEditContext = useCallback(
     async (site: TopicCreationSource, ownerKey: string, topicId: string, signal?: AbortSignal) => {
@@ -383,7 +400,7 @@ export function useTopicComposerController({
   const acceptSnapshot = useCallback(
     (snapshot: ComposerSnapshot, draftId?: string) => {
       const current = draftRef.current;
-      if (!current || (draftId && current.id !== draftId) || current.source === 'yaohuo') return;
+      if (!current || (draftId && current.id !== draftId)) return;
       recordSnapshot(current.id, snapshot.validationIssues);
       if (current.edit && snapshot.revision === 0) return;
       if (snapshot.revision === 0) {
@@ -431,7 +448,7 @@ export function useTopicComposerController({
   const flush = useCallback(
     (purpose?: 'travel' | 'discard') => {
       const draft = draftRef.current;
-      const editor = draft?.source === 'yaohuo' ? null : editorRef.current;
+      const editor = editorRef.current;
       const capture = editor
         ? async () => {
             try {
@@ -468,7 +485,9 @@ export function useTopicComposerController({
     return () => {
       mounted.current = false;
       cancelRemoteLift();
-      getUploadJob(attachmentWork.current)?.abort.abort();
+      const work = attachmentWork.current;
+      work.upload?.abort.abort();
+      work.picker?.abort.abort();
     };
   }, [cancelRemoteLift]);
   useEffect(() => {
@@ -517,35 +536,32 @@ export function useTopicComposerController({
     return () => listener.remove();
   }, [persist]);
 
-  const assertLocalOwner = useCallback(
+  const isLocalOwner = useCallback(
     (value: TopicDraft, ticket?: WritableSessionTicket) => {
       const currentRuntime = runtimeRef.current;
       const current = draftRef.current;
-      if (
-        !mounted.current ||
-        !activeRef.current ||
-        sourceRef.current !== value.source ||
-        !current ||
-        current.id !== value.id ||
-        current.source !== value.source ||
-        current.identityKey !== value.identityKey ||
-        !currentRuntime.enabledSources.includes(value.source) ||
-        siteSessionIdentityKey(currentRuntime.sessions[value.source]) !== value.identityKey ||
-        (ticket && !currentRuntime.isWritableSessionTicketCurrent(ticket))
-      ) {
-        throw new Error('站点或账号已变化，请重新确认后重试');
-      }
+      return (
+        mounted.current &&
+        activeRef.current &&
+        (isRouteFocused?.() ?? true) &&
+        sourceRef.current === value.source &&
+        targetRef.current === topicDraftTarget(value) &&
+        current?.id === value.id &&
+        current.identityKey === value.identityKey &&
+        currentRuntime.enabledSources.includes(value.source) &&
+        siteSessionIdentityKey(currentRuntime.sessions[value.source]) === value.identityKey &&
+        (!ticket || currentRuntime.isWritableSessionTicketCurrent(ticket))
+      );
     },
-    [activeRef, runtimeRef, sourceRef]
+    [activeRef, isRouteFocused, runtimeRef, sourceRef, targetRef]
   );
   const assertOwner = useCallback(
     (value: TopicDraft, ticket?: WritableSessionTicket) => {
-      assertLocalOwner(value, ticket);
-      if (!runtimeRef.current.appActive) {
+      if (!isLocalOwner(value, ticket) || !focusManager.isFocused()) {
         throw new Error('站点或账号已变化，请重新确认后重试');
       }
     },
-    [assertLocalOwner, runtimeRef]
+    [isLocalOwner]
   );
   const requestAccess = useCallback(
     async (value: TopicDraft, dispatchState?: RequestDispatchState) => {
@@ -663,7 +679,7 @@ export function useTopicComposerController({
     scope: { source, identityKey, target, editTopicId },
     sessionEpoch: source ? runtime.sessionEpochs[source] : 0,
     getDraft: () => draftRef.current,
-    waitForPendingUpload: () => getUploadJob(attachmentWork.current)?.promise,
+    waitForPendingUpload: () => attachmentWork.current.upload?.promise,
     flush: () => flush('travel'),
     persist,
     readEditContext,
@@ -672,7 +688,7 @@ export function useTopicComposerController({
       return {
         isCurrent: () =>
           ownsFocus() &&
-          runtimeRef.current.appActive &&
+          focusManager.isFocused() &&
           runtimeRef.current.enabledSources.includes('linuxdo') &&
           targetRef.current === target &&
           runtimeRef.current.sessionEpochs.linuxdo === sessionEpoch &&
@@ -741,8 +757,7 @@ export function useTopicComposerController({
     sessionEpoch: source ? runtime.sessionEpochs[source] : 0,
     canRead:
       !loading &&
-      active &&
-      runtime.appActive &&
+      pageFocused &&
       enabled &&
       Boolean(session?.canWrite) &&
       remoteLift?.request.origin.kind !== 'hydration',
@@ -995,12 +1010,36 @@ export function useTopicComposerController({
       runtimeRef
     ]
   );
-  const pageFocused = active && runtime.appActive;
   const sessionEpoch = source ? runtime.sessionEpochs[source] : 0;
-  useEffect(() => {
-    if (!remoteLift || !validateRemoteLift(remoteLift.request)) return;
-    if (remoteLift.phase === 'awaiting-editor' && draft?.source === 'yaohuo') remoteLift.request.onReady();
+  useLayoutEffect(() => {
+    if (remoteLift) validateRemoteLift(remoteLift.request);
   }, [draft, enabled, identityKey, pageFocused, remoteLift, sessionEpoch, target, validateRemoteLift]);
+
+  useLayoutEffect(
+    () => () => {
+      const { picker, upload } = attachmentWork.current;
+      picker?.abort.abort();
+      if (upload?.phase === 'reviewing') upload.abort.abort();
+    },
+    [enabled, identityKey, sessionEpoch, source, target]
+  );
+  useEffect(() => {
+    if (active) return;
+    const { picker, upload } = attachmentWork.current;
+    upload?.abort.abort();
+    picker?.abort.abort();
+  }, [active]);
+  useEffect(() => {
+    const cancelOnBackground = (focused: boolean) => {
+      if (focused) return;
+      const { picker, upload } = attachmentWork.current;
+      upload?.abort.abort();
+      // Android backgrounds the app while its document picker owns the screen.
+      if (picker?.phase !== 'selecting') picker?.abort.abort();
+    };
+    cancelOnBackground(focusManager.isFocused());
+    return focusManager.subscribe(cancelOnBackground);
+  }, []);
   const wasFocusedRef = useRef(pageFocused);
   const refocusReceiptRunRef = useRef(0);
   useEffect(() => {
@@ -1130,8 +1169,9 @@ export function useTopicComposerController({
   }, [source, enabled, loading, draft?.source, editTopicId]);
 
   const waitForUploads = useCallback(async () => {
-    const pending = getUploadJob(attachmentWork.current);
-    if (!pending) return true;
+    const { picker, upload: pending } = attachmentWork.current;
+    if (!pending) return !picker;
+    if (pending.phase === 'reviewing') return false;
     const ownsFocus = captureConfirmationFocus();
     if (!ownsFocus()) return false;
     const choice = await new Promise<'wait' | 'cancel' | 'stay'>((resolve) =>
@@ -1147,12 +1187,12 @@ export function useTopicComposerController({
       )
     );
     if (choice === 'stay' || !ownsFocus()) return false;
-    if (choice === 'cancel' && getUploadJob(attachmentWork.current) === pending) pending.abort.abort();
+    if (choice === 'cancel' && attachmentWork.current.upload === pending) pending.abort.abort();
     await pending.promise;
     return ownsFocus();
   }, [captureConfirmationFocus]);
   const canLeaveImageTool = useCallback(() => {
-    if (!editorRef.current?.hasPendingImageInsert?.() && !yaohuoImagePending.current?.()) return true;
+    if (!editorRef.current?.hasPendingImageInsert?.()) return true;
     setError('图片正在选择或插入，请在完成后再离开编辑器');
     return false;
   }, []);
@@ -1160,10 +1200,10 @@ export function useTopicComposerController({
     async (next: TopicCreationSource) => {
       const ownsFocus = captureConfirmationFocus();
       if (!ownsFocus() || editTopicId || next === source || !canLeaveImageTool()) return;
-      const run = beginOperation('travel');
+      const run = beginOperation('waiting-upload');
       if (!run) return;
       try {
-        if (!(await waitForUploads())) return;
+        if (!(await waitForUploads()) || !travelAfterUploads(run)) return;
         await flush('travel');
         if (ownsFocus()) setSource(next);
       } catch (cause) {
@@ -1178,6 +1218,7 @@ export function useTopicComposerController({
       flush,
       source,
       waitForUploads,
+      travelAfterUploads,
       editTopicId,
       beginOperation,
       releaseOperation
@@ -1185,13 +1226,13 @@ export function useTopicComposerController({
   );
   const leave = useCallback(async () => {
     if (!canLeaveImageTool()) return false;
-    const run = beginOperation('travel');
+    const run = beginOperation('waiting-upload');
     if (!run) {
       setError('正在保存或发布，请等待结果');
       return false;
     }
     try {
-      if (!(await waitForUploads())) return false;
+      if (!(await waitForUploads()) || !travelAfterUploads(run)) return false;
       await flush('travel');
       return true;
     } catch (cause) {
@@ -1210,7 +1251,15 @@ export function useTopicComposerController({
     } finally {
       releaseOperation(run);
     }
-  }, [canLeaveImageTool, confirmOnCurrentRoute, flush, waitForUploads, beginOperation, releaseOperation]);
+  }, [
+    canLeaveImageTool,
+    confirmOnCurrentRoute,
+    flush,
+    waitForUploads,
+    beginOperation,
+    releaseOperation,
+    travelAfterUploads
+  ]);
 
   const applyConfirmedEdit = useCallback(
     async (value: TopicDraft, receipt: TopicSubmissionAttempt) => {
@@ -1252,7 +1301,7 @@ export function useTopicComposerController({
   }, [assertOwner, captureConfirmationFocus, runtimeRef]);
 
   const submit = useCallback(async () => {
-    if (getUploadJob(attachmentWork.current) || loading || currentRemoteLift.current) return;
+    if (attachmentWork.current.picker || attachmentWork.current.upload || loading || currentRemoteLift.current) return;
     if (
       editTopicId &&
       (!editContext ||
@@ -1478,6 +1527,21 @@ export function useTopicComposerController({
       }
 
       received = result;
+      if (result.status === 'posted') {
+        const source = value.source;
+        void queryClient.invalidateQueries({ queryKey: [...forumQueryKeys.source(source), 'feed'] });
+        void queryClient.invalidateQueries({
+          queryKey: [...forumQueryKeys.source('all'), 'feed'],
+          predicate: ({ queryKey }) => {
+            const filters = queryKey[3];
+            return (
+              !isRecord(filters) ||
+              typeof filters.enabledSources !== 'string' ||
+              filters.enabledSources.split(',').includes(source)
+            );
+          }
+        });
+      }
       const receipt = topicSubmissionWithReceipt(acknowledged, result);
       const published = result.status === 'posted' || result.status === 'enqueued';
       if (published || result.status === 'saved') completedSubmission.current = receipt;
@@ -1566,6 +1630,7 @@ export function useTopicComposerController({
     markFreshDraft,
     onPosted,
     onAccepted,
+    queryClient,
     releaseOperation
   ]);
 
@@ -1643,12 +1708,15 @@ export function useTopicComposerController({
   ]);
   const discard = useCallback(async () => {
     const ownsFocus = captureConfirmationFocus();
-    if (!ownsFocus() || getUploadJob(attachmentWork.current) || !draftRef.current) return;
+    if (!ownsFocus() || attachmentWork.current.picker || attachmentWork.current.upload || !draftRef.current) return;
     const owner = draftRef.current;
     const run = beginOperation('travel');
     if (!run) return;
     try {
-      if (!(await confirm('丢弃当前草稿', '只删除当前站点当前账号的本机草稿。', '丢弃'))) return;
+      const message = owner.attachments.some((file) => file.status === 'unknown')
+        ? '草稿含有待核对的上传记录。请先核对远端文件，丢弃后将删除本机记录和附件。'
+        : '只删除当前站点当前账号的本机草稿。';
+      if (!(await confirm('丢弃当前草稿', message, '丢弃'))) return;
       if (!ownsFocus()) return;
       if (
         draftRef.current?.id !== owner.id ||
@@ -1695,29 +1763,31 @@ export function useTopicComposerController({
     runtimeRef
   ]);
 
-  const insertMarkup = useCallback(
-    async (markup: string) => {
-      if (draftRef.current?.source === 'yaohuo')
-        change((value) => ({ ...value, body: `${value.body}${value.body ? '\n' : ''}${markup}` }));
-      else {
-        if (!editorRef.current) throw new Error('编辑器尚未就绪，请稍后插入');
-        await editorRef.current.insertMarkup(markup);
-      }
-    },
-    [change]
-  );
+  const insertMarkup = useCallback(async (markup: string) => {
+    if (!editorRef.current) throw new Error('编辑器尚未就绪，请稍后插入');
+    await editorRef.current.insertMarkup(markup);
+  }, []);
 
   const uploadFiles = useCallback(
     (files: TopicDraftAttachment[], insert = true) => {
-      if (getUploadJob(attachmentWork.current) || !operationIdle()) return Promise.resolve(undefined);
+      if (attachmentWork.current.upload || !operationIdle()) return Promise.resolve(undefined);
       const value = draftRef.current;
       if (!value || !context || context.source !== value.source) return Promise.resolve(undefined);
       if (value.edit && !editContext?.permissions.body) return Promise.resolve(undefined);
       const abort = new AbortController();
+      const requiresReview = files.some(
+        (file) => value.attachments.find((item) => item.uri === file.uri)?.status === 'unknown'
+      );
       const showVerification = captureLinuxDoVerification();
       const promise = (async () => {
         const markups: string[] = [];
         let pendingVerification: { message: string; ticket: WritableSessionTicket } | undefined;
+        const ownsVisibleDraft = () =>
+          mounted.current &&
+          sourceRef.current === value.source &&
+          targetRef.current === topicDraftTarget(value) &&
+          draftRef.current?.id === value.id &&
+          siteSessionIdentityKey(runtimeRef.current.sessions[value.source]) === value.identityKey;
         const updateFile = async (uri: string, patch: Partial<TopicDraftAttachment>) => {
           const current = draftRef.current;
           if (!current || current.id !== value.id || current.identityKey !== value.identityKey)
@@ -1734,21 +1804,21 @@ export function useTopicComposerController({
           await persist(next);
         };
         try {
-          if (
-            files.some(
-              (file) => draftRef.current?.attachments.find((item) => item.uri === file.uri)?.status === 'unknown'
-            ) &&
-            !(await confirmOnCurrentRoute(
-              '核对上次上传结果',
-              '上次上传可能已被原站接收。请先核对上传记录；确认仍需上传后，会创建新的远端文件。',
-              '已核对，重新上传'
-            ))
-          )
-            return;
-          setUploading(true);
+          const bed = requiresReview
+            ? await confirmUploadRetry(
+                value.source === 'yaohuo' && files.every((file) => file.kind === 'image'),
+                abort.signal
+              )
+            : 'auto';
+          if (!bed || abort.signal.aborted || !isLocalOwner(value)) return;
+          const work = attachmentWork.current;
+          if (requiresReview && work.upload)
+            updateAttachmentWork({ ...work, upload: { ...work.upload, phase: 'uploading' } });
           setError('');
           const access = await requestAccess(value);
+          if (abort.signal.aborted) return;
           const apiKey = value.source === 'nodeseek' ? await runtimeRef.current.ensureNodeImageApiKey() : null;
+          if (abort.signal.aborted) return;
           const generation = currentNodeImageApiKeyGeneration();
           if (value.source === 'nodeseek' && !apiKey) throw new Error('请到账号中心获取 NodeImage 授权');
           for (const file of files) {
@@ -1756,13 +1826,18 @@ export function useTopicComposerController({
             assertOwner(value, access.ticket);
             const currentFile = draftRef.current?.attachments.find((item) => item.uri === file.uri);
             if (!currentFile || currentFile.status === 'uploaded') continue;
+            if (knownTopicDraftAttachmentSize(currentFile.uri) !== currentFile.size) {
+              const unknown = currentFile.status === 'unknown';
+              const message = unknown ? UNKNOWN_UPLOAD_FILE_MISSING : '本机附件已丢失或变化，请重新选择文件';
+              await updateFile(currentFile.uri, { status: unknown ? 'unknown' : 'failed', error: message });
+              throw new Error(message);
+            }
             await updateFile(file.uri, { status: 'uploading', error: undefined });
             const dispatchState: RequestDispatchState = { mayHaveSent: false };
-            let uploadResponseStatus: number | undefined;
             let confirmedMarkup: string | undefined;
             let placeholder: { editor: StructuredReplyComposerHandle; id: string } | undefined;
             try {
-              if (insert && value.source !== 'yaohuo') {
+              if (insert) {
                 const editor = editorRef.current;
                 if (!editor) throw new Error('编辑器尚未就绪，请稍后上传');
                 placeholder = { editor, id: await editor.beginImageUpload() };
@@ -1772,11 +1847,15 @@ export function useTopicComposerController({
                 source: value.source,
                 file: currentFile,
                 context,
+                yaohuoBed: bed,
                 signal: abort.signal,
+                onProgress: (event) => {
+                  if (!abort.signal.aborted && ownsVisibleDraft()) setAttachmentProgress({ uri: file.uri, event });
+                },
                 userAgent: access.userAgent,
                 fetcher: async (input, init) => {
                   const mutation = !['GET', 'HEAD', 'OPTIONS'].includes((init?.method || 'GET').toUpperCase());
-                  const response = await withRequestBeforeSend(
+                  return withRequestBeforeSend(
                     access.fetcher,
                     () => {
                       assertOwner(value, access.ticket);
@@ -1785,23 +1864,14 @@ export function useTopicComposerController({
                     },
                     mutation ? dispatchState : undefined
                   )(input, init);
-                  if (mutation) uploadResponseStatus = response.status;
-                  return response;
                 },
                 ensureNodeImageApiKey: async () => apiKey
               });
               confirmedMarkup = markup;
               await updateFile(file.uri, { status: 'uploaded', markup, error: undefined });
+              if (abort.signal.aborted) break;
               assertOwner(value, access.ticket);
-              if (insert && value.source === 'yaohuo') {
-                const current = draftRef.current!;
-                installDraft({
-                  ...current,
-                  body: `${current.body}${current.body ? '\n' : ''}${markup}`,
-                  revision: current.revision + 1,
-                  updatedAt: Date.now()
-                });
-              } else if (placeholder) {
+              if (placeholder) {
                 await placeholder.editor.finishImageUpload(placeholder.id, markup);
                 placeholder = undefined;
               } else markups.push(markup);
@@ -1809,31 +1879,29 @@ export function useTopicComposerController({
             } catch (cause) {
               // Only an explicit request rejection confirms that an upload did not succeed.
               // Timeout/conflict responses, 5xx and a lost response still require reconciliation.
-              const unknown = dispatchState.mayHaveSent && !isDefinitiveHttpRejection(uploadResponseStatus);
+              const canceled = abort.signal.aborted || cause instanceof RequestCanceledError;
+              const unknown =
+                !confirmedMarkup && (currentFile.status === 'unknown' || uploadOutcomeIsUnknown(dispatchState, cause));
               const verificationRequired =
                 !confirmedMarkup &&
                 value.source === 'linuxdo' &&
                 sourceErrorFromUnknown('linuxdo', cause).kind === 'verification-required';
+              let receiptError = errorMessage(cause);
+              if (unknown) {
+                receiptError =
+                  (!canceled && !dispatchState.mayHaveSent) || isConfirmedUploadRejection(cause)
+                    ? `${receiptError}\n上次${UNKNOWN_UPLOAD_MESSAGE}`
+                    : UNKNOWN_UPLOAD_MESSAGE;
+              }
               const message =
-                verificationRequired && unknown
-                  ? `${errorMessage(cause)}；上传结果未知，请先核对，勿重复上传`
-                  : errorMessage(cause);
+                verificationRequired && unknown ? `${errorMessage(cause)}；${UNKNOWN_UPLOAD_MESSAGE}` : receiptError;
               if (!confirmedMarkup)
                 await updateFile(file.uri, {
-                  status: unknown ? 'unknown' : abort.signal.aborted && !uploadResponseStatus ? 'queued' : 'failed',
-                  error: unknown ? '上传结果未知，请先核对，勿重复上传' : errorMessage(cause)
+                  status: unknown ? 'unknown' : abort.signal.aborted ? 'queued' : 'failed',
+                  error: abort.signal.aborted && !unknown ? undefined : receiptError
                 });
-              if (
-                mounted.current &&
-                !abort.signal.aborted &&
-                draftRef.current?.id === value.id &&
-                siteSessionIdentityKey(runtimeRef.current.sessions[value.source]) === value.identityKey
-              )
-                setError(
-                  confirmedMarkup
-                    ? `${file.kind === 'image' ? '图片已上传，可在“更多 → 图片上传记录”中再次插入' : '附件已上传，可在附件面板中再次插入'}：${errorMessage(cause)}`
-                    : message
-                );
+              if ((!abort.signal.aborted || unknown) && ownsVisibleDraft())
+                setError(confirmedMarkup ? '附件已上传，可从上传记录再次插入：' + errorMessage(cause) : message);
               if (verificationRequired && !abort.signal.aborted)
                 pendingVerification = { message, ticket: access.ticket };
               break;
@@ -1843,53 +1911,71 @@ export function useTopicComposerController({
             }
           }
         } catch (cause) {
-          if (
-            mounted.current &&
-            draftRef.current?.id === value.id &&
-            siteSessionIdentityKey(runtimeRef.current.sessions[value.source]) === value.identityKey
-          )
+          if (!abort.signal.aborted && !(cause instanceof RequestCanceledError) && ownsVisibleDraft())
             setError(errorMessage(cause));
         } finally {
-          attachmentWork.current = isPicking(attachmentWork.current) ? { kind: 'picking' } : { kind: 'idle' };
-          if (mounted.current) setUploading(false);
+          updateAttachmentWork({ picker: attachmentWork.current.picker });
+          if (mounted.current) setAttachmentProgress(null);
         }
         if (pendingVerification && !abort.signal.aborted)
           showVerification(value, pendingVerification.message, pendingVerification.ticket);
         return markups.length ? markups.join('\n') : undefined;
       })();
-      const upload = { abort, promise };
-      attachmentWork.current = isPicking(attachmentWork.current)
-        ? { kind: 'picking-upload', upload }
-        : { kind: 'upload', upload };
+      updateAttachmentWork({
+        ...attachmentWork.current,
+        upload: { abort, promise, phase: requiresReview ? 'reviewing' : 'uploading' }
+      });
       return promise;
     },
     [
       assertOwner,
       captureLinuxDoVerification,
-      confirmOnCurrentRoute,
+      updateAttachmentWork,
       context,
       installDraft,
+      isLocalOwner,
       persist,
       requestAccess,
       runtimeRef,
+      sourceRef,
+      targetRef,
       editContext,
       operationIdle
     ]
   );
 
+  const isAttachmentUploadInProgress = useCallback(() => {
+    const { upload, picker } = attachmentWork.current;
+    return Boolean(upload || (picker && !picker.hostInsert));
+  }, []);
+  const cancelAttachmentUpload = useCallback(() => {
+    const { upload, picker } = attachmentWork.current;
+    (upload ?? picker)?.abort.abort();
+  }, []);
+
   const pickAttachments = useCallback(
     async (kind: TopicDraftAttachment['kind'], hostInsert = false, onPickerOpening?: () => void) => {
-      if (!context || isPicking(attachmentWork.current) || !operationIdle() || getUploadJob(attachmentWork.current))
+      const owner = draftRef.current;
+      if (!owner || !context || attachmentWork.current.picker || !operationIdle() || attachmentWork.current.upload)
         return;
-      attachmentWork.current = { kind: 'picking' };
+      const picker = new AbortController();
+      const job: NonNullable<AttachmentWork['picker']> = { abort: picker, phase: 'preparing', hostInsert };
+      updateAttachmentWork({ ...attachmentWork.current, picker: job });
       setError('');
       const rejected: string[] = [];
       try {
         const value = await flush();
-        if (!value) return;
+        if (!value || value.id !== owner.id || picker.signal.aborted || !isLocalOwner(owner)) return;
         if (value.edit && !editContext?.permissions.body) throw new Error('原站不允许编辑正文');
+        if (kind !== 'yaohuo-file' && value.attachments.some((file) => file.status === 'unknown'))
+          throw new Error('请先在上传记录中核对上次上传结果');
+        if (kind === 'video' && value.source !== 'yaohuo') throw new Error('当前站点不支持上传视频');
         const ticket = await runtimeRef.current.ensureWritableSession(value.source);
         assertOwner(value, ticket);
+        const assertPickerOwner = () => {
+          if (picker.signal.aborted || !focusManager.isFocused()) throw new RequestCanceledError();
+          if (!isLocalOwner(value, ticket)) throw new Error('站点或账号已变化，请重新确认后重试');
+        };
         const limits =
           kind === 'yaohuo-file'
             ? {
@@ -1897,19 +1983,29 @@ export function useTopicComposerController({
                 maxFiles: Math.max(0, 9 - value.attachments.filter((file) => file.kind === kind).length),
                 maxFilesMessage: '文件帖最多选择 9 个文件'
               }
-            : {
-                maxBytes:
-                  context.source === 'linuxdo'
-                    ? kind === 'image'
-                      ? context.maxImageBytes
-                      : context.maxAttachmentBytes
-                    : MAX_REPLY_IMAGE_UPLOAD_BYTES
-              };
+            : kind === 'video'
+              ? { maxBytes: MAX_YAOHUO_VIDEO_UPLOAD_BYTES, maxFiles: 1 }
+              : {
+                  maxBytes:
+                    context.source === 'linuxdo'
+                      ? kind === 'image'
+                        ? Math.max(context.maxImageBytes, MAX_REPLY_IMAGE_UPLOAD_BYTES)
+                        : context.maxAttachmentBytes
+                      : MAX_REPLY_IMAGE_UPLOAD_BYTES
+                };
+        if (picker.signal.aborted) return;
+        job.phase = 'selecting';
         onPickerOpening?.();
         return await withPickedAttachmentCopies(
-          { type: kind === 'image' ? 'image/*' : '*/*', multiple: true, ...limits },
+          {
+            type: kind === 'image' ? 'image/*' : kind === 'video' ? 'video/*' : '*/*',
+            signal: picker.signal,
+            multiple: kind !== 'video',
+            ...limits
+          },
           async (selected) => {
-            assertLocalOwner(value, ticket);
+            job.phase = 'preparing';
+            assertPickerOwner();
             if (selected.canceled) return;
             if (!operationIdle()) throw new Error('正在保存或发布，请稍后重新选择文件');
             if (
@@ -1920,15 +2016,41 @@ export function useTopicComposerController({
             const added: TopicDraftAttachment[] = [];
             for (const asset of selected.assets) {
               let file: TopicDraftAttachment | undefined;
+              let cleanup: (() => void) | undefined;
+              if (picker.signal.aborted) break;
               try {
-                const normalizedAsset =
+                let normalizedAsset =
                   kind === 'image' && !asset.mimeType
                     ? { ...asset, mimeType: normalizeReplyImageAsset({ uri: asset.uri, name: asset.name }).mimeType }
                     : asset;
+                if (kind === 'video') {
+                  normalizedAsset = { ...asset, ...normalizeYaohuoVideoAsset(asset) };
+                  if (
+                    !focusManager.isFocused() ||
+                    !(await confirmVideoCompatibility(asset.name, picker.signal)) ||
+                    picker.signal.aborted
+                  )
+                    break;
+                  assertPickerOwner();
+                }
+                if (kind === 'image' && context.source === 'linuxdo') {
+                  setAttachmentProgress({ uri: asset.uri, event: { phase: 'preparing', indeterminate: true } });
+                  const prepared = await prepareLinuxDoUploadImage(
+                    normalizeReplyImageAsset(
+                      normalizedAsset,
+                      Math.max(context.maxImageBytes, MAX_REPLY_IMAGE_UPLOAD_BYTES)
+                    ),
+                    context,
+                    picker.signal
+                  );
+                  normalizedAsset = { ...normalizedAsset, ...prepared.file };
+                  cleanup = prepared.cleanup;
+                }
                 const size = Math.max(
                   normalizedAsset.size ?? 0,
                   knownTopicDraftAttachmentSize(normalizedAsset.uri) ?? 0
                 );
+                if (picker.signal.aborted) break;
                 if (size > 0)
                   validateTopicAttachment(
                     {
@@ -1945,38 +2067,46 @@ export function useTopicComposerController({
                   await Image.getSize(file.uri);
               } catch (cause) {
                 if (file) await removeTopicDraftAttachmentFile(value, file);
+                if (picker.signal.aborted || cause instanceof RequestCanceledError) break;
                 rejected.push(`${asset.name}：${errorMessage(cause)}`);
                 continue;
+              } finally {
+                cleanup?.();
               }
               const accepted = file;
               try {
-                assertLocalOwner(value, ticket);
+                assertPickerOwner();
                 if (!operationIdle()) throw new Error('正在保存或发布，请稍后重新选择文件');
+                if (change((current) => ({ ...current, attachments: [...current.attachments, accepted] })) === false)
+                  throw new RequestCanceledError();
                 added.push(accepted);
-                change((current) => ({ ...current, attachments: [...current.attachments, accepted] }));
               } catch (cause) {
                 await removeTopicDraftAttachmentFile(value, accepted);
                 throw cause;
               }
             }
-            if (draftRef.current) await persist(draftRef.current);
-            assertLocalOwner(value, ticket);
-            if (kind !== 'yaohuo-file' && added.length) {
+            if (added.length && draftRef.current?.id === value.id) await persist(draftRef.current);
+            if (!isLocalOwner(value, ticket)) return;
+            if (kind !== 'yaohuo-file' && added.length && !picker.signal.aborted) {
               assertOwner(value, ticket);
               return await uploadFiles(added, !hostInsert);
             }
           }
         );
       } catch (cause) {
-        setError(errorMessage(cause));
+        if (!picker.signal.aborted && !(cause instanceof RequestCanceledError) && isLocalOwner(owner))
+          setError(errorMessage(cause));
       } finally {
-        const upload = getUploadJob(attachmentWork.current);
-        attachmentWork.current = upload ? { kind: 'upload', upload } : { kind: 'idle' };
-        if (rejected.length) setError((current) => [rejected.join('\n'), current].filter(Boolean).join('\n'));
+        const { upload } = attachmentWork.current;
+        updateAttachmentWork({ upload });
+        if (!upload && mounted.current) setAttachmentProgress(null);
+        if (rejected.length && !picker.signal.aborted && isLocalOwner(owner))
+          setError((current) => [rejected.join('\n'), current].filter(Boolean).join('\n'));
       }
     },
     [
-      assertLocalOwner,
+      isLocalOwner,
+      updateAttachmentWork,
       assertOwner,
       change,
       context,
@@ -1992,9 +2122,30 @@ export function useTopicComposerController({
   const removeAttachment = useCallback(
     async (file: TopicDraftAttachment) => {
       const value = draftRef.current;
-      if (!value || isPicking(attachmentWork.current) || getUploadJob(attachmentWork.current) || !operationIdle())
+      if (!value || attachmentWork.current.picker || attachmentWork.current.upload || !operationIdle()) return;
+      if (
+        file.status === 'unknown' &&
+        !(await confirmOnCurrentRoute(
+          '移除上传记录',
+          '请先核对远端文件。移除后将删除本机的待核对记录。',
+          '已核对，移除记录'
+        ))
+      )
         return;
-      change((current) => ({ ...current, attachments: current.attachments.filter((item) => item.uri !== file.uri) }));
+      if (
+        draftRef.current?.id !== value.id ||
+        attachmentWork.current.picker ||
+        attachmentWork.current.upload ||
+        !operationIdle()
+      )
+        return;
+      if (
+        change((current) => ({
+          ...current,
+          attachments: current.attachments.filter((item) => item.uri !== file.uri)
+        })) === false
+      )
+        return;
       try {
         if (draftRef.current) await persist(draftRef.current);
         await removeTopicDraftAttachmentFile(value, file);
@@ -2002,7 +2153,7 @@ export function useTopicComposerController({
         setError(errorMessage(cause));
       }
     },
-    [change, persist, operationIdle]
+    [change, confirmOnCurrentRoute, persist, operationIdle]
   );
 
   const searchTags = useCallback(
@@ -2058,6 +2209,8 @@ export function useTopicComposerController({
     }
   };
   const editorServices = {
+    loadYaohuoEmoji: (category: string, signal?: AbortSignal) =>
+      loadYaohuoEmoji(category, runtimeRef.current.fetcher, signal),
     useTemplate: (id: string) => runLinuxDoEditorService((access) => recordLinuxDoTemplateUse({ ...access, id })),
     loadTemplates: () => runLinuxDoEditorService(fetchLinuxDoTemplates),
     loadPollCapabilities: () =>
@@ -2074,7 +2227,17 @@ export function useTopicComposerController({
     resolveUpload: (shortUrl: string) =>
       runLinuxDoEditorService((access) => resolveLinuxDoUpload({ ...access, shortUrl }), '当前站点不支持该附件')
   };
-  const replacementDocument: Pick<RemoteEditReplacement, 'draft' | 'onReady'> | undefined = remoteLift?.request;
+  const replacement = remoteLift?.request;
+  const replacementDocument: Pick<RemoteEditReplacement, 'draft' | 'onReady'> | undefined =
+    replacement &&
+    draft === replacement.previous &&
+    pageFocused &&
+    enabled &&
+    identityKey === replacement.previous.identityKey &&
+    target === topicDraftTarget(replacement.previous) &&
+    sessionEpoch === replacement.sessionEpoch
+      ? replacement
+      : undefined;
   return {
     editing: Boolean(editTopicId),
     editContext,
@@ -2086,7 +2249,10 @@ export function useTopicComposerController({
     contextLoading,
     busy,
     traveling,
-    uploading,
+    attachmentPhase,
+    attachmentProgress,
+    isAttachmentUploadInProgress,
+    cancelAttachmentUpload,
     error,
     contextError: contextFailure.kind === 'none' ? '' : contextFailure.message,
     contextNeedsVerification: contextFailure.kind === 'verification',
@@ -2096,7 +2262,6 @@ export function useTopicComposerController({
     draftSites,
     emojiUrls,
     editorRef,
-    yaohuoImagePending,
     replacementDocument,
     enabled,
     session,

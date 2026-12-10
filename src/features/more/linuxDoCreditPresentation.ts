@@ -6,7 +6,8 @@ export function linuxDoCreditPresentation(
   forumVerificationRequired: boolean
 ) {
   const accessError = error instanceof LinuxDoCreditError ? error.kind : undefined;
-  const needsConnection = accessError === 'authorization-required' || accessError === 'identity-mismatch';
+  const needsConnection =
+    accessError === 'disconnected' || accessError === 'authorization-required' || accessError === 'identity-mismatch';
   const visibleAccount = needsConnection ? undefined : account;
   const webAction = forumVerificationRequired || needsConnection || accessError === 'verification-required';
   const connectLabel = forumVerificationRequired

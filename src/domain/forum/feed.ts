@@ -5,6 +5,7 @@ import { accessRequirementLevelValue, accessRequirementSpecificity, sourceLabel 
 import { isTopicVisited } from './topicListItemState';
 import type { DiscourseVisitedState } from './discourseReading';
 import { sortTopicsByTime } from './html';
+import { sha256Hex } from '@/domain/network/sha256';
 
 export type ReadingFilter = 'all' | 'unread' | 'read' | 'favorite';
 export type SearchSort = 'relevance' | 'time';
@@ -182,6 +183,8 @@ export function mergeCategories(base: Category[], extra: Category[]) {
   });
 }
 
+const replyBodyHashes = new WeakMap<Reply, { html: string; hash: string }>();
+
 export function replyKey(reply: Reply) {
   if (typeof reply.commentId === 'number') {
     return `comment:${reply.commentId}`;
@@ -189,5 +192,10 @@ export function replyKey(reply: Reply) {
   if (typeof reply.floor === 'number') {
     return `floor:${JSON.stringify([reply.floor, reply.authorId || reply.author, reply.createdAt])}`;
   }
-  return `body:${reply.author}:${reply.createdAt}:${reply.contentHtml.slice(0, 80)}`;
+  let body = replyBodyHashes.get(reply);
+  if (!body || body.html !== reply.contentHtml) {
+    body = { html: reply.contentHtml, hash: sha256Hex(reply.contentHtml) };
+    replyBodyHashes.set(reply, body);
+  }
+  return `body:${JSON.stringify([reply.authorId || reply.author, reply.createdAt, body.hash])}`;
 }

@@ -4,9 +4,11 @@
     "modules": [
       "com.wz.reader.BackupExportModule",
       "com.wz.reader.CredentialDeletionModule",
+      "com.wz.reader.ForumTerminalTextModule",
       "com.wz.reader.ImageDownloadModule",
       "com.wz.reader.ReaderFontsModule",
-      "com.wz.reader.TopicShareCaptureModule"
+      "com.wz.reader.TopicShareCaptureModule",
+      "com.wz.reader.UserApiKeyCryptoModule"
     ]
   }
 }

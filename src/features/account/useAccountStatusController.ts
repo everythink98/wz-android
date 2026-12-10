@@ -50,6 +50,7 @@ import {
 
 type RefreshAccountStatusOptions = {
   silent?: boolean;
+  onSiteChecked?: (site: SessionSource) => void | Promise<unknown>;
   reconcile?: (source: SessionSource) => Promise<AccountReconcileResult>;
 };
 type StatusSource = SessionSource;
@@ -74,7 +75,13 @@ type AccountProbeState =
       generation: number;
       controller: AbortController;
       promise: Promise<AccountReconcileResult>;
-      policy: { publishAnonymous: boolean; afterHandoff: boolean; protectedRead: boolean };
+      policy: {
+        publishAnonymous: boolean;
+        afterHandoff: boolean;
+        protectedRead: boolean;
+        foreground: boolean;
+        clearingLogout: boolean;
+      };
       surfaceGeneration: number;
       trace: DiagnosticTrace;
     };
@@ -114,6 +121,7 @@ export function useAccountStatusController({
   getNodeSeekUserAgent,
   notify,
   onAccountStatusChanged,
+  onNodeSeekHomepage,
   readManagedCookieHeader = readManagedCookieHeaderFromNative
 }: {
   enabledSources?: readonly StatusSource[];
@@ -123,6 +131,7 @@ export function useAccountStatusController({
   getNodeSeekUserAgent: () => string;
   notify: (message: string) => void;
   onAccountStatusChanged: (source: StatusSource) => void;
+  onNodeSeekHomepage?: (overview: NonNullable<AccountStatusObservation['nodeSeekHomepage']>) => void;
   readManagedCookieHeader?: (exactUrl: string) => Promise<ManagedCookieReadResult>;
 }) {
   const enabledMembershipKey = sessionSources.filter((source) => enabledSources.includes(source)).join(',');
@@ -161,6 +170,35 @@ export function useAccountStatusController({
     return { next, previous };
   }, []);
 
+  const setLogoutPending = useCallback(
+    async (source: StatusSource, pending: boolean, ownsIdentity: () => boolean) => {
+      if (!ownsIdentity()) return false;
+      const key = accountQueryKeys.snapshot(source);
+      const readSnapshot = () => appQueryClient.getQueryData<AccountSessionSnapshot>(key);
+      const previous = readSnapshot();
+      if (!previous) return false;
+      if (Boolean(previous.logoutPending) === pending) return true;
+      const identityKey = accountSessionIdentityKey(previous);
+      const ownsMarker = () => {
+        const current = readSnapshot();
+        return Boolean(current?.logoutPending && accountSessionIdentityKey(current) === identityKey && ownsIdentity());
+      };
+      const next: AccountSessionSnapshot = { ...previous, logoutPending: pending ? true : undefined };
+      if (pending) commitAccountSnapshot(source, () => next);
+      let persisted = false;
+      try {
+        persisted = await saveAccountSessionSnapshot(next, undefined, ownsMarker);
+        return persisted;
+      } finally {
+        // A new logout blocks access immediately. A confirmed rollback must survive a restart.
+        if ((pending ? !persisted : persisted) && ownsMarker()) {
+          commitAccountSnapshot(source, (snapshot) => ({ ...snapshot, logoutPending: undefined }));
+        }
+      }
+    },
+    [commitAccountSnapshot]
+  );
+
   const restoreRef = useRef<AccountRestoreState>({ kind: 'reading', records: null });
   // React receives records and ready; synchronous admission stays with the owned restore.
   const [restoreState, setRestoreState] = useState(restoreRef.current);
@@ -179,6 +217,7 @@ export function useAccountStatusController({
       commitAccountSnapshot(source, (current) => ({
         ...current,
         handoffPending: error ? true : undefined,
+        isVerifying: false,
         lastError: error || current.lastError
       }));
     },
@@ -305,10 +344,13 @@ export function useAccountStatusController({
       source: StatusSource,
       options: {
         publishAnonymous?: boolean;
+        yaohuoIdentityOnly?: boolean;
+        foreground?: boolean;
         signal?: AbortSignal;
         surfaceGeneration?: number;
         parentTraceId?: string;
         beforeProbe?: () => Promise<void>;
+        clearPendingLogout?: (isCurrent: () => boolean) => Promise<boolean>;
         prepareReadRecheck?: () => { ready: Promise<void>; release: () => Promise<void> };
       } = {}
     ): Promise<AccountReconcileResult> => {
@@ -331,7 +373,12 @@ export function useAccountStatusController({
         activeProbe.kind === 'running' &&
         requestedSurfaceGeneration <= activeProbe.surfaceGeneration &&
         (!options.beforeProbe || activeProbe.policy.afterHandoff) &&
-        (!options.prepareReadRecheck || activeProbe.policy.protectedRead)
+        (!options.prepareReadRecheck || activeProbe.policy.protectedRead || activeProbe.policy.clearingLogout) &&
+        (source !== 'nodeseek' ||
+          !options.foreground ||
+          activeProbe.policy.foreground ||
+          activeProbe.policy.afterHandoff ||
+          activeProbe.policy.clearingLogout)
       ) {
         if (options.publishAnonymous !== false) activeProbe.policy.publishAnonymous = true;
         markDiagnosticStage(activeProbe.trace, 'guard', {
@@ -372,7 +419,9 @@ export function useAccountStatusController({
       const policy = {
         publishAnonymous: options.publishAnonymous !== false,
         afterHandoff: Boolean(options.beforeProbe),
-        protectedRead: Boolean(options.prepareReadRecheck)
+        protectedRead: Boolean(options.prepareReadRecheck),
+        foreground: options.foreground === true,
+        clearingLogout: false
       };
       const isCurrent = () =>
         !owner.aborted &&
@@ -418,7 +467,9 @@ export function useAccountStatusController({
                 linuxDoUserAgent: getLinuxDoUserAgent(),
                 nodeSeekUserAgent: getNodeSeekUserAgent(),
                 readManagedCookieHeader,
-                signal
+                signal,
+                foreground: options.foreground,
+                yaohuoIdentityOnly: options.yaohuoIdentityOnly
               }),
             { signal: controller.signal }
           );
@@ -448,6 +499,13 @@ export function useAccountStatusController({
               { state: 'anonymous' }
             );
           }
+          if (observed.identityTrust === 'none' && previous.logoutPending) {
+            if (!options.clearPendingLogout) return stale();
+            policy.clearingLogout = true;
+            const cleared = await options.clearPendingLogout(isCurrent);
+            if (!cleared) return stale();
+            return settle({ status: 'anonymous', session: observed }, 'success', { state: 'anonymous' });
+          }
           const { next } = commitAccountSnapshot(source, () => observed);
           const previousIdentity = accountSessionIdentityKey(previous);
           const nextIdentity = accountSessionIdentityKey(next);
@@ -455,6 +513,12 @@ export function useAccountStatusController({
             previous.identityTrust === 'none' || previousIdentity !== `${source}:anonymous`;
           if (previousIdentityWasKnown && previousIdentity !== nextIdentity) onAccountStatusChanged(source);
           if (!previousIdentityWasKnown) removeUnconfirmedForumSourceQueries(source);
+          if (
+            source === 'nodeseek' &&
+            observation.nodeSeekHomepage &&
+            next.currentUser?.id === observation.nodeSeekHomepage.userId
+          )
+            onNodeSeekHomepage?.(observation.nodeSeekHomepage);
           markDiagnosticStage(trace, 'apply', {
             source,
             state: 'applied',
@@ -532,6 +596,7 @@ export function useAccountStatusController({
       getLinuxDoUserAgent,
       getNodeSeekUserAgent,
       onAccountStatusChanged,
+      onNodeSeekHomepage,
       readManagedCookieHeader
     ]
   );
@@ -745,7 +810,11 @@ export function useAccountStatusController({
         return;
       }
       const results = await Promise.all(
-        sources.map(async (source) => ({ source, result: await (options.reconcile || reconcileAccountStatus)(source) }))
+        sources.map(async (source) => {
+          const result = await (options.reconcile || reconcileAccountStatus)(source);
+          if (result.status === 'same') await options.onSiteChecked?.(source);
+          return { source, result };
+        })
       );
       const persistenceFailures = results.filter(({ result }) => persistenceFailedResultsRef.current.has(result));
       const failures = results.filter(
@@ -761,9 +830,11 @@ export function useAccountStatusController({
         errorCount: failures.length,
         ...(persistenceFailures.length ? { reason: 'storage_error' } : allStale ? { reason: 'stale' } : {})
       });
-      if (options.silent) return;
+      if (options.silent || allStale) return;
       const failedSites = results.flatMap(({ source, result }) =>
-        result.status === 'unknown' || ('partial' in result && result.partial) ? [sourceCatalog[source].label] : []
+        result.status === 'stale' || result.status === 'unknown' || ('partial' in result && result.partial)
+          ? [sourceCatalog[source].label]
+          : []
       );
       notify(failedSites.length ? `账号状态部分刷新失败：${failedSites.join('、')}` : '账号状态已刷新');
     },
@@ -775,6 +846,7 @@ export function useAccountStatusController({
     applyAccountSessionEvent,
     beginAccountIdentityCheck,
     beginAccountSessionClear,
+    setLogoutPending,
     hydrated,
     interruptedSources,
     reconcileAccountStatus,

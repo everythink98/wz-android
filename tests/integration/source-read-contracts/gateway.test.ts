@@ -516,6 +516,39 @@ describe('Android local sources', () => {
     expect(webViewFetcher).not.toHaveBeenCalled();
   });
 
+  it.each(['timeout', 'cancel', 'body-error'] as const)(
+    'settles a NodeSeek HTML body inspection on %s',
+    async (reason) => {
+      vi.useFakeTimers();
+      const body = Promise.withResolvers<string>();
+      const response = new Response('fixture', { headers: { 'content-type': 'text/html' } });
+      const clone = new Response();
+      const read = vi.spyOn(clone, 'text').mockReturnValue(body.promise);
+      vi.spyOn(response, 'clone').mockReturnValue(clone);
+      const web = vi.fn(async () => html('recovered'));
+      const controller = new AbortController();
+      const fetcher = createNodeSeekWebViewFallbackFetcher({
+        defaultFetcher: async () => response,
+        webViewFetcher: web
+      });
+      const operation = fetcher('https://www.nodeseek.com/post-1-1', { signal: controller.signal });
+      const check =
+        reason === 'cancel' ? expect(operation).rejects.toThrow() : expect(operation).resolves.toBeInstanceOf(Response);
+      try {
+        await vi.advanceTimersByTimeAsync(0);
+        expect(read).toHaveBeenCalledOnce();
+        if (reason === 'cancel') controller.abort();
+        else if (reason === 'body-error') body.reject(new Error('body read failed'));
+        else await vi.advanceTimersByTimeAsync(8_100);
+        await check;
+        expect(web).toHaveBeenCalledTimes(reason === 'cancel' ? 0 : 1);
+      } finally {
+        body.resolve('');
+        vi.useRealTimers();
+      }
+    }
+  );
+
   it('preserves a non-challenge account HTML denial instead of treating it as missing identity', async () => {
     const direct = new Response('<title>Forbidden</title><div class="notice">权限不足</div>', {
       status: 403,
@@ -2289,6 +2322,36 @@ describe('Android local sources', () => {
     const error = await fetcher('https://linux.do/latest.json').catch((caught) => caught);
 
     expect(isLinuxDoCloudflareError(error)).toBe(true);
+  });
+
+  it('hands off a header-confirmed linux.do topic challenge while its response body is still pending', async () => {
+    vi.useFakeTimers();
+    let stream!: ReadableStreamDefaultController<Uint8Array>;
+    const cancel = vi.fn();
+    const body = new ReadableStream<Uint8Array>({
+      start: (controller) => {
+        stream = controller;
+      },
+      cancel
+    });
+    const browser = vi.fn(async () => {
+      throw new Error('renderer unavailable');
+    });
+    const fetcher = createLinuxDoWebViewFallbackFetcher({
+      defaultFetcher: async () => new Response(body, { status: 403, headers: { 'cf-mitigated': 'challenge' } }),
+      webViewFetcher: browser
+    });
+    const result = getTopic({ source: 'linuxdo', id: '42', fetcher }).catch((error: unknown) => error);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(browser).toHaveBeenCalledTimes(1);
+      expect(isLinuxDoCloudflareError(await result)).toBe(true);
+      expect(cancel).toHaveBeenCalledTimes(1);
+    } finally {
+      if (!cancel.mock.calls.length) stream.close();
+      await result;
+      vi.useRealTimers();
+    }
   });
 
   it('keeps a confirmed direct challenge typed after an explicit renderer failure', async () => {

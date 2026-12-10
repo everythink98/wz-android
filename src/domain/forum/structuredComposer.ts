@@ -1,6 +1,6 @@
 import { maskMarkdownCode } from './markdownCode';
 
-export type ComposerSite = 'linuxdo' | 'nodeseek';
+export type ComposerSite = 'linuxdo' | 'nodeseek' | 'yaohuo';
 export type ComposerMode = 'rich' | 'source';
 export type ComposerPresentation = 'sheet' | 'fullscreen';
 export const MAX_COMPOSER_MARKDOWN_LENGTH = 512 * 1024;
@@ -33,6 +33,10 @@ export type ComposerIntent =
       site: ComposerSite;
       conversationId: string;
     };
+
+export function isTopicReplyIntent(kind: ComposerIntent['kind'] | undefined) {
+  return kind === 'reply' || kind === 'edit-reply';
+}
 
 export type ComposerValidationIssue = {
   code: string;

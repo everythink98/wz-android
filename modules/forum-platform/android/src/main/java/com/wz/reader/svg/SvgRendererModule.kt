@@ -287,13 +287,15 @@ private fun validatedSvgRootAttributes(svg: String): SvgRootAttributes {
       isExpandEntityReferences = false
     }.newDocumentBuilder().apply {
       setEntityResolver { _, _ -> throw org.xml.sax.SAXException("external entity blocked") }
-    }.parse(org.xml.sax.InputSource(StringReader(svg)))
+    }.parse(org.xml.sax.InputSource(StringReader(svg.removePrefix("\uFEFF"))))
   } catch (error: Exception) {
     throw SvgPosterException("svg_invalid_input", "SVG XML 结构无效。", error)
   }
   val root = document.documentElement
   val rootName = root?.localName ?: root?.nodeName
-  if (!rootName.equals("svg", ignoreCase = true)) {
+  if (!rootName.equals("svg", ignoreCase = true) ||
+    (!root.namespaceURI.isNullOrEmpty() && root.namespaceURI != "http://www.w3.org/2000/svg")
+  ) {
     throw SvgPosterException("svg_invalid_input", "SVG 根元素无效。")
   }
   return SvgRootAttributes(

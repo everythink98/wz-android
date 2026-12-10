@@ -13,6 +13,102 @@ function parseReplies(html: string, options?: Parameters<typeof parseYaohuoRepli
   return parseYaohuoRepliesDocument(parseHtml(html), options);
 }
 
+it('recognizes a modern own floor, its deletion fee and a stream inside its body', () => {
+  const config =
+    "<script>window.replyDeleteConfig = { myUserId: '52', unitMoney: 30, unitExp: 10, moneyName: '妖晶' };</script>";
+  const row =
+    '<div class="recontent"><div class="forum-container"><div class="forum-post" data-floor="5" data-reply-id="88" data-attach-count="1">' +
+    '<div class="post-header"><span class="user-nick"><a href="/bbs/userinfo.aspx?touserid=52">本人</a></span></div>' +
+    '<div class="post-content">直播<div data-yh-stream="hls" data-src="/live.m3u8"></div></div>' +
+    '<div class="admin-actions"><span><a class="delete-myfloor" href="/bbs/Book_re_del.aspx?action=go&amp;id=42&amp;reid=88&amp;classid=177">删除</a></span></div></div></div></div>';
+  const options = { url: 'https://www.yaohuo.me/bbs/book_re.aspx?id=42&classid=177' };
+  const reply = parseReplies('<body>' + config + row + '</body>', options).items[0];
+  expect(reply).toMatchObject({
+    commentId: 88,
+    authorId: '52',
+    canDelete: true,
+    yaohuoDeleteQuote: { userId: '52', money: 60, experience: 20, currency: '妖晶', attachments: 1 }
+  });
+  expect(reply.contentHtml).toContain('https://www.yaohuo.me/live.m3u8');
+  expect(reply.contentHtml).toContain('data-stream-type="hls"');
+  const flv = parseReplies(
+    '<body>' +
+      row.replace('data-yh-stream="hls"', 'data-yh-stream="flv"').replace('/live.m3u8', '/live.flv') +
+      '</body>',
+    options
+  ).items[0];
+  expect(flv.contentHtml).toContain('<forum-video src="https://www.yaohuo.me/live.flv"');
+  const uploaded = row.replace(
+    '直播<div data-yh-stream="hls" data-src="/live.m3u8"></div>',
+    '<video class="ubbvideo" src="/upload/test.mp4" controls></video>'
+  );
+  expect(parseReplies(uploaded, options).items[0].preparedContent?.contentPlan).toMatchObject({
+    rows: [{ type: 'video', src: 'https://www.yaohuo.me/upload/test.mp4' }]
+  });
+  expect(parseReplies(row.replace('/live.m3u8', 'javascript:invalid'), options).items[0].contentHtml).not.toContain(
+    '<forum-video'
+  );
+  expect(reply.contentHtml).not.toContain('删除');
+  const noControl = row.replace(/<div class="admin-actions">.*?<\/span><\/div>/, '');
+  expect(parseReplies('<body>' + config + noControl + '</body>', options).items[0]).toMatchObject({
+    canDelete: true,
+    deletePath: expect.stringContaining('reid=88')
+  });
+  expect(
+    parseReplies('<body>' + config.replace("'52'", "'21'") + noControl + '</body>', options).items[0].canDelete
+  ).toBeUndefined();
+});
+
+it.each([
+  {
+    label: 'a marked HLS body',
+    body: '<!--listS--><div data-yh-stream="hls" data-src="/live"></div><!--listE-->',
+    following: '',
+    path: '/live',
+    contentType: 'hls'
+  },
+  {
+    label: 'an unmarked FLV body',
+    body: '<div data-yh-stream="flv" data-src="/live.flv"></div>',
+    following: '',
+    path: '/live.flv',
+    contentType: undefined
+  },
+  {
+    label: 'an adjacent stream before the reply form',
+    body: '<p>正文</p>',
+    following: '<section><div data-yh-stream="hls" data-src="/live"></div><form></form></section>',
+    path: '/live',
+    contentType: 'hls'
+  }
+])('renders a stream in $label', ({ body, following, path, contentType }) => {
+  const html = '<body><div class="content"><div class="bbscontent">' + body + '</div>' + following + '</div></body>';
+  const topic = parseYaohuoTopicHtml(html, { id: '42' });
+  const video = parseHtml(topic.contentHtml).querySelector('forum-video');
+  expect(video?.getAttribute('src')).toBe(`https://www.yaohuo.me${path}`);
+  expect(video?.getAttribute('data-stream-type')).toBe(contentType);
+});
+
+it.each([
+  { classes: 'tipmini', author: 'Jasmine', space: '' },
+  { classes: 'meta tipmini accent', author: 'Jas{mine}', space: ' ' }
+])('separates site edit records from authored examples with $classes', ({ classes, author, space }) => {
+  const note = `<div class="${classes}">{${author}(ID21637)${space}修改此帖${space}12-09 23:01}</div>`;
+  const nearMatch = note.replace('tipmini', 'tipmini-other').replace(author, '补充说明');
+  const html =
+    '<body><div class="content"><div class="bbscontent"><!--listS--><p>正文</p>' +
+    note.replace(author, '示例') +
+    '<!--listE--></div></div>' +
+    nearMatch +
+    note +
+    '<div class="louzhuxinxi subtitle"></div></body>';
+  const topic = parseYaohuoTopicHtml(html, { id: '42' });
+  expect(topic.editHistory).toEqual([{ author, authorId: '21637', time: '12-09 23:01' }]);
+  expect(topic.contentHtml).toContain('示例');
+  expect(topic.contentHtml).toContain('补充说明');
+  expect(topic.contentHtml).not.toContain(author);
+});
+
 it('selects a positive board for the current topic even after a global navigation link', () => {
   const global = '<a href="/bbs/book_list.aspx?classid=0">首页</a>';
   const article = '<div class="bbscontent"><a href="/bbs/book_list.aspx?classid=999">示例</a></div>';
@@ -36,6 +132,26 @@ function parseUserProfile(html: string, options: Parameters<typeof parseYaohuoUs
 function parseUserReplies(html: string, options: Parameters<typeof parseYaohuoUserRepliesDocument>[1]) {
   return parseYaohuoUserRepliesDocument(parseHtml(html), options);
 }
+
+it('reads only the current topic reply counter when a title or an author is numeric', () => {
+  const row = '<div class="listdata"><a href="/bbs-42.html">2026</a><a href="/bbs/userinfo.aspx?touserid=7">13579</a>';
+  const replies = (body: string) => parseYaohuoListHtml(row + body + '</div>').items[0].replyCount;
+  expect(replies('')).toBeUndefined();
+  expect(replies('<a href="/bbs/book_re.aspx?id=43">17</a>')).toBeUndefined();
+  expect(replies('<a href="/bbs/book_re.aspx?id=42">0</a>')).toBe(0);
+});
+
+it.each(['modern', 'legacy'])('retains floorless %s profile replies repeated on different dates', (layout) => {
+  const row = (date: string) =>
+    layout === 'modern'
+      ? `<div class="reply-item"><div class="reply-item-header">火友 (7)</div><div class="reply-content">谢谢分享</div>
+           <div class="reply-meta"><span class="reply-date">${date}</span><a href="/bbs-42.html">查看</a></div></div>`
+      : `<div class="line1">火友 (7) 谢谢分享 ${date} <a href="/bbs-42.html">查看</a></div>`;
+  const first = row('2026-12-10 08:00');
+  const second = row('2026-12-11 09:00');
+  const activities = parseUserReplies(first + second + first, { id: '7', username: '火友' });
+  expect(activities.map((item) => item.createdAt)).toEqual(['2026-12-10T00:00:00.000Z', '2026-12-11T01:00:00.000Z']);
+});
 
 describe('yaohuo reply parsing', () => {
   it('reads the original controls before the bare text of an older reply row', () => {
@@ -538,6 +654,17 @@ describe('yaohuo reply parsing', () => {
     );
 
     expect(profile).toMatchObject({ topicCount: 0, replyCount: 0, postCount: 0 });
+  });
+
+  it.each(['今天不下雨', '昨天', '动态规划', '人气王', '留言板'])('keeps the dedicated profile nickname %s', (name) => {
+    const profile = parseUserProfile(`<div class="uinfo-nickname">${name}</div>`, { id: '7' });
+    expect(profile).toMatchObject({ id: '7', username: name, displayName: name });
+  });
+
+  it('prefers a labeled username over page text and rejects a generic activity heading as a name', () => {
+    const markup = '<div>昵称:旧称</div><strong class="username">动态规划</strong><h1>查看更多动态</h1>';
+    expect(parseUserProfile(markup, { id: '7' }).displayName).toBe('动态规划');
+    expect(parseUserProfile('<h1>查看更多动态</h1>', { id: '7' }).displayName).toBe('7');
   });
 
   it('uses the current profile nickname for user identity and authored replies', () => {

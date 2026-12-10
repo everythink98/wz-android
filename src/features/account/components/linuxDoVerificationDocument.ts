@@ -5,6 +5,7 @@ const RETURN_URL = LINUXDO_CHALLENGE_URL + 'login';
 type Stage = 'account' | 'challenge' | 'returning';
 type DocumentLocation = { kind: 'empty' } | { kind: 'observed'; url: string };
 type DocumentFailure = { kind: 'none' } | { kind: 'failed'; url: string };
+type HttpFailure = { url: string; statusCode: number };
 type Renderer = 'usable' | 'remount-required';
 type Receipt = 'challenge-entry' | 'challenge-return' | 'ignored-message';
 type ChallengeMessage = 'unrelated' | 'returned' | 'ignored' | 'ignored-first';
@@ -14,12 +15,20 @@ export function createLinuxDoVerificationDocument(initialChallenge: boolean) {
   let stage: Stage = initialChallenge ? 'challenge' : 'account';
   let location: DocumentLocation = { kind: 'empty' };
   let failure: DocumentFailure = { kind: 'none' };
+  let deferredHttpFailure: HttpFailure | null = null;
   let renderer: Renderer = 'usable';
   let observedVisibility: 'hidden' | 'visible' = 'hidden';
   const receipts = new Set<Receipt>();
   let snapshot: PageSnapshot = { stage, needsRemount: false };
   const documentUrl = () => (location.kind === 'observed' ? location.url : '');
   const failedUrl = () => (failure.kind === 'failed' ? failure.url : null);
+  const adoptHttpFailure = (url: string) => {
+    if (deferredHttpFailure?.url !== url) return undefined;
+    const { statusCode } = deferredHttpFailure;
+    deferredHttpFailure = null;
+    failure = { kind: 'failed', url };
+    return statusCode;
+  };
 
   return {
     get documentUrl() {
@@ -38,6 +47,7 @@ export function createLinuxDoVerificationDocument(initialChallenge: boolean) {
     resetDocument() {
       location = { kind: 'empty' };
       failure = { kind: 'none' };
+      deferredHttpFailure = null;
       receipts.clear();
       renderer = 'usable';
     },
@@ -45,16 +55,30 @@ export function createLinuxDoVerificationDocument(initialChallenge: boolean) {
       stage = 'challenge';
     },
     started(url: string, loading: boolean, committedStage: Stage) {
-      const earlyHttpError = failedUrl() === url && documentUrl() !== url;
-      if (!earlyHttpError && (documentUrl() !== url || loading)) failure = { kind: 'none' };
+      const newDocument = documentUrl() !== url;
+      const httpStatus = adoptHttpFailure(url);
+      const earlyFailure = (newDocument && failedUrl() === url) || httpStatus !== undefined;
+      if (newDocument || loading) {
+        if (!earlyFailure) failure = { kind: 'none' };
+        deferredHttpFailure = null;
+      }
       location = { kind: 'observed', url };
       if (loading) receipts.delete('ignored-message');
       const logChallengeEntry = committedStage === 'challenge' && !receipts.has('challenge-entry');
       if (logChallengeEntry) receipts.add('challenge-entry');
-      return { logChallengeEntry, clearError: !failedUrl() };
+      return { logChallengeEntry, hasLoadError: failedUrl() === url, httpStatus };
     },
     finished(url: string, syntheticError: boolean) {
-      return failedUrl() === url || syntheticError;
+      const httpStatus = adoptHttpFailure(url);
+      return { hasLoadError: failedUrl() === url || syntheticError, httpStatus };
+    },
+    httpFailed(url: string, statusCode: number) {
+      if (documentUrl() && documentUrl() !== url) {
+        deferredHttpFailure = { url, statusCode };
+        return false;
+      }
+      failure = { kind: 'failed', url };
+      return true;
     },
     failed(url: string) {
       failure = { kind: 'failed', url };

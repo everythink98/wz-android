@@ -19,7 +19,7 @@ export type TopicDraftAttachment = {
   name: string;
   mimeType: string;
   size: number;
-  kind: 'image' | 'attachment' | 'yaohuo-file';
+  kind: 'image' | 'video' | 'attachment' | 'yaohuo-file';
   status: 'queued' | 'uploading' | 'uploaded' | 'failed' | 'unknown';
   description: string;
   markup?: string;

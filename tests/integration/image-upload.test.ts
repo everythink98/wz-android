@@ -1,7 +1,10 @@
 import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
 import { type Fetcher, withRequestBeforeSend } from '@/platform/network/request';
+import { uploadOutcomeIsUnknown } from '@/platform/network/uploadOutcome';
 import { prepareUploadImage } from '@/platform/media/prepareUploadImage';
+import { mockUploadReceipt, mockYaohuoUploadCapability } from '../helpers/uploadReceipt';
+import { widePngWithMetadata } from '../helpers/uploadPng';
 
 const nativeImage = vi.hoisted(() => ({
   bytes: new Uint8Array([0xff, 0xd8, 0xff]),
@@ -23,7 +26,7 @@ vi.mock('expo-file-system', () => ({
       return this.uri.endsWith('converted.webp') ? nativeImage.outputSize : nativeImage.size;
     }
     open() {
-      return { readBytesSync: nativeImage.readBytesSync, close: nativeImage.close };
+      return { offset: 0, readBytesSync: nativeImage.readBytesSync, close: nativeImage.close };
     }
     delete() {
       nativeImage.delete(this.uri);
@@ -38,14 +41,21 @@ vi.mock('expo-image-manipulator', () => ({
 beforeEach(() => {
   vi.clearAllMocks();
   nativeImage.bytes = new Uint8Array([0xff, 0xd8, 0xff]);
-  nativeImage.readBytesSync.mockImplementation((length) => nativeImage.bytes.subarray(0, length));
+  nativeImage.readBytesSync.mockImplementation(function (this: { offset: number }, length) {
+    const part = nativeImage.bytes.subarray(this.offset, this.offset + length);
+    this.offset += part.length;
+    return part;
+  });
   nativeImage.size = 1024;
   nativeImage.outputSize = 512;
   nativeImage.save.mockResolvedValue({ uri: 'file:///cache/converted.webp', width: 400, height: 600 });
   nativeImage.render.mockResolvedValue({ saveAsync: nativeImage.save, release: nativeImage.releaseImage });
 });
+import { buildDiscourseActionRequest } from '@/sources/discourse/actionRequest';
 import { buildNodeSeekReplyRequest } from '@/sources/nodeseek/actionRequest';
 import { appendReplyImageMarkup, normalizeReplyImageAsset, replyImageMarkupForSource } from '@/sources/imageUpload';
+import { prepareLinuxDoUploadImage } from '@/sources/linuxdo/imageUpload';
+import { validateUploadArtifact } from '@/platform/media/boundedUploadImage';
 import {
   nodeImageApiKeyFromResponse,
   isNodeImageApiKeyExpiredError,
@@ -59,20 +69,31 @@ import { uploadYaohuoReplyImage, yaohuoImageUrlFromUploadResponse } from '@/sour
 function imageUploadFetcher(expected: { uri: string; name: string; type: string }, response: Response) {
   const append = vi.spyOn(FormData.prototype, 'append');
   onTestFinished(() => append.mockRestore());
-  return vi.fn<Fetcher>(async (_url, init) => {
+  return vi.fn<Fetcher>(async (url, init) => {
     const body = init?.body;
     if (!(body instanceof FormData)) throw new Error('Expected a multipart request body');
     expect(body.getAll('image')).toHaveLength(1);
     // Node stringifies RN file descriptors. Read the original values appended to the body actually sent.
     const parts = append.mock.calls.filter((_, index) => append.mock.contexts[index] === body);
     expect(parts).toEqual([['image', expected]]);
-    return response;
+    return mockUploadReceipt(response, url);
   });
 }
 
 describe('reply image upload helpers', () => {
   const localImage = { uri: 'file:///cache/wechat.jpg', name: 'wechat.jpg', mimeType: 'image/jpeg' };
-  const uploaded = () => new Response(JSON.stringify({ url: 'https://img.example/photo.webp' }));
+  const nodeReceipt = (data: unknown, status = 200) =>
+    mockUploadReceipt(Response.json(data, { status }), 'https://api.nodeimage.com/api/upload');
+  const uploaded = () => nodeReceipt({ url: 'https://img.example/photo.webp' });
+
+  it('sends the original two-frame PNG to NodeImage even with 550 KiB of metadata before acTL', async () => {
+    nativeImage.bytes = widePngWithMetadata(true);
+    nativeImage.size = nativeImage.bytes.length;
+    const fetcher = imageUploadFetcher({ uri: localImage.uri, name: 'wechat.png', type: 'image/png' }, uploaded());
+    await uploadNodeSeekReplyImage({ apiKey: 'fixture', file: localImage, fetcher });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(nativeImage.render).not.toHaveBeenCalled();
+  });
 
   it.each([
     ['GIF89a123456', 'gif'],
@@ -305,6 +326,14 @@ describe('reply image upload helpers', () => {
     ).toThrow('图片不能超过 20MB');
   });
 
+  it('requires a known image extension when the picker omits MIME and rejects invalid byte counts', () => {
+    for (const name of ['file.pdf', 'file.txt', 'jpg'])
+      expect(() => normalizeReplyImageAsset({ uri: 'file:///selection', name })).toThrow('请选择图片文件');
+    for (const size of [0, -1, 2.5, NaN])
+      expect(() => normalizeReplyImageAsset({ ...localImage, size })).toThrow('文件为空或无法读取');
+    expect(() => normalizeReplyImageAsset({ ...localImage, size: 2 * 1024 * 1024 }, 1300 * 1024)).toThrow('1.27');
+  });
+
   it('builds reply markup for uploaded images', () => {
     expect(replyImageMarkupForSource('nodeseek', 'https://images.example/a (copy).png', 'demo.png')).toBe(
       '![demo.png](https://images.example/a%20%28copy%29.png)'
@@ -357,12 +386,14 @@ describe('reply image upload helpers', () => {
 
   it('uploads Yaohuo reply images once through the original editor default using multipart', async () => {
     const file = { uri: 'file:///cache/photo.png', name: '测试图片.png', mimeType: 'image/png' };
-    const fetcher = imageUploadFetcher(
+    const upload = imageUploadFetcher(
       { uri: file.uri, name: file.name, type: file.mimeType },
       Response.json({ code: 200, data: { url: 'https://cdn.example.com/uploaded.png' } })
     );
+    const fetcher: Fetcher = (url, init) =>
+      init?.method === 'OPTIONS' ? Promise.resolve(mockYaohuoUploadCapability(url)) : upload(url, init);
     await expect(uploadYaohuoReplyImage({ file, fetcher })).resolves.toBe('https://cdn.example.com/uploaded.png');
-    expect(fetcher).toHaveBeenCalledExactlyOnceWith(
+    expect(upload).toHaveBeenCalledExactlyOnceWith(
       'https://aapi.helioho.st/upload.php',
       expect.objectContaining({ method: 'POST', headers: { Origin: 'https://www.yaohuo.me' } })
     );
@@ -372,10 +403,12 @@ describe('reply image upload helpers', () => {
   it.each([200, 502])(
     'keeps a provider rejection message at HTTP %s without falling back or retrying',
     async (status) => {
-      const fetcher = vi.fn(
-        async () => new Response(JSON.stringify({ code: 500, msg: '图片服务暂时不可用', data: null }), { status })
+      const fetcher = vi.fn(async (url: string) =>
+        mockUploadReceipt(Response.json({ code: 500, msg: '图片服务暂时不可用', data: null }, { status }), url)
       );
-      await expect(uploadYaohuoReplyImage({ file: localImage, fetcher })).rejects.toThrow('图片服务暂时不可用');
+      await expect(uploadYaohuoReplyImage({ file: localImage, bed: 'primary', fetcher })).rejects.toThrow(
+        '图片服务暂时不可用'
+      );
       expect(fetcher).toHaveBeenCalledTimes(1);
       expect(nativeImage.delete).not.toHaveBeenCalled();
     }
@@ -418,7 +451,7 @@ describe('reply image upload helpers', () => {
 
   it('returns the business rejection when a 200 upload also contains an image URL', async () => {
     const fetcher = vi.fn(async () =>
-      Response.json({ success: false, message: '超过本次上传额度', url: 'https://images.example.test/picture.png' })
+      nodeReceipt({ success: false, message: '超过本次上传额度', url: 'https://images.example.test/picture.png' })
     );
     await expect(
       uploadNodeSeekReplyImage({
@@ -426,14 +459,55 @@ describe('reply image upload helpers', () => {
         file: { uri: 'file:///cache/photo.png', name: 'photo.png', mimeType: 'image/png' },
         fetcher
       })
-    ).rejects.toMatchObject({ message: '超过本次上传额度', reason: 'upload_rejected' });
+    ).rejects.toMatchObject({ message: '超过本次上传额度', reason: 'upload_rejected', uploadOutcome: 'rejected' });
     expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [502, 'https://api.nodeimage.com/api/upload', false],
+    [403, 'https://api.nodeimage.com/api/upload', true],
+    [422, 'https://other.example/upload', false]
+  ] as const)('keeps an ambiguous HTTP %i receipt unknown', async (status, endpoint, challenge) => {
+    const receipt = Response.json(
+      { error: '请求失败' },
+      {
+        status,
+        headers: challenge ? { 'cf-mitigated': 'challenge' } : {}
+      }
+    );
+    await expect(
+      uploadNodeSeekReplyImage({
+        apiKey: 'fixture',
+        file: localImage,
+        fetcher: async () => mockUploadReceipt(receipt, endpoint)
+      })
+    ).rejects.toSatisfy((error: unknown) => uploadOutcomeIsUnknown({ mayHaveSent: true }, error));
   });
 
   it('reads NodeImage API key responses', () => {
     expect(nodeImageApiKeyFromResponse({ api_key: ' secret ' })).toBe('secret');
     expect(nodeImageApiKeyFromResponse({ data: { apiKey: 'next-secret' } })).toBe('next-secret');
     expect(nodeImageApiKeyFromResponse({ ok: true })).toBe('');
+  });
+
+  it.each([
+    [401, true],
+    [403, false],
+    [200, false]
+  ] as const)('keeps a NodeImage challenge at HTTP %i distinct from expired credentials', async (status, header) => {
+    const response = new Response('<title>Just a moment...</title><form id="challenge-form"></form>', {
+      status,
+      headers: { 'content-type': 'text/html', ...(header ? { 'cf-mitigated': 'challenge' } : {}) }
+    });
+    const request = uploadNodeSeekReplyImage({
+      apiKey: 'fixture',
+      file: localImage,
+      fetcher: async (url) => mockUploadReceipt(response, url)
+    });
+    await expect(request).rejects.toMatchObject({ reason: 'verification_required' });
+    await expect(request).rejects.toSatisfy(
+      (error: unknown) => !isNodeImageApiKeyExpiredError(error) && uploadOutcomeIsUnknown({ mayHaveSent: true }, error)
+    );
   });
 
   it('uploads NodeSeek reply images through NodeImage with an API key', async () => {
@@ -482,7 +556,7 @@ describe('reply image upload helpers', () => {
           name: 'photo.png',
           mimeType: 'image/png'
         },
-        fetcher: async () => new Response(JSON.stringify({ message: 'API Key 无效' }), { status: 403 })
+        fetcher: async () => nodeReceipt({ message: 'API Key 无效' }, 403)
       })
     ).rejects.toSatisfy(
       (error: unknown) =>
@@ -496,14 +570,9 @@ describe('reply image upload helpers', () => {
     const fetcher = async (_input: string, init?: RequestInit) => {
       headers.push((init?.headers as Record<string, string>)['X-API-Key']);
       if (headers.length === 1) {
-        return new Response(JSON.stringify({ message: 'API Key 无效' }), { status: 401 });
+        return nodeReceipt({ message: 'API Key 无效' }, 401);
       }
-      return new Response(
-        JSON.stringify({
-          links: { direct: 'https://cdn.nodeimage.com/i/retry.png' }
-        }),
-        { status: 200 }
-      );
+      return nodeReceipt({ links: { direct: 'https://cdn.nodeimage.com/i/retry.png' } });
     };
 
     await expect(
@@ -536,14 +605,7 @@ describe('reply image upload helpers', () => {
         name: 'photo.png',
         mimeType: 'image/png'
       },
-      fetcher: async () =>
-        new Response(
-          JSON.stringify({
-            success: true,
-            links: { direct: 'https://cdn.nodeimage.com/i/fake.png' }
-          }),
-          { status: 200 }
-        )
+      fetcher: async () => nodeReceipt({ success: true, links: { direct: 'https://cdn.nodeimage.com/i/fake.png' } })
     });
     const markup = replyImageMarkupForSource('nodeseek', imageUrl, 'photo.png');
     const draft = appendReplyImageMarkup('', markup);
@@ -567,5 +629,46 @@ describe('reply image upload helpers', () => {
       mode: 'new-comment',
       postId: 723704
     });
+  });
+
+  it('prepares and validates a linux.do saved HEIF (mif1+heic) draft with image/heif into a Discourse upload request', async () => {
+    const mif1Heic = Uint8Array.from('\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00mif1heic', (c) => c.charCodeAt(0));
+    nativeImage.bytes = mif1Heic;
+    nativeImage.size = 1024;
+    const rules = { allowedExtensions: ['heif'], maxImageBytes: 4 * 1024 * 1024 };
+    const savedDraft = normalizeReplyImageAsset({
+      uri: 'file:///private/draft/saved.heif',
+      name: 'saved.heif',
+      mimeType: 'image/heif',
+      size: 1024
+    });
+
+    // Existing saved draft with persisted image/heif passes real validateUploadArtifact.
+    expect(validateUploadArtifact(savedDraft, rules.maxImageBytes, rules)).toBe(1024);
+
+    // Real prepareLinuxDoUploadImage -> validateUploadArtifact -> buildDiscourseActionRequest pipeline preserves image/heif.
+    const prepared = await prepareLinuxDoUploadImage(savedDraft, rules);
+    try {
+      expect(prepared.file).toMatchObject({
+        uri: savedDraft.uri,
+        name: 'saved.heif',
+        mimeType: 'image/heif',
+        size: 1024
+      });
+      expect(validateUploadArtifact(prepared.file, rules.maxImageBytes, rules)).toBe(1024);
+      const append = vi.spyOn(FormData.prototype, 'append');
+      onTestFinished(() => append.mockRestore());
+      const request = buildDiscourseActionRequest({ type: 'upload', file: prepared.file });
+      expect(request).toMatchObject({ path: '/uploads.json', method: 'POST' });
+      const parts = append.mock.calls.filter((_, index) => append.mock.contexts[index] === request.body);
+      expect(parts).toContainEqual(['file', { uri: savedDraft.uri, name: 'saved.heif', type: 'image/heif' }]);
+    } finally {
+      prepared.cleanup();
+    }
+
+    // Mismatched MIME on the same mif1+heic bytes is still rejected.
+    expect(() => validateUploadArtifact({ ...savedDraft, mimeType: 'image/jpeg' }, rules.maxImageBytes, rules)).toThrow(
+      '图片类型与文件内容不一致'
+    );
   });
 });

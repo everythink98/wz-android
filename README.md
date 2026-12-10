@@ -68,7 +68,7 @@
 **妖火**
 
 - 浏览与搜索：分类浏览（浏览与发帖分类独立映射），登录后支持原站分类搜索。
-- 互动与编辑：普通、悬赏、派币、投票、本地文件与外部资源等发帖，编辑本人主帖（含按权限追加悬赏），回复与删回复（不支持编辑回复），原站收藏与投票；专用 UBB 与表情编辑器，经第三方图床传图插入 UBB。
+- 互动与编辑：普通、悬赏、派币、投票、本地文件与外部资源等发帖，编辑本人主帖（含按权限追加悬赏），回复与删回复（不支持编辑回复），原站收藏与投票。发帖、编帖与主题回复支持 UBB 可视化和源码切换、表情、图片与视频。普通回复和楼层回复可独立选择经典表情、提及用户和通知楼主。普通回复可选附件，在发送回复时上传，原站文件回复没有楼主通知选项。
 - 消息与扩展：收件箱、系统、聊天（支持查看与回复已有消息及经第三方图床传图，不支持新建私信）。
 
 </details>
@@ -113,20 +113,23 @@
 | **后台通知** | 可选的 Android 后台摘要通知不包含帖子标题、正文或私信内容。 |
 
 <details>
-<summary><strong>展开第三方数据接收方明细（除四个原站外，共 9 项）</strong></summary>
+<summary><strong>展开第三方数据接收方明细</strong></summary>
 
 除 NodeSeek、linux.do、V2EX、妖火四个原站外，以下第三方服务会在对应功能触发时接收数据：
 
 | 接收方 | 触发场景与发送数据 |
 | --- | --- |
 | **SOV2EX** | 访问 `www.sov2ex.com`。V2EX 搜索将查询关键词和所选筛选条件发送给 SOV2EX。 |
-| **妖火图床** | 访问 `aapi.helioho.st/upload.php`。妖火上传的图片发送给该第三方图床（单张上限 20 MiB），并在正文中插入返回的 UBB 链接。 |
+| **妖火图床** | 图片单张上限 20 MiB。上传前优先检查 `aapi.helioho.st/upload.php` 的上传能力，检查发现该源不可用时自动检查备用图床 `tc.qdqqd.com/uploadmt`，确认可用后才发送图片。上传结果待核对时，用户确认后可手动选择备用图床发起新上传。发帖、编帖和主题回复的视频发送到 `tc.qdqqd.com/uploadmt`，单个上限 50 MiB。图片和视频均以 UBB 链接插入正文。 |
 | **NodeImage** | 访问 `api.nodeimage.com`、`www.nodeimage.com`。NodeSeek 图片上传使用用户授权的 NodeImage API Key 将所选图片发送至 NodeImage。 |
 | **Google 搜索** | 访问 `www.google.com/search`。未登录 NodeSeek / linux.do 时，用户触发匿名搜索会在受控 Custom Tab 中将站点限定搜索词发送给 Google。 |
 | **Bilibili** | 访问 `player.bilibili.com`、`www.bilibili.com/blackboard/webplayer/mbplayer.html`。帖子正文包含受允许的 Bilibili 嵌入视频时，应用内 WebView 会加载播放器页面（禁用第三方 Cookie）。 |
-| **Cloudflare** | 访问 `challenges.cloudflare.com`。NodeSeek、linux.do 或 NodeImage 网页要求验证时，App 内 WebView 可加载 `challenges.cloudflare.com`。 |
+| **Cloudflare** | NodeSeek 或妖火的登录表单可从 `challenges.cloudflare.com` 加载 Turnstile。NodeSeek、linux.do 或 NodeImage 网页要求访问验证时，WebView 也可能访问该域名。 |
+| **hCaptcha** | linux.do 账号密码登录触发人机验证时，WebView 从 `hcaptcha.com` 及其子域名加载验证组件，并与验证服务交互。 |
+| **EngageLab** | 在妖火登录中选择 EngageLab 验证时，WebView 访问 `*.engagelab.com` 加载验证组件，并与验证服务交互。 |
+| **阿里云验证码** | 在妖火登录中选择阿里云验证时，WebView 访问 `*.alicdn.com`、`*.aliyuncs.com` 和 `*.aliyun.com` 加载验证组件，并与验证服务交互。 |
 | **LINUX DO 生态** | linux.do 账号中心可读取等级（`connect.linux.do`）和积分（`credit.linux.do`）；站点验证页可能访问 `cdk.linux.do`，帖内红包页使用 `hb.lafi.sh`；认证材料按对应站点使用。 |
-| **GitHub** | 访问 `api.github.com`、`github.com`、`raw.githubusercontent.com`。App 启动后首次前台就绪时向 `api.github.com` 检查新版本；「关于阅坛」手动检查和下载 APK，或在「外观」下载可选官方字体时访问 `github.com` 或 `raw.githubusercontent.com`。 |
+| **GitHub** | App 启动后首次前台就绪时向 `api.github.com` 检查新版本。「关于阅坛」手动检查和下载 APK，或在「外观」下载可选官方字体时，App 会访问 `github.com` 或 `raw.githubusercontent.com`。选择 linux.do 的应用内 GitHub 登录时，OAuth 授权页由 `github.com` 提供。 |
 | **用户代理** | 仅在用户主动启用应用内 HTTP / SOCKS5 代理时将网络请求经用户指定的代理服务器转发；应用失败 fail-closed，不静默直连。 |
 
 </details>

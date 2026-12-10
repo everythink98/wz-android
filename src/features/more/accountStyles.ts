@@ -20,7 +20,9 @@ export function createMoreSiteSettingStyles(theme: ReaderTheme, settings: Reader
     description: { color: theme.muted, fontFamily, ...textSizeStyle(fontSize(12), fontSize(18)) },
     input: { backgroundColor: theme.surface, fontFamily, ...textSizeStyle(fontSize(14)) },
     divider: { backgroundColor: theme.line, marginVertical: 4 },
-    actions: { alignItems: 'center', flexDirection: 'row', flexWrap: 'wrap', gap: 8, paddingVertical: 4 },
+    actions: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, paddingVertical: 4 },
+    action: { minHeight: 48, justifyContent: 'center' },
+    serviceAction: { flexGrow: 1, minWidth: '45%', minHeight: 48, justifyContent: 'center' },
     section: { gap: 8, paddingBottom: 8 },
     menu: {
       backgroundColor: theme.surface,

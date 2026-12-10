@@ -73,6 +73,10 @@ export function linuxDoCreditAuthScript(nonce: string) {
     if (ended()) return;
     try {
       const page = secureUrl(location.href);
+      if (document.querySelector('.cf-turnstile:not([data-size="invisible"]), #challenge-form input[type="checkbox"]')) {
+        send('interaction-required');
+        return;
+      }
       if (document.querySelector('#challenge-form, #cf-challenge-running, .cf-turnstile, iframe[src^="https://challenges.cloudflare.com/"]') ||
           /^(?:just a moment|checking your browser|verify you are human)[.!…\\s]*$/i.test(document.title || '')) {
         retry();

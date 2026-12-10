@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import {
   discourseCategories,
+  discourseLikeReceipt,
   discourseOriginalPoster,
   discoursePostFields,
   discoursePolls,
@@ -15,6 +16,12 @@ import {
 } from './model';
 
 describe('portable Discourse fields', () => {
+  it('accepts an empty like receipt only for a 204 removal', () => {
+    expect(discourseLikeReceipt({}, 12, false, 204)).toMatchObject({ liked: false });
+    expect(discourseLikeReceipt({}, 12, true, 204)).toBeUndefined();
+    expect(discourseLikeReceipt({}, 12, false, 200)).toBeUndefined();
+    expect(discourseLikeReceipt({ id: 13, actions_summary: [{ id: 2, acted: true }] }, 12, true, 200)).toBeUndefined();
+  });
   it('keeps emoji-only poll choices and the returned vote when the image has alternative text', () => {
     const poll = {
       id: 4,
@@ -31,6 +38,10 @@ describe('portable Discourse fields', () => {
     expect(discourseVoteReceipt({ poll, vote: ['a'] }, { postId: '12', pollName: 'choice' })?.options[0]).toMatchObject(
       { id: 'a', selected: true }
     );
+    for (const target of [{ pollId: '5' }, { optionIds: ['b'] }])
+      expect(
+        discourseVoteReceipt({ poll, vote: ['a'] }, { postId: '12', pollName: 'choice', ...target })
+      ).toBeUndefined();
   });
   it('keeps the first reply available after an anchor response includes only the opening post', () => {
     const post_stream = { stream: [10, 20], posts: [{ id: 10, post_number: 1 }] };

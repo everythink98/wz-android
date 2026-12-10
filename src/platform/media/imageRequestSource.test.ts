@@ -86,6 +86,16 @@ describe('image request source', () => {
     expect(getDefaultUserAgent).not.toHaveBeenCalled();
   });
 
+  it('uses the native HLS reader for an explicit stream without a file extension', async () => {
+    const source = await forumMediaPlayerSourceFromUrl('https://www.yaohuo.me/video/play?id=9', {
+      kind: 'video',
+      contentType: 'hls',
+      mediaContext: publicMediaContext,
+      runtimeGeneration: 7
+    });
+    expect(source.contentType).toBe('hls');
+  });
+
   it.each(['file:///cache/audio.mp3', 'data:video/mp4;base64,AA=='])(
     'does not read a browser identity for local %s',
     async (url) => {

@@ -32,6 +32,7 @@ import {
   registerForumReadResponseEvidence
 } from '@/sources/forumSourceReadAttempt';
 import { LINUXDO_BASE_URL } from './protocol';
+import { LINUXDO_CREDIT_URL } from './credit';
 
 export type LinuxDoHiddenBrowserFailureReason =
   'content-too-large' | 'unreadable' | 'script-error' | 'network' | 'renderer' | 'canceled' | 'stale';
@@ -43,8 +44,10 @@ type LinuxDoEvidenceWindow = Readonly<
   { kind: 'unconfirmed'; epoch: number } | { kind: 'direct-confirmed'; epoch: number; ordinal: number }
 >;
 
+type LinuxDoChallengeEvidence = ReturnType<typeof cloudflareChallengeDiagnostics>;
+
 type LinuxDoReadTransport =
-  | { channel: 'direct'; response: Response; challengeBody?: string; detachAbort?: () => void }
+  | { channel: 'direct'; response: Response; challenge?: LinuxDoChallengeEvidence; detachAbort?: () => void }
   | { channel: 'webview'; response: Response };
 
 class LinuxDoDirectFetchTimeoutError extends Error {}
@@ -66,18 +69,12 @@ async function fetchLinuxDoDirectly(
       if (!get || response.status === 429 || (!response.ok && (responseRetryAfterMs(response.headers) ?? 0) > 0))
         return direct;
       if (isCloudflareChallengeResponse(response)) {
-        const challengeBody = allowWebViewFallback(input)
-          ? await response
-              .clone()
-              .text()
-              .catch(() => '')
-          : '';
-        return { ...direct, challengeBody };
+        return { ...direct, challenge: cloudflareChallengeDiagnostics(response) };
       }
       if (!canContainCloudflareChallengePage(response.headers)) return direct;
       const bodyText = await response.clone().text();
       return isCloudflareChallengeResponse({ status: response.status, headers: response.headers, bodyText })
-        ? { ...direct, challengeBody: bodyText }
+        ? { ...direct, challenge: cloudflareChallengeDiagnostics(response, bodyText) }
         : direct;
     },
     {
@@ -127,9 +124,9 @@ async function fetchLinuxDoThroughWebView(
   url: string,
   init: RequestInit | undefined,
   directResponse: Response,
-  directBody: string
+  evidence: LinuxDoChallengeEvidence
 ) {
-  const evidence = cloudflareChallengeDiagnostics(directResponse, directBody);
+  void directResponse.body?.cancel().catch(() => undefined);
   const challenge = Object.assign(new LinuxDoCloudflareError(directResponse), evidence);
   const inheritedTrace = diagnosticTraceForRequest(init);
   const trace =
@@ -316,7 +313,9 @@ export function createLinuxDoWebViewFallbackFetcher({
     const url = String(input);
     const method = String(init?.method || 'GET').toUpperCase();
     const ordinal = ++requestOrdinal;
-    const isIdempotentRead = isLinuxDoRequestUrl(url) && (method === 'GET' || method === 'HEAD');
+    // Credit owns its request deadline and visible verification.
+    const isIdempotentRead =
+      (method === 'GET' || method === 'HEAD') && isLinuxDoRequestUrl(url) && new URL(url).origin !== LINUXDO_CREDIT_URL;
     const requestStartGeneration = readNetworkRuntimeGeneration();
     let transport: LinuxDoReadTransport;
     try {
@@ -387,10 +386,10 @@ export function createLinuxDoWebViewFallbackFetcher({
     ) {
       return response;
     }
-    if (transport.challengeBody !== undefined) {
+    if (transport.challenge) {
       if (!allowWebViewFallback(url)) return response;
       transport.detachAbort?.();
-      return fetchLinuxDoThroughWebView(webViewFetcher, url, init, response, transport.challengeBody);
+      return fetchLinuxDoThroughWebView(webViewFetcher, url, init, response, transport.challenge);
     }
     if (response.ok) {
       registerForumReadResponseEvidence(init, response, {

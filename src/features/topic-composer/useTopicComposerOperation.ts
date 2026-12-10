@@ -1,6 +1,6 @@
 import { useCallback, useRef, useState } from 'react';
 
-type Operation = { kind: 'travel' | 'submitting' | 'rebasing' };
+type Operation = { kind: 'waiting-upload' | 'travel' | 'submitting' | 'rebasing' };
 
 export function useTopicComposerOperation(isMounted: React.RefObject<boolean>) {
   const current = useRef<Operation | null>(null);
@@ -15,6 +15,16 @@ export function useTopicComposerOperation(isMounted: React.RefObject<boolean>) {
       current.current = run;
       if (isMounted.current) setKind(kind);
       return run;
+    },
+    [isMounted]
+  );
+
+  const travelAfterUploads = useCallback(
+    (run: Operation) => {
+      if (current.current !== run || run.kind !== 'waiting-upload') return false;
+      run.kind = 'travel';
+      if (isMounted.current) setKind(run.kind);
+      return true;
     },
     [isMounted]
   );
@@ -33,6 +43,7 @@ export function useTopicComposerOperation(isMounted: React.RefObject<boolean>) {
     isSubmitting,
     canChangeDraft,
     begin,
+    travelAfterUploads,
     release
   };
 }

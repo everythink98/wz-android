@@ -1,4 +1,5 @@
 import { sessionSources, type SessionSource } from '@/domain/forum/sourceCatalog';
+import type { NodeSeekAccountOverview } from '@/domain/forum/accountData';
 import type { UserIdentity } from '@/domain/forum/models';
 
 export type SessionSite = SessionSource;
@@ -17,6 +18,7 @@ export type SiteSessionState = {
 };
 
 export type AccountStatusObservation = {
+  nodeSeekHomepage?: NodeSeekAccountOverview;
   failed?: boolean;
   session: SiteSessionState;
 };
@@ -24,6 +26,7 @@ export type AccountStatusObservation = {
 export type AccountSessionSnapshot = SiteSessionState & {
   identityTrust: IdentityTrust;
   handoffPending?: true;
+  logoutPending?: true;
 };
 
 export type SiteSessionStates = Record<SessionSite, SiteSessionState>;
@@ -37,6 +40,7 @@ export type SiteSessionViewModel = {
   isLoggedIn: boolean;
   isVerifying: boolean;
   canWrite: boolean;
+  logoutPending?: true;
   identityTrust: IdentityTrust;
   currentUser?: UserIdentity;
   lastVerifiedAt?: string;
@@ -128,6 +132,7 @@ export function accountSessionAccess(snapshot: AccountSessionSnapshot) {
   const authenticated = identityKey !== `${snapshot.site}:anonymous`;
   const identityTrust =
     snapshot.handoffPending ||
+    snapshot.logoutPending ||
     (snapshot.identityTrust === 'confirmed' && !authenticated) ||
     (snapshot.identityTrust === 'none' && authenticated)
       ? ('unknown' as const)
@@ -152,7 +157,30 @@ export function accountSessionSnapshotFromObservation(
     });
   }
   if (session.status === 'logged-in') {
-    return { ...session, identityTrust: 'confirmed', ...(previous.handoffPending ? { handoffPending: true } : {}) };
+    const user = session.currentUser;
+    const previousUser = previous.currentUser;
+    const knownName =
+      user &&
+      previousUser &&
+      session.site === 'yaohuo' &&
+      previous.identityTrust === 'confirmed' &&
+      user.id === previousUser.id &&
+      user.username === user.id &&
+      previousUser.username !== user.id;
+    return {
+      ...session,
+      ...(knownName
+        ? {
+            currentUser: {
+              ...user,
+              username: previousUser.username,
+              displayName: previousUser.displayName || previousUser.username
+            }
+          }
+        : {}),
+      identityTrust: 'confirmed',
+      ...(previous.handoffPending ? { handoffPending: true } : {})
+    };
   }
   if (session.status === 'anonymous' || session.status === 'verified' || session.status === 'expired') {
     return {
@@ -189,7 +217,8 @@ export function accountSessionSnapshotFromEvent(
       identityTrust: previous.identityTrust
     };
   }
-  const session = reduceSiteSessionState(previous, event);
+  const { logoutPending: _logoutPending, ...siteState } = previous;
+  const session = reduceSiteSessionState(siteState, event);
   return accountSessionSnapshotFromObservation(previous, { session });
 }
 
@@ -410,8 +439,10 @@ export function createAccountSessionViewModel(snapshot: AccountSessionSnapshot):
     ...base,
     identityTrust: access.identityTrust,
     canWrite: access.canWrite,
-    summaryLabel:
-      access.identityTrust === 'unknown'
+    ...(snapshot.logoutPending ? { logoutPending: true as const } : {}),
+    summaryLabel: snapshot.logoutPending
+      ? '退出待确认'
+      : access.identityTrust === 'unknown'
         ? snapshot.lastError
           ? '本次核对失败，可重试'
           : '账号状态尚未核对'

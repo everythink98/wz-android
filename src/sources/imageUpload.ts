@@ -1,4 +1,5 @@
 import type { Source } from '@/domain/forum/models';
+import { topicAttachmentExtension } from '@/domain/forum/topicComposer';
 import type { UploadImageAsset } from '@/platform/media/prepareUploadImage';
 
 type ReplyImageAsset = {
@@ -12,22 +13,27 @@ export type NormalizedReplyImageAsset = UploadImageAsset;
 
 export const MAX_REPLY_IMAGE_UPLOAD_BYTES = 20 * 1024 * 1024;
 
-export function normalizeReplyImageAsset(asset: ReplyImageAsset): NormalizedReplyImageAsset {
+export function normalizeReplyImageAsset(
+  asset: ReplyImageAsset,
+  maxBytes = MAX_REPLY_IMAGE_UPLOAD_BYTES
+): NormalizedReplyImageAsset {
   const uri = String(asset.uri || '').trim();
   if (!uri) {
     throw new Error('请选择图片文件');
   }
-  const name = String(asset.name || fileNameFromUri(uri) || 'image.jpg').trim();
-  const mimeType = String(asset.mimeType || imageMimeTypeFromName(name)).trim();
+  const name = asset.name?.trim() || fileNameFromUri(uri);
+  const mimeType = asset.mimeType?.trim() || imageMimeTypeFromName(name);
   if (!/^image\//i.test(mimeType)) {
     throw new Error('请选择图片文件');
   }
-  if (asset.size && asset.size > MAX_REPLY_IMAGE_UPLOAD_BYTES) {
-    throw new Error('图片不能超过 20MB');
+  if (asset.size !== undefined && (!Number.isSafeInteger(asset.size) || asset.size <= 0))
+    throw new Error('图片文件为空或无法读取');
+  if (asset.size !== undefined && asset.size > maxBytes) {
+    throw new Error(`图片不能超过 ${Number((maxBytes / 1024 / 1024).toFixed(2))}MB`);
   }
   return {
     uri,
-    name,
+    name: name || 'image.jpg',
     mimeType,
     ...(asset.size ? { size: asset.size } : {})
   };
@@ -71,23 +77,11 @@ function fileNameFromUri(uri: string) {
 }
 
 function imageMimeTypeFromName(name: string) {
-  const extension = name.split('.').pop()?.toLowerCase();
-  if (extension === 'jpg' || extension === 'jpeg') {
-    return 'image/jpeg';
-  }
-  if (extension === 'png') {
-    return 'image/png';
-  }
-  if (extension === 'webp') {
-    return 'image/webp';
-  }
-  if (extension === 'gif') {
-    return 'image/gif';
-  }
-  if (extension === 'avif') {
-    return 'image/avif';
-  }
-  return 'image/jpeg';
+  const extension = topicAttachmentExtension(name);
+  if (extension === 'jpg' || extension === 'jpeg') return 'image/jpeg';
+  if (extension === 'svg') return 'image/svg+xml';
+  if (extension === 'tif') return 'image/tiff';
+  return /^(?:png|apng|webp|gif|avif|heic|heif|bmp|tiff|jxl)$/.test(extension) ? `image/${extension}` : '';
 }
 
 function safeImageAlt(name: string) {

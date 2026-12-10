@@ -4,8 +4,10 @@ import { openDatabaseAsync, type SQLiteDatabase } from 'expo-sqlite';
 import {
   createEmptyReaderData,
   mergeReaderData,
+  privateReaderTopicKeys,
+  readerDataVersion,
   sanitizeReaderSettings,
-  validateStoredReaderData,
+  readStoredReaderSnapshot,
   type ReaderData,
   type ReaderSettings
 } from '@/domain/reader/readerData';
@@ -17,6 +19,7 @@ import {
 } from '@/domain/reader/readerRecordState';
 import type { Topic } from '@/domain/forum/models';
 import { isRecord } from '@/domain/forum/html';
+import { normalizeContentSourcePreferences } from '@/domain/reader/contentSourcePreferences';
 import { createTrace, finishDiagnosticTrace } from '@/platform/diagnostics/diagnostics';
 import { normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
 import { recordStartupPhase } from '@/platform/diagnostics/startupTiming';
@@ -115,7 +118,7 @@ async function boundedLegacyIo<T>(operation: Promise<T>): Promise<T> {
   }
 }
 
-async function readLegacySettings(): Promise<ReaderSettings | null> {
+async function readLegacySettings() {
   const trace = createTrace('reader-data', 'load-settings');
   const raw = await boundedLegacyIo(AsyncStorage.getItem('reader-settings')).catch((error) => {
     finishDiagnosticTrace(trace, 'failure', { reason: normalizeDiagnosticReason(error) });
@@ -127,7 +130,7 @@ async function readLegacySettings(): Promise<ReaderSettings | null> {
     finishDiagnosticTrace(trace, valid ? 'success' : raw === null ? 'noop' : 'partial', {
       state: valid ? 'restored' : raw === null ? 'missing' : 'fallback'
     });
-    return valid ? sanitizeReaderSettings(parsed) : null;
+    return valid ? parsed : null;
   } catch (error) {
     finishDiagnosticTrace(trace, 'partial', { state: 'fallback', reason: normalizeDiagnosticReason(error) });
     return null;
@@ -170,14 +173,31 @@ async function truncateReaderWal(db: SQLiteDatabase) {
   if (result?.busy !== 0 || result.checkpointed !== result.log) throw new Error('本机私信清理尚未完成 WAL 截断。');
 }
 
-async function cleanupPrivateRecords(db: SQLiteDatabase, userVersion: number) {
-  if (userVersion >= READER_DATABASE_VERSION) return;
-  await transaction(db, true, async () => {
-    const cleanup = await validatePrivateReaderCleanupInput(db);
-    await removePrivateReaderRecords(db, cleanup);
-  });
+async function readPendingLegacyPrivateKeys() {
+  const raw = await boundedLegacyIo(AsyncStorage.getItem('reader-data'));
+  if (raw === null) return;
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch (error) {
+    // An earlier explicit recovery can leave malformed JSON awaiting removal.
+    if (error instanceof SyntaxError) return;
+    throw error;
+  }
+  if (isRecord(value) && value.version === readerDataVersion) return privateReaderTopicKeys(value);
+}
+
+async function removeKnownPrivateRows(db: SQLiteDatabase, knownPrivateKeys?: ReadonlySet<string>) {
+  const cleanup = await validatePrivateReaderCleanupInput(db, knownPrivateKeys);
+  await removePrivateReaderRecords(db, cleanup);
+  return cleanup.privateKeys;
+}
+
+async function finishPrivateReaderCleanup(db: SQLiteDatabase, userVersion: number, cleanedKeys: readonly string[]) {
   // Older schemas may still contain private bytes after logical deletion or an interrupted scrub.
-  await withTemporaryDatabase((fresh) => transaction(fresh, false, () => verifyPrivateReaderCleanup(fresh)));
+  await withTemporaryDatabase((fresh) =>
+    transaction(fresh, false, () => verifyPrivateReaderCleanup(fresh, new Set(cleanedKeys)))
+  );
   await db.execAsync('VACUUM');
   await truncateReaderWal(db);
   await db.execAsync(`PRAGMA user_version = ${READER_DATABASE_VERSION}`);
@@ -187,6 +207,12 @@ async function cleanupPrivateRecords(db: SQLiteDatabase, userVersion: number) {
     await db.execAsync(`PRAGMA user_version = ${userVersion}`);
     throw error;
   }
+}
+
+async function cleanupPrivateRecords(db: SQLiteDatabase, userVersion: number, knownPrivateKeys?: ReadonlySet<string>) {
+  if (userVersion >= READER_DATABASE_VERSION && !knownPrivateKeys?.size) return;
+  const cleanedKeys = await transaction(db, true, () => removeKnownPrivateRows(db, knownPrivateKeys));
+  await finishPrivateReaderCleanup(db, userVersion, cleanedKeys);
 }
 
 async function verifyCommitted(expected?: ReaderData | Pick<ReaderData, 'settings'>) {
@@ -203,22 +229,25 @@ async function verifyCommitted(expected?: ReaderData | Pick<ReaderData, 'setting
   );
 }
 
-async function readLegacySnapshot(recoverMalformedJson = false): Promise<ReaderData> {
+async function readLegacySnapshot(recoverMalformedJson = false) {
   const [raw, settings] = await Promise.all([
     boundedLegacyIo(AsyncStorage.getItem('reader-data')),
     readLegacySettings()
   ]);
-  let data = createEmptyReaderData();
+  let value: unknown = createEmptyReaderData();
   if (raw !== null) {
     try {
-      data = validateStoredReaderData(JSON.parse(raw));
+      value = JSON.parse(raw);
     } catch (error) {
       // Only explicit recovery can replace unparseable JSON. A failed read or unknown schema must be retried intact.
       if (!recoverMalformedJson || !(error instanceof SyntaxError)) throw error;
     }
   }
-  data.settings = settings ?? { ...data.settings, contentSources: createEmptyReaderData().settings.contentSources };
-  return data;
+  const snapshot = readStoredReaderSnapshot(value);
+  snapshot.data.settings = settings
+    ? sanitizeReaderSettings(settings)
+    : { ...snapshot.data.settings, contentSources: createEmptyReaderData().settings.contentSources };
+  return snapshot;
 }
 
 async function initializeDatabase() {
@@ -226,13 +255,16 @@ async function initializeDatabase() {
   try {
     const meta = await readReaderMeta(db);
     if (meta && !['ready', 'cleanup_pending'].includes(meta.status)) throw new Error('本机资料状态不完整，未重置。');
-    if (meta) await cleanupPrivateRecords(db, userVersion);
+    if (meta) {
+      const knownPrivateKeys = meta.status === 'cleanup_pending' ? await readPendingLegacyPrivateKeys() : undefined;
+      await cleanupPrivateRecords(db, userVersion, knownPrivateKeys);
+    }
     if (!meta) {
       const started = performance.now();
       const trace = createTrace('reader-data', 'migrate');
       try {
         // Migration has no total timeout: a large but valid transaction must finish.
-        const data = await readLegacySnapshot();
+        const { data } = await readLegacySnapshot();
         await transaction(db, true, async () => {
           const writer = await ReaderTransaction.initialize(db, data.settings);
           await writer.seed(data);
@@ -341,44 +373,52 @@ export function exportReaderDataBackup() {
   });
 }
 
-function mergeBackup(
+async function mergeBackup(
   db: SQLiteDatabase,
   parsed: ReturnType<typeof parseReaderBackupJson>,
-  recovery?: { legacy: ReaderData | undefined }
+  cold?: { legacy?: ReturnType<typeof readStoredReaderSnapshot>; userVersion: number }
 ) {
-  return transaction(db, true, async () => {
+  const result = await transaction(db, true, async () => {
     const meta = await readReaderMeta(db);
-    const stored = meta && (recovery || parsed.kind !== 'settings') ? await readVerifiedSnapshot(db) : undefined;
-    const current = stored?.data ?? recovery?.legacy;
+    const pendingPrivateKeys = meta?.status === 'cleanup_pending' ? await readPendingLegacyPrivateKeys() : undefined;
+    const userVersion = cold?.userVersion ?? READER_DATABASE_VERSION;
+    const scrubVersion = userVersion < READER_DATABASE_VERSION || pendingPrivateKeys?.size ? userVersion : undefined;
+    // Keep the old privacy markers until this same transaction can commit the merged records.
+    const cleanedKeys = meta && scrubVersion !== undefined ? await removeKnownPrivateRows(db, pendingPrivateKeys) : [];
+    const stored = meta && (cold || parsed.kind !== 'settings') ? await readVerifiedSnapshot(db) : undefined;
+    const current = stored?.data ?? cold?.legacy?.data;
     if (meta && parsed.kind === 'settings') {
       const settings = { ...(current?.settings ?? parseStoredReaderSettings(meta.settings)), ...parsed.settings };
       const writer = await ReaderTransaction.open(db);
       writer.setSettings(settings);
       await writer.finish();
-      return { state: await readReaderBootstrap(db), merged: { settings } };
+      return { state: await readReaderBootstrap(db), merged: { settings }, scrubVersion, cleanedKeys };
     }
     if (!current) throw new Error('本机资料尚未完成迁移。');
-    const merged = mergeReaderData(current, parsed);
+    const knownLocalKeys = new Set(stored?.privateTopicKeys ?? cold?.legacy?.privateTopicKeys);
+    for (const key of cleanedKeys) knownLocalKeys.add(key);
+    const merged = mergeReaderData(current, parsed, knownLocalKeys);
     const writer = meta ? await ReaderTransaction.open(db) : await ReaderTransaction.initialize(db, merged.settings);
     if (stored) await writer.writeSnapshot(merged, stored.rows);
     else await writer.seed(merged);
     await writer.finish(meta ? undefined : utf8ByteLength(JSON.stringify(current)));
-    return { state: await readReaderBootstrap(db), merged };
+    return { state: await readReaderBootstrap(db), merged, scrubVersion, cleanedKeys };
   });
+  if (cold) await verifyCommitted(result.merged);
+  if (result.scrubVersion !== undefined) await finishPrivateReaderCleanup(db, result.scrubVersion, result.cleanedKeys);
+  return result.state;
 }
 
-async function recoverBackup(parsed: ReturnType<typeof parseReaderBackupJson>) {
+async function importColdBackup(parsed: ReturnType<typeof parseReaderBackupJson>, recovery: boolean) {
   // This branch owns the connection until committed readback and cleanup permit retention.
   const { db, userVersion } = await connect();
   try {
     const meta = await readReaderMeta(db);
     if (meta && !['ready', 'cleanup_pending'].includes(meta.status)) throw new Error('本机资料状态不完整，未重置。');
-    if (meta) await cleanupPrivateRecords(db, userVersion);
-    const legacy = meta ? undefined : await readLegacySnapshot(true);
-    const { state, merged } = await mergeBackup(db, parsed, { legacy });
-    await verifyCommitted(merged);
-    if (!meta && userVersion < READER_DATABASE_VERSION) await cleanupPrivateRecords(db, userVersion);
-    await cleanupLegacy(db);
+    const needsRecovery = recovery || meta?.status !== 'ready' || userVersion < READER_DATABASE_VERSION;
+    const legacy = meta ? undefined : await readLegacySnapshot(recovery);
+    const state = await mergeBackup(db, parsed, needsRecovery ? { legacy, userVersion } : undefined);
+    if (!meta || meta.status === 'cleanup_pending') await cleanupLegacy(db);
     retainDatabase(db);
     return state;
   } catch (error) {
@@ -389,9 +429,10 @@ async function recoverBackup(parsed: ReturnType<typeof parseReaderBackupJson>) {
 export function importReaderDataBackup(json: string, recovery = false) {
   const parsed = parseReaderBackupJson(json);
   return enqueue(async () => {
+    assertUsable();
     // Explicit recovery may replace unreadable legacy data, never a corrupt committed database.
-    if (recovery && connection.kind === 'cold') return recoverBackup(parsed);
-    return (await mergeBackup(await database(), parsed)).state;
+    if (connection.kind === 'retained') return mergeBackup(connection.db, parsed);
+    return importColdBackup(parsed, recovery);
   });
 }
 
@@ -402,7 +443,12 @@ async function readSettings(db: SQLiteDatabase) {
     if (!['ready', 'cleanup_pending'].includes(meta.status)) throw new Error('本机资料状态不完整。');
     return parseStoredReaderSettings(meta.settings);
   }
-  return (await readLegacySettings()) ?? createEmptyReaderData().settings;
+  const legacy = await readLegacySettings();
+  // Before migration commits, only a saved source preference authorizes background access.
+  return {
+    ...sanitizeReaderSettings(legacy),
+    contentSources: normalizeContentSourcePreferences(legacy?.contentSources, false)
+  };
 }
 
 export function loadReaderSettings() {

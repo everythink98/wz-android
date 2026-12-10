@@ -136,6 +136,19 @@ describe('compatible remote image sources', () => {
     );
   });
 
+  it('passes a namespace-qualified SVG to the native XML validator with its bytes intact', async () => {
+    const svg =
+      '\uFEFF<?xml version="1.0"?><s:svg xmlns:s="http://www.w3.org/2000/svg"><s:rect width="3" height="2"/></s:svg>';
+    const renderPoster = vi.fn(async () => poster(3, 2, 'file:///cache/qualified.png'));
+    const artifact = await recoverCompatibleSvgArtifact(
+      { uri: 'https://images.example.com/qualified.svg' },
+      { fetcher: async () => new Response(svg, { headers: { 'content-type': 'image/svg+xml' } }), renderPoster }
+    );
+    const encoded = Buffer.from(svg).toString('base64');
+    expect(renderPoster).toHaveBeenCalledWith(encoded, expect.any(String), expect.any(Number));
+    expect(artifact?.documentDataUri).toBe(`data:image/svg+xml;base64,${encoded}`);
+  });
+
   it('single-flights poster rendering and reuses the cached artifact with managed request headers intact', async () => {
     const source = {
       headers: {

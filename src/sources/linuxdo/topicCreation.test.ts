@@ -7,9 +7,14 @@ vi.mock('expo-secure-store', () => ({
 import { emptyTopicDraft, type CreateTopicInput } from '@/domain/forum/topicComposer';
 import { createLinuxDoTopic, loadLinuxDoTopicCreationContext, searchLinuxDoTopicTags } from './topicCreation';
 
+function withResponseUrl(response: Response, url: string) {
+  Object.defineProperty(response, 'url', { value: url, configurable: true });
+  return response;
+}
+
 it('routes an explicit current-session logout from topic rule discovery to account recheck', async () => {
   const fetcher = async (url: string) =>
-    url.endsWith('/session/current.json') ? new Response('', { status: 404 }) : Response.json({});
+    url.endsWith('/session/current.json') ? new Response('', { status: 404 }) : withResponseUrl(Response.json({}), url);
   await expect(loadLinuxDoTopicCreationContext({ fetcher, userAgent: 'test' })).rejects.toMatchObject({
     reason: 'account-recheck-required',
     accountEvidence: 'session-404'
@@ -44,16 +49,19 @@ describe('linux.do topic creation', () => {
       site_description: 'Preserve &quot; and &amp; within script JSON'
     };
     const fetcher = vi.fn(async (url: string) =>
-      url.endsWith('/latest')
-        ? new Response(
-            `<html><title>LINUX DO</title><script id="data-preloaded" type="application/json">${JSON.stringify({ siteSettings: JSON.stringify(settings) })}</script><script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script></html>`,
-            { headers: { 'Content-Type': 'text/html' } }
-          )
-        : Response.json(
-            url.endsWith('/site.json')
-              ? { categories: [{ id: 4, name: '技术', permission: 1 }] }
-              : { current_user: { id: 1, trust_level: 2 } }
-          )
+      withResponseUrl(
+        url.endsWith('/latest')
+          ? new Response(
+              `<html><title>LINUX DO</title><script id="data-preloaded" type="application/json">${JSON.stringify({ siteSettings: JSON.stringify(settings) })}</script><script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script></html>`,
+              { headers: { 'Content-Type': 'text/html' } }
+            )
+          : Response.json(
+              url.endsWith('/site.json')
+                ? { categories: [{ id: 4, name: '技术', permission: 1 }] }
+                : { current_user: { id: 1, trust_level: 2 } }
+            ),
+        url
+      )
     );
     await expect(loadLinuxDoTopicCreationContext({ fetcher, userAgent: 'test' })).resolves.toMatchObject({
       titleMin: 6,
@@ -128,26 +136,29 @@ describe('linux.do topic creation', () => {
       .replace(/&/g, '&amp;')
       .replace(/"/g, '&quot;');
     const fetcher = vi.fn(async (url: string) => {
-      if (url.endsWith('/latest')) return new Response(`<div data-preloaded="${preload}"></div>`);
-      return new Response(
-        JSON.stringify(
-          url.endsWith('/site.json')
-            ? {
-                can_create_tag: true,
-                categories: [
-                  { id: 4, name: '技术', permission: 1, topic_template: '模板', minimum_required_tags: 1 },
-                  { id: 49, name: '公告', permission: null },
-                  { id: 50, name: '仅回帖', permission: 2 },
-                  { id: 51, name: '只读', permission: 3 },
-                  { id: 52, name: '省略权限' }
-                ],
-                groups: [
-                  { id: 1, name: 'everyone' },
-                  { id: 2, name: 'trust_level_1' }
-                ]
-              }
-            : { current_user: { id: 1, trust_level: 2, can_create_topic: true, can_create_poll: true } }
-        )
+      if (url.endsWith('/latest')) return withResponseUrl(new Response(`<div data-preloaded="${preload}"></div>`), url);
+      return withResponseUrl(
+        new Response(
+          JSON.stringify(
+            url.endsWith('/site.json')
+              ? {
+                  can_create_tag: true,
+                  categories: [
+                    { id: 4, name: '技术', permission: 1, topic_template: '模板', minimum_required_tags: 1 },
+                    { id: 49, name: '公告', permission: null },
+                    { id: 50, name: '仅回帖', permission: 2 },
+                    { id: 51, name: '只读', permission: 3 },
+                    { id: 52, name: '省略权限' }
+                  ],
+                  groups: [
+                    { id: 1, name: 'everyone' },
+                    { id: 2, name: 'trust_level_1' }
+                  ]
+                }
+              : { current_user: { id: 1, trust_level: 2, can_create_topic: true, can_create_poll: true } }
+          )
+        ),
+        url
       );
     });
     expect(await loadLinuxDoTopicCreationContext({ fetcher, userAgent: 'test' })).toMatchObject({
@@ -216,7 +227,7 @@ describe('linux.do topic creation', () => {
     );
     expect(await createLinuxDoTopic({ input: input(), fetcher, userAgent: 'test' })).toMatchObject({
       status: 'posted',
-      topic: { id: '12', author: '山月', authorId: 'alice' }
+      topic: { id: '12', author: '山月', authorId: 'alice', createdAt: '' }
     });
     const [url, init] = fetcher.mock.calls[1]!;
     expect(url).toBe('https://linux.do/posts');

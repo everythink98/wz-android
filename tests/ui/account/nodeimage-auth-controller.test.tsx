@@ -49,7 +49,7 @@ async function createControllerHarness(
     session: nodeSeekSession()
   }));
   const notify = jest.fn();
-  const prepareSurfaceOpen = jest.fn();
+  const prepareSurfaceOpen = jest.fn<() => boolean | void>();
   let runtime: SessionRuntimeSnapshot = {
     source: 'nodeseek' as const,
     authenticated: true,

@@ -467,9 +467,176 @@ select:focus-visible {
   color: var(--muted);
   vertical-align: middle;
 }
+.composer-inline-upload {
+  gap: 12px;
+  width: min(100%, 32rem);
+  margin-block: 4px;
+  padding: 6px 8px 6px 12px;
+  background: var(--surface-2);
+  color: var(--ink);
+  font:
+    500 calc(13px * var(--ui-font-scale)) / 1.45 system-ui,
+    sans-serif;
+  white-space: normal;
+}
 .composer-image-feedback:disabled {
   color: var(--muted);
   opacity: 1;
+}
+
+.yaohuo-ubb p {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.yaohuo-mention-card {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35em;
+  max-width: 100%;
+  padding: 0.12em 0.45em;
+  border: 1px solid var(--line);
+  border-radius: 0.45em;
+  background: var(--surface-2);
+  vertical-align: baseline;
+  overflow-wrap: anywhere;
+}
+
+.yaohuo-image-card,
+.yaohuo-video-card {
+  display: inline-block;
+  max-width: 100%;
+  margin-block: 4px;
+  border-radius: var(--reader-radius-content);
+  vertical-align: middle;
+  box-sizing: border-box;
+}
+
+.yaohuo-ubb p > .yaohuo-image-card:only-child {
+  display: block;
+  width: fit-content;
+}
+
+.yaohuo-image-card > img,
+.yaohuo-video-card > img {
+  margin: 0;
+  max-height: clamp(120px, 42vh, 280px);
+  object-fit: contain;
+}
+
+.yaohuo-reply-runtime .yaohuo-image-card > img {
+  max-height: none;
+}
+
+.yaohuo-ubb img[hidden],
+.yaohuo-image-card > [hidden] {
+  display: none;
+}
+
+.yaohuo-preview-status {
+  display: inline-block;
+  padding: 8px 12px;
+  color: var(--muted);
+  border: 1px solid var(--line);
+  border-radius: var(--reader-radius-content);
+}
+
+.yaohuo-inline-expression > img {
+  display: inline-block;
+  max-width: 2em;
+  max-height: 1.6em;
+  margin: 0;
+  border-radius: 0;
+  vertical-align: middle;
+}
+
+.yaohuo-reply-runtime .yaohuo-inline-expression > img {
+  height: clamp(44px, 3.2em, 64px);
+  max-width: min(100%, 6em);
+  max-height: none;
+  object-fit: contain;
+}
+
+.yaohuo-video-card {
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+}
+
+.yaohuo-video-label,
+.yaohuo-video-card > small {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
+.yaohuo-video-label {
+  font-weight: 600;
+}
+
+.yaohuo-video-card > small {
+  color: var(--muted);
+}
+
+.yaohuo-video-card > img:not([hidden]) {
+  margin-bottom: 6px;
+}
+
+.yaohuo-ubb .ProseMirror-selectednode {
+  outline: 2px solid var(--primary);
+}
+
+.yaohuo-panel-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.composer-upload-content {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: grid;
+  gap: 6px;
+  overflow-wrap: anywhere;
+}
+
+.composer-image-upload progress {
+  width: 4em;
+  margin-inline: 0.45em;
+}
+
+.composer-image-upload button {
+  color: inherit;
+  font: inherit;
+}
+
+.composer-inline-upload progress {
+  display: block;
+  width: 100%;
+  height: 5px;
+  margin: 0;
+  accent-color: var(--primary);
+}
+
+.composer-inline-upload button {
+  flex: none;
+  min-height: 48px;
+  min-width: 48px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: var(--reader-radius-content);
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  white-space: nowrap;
+}
+
+.composer-inline-upload button:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: -2px;
+}
+
+.composer-inline-upload button:disabled {
+  color: var(--muted);
 }
 .composer-image.ProseMirror-selectednode {
   outline: 2px solid var(--primary);
@@ -643,6 +810,9 @@ select:focus-visible {
   caret-color: var(--primary);
   line-height: 1.6;
 }
+.source-pane .cm-placeholder {
+  color: var(--muted);
+}
 .loading {
   position: absolute;
   z-index: 30;
@@ -662,6 +832,99 @@ select:focus-visible {
   max-height: 60%;
   border-top: 1px solid var(--line);
   background: var(--surface);
+}
+
+.yaohuo-reply-runtime > .builder-backdrop {
+  flex: 0 1 auto;
+  max-height: 58%;
+}
+
+.yaohuo-reply-runtime:has(> .builder-backdrop) > :is(.editor-pane, .source-pane) {
+  flex-basis: 0;
+}
+
+.yaohuo-reply-runtime > .builder-backdrop:is(:has(.yaohuo-link-fields), [data-floating-expressions]) {
+  position: absolute;
+  inset: auto 12px 8px;
+  max-width: 32rem;
+  max-height: calc(100% - 16px);
+  margin-inline: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--reader-radius-content);
+  box-shadow: 0 4px 16px rgb(0 0 0 / 14%);
+  overflow: hidden;
+}
+
+.builder-backdrop[data-floating-expressions] {
+  height: min(24rem, calc(100% - 56px));
+}
+
+.builder-backdrop[data-floating-expressions] .builder-body {
+  min-height: 0;
+  overflow: hidden;
+}
+
+.builder-backdrop[data-floating-expressions] .expression-grid {
+  min-height: 0;
+  grid-template-columns: repeat(auto-fill, minmax(56px, 1fr));
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+}
+
+.builder-backdrop[data-floating-expressions] .expression-grid .tiptap-button {
+  min-height: 64px;
+}
+
+.builder-backdrop[data-floating-expressions] .expression-grid img {
+  width: min(100%, 46px);
+  height: 46px;
+}
+
+.yaohuo-reply-runtime .builder-body:has(> .yaohuo-link-fields) {
+  scrollbar-width: none;
+}
+
+.yaohuo-reply-runtime .builder-body:has(> .yaohuo-link-fields) > .yaohuo-panel-actions {
+  display: none;
+}
+
+.yaohuo-reply-runtime .yaohuo-link-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+}
+
+.yaohuo-reply-runtime .yaohuo-link-fields[data-video='true'] {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.yaohuo-reply-runtime .yaohuo-link-fields[data-video='true'] > button {
+  grid-column: 1 / -1;
+  justify-self: end;
+}
+
+.yaohuo-reply-runtime .yaohuo-link-fields > [role='alert'] {
+  grid-column: 1 / -1;
+  margin: 0;
+  color: var(--danger);
+}
+
+@media (max-height: 240px) {
+  .yaohuo-reply-runtime > .builder-backdrop,
+  .yaohuo-reply-runtime > .builder-backdrop:is(:has(.yaohuo-link-fields), [data-floating-expressions]) {
+    position: absolute;
+    inset: auto 0 0;
+    max-height: 100%;
+  }
+  .yaohuo-reply-runtime .builder-panel.tiptap-card {
+    display: block;
+    overflow-y: auto;
+  }
+  .yaohuo-reply-runtime .builder-backdrop[data-floating-expressions] {
+    height: auto;
+  }
 }
 
 .table-context-toolbar {
@@ -1081,6 +1344,10 @@ select:focus-visible {
 .emoji-grid img {
   width: 32px;
   height: 32px;
+}
+.yaohuo-face-grid .tiptap-button[data-active-state='on'] {
+  background: var(--primary-soft);
+  box-shadow: inset 0 0 0 2px var(--primary);
 }
 .expression-load-more.tiptap-button {
   width: 100%;

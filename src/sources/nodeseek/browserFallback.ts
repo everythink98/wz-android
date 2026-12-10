@@ -55,11 +55,20 @@ export function isNodeSeekBrowserRequestPair(input: string, initialRequestUrl: s
 }
 
 async function fetchNodeSeekDirectly(defaultFetcher: Fetcher, input: string, init?: RequestInit) {
-  return withAbortableTimeout((signal) => defaultFetcher(input, { ...init, signal }), {
-    signal: init?.signal,
-    timeoutMs: NODESEEK_DIRECT_FETCH_TIMEOUT_MS,
-    timeoutError: () => new Error(NODESEEK_DIRECT_FETCH_TIMEOUT_MESSAGE)
-  });
+  return withAbortableTimeout(
+    async (signal) => {
+      const response = await defaultFetcher(input, { ...init, signal });
+      const inspectHtml = canContainCloudflareChallengePage(response.headers);
+      const text = inspectHtml ? await response.clone().text() : '';
+      const document = inspectHtml ? parseNodeSeekPageDocument(text, response) : undefined;
+      return { response, text, document };
+    },
+    {
+      signal: init?.signal,
+      timeoutMs: NODESEEK_DIRECT_FETCH_TIMEOUT_MS,
+      timeoutError: () => new Error(NODESEEK_DIRECT_FETCH_TIMEOUT_MESSAGE)
+    }
+  );
 }
 
 async function fetchNodeSeekThroughWebView(
@@ -214,14 +223,13 @@ export function createNodeSeekWebViewFallbackFetcher({
     if (!isNodeSeekRequestUrl(url)) {
       return defaultFetcher(input, init);
     }
+    if (!isIdempotentRead) return defaultFetcher(input, init);
     const requestStartGeneration = readNetworkRuntimeGeneration();
-    let response: Response;
+    let direct: Awaited<ReturnType<typeof fetchNodeSeekDirectly>>;
     try {
-      response = isIdempotentRead
-        ? await fetchNodeSeekDirectly(defaultFetcher, url, init)
-        : await defaultFetcher(input, init);
+      direct = await fetchNodeSeekDirectly(defaultFetcher, url, init);
     } catch (error) {
-      if (isIdempotentRead && !init?.signal?.aborted && allowWebViewFallback(url)) {
+      if (!init?.signal?.aborted && allowWebViewFallback(url)) {
         const diagnosticReason = normalizeDiagnosticReason(error);
         const reason = diagnosticReason === 'unknown' ? 'network_error' : diagnosticReason;
         const fallbackResponse = await fetchNodeSeekThroughWebView(webViewFetcher, url, init, reason);
@@ -239,12 +247,9 @@ export function createNodeSeekWebViewFallbackFetcher({
       }
       throw error;
     }
-    if (!isIdempotentRead) return response;
+    const { response, text, document } = direct;
     const useBrowser = (reason: DiagnosticReason, directStatus: number) =>
       fetchNodeSeekThroughWebView(webViewFetcher, url, init, reason, directStatus);
-    const canContainChallengePage = canContainCloudflareChallengePage(response.headers);
-    const text = canContainChallengePage ? await response.clone().text() : '';
-    const document = canContainChallengePage ? parseNodeSeekPageDocument(text, response) : undefined;
     if (isNodeSeekChallengeResponse(response, text, url, document)) {
       return allowWebViewFallback(url) ? useBrowser('verification_required', response.status) : response;
     }

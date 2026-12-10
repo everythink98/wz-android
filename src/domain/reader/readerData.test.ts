@@ -13,6 +13,7 @@ import {
   sanitizeReaderSettings,
   topicKey,
   userKey,
+  userSummary,
   validateStoredReaderData
 } from './readerData';
 import type { Topic, UserProfile } from '@/domain/forum/models';
@@ -321,6 +322,19 @@ describe('Android reader data helpers', () => {
   it('never creates a NodeSeek followed-user key from a username', () => {
     expect(() => userKey({ source: 'nodeseek', id: 'xy' })).toThrow('NodeSeek 用户 ID 必须是数字');
     expect(userKey({ source: 'nodeseek', id: '8052' })).toBe('nodeseek:8052');
+  });
+
+  it('keeps a Yaohuo nickname distinct from the account id and copied author name', () => {
+    const saved = userSummary({
+      source: 'yaohuo',
+      id: '7',
+      username: '7',
+      displayName: '今天不下雨',
+      url: '/bbs/userinfo.aspx?touserid=7',
+      topics: [{ ...topic, source: 'yaohuo', author: '动态规划' }]
+    });
+    expect(saved.displayName).toBe('今天不下雨');
+    expect(saved.topics[0]?.author).toBe('动态规划');
   });
 
   it('drops polluted yaohuo followed user display names during sanitizing', () => {

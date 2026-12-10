@@ -20,6 +20,7 @@ import { ReplyComposerSheet } from '@/features/topic/components/ReplyComposerShe
 import { createTopicStyles } from '@/features/topic/styles';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { projectTestAccountSessions, testAccountUser } from '../helpers/accountSessions';
+import { mockUploadReceipt, mockYaohuoUploadCapability } from '../helpers/uploadReceipt';
 
 export type ComposerOutcome = 'success' | 'network-error' | 'rejected' | 'unconfirmed' | 'refresh-error';
 export type ComposerEntry = 'reply' | 'floor' | 'edit' | 'message';
@@ -88,6 +89,10 @@ export function createComposerTransport(
     fetcher: (async (input, init) => {
       const url = new URL(input);
       const method = init?.method || 'GET';
+      if (allowUploads && method === 'OPTIONS' && url.href === 'https://aapi.helioho.st/upload.php') {
+        prepareRequestToSend(init);
+        return mockYaohuoUploadCapability(url.href);
+      }
       if (
         allowUploads &&
         method === 'POST' &&
@@ -99,12 +104,13 @@ export function createComposerTransport(
         await transport.respond(init?.signal);
         transport.uploads++;
         transport.onChange();
-        return new Response(
-          JSON.stringify(
+        return mockUploadReceipt(
+          Response.json(
             url.href === 'https://aapi.helioho.st/upload.php'
               ? { code: 200, data: { url: 'https://example.invalid/composer-proof.png' } }
               : { url: 'https://example.invalid/composer-proof.png' }
-          )
+          ),
+          url.href
         );
       }
       if (url.origin === 'https://linux.do' && url.pathname === '/session/csrf' && method === 'GET')
@@ -124,8 +130,41 @@ export function createComposerTransport(
       }
       if (url.origin === 'https://www.yaohuo.me' && url.pathname === '/bbs-42.html' && method === 'GET')
         return new Response(
-          '<form action="/bbs/book_re.aspx" method="post"><input type="hidden" name="id" value="42"><input type="hidden" name="classid" value="177"><input type="hidden" name="__CSRFToken" value="synthetic-csrf"><textarea name="content"></textarea></form>'
+          '<form action="/bbs/book_re.aspx" method="post"><input type="hidden" name="id" value="42"><input type="hidden" name="classid" value="177"><input type="hidden" name="__CSRFToken" value="synthetic-csrf"><label><input name="sendmsg" type="checkbox" value="1">通知楼主</label><textarea name="content"></textarea></form><a href="/bbs/book_re_addfile.aspx?action=class&amp;siteid=1000&amp;id=42">文件回复</a>'
         );
+      if (url.origin === 'https://www.yaohuo.me' && url.pathname === '/bbs/book_re_addfile.aspx' && method === 'GET')
+        return new Response(`
+          <form id="uploadForm" method="post" action="/bbs/book_re_addfile.aspx" enctype="multipart/form-data">
+            <input type="hidden" name="action" value="gomod">
+            <input type="hidden" name="id" value="42">
+            <input type="hidden" name="classid" value="177">
+            <input type="hidden" name="siteid" value="1000">
+            <input type="hidden" name="request_id" value="synthetic-request">
+            <input type="hidden" name="__CSRFToken" value="synthetic-csrf">
+            <input type="hidden" name="num" value="1">
+            <textarea name="book_content" required></textarea>
+            <input type="file" id="multiFileSelect" accept=".txt,.jpg" multiple>
+          </form>
+        `);
+      if (url.origin === 'https://www.yaohuo.me' && url.pathname === '/bbs/book_re.aspx' && method === 'GET') {
+        if (url.searchParams.get('tofloor') === '2')
+          return new Response(
+            '<a class="replyicon" href="/bbs/book_re.aspx?classid=177&amp;id=42&amp;reply=2&amp;touserid=123">回</a>'
+          );
+        if (url.searchParams.get('reply') === '2' && url.searchParams.get('touserid') === '123')
+          return new Response(`
+            <form action="/bbs/book_re.aspx" method="post">
+              <input type="hidden" name="id" value="42">
+              <input type="hidden" name="classid" value="177">
+              <input type="hidden" name="reply" value="2">
+              <input type="hidden" name="touserid" value="123">
+              <input type="hidden" name="__CSRFToken" value="synthetic-csrf">
+              <select name="sendmsg2"><option value="1" selected>通知对方</option><option value="0">不予通知</option></select>
+              <label><input name="sendmsg" type="checkbox" value="1">通知楼主</label>
+              <textarea name="content"></textarea>
+            </form>
+          `);
+      }
       const allowed =
         (url.origin === 'https://www.nodeseek.com' &&
           ['/api/content/new-comment', '/api/content/edit-comment'].includes(url.pathname) &&
@@ -133,7 +172,9 @@ export function createComposerTransport(
         (url.origin === 'https://linux.do' &&
           ((url.pathname === '/posts.json' && method === 'POST') ||
             (url.pathname === '/posts/101.json' && method === 'PUT'))) ||
-        (url.origin === 'https://www.yaohuo.me' && url.pathname === '/bbs/book_re.aspx' && method === 'POST');
+        (url.origin === 'https://www.yaohuo.me' &&
+          ['/bbs/book_re.aspx', '/bbs/book_re_addfile.aspx'].includes(url.pathname) &&
+          method === 'POST');
       if (!allowed) throw new Error(`Unmatched mock request: ${method} ${url.origin}${url.pathname}`);
       requests.push({ path: url.pathname, method, body: String(init?.body || '') });
       transport.onChange();
@@ -328,6 +369,7 @@ export function TopicSubmissionFixture({
       </View>
       <ReplyComposerSheet
         actionBusy={actions.actionBusy}
+        mediaBusy={actions.replyFilePickerPending || actions.replyImageUploading}
         discourseEmojiUrls={{
           smile: 'https://linux.do/images/emoji/twitter/smile.png',
           heart: 'https://linux.do/images/emoji/twitter/heart.png'
@@ -335,6 +377,8 @@ export function TopicSubmissionFixture({
         intent={state.replyComposerIntent}
         replyContent={state.replyContent}
         replyFace={state.replyFace}
+        replyFiles={state.replyFiles}
+        replyNotifyAuthor={state.replyNotifyAuthor}
         source={source}
         topicId={topicId}
         styles={styles}
@@ -345,6 +389,9 @@ export function TopicSubmissionFixture({
         onReplyComposerOpenChange={commands.composer.toggle}
         onReplyContentChange={commands.composer.changeContent}
         onReplyFaceChange={commands.composer.changeFace}
+        onRemoveReplyFile={commands.composer.removeFile}
+        onPickReplyFiles={source === 'yaohuo' ? actions.pickReplyFiles : undefined}
+        onReplyNotifyAuthorChange={commands.composer.changeNotifyAuthor}
         onReplySnapshot={(snapshot) => {
           commands.composer.changeSnapshot(snapshot);
           if (
@@ -356,9 +403,8 @@ export function TopicSubmissionFixture({
             transport.release();
         }}
         onSubmitReply={actions.submitReply}
-        onUploadReplyImage={
-          source === 'linuxdo' || source === 'nodeseek' ? actions.uploadReplyImageMarkup : actions.uploadReplyImage
-        }
+        onUploadReplyImage={actions.uploadReplyImageMarkup}
+        onUploadReplyVideo={source === 'yaohuo' ? actions.uploadReplyVideoMarkup : undefined}
       />
     </View>
   );

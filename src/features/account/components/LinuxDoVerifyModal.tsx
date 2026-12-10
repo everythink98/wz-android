@@ -45,6 +45,7 @@ export function LinuxDoVerifyModal(props: Props) {
     checking,
     credentialFillPending,
     credentialSaved,
+    githubAuthMode = false,
     loginFormMode,
     linuxDoSession,
     linuxDoWebViewError,
@@ -110,7 +111,7 @@ export function LinuxDoVerifyModal(props: Props) {
     <LoginWebViewModal
       visible={showLinuxDoPanel}
       inline={props.inlineRecovery}
-      title={verifying ? 'linux.do 安全验证' : 'linux.do 登录'}
+      title={verifying ? 'linux.do 安全验证' : githubAuthMode ? '应用内 GitHub 登录' : 'linux.do 登录'}
       subtitle={
         recovery
           ? recovery.results.some(({ kind }) => kind === 'page')
@@ -118,14 +119,24 @@ export function LinuxDoVerifyModal(props: Props) {
             : '恢复阅读记录同步'
           : verifying
             ? ''
-            : linuxDoSession.summaryLabel
+            : githubAuthMode
+              ? '完成 GitHub 授权后将自动返回主站，支持切后台确认 2FA'
+              : linuxDoSession.summaryLabel
       }
       loading={web && !busy && !webViewBlockMessage && loadingLinuxDoPage}
-      loadingText={page.stage === 'returning' ? '正在返回主站…' : verifying ? '正在打开验证页面…' : '正在打开登录页面…'}
+      loadingText={
+        page.stage === 'returning'
+          ? '正在返回主站…'
+          : verifying
+            ? '正在打开验证页面…'
+            : githubAuthMode
+              ? '正在打开 GitHub 授权页面…'
+              : '正在打开登录页面…'
+      }
       error={web && !busy ? webViewBlockMessage || linuxDoWebViewError : ''}
       onClose={close}
       actions={
-        !recovery && page.stage === 'account' ? (
+        !recovery && !githubAuthMode && page.stage === 'account' ? (
           <>
             {credentialSaved ? (
               <LoginWebViewAction
@@ -257,7 +268,7 @@ export function LinuxDoVerifyModal(props: Props) {
           key={linuxDoWebViewKey}
           ref={linuxDoWebViewRef}
           source={page.webViewProps.source}
-          androidLayerType="software"
+          androidLayerType="hardware"
           javaScriptEnabled
           javaScriptCanOpenWindowsAutomatically={false}
           domStorageEnabled
@@ -265,7 +276,7 @@ export function LinuxDoVerifyModal(props: Props) {
           sharedCookiesEnabled
           thirdPartyCookiesEnabled
           setSupportMultipleWindows={false}
-          injectedJavaScript={LINUXDO_WEBVIEW_PROBE_SCRIPT}
+          injectedJavaScript={page.stage === 'challenge' ? LINUXDO_WEBVIEW_PROBE_SCRIPT : undefined}
           injectedJavaScriptBeforeContentLoaded={LINUXDO_SESSION_INIT_OBSERVER_SCRIPT}
           onLoadProgress={page.webViewProps.onLoadProgress}
           onMainFrameLoadStart={page.webViewProps.onMainFrameLoadStart}

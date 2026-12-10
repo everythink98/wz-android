@@ -27,6 +27,47 @@ function messageResponse(html: string) {
   return htmlResponse(html, 200, 'https://www.yaohuo.me/bbs/messagelist_add.aspx');
 }
 
+it.each([
+  { matches: true, action: '/bbs/book_re_del.aspx', accepted: true },
+  { matches: false, action: '/bbs/book_re_del.aspx', accepted: false },
+  { matches: true, action: 'https://[', accepted: false }
+])(
+  'settles a deletion confirmation with reply match $matches and action $action',
+  async ({ matches, action, accepted }) => {
+    const request = buildYaohuoDeleteReplyRequest({
+      deletePath: '/bbs/Book_re_del.aspx?action=go&id=42&classid=177&reid=9',
+      expectedTopicId: '42',
+      expectedReplyId: 9
+    });
+    const fields = {
+      action: 'godel',
+      id: '42',
+      reid: matches ? '9' : '99',
+      classid: '177',
+      __CSRFToken: 'test-form-value',
+      siteid: '1000',
+      page: '1',
+      lpage: '1',
+      ot: ''
+    };
+    const form =
+      `<form method="post" action="${action}">` +
+      Object.entries(fields)
+        .map(([name, value]) => '<input type="hidden" name="' + name + '" value="' + value + '">')
+        .join('') +
+      '<button type="button">返回</button><button type="submit">确定删除！</button></form>';
+    const read = vi.fn(async (url: string) => htmlResponse(form, 200, url));
+    const commit = vi.fn(async (url: string, init?: RequestInit) => {
+      expect(init?.method).toBe('POST');
+      expect(Object.fromEntries(new URLSearchParams(String(init?.body)))).toEqual(fields);
+      return htmlResponse('<div class="tip">删除成功</div>', 200, url);
+    });
+    const result = await runYaohuoAction({ request, fetcher: read, deleteReplyCommitFetcher: commit });
+    expect(commit).toHaveBeenCalledTimes(accepted ? 1 : 0);
+    expect(result.status).toBe(accepted ? 'confirmed' : 'unknown');
+  }
+);
+
 function replyForm(token = 'fresh-form-token', target?: { floor: number; userId: number }) {
   return `<form action="/bbs/book_re.aspx" method="post">
     <input name="id" value="123" type="hidden" />
@@ -42,6 +83,43 @@ function replyFetcher(html: string) {
     htmlResponse(init?.method === 'GET' ? replyForm() : html, 200, url)
   );
 }
+
+function fileReplyFetcher(changeForm: (html: string) => string = (html) => html) {
+  return vi.fn(async (url: string, init?: RequestInit) => {
+    if (init?.method === 'POST') return htmlResponse('<div class="tip">评论成功</div>', 200, url);
+    if (url.endsWith('/bbs-123.html'))
+      return htmlResponse(
+        `${replyForm()}<a href="/bbs/book_re_addfile.aspx?action=class&amp;siteid=1000&amp;id=123">文件回复</a>`,
+        200,
+        url
+      );
+    return htmlResponse(
+      changeForm(`
+      <form id="uploadForm" name="f" action="/bbs/book_re_addfile.aspx" method="post" enctype="multipart/form-data">
+        <input type="hidden" name="action" value="gomod">
+        <input type="hidden" name="classid" value="177">
+        <input type="hidden" name="siteid" value="1000">
+        <input type="hidden" name="lpage" value="2">
+        <input type="hidden" name="id" value="123">
+        <input type="hidden" name="request_id" value="fresh-request">
+        <input type="hidden" name="__CSRFToken" value="fresh-file-token">
+        <select name="face"><option value="">无表情</option><option value="淡定.gif">淡定</option></select>
+        <textarea name="book_content" required></textarea>
+        <input id="multiFileSelect" type="file" accept=".txt,.zip,.jpg,.doc,.wma" multiple>
+        <input type="hidden" name="num" value="1">
+        <button id="submitBtn" name="g" type="submit">回复</button>
+      </form>
+    `),
+      200,
+      url
+    );
+  });
+}
+
+const files = [
+  { uri: 'file:///draft.txt', name: 'draft.txt', mimeType: 'text/plain', size: 16 },
+  { uri: 'file:///draft.md', name: 'draft.md', mimeType: 'text/markdown', size: 8 }
+];
 
 function favoriteForm(token = 'fresh-fav-token', classId = '177') {
   return `<form class="fav-form" action="/bbs/Share.aspx" method="post">
@@ -71,6 +149,112 @@ function voteFetcher(html: string) {
 }
 
 describe('runYaohuoAction', () => {
+  it.each([
+    ['', ''],
+    [undefined, '淡定.gif']
+  ])(
+    'respects an explicit empty file reply face and keeps the upstream default when omitted',
+    async (face, expected) => {
+      const fetcher = fileReplyFetcher((html) => html.replace('value="淡定.gif"', 'value="淡定.gif" selected'));
+      const request = buildYaohuoReplyRequest({ topicId: 123, content: '回复', face, files });
+      await runYaohuoAction({ request, fetcher });
+      expect((fetcher.mock.calls[2]![1]!.body as FormData).get('face')).toBe(expected);
+    }
+  );
+
+  it('retains the caller user agent for the file form and POST and reports the credential stage', async () => {
+    const fetcher = fileReplyFetcher();
+    const events = captureDiagnosticEvents();
+    const trace = beginDiagnosticTrace('reply', 'submit');
+    const request = buildYaohuoReplyRequest({ topicId: 123, content: '回复', files });
+    await runYaohuoAction({
+      request: { ...request, path: '/bbs/Book_Re_AddFile.aspx', headers: { 'User-Agent': 'reader-agent' } },
+      fetcher,
+      trace
+    });
+    expect(fetcher.mock.calls.map(([, init]) => new Headers(init?.headers).get('user-agent'))).toEqual([
+      'reader-agent',
+      'reader-agent',
+      'reader-agent'
+    ]);
+    expect(events).toContainEqual(
+      expect.objectContaining({ phase: 'credential', source: 'yaohuo', hasReplyForm: true })
+    );
+  });
+
+  it.each([
+    ['/WapLogin.aspx?siteid=1000', true],
+    ['/bbs-123.html', false],
+    ['https://elsewhere.invalid/waplogin.aspx?siteid=1000', false]
+  ])('handles a held 302 to %s with one file reply POST', async (location, login) => {
+    const forms = fileReplyFetcher();
+    const fetcher = vi.fn(async (url: string, init?: RequestInit) =>
+      init?.method === 'POST' ? new Response(null, { status: 302, headers: { location } }) : forms(url, init)
+    );
+    const result = runYaohuoAction({
+      request: buildYaohuoReplyRequest({ topicId: 123, content: '回复', files }),
+      fetcher
+    });
+    if (login) await expect(result).rejects.toMatchObject({ loginRequired: true });
+    else await expect(result).resolves.toMatchObject({ status: 'unknown' });
+    expect(fetcher.mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'GET', 'POST']);
+  });
+  it('posts a file reply with the live file form, one multipart part and description per file', async () => {
+    const fetcher = fileReplyFetcher();
+    const result = await runYaohuoAction({
+      request: buildYaohuoReplyRequest({
+        topicId: 123,
+        classId: 177,
+        content: '第一行\n第二行',
+        face: '淡定.gif',
+        files
+      }),
+      fetcher
+    });
+    expect(result).toEqual({ status: 'confirmed', message: '评论成功' });
+    expect(fetcher.mock.calls.map(([url, init]) => [new URL(url).pathname, init?.method])).toEqual([
+      ['/bbs-123.html', 'GET'],
+      ['/bbs/book_re_addfile.aspx', 'GET'],
+      ['/bbs/book_re_addfile.aspx', 'POST']
+    ]);
+    const posted = fetcher.mock.calls[2]![1]!;
+    const body = posted.body as FormData;
+    expect(new Headers(posted.headers).has('content-type')).toBe(false);
+    expect(Object.fromEntries(body)).toMatchObject({
+      id: '123',
+      classid: '177',
+      siteid: '1000',
+      action: 'gomod',
+      lpage: '2',
+      request_id: 'fresh-request',
+      __CSRFToken: 'fresh-file-token',
+      face: '淡定.gif',
+      book_content: '第一行\r\n第二行',
+      num: '2'
+    });
+    expect(body.getAll('book_file')).toHaveLength(2);
+    expect(body.getAll('book_file_info')).toEqual(['', '']);
+    for (const field of ['content', 'sendmsg', 'sendmsg2', 'reply', 'touserid', 'g']) {
+      expect(body.has(field)).toBe(false);
+    }
+  });
+
+  it.each(['topic changed', 'request ID missing', 'unsupported extension'])(
+    'stops a file reply before dispatch when %s',
+    async (scenario) => {
+      const fetcher = fileReplyFetcher((form) =>
+        scenario === 'topic changed'
+          ? form.replace('name="id" value="123"', 'name="id" value="124"')
+          : scenario === 'request ID missing'
+            ? form.replace('value="fresh-request"', 'value=""')
+            : form.replace('.txt,.zip', '.zip')
+      );
+      await expect(
+        runYaohuoAction({ request: buildYaohuoReplyRequest({ topicId: 123, content: '回复', files }), fetcher })
+      ).rejects.toThrow();
+      expect(fetcher.mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'GET']);
+    }
+  );
   it.each([
     { constraint: '', sent: true },
     { constraint: '&classid=201', sent: true },
@@ -1054,8 +1238,10 @@ describe('runYaohuoAction', () => {
     ).rejects.toMatchObject({ loginRequired: true, reason: 'expired' });
   });
 
-  it('preserves live directed-reply sendmsg2 and g, transforms [br]/$ (, stops sid leaks, and blocks REQUIRES_CAPTCHA', async () => {
-    const liveDirectedForm = `
+  it.each([true, false])(
+    'sends the topic author checkbox for a directed reply when checked: %s',
+    async (notifyTopicAuthor) => {
+      const liveDirectedForm = `
       <form class="custom-form" action="/bbs/book_re.aspx?siteid=1000&amp;classid=177&amp;id=123" method="POST">
         <input type="hidden" name="__CSRFToken" value="live-reply-token" />
         <input type="hidden" name="action" value="add" />
@@ -1068,55 +1254,63 @@ describe('runYaohuoAction', () => {
         <input type="hidden" name="view" value="book_re" />
         <input type="hidden" name="ot" value="0" />
         <select name="sendmsg2"><option value="1" selected>通知对方</option><option value="0">不予通知</option></select>
+        <label><input name="sendmsg" type="checkbox" value="1" />通知楼主</label>
         <textarea name="content"></textarea>
         <input type="submit" name="g" value="快速回复" />
       </form>
     `;
-    const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
-      if (init?.method === 'POST') return htmlResponse('<div class="tip">评论成功</div>', 200, url);
-      if (url.endsWith('/bbs-123.html')) return htmlResponse(replyForm('quick-tok'), 200, url);
-      if (new URL(url).searchParams.has('tofloor'))
-        return htmlResponse(
-          '<a class="replyicon" href="/bbs/book_re.aspx?siteid=1000&classid=177&reply=11&id=123&touserid=22&ot=0">回</a>',
-          200,
-          url
-        );
-      return htmlResponse(liveDirectedForm, 200, url);
-    });
-    const request = buildYaohuoReplyRequest({
-      topicId: '123',
-      classId: '177',
-      content: '第一行\n$(foo)',
-      face: '淡定.gif',
-      replyFloor: 11,
-      toUserId: 22,
-      sid: 'secret-sid'
-    });
-    await expect(runYaohuoAction({ request, fetcher })).resolves.toEqual({ status: 'confirmed', message: '评论成功' });
-    const postBody = new URLSearchParams(String(fetcher.mock.calls.at(-1)?.[1]?.body));
-    expect(postBody.get('sendmsg2')).toBe('1');
-    expect(postBody.get('g')).toBe('快速回复');
-    expect(postBody.get('content')).toBe('第一行[br]$ (foo)');
-    expect(postBody.has('sid')).toBe(false);
+      const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
+        if (init?.method === 'POST') return htmlResponse('<div class="tip">评论成功</div>', 200, url);
+        if (url.endsWith('/bbs-123.html')) return htmlResponse(replyForm('quick-tok'), 200, url);
+        if (new URL(url).searchParams.has('tofloor'))
+          return htmlResponse(
+            '<a class="replyicon" href="/bbs/book_re.aspx?siteid=1000&classid=177&reply=11&id=123&touserid=22&ot=0">回</a>',
+            200,
+            url
+          );
+        return htmlResponse(liveDirectedForm, 200, url);
+      });
+      const request = buildYaohuoReplyRequest({
+        topicId: '123',
+        classId: '177',
+        content: '第一行\n$(foo)',
+        face: '淡定.gif',
+        replyFloor: 11,
+        toUserId: 22,
+        notifyTopicAuthor,
+        sid: 'secret-sid'
+      });
+      await expect(runYaohuoAction({ request, fetcher })).resolves.toEqual({
+        status: 'confirmed',
+        message: '评论成功'
+      });
+      const postBody = new URLSearchParams(String(fetcher.mock.calls.at(-1)?.[1]?.body));
+      expect(postBody.getAll('sendmsg')).toEqual(notifyTopicAuthor ? ['1'] : []);
+      expect(postBody.getAll('sendmsg2')).toEqual(['1']);
+      expect(postBody.get('face')).toBe('淡定.gif');
+      expect(postBody.get('g')).toBe('快速回复');
+      expect(postBody.get('content')).toBe('第一行[br]$ (foo)');
+      expect(postBody.has('sid')).toBe(false);
 
-    const deleteReq = buildYaohuoDeleteReplyRequest({
-      expectedTopicId: '123',
-      deletePath: '/bbs/book_re_del.aspx?action=go&id=123&reid=8&classid=177&sid=leaked',
-      sid: 'secret-sid'
-    });
-    expect(new URLSearchParams(deleteReq.path.split('?')[1] || '').has('sid')).toBe(false);
+      const deleteReq = buildYaohuoDeleteReplyRequest({
+        expectedTopicId: '123',
+        deletePath: '/bbs/book_re_del.aspx?action=go&id=123&reid=8&classid=177&sid=leaked',
+        sid: 'secret-sid'
+      });
+      expect(new URLSearchParams(deleteReq.path.split('?')[1] || '').has('sid')).toBe(false);
 
-    const captchaFetcher = vi.fn(async (url: string, _init?: RequestInit) =>
-      htmlResponse(`<script>window.REQUIRES_CAPTCHA = true;</script>${replyForm('tok')}`, 200, url)
-    );
-    await expect(
-      runYaohuoAction({
-        request: buildYaohuoReplyRequest({ topicId: '123', classId: '177', content: '正文' }),
-        fetcher: captchaFetcher
-      })
-    ).rejects.toMatchObject({ loginRequired: true, reason: 'verification' });
-    expect(captchaFetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(0);
-  });
+      const captchaFetcher = vi.fn(async (url: string, _init?: RequestInit) =>
+        htmlResponse(`<script>window.REQUIRES_CAPTCHA = true;</script>${replyForm('tok')}`, 200, url)
+      );
+      await expect(
+        runYaohuoAction({
+          request: buildYaohuoReplyRequest({ topicId: '123', classId: '177', content: '正文' }),
+          fetcher: captchaFetcher
+        })
+      ).rejects.toMatchObject({ loginRequired: true, reason: 'verification' });
+      expect(captchaFetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(0);
+    }
+  );
 
   it('reconciles missing data.favId from /bbs/favlist.aspx after live Share.aspx?format=json ok:true, and fails closed if unconfirmed', async () => {
     const topicHtml = `

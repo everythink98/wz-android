@@ -1,5 +1,5 @@
 import { LRUCache } from 'lru-cache';
-import { isSvgContentType, positiveHeaderNumber } from './imageResponseHeaders';
+import { hasNoStoreDirective, isSvgContentType, positiveHeaderNumber } from './imageResponseHeaders';
 import { imageRequestHeadersForUrl, normalizeImagePreviewUrl } from './imageRequestSource';
 import type { ForumMediaRequestContext } from './mediaRequestContext';
 import { fetchWithTimeout, withAbortableTimeout } from '@/platform/network/request';
@@ -13,7 +13,7 @@ type AvatarLoadOptions = {
   mediaContext: ForumMediaRequestContext;
   signal?: AbortSignal;
 };
-const RETRY_LATER_AVATAR_RESULT = Symbol('retry-later-avatar-result');
+const RETRY_LATER_AVATAR_RESULT = { text: null, cacheable: false };
 const AVATAR_SVG_TEXT_CACHE_LIMIT = 200;
 const AVATAR_SVG_TIMEOUT_MS = 4000;
 const avatarSvgTextCache = new LRUCache<string, Promise<string | null>>({ max: AVATAR_SVG_TEXT_CACHE_LIMIT });
@@ -55,12 +55,9 @@ function cachedAvatarSvg(uri: string, fetcher: AvatarFetcher, mediaContext: Foru
         { timeoutMs: AVATAR_SVG_TIMEOUT_MS }
       );
     })
-    .then((result) => {
-      if (result === RETRY_LATER_AVATAR_RESULT) {
-        if (avatarSvgTextCache.peek(cacheKey) === request) avatarSvgTextCache.delete(cacheKey);
-        return null;
-      }
-      return result;
+    .then(({ text, cacheable }) => {
+      if (!cacheable && avatarSvgTextCache.peek(cacheKey) === request) avatarSvgTextCache.delete(cacheKey);
+      return text;
     })
     .catch(() => {
       if (avatarSvgTextCache.peek(cacheKey) === request) avatarSvgTextCache.delete(cacheKey);
@@ -95,10 +92,11 @@ async function loadRemoteAvatarSvgTextUncached(
     return RETRY_LATER_AVATAR_RESULT;
   }
   const headType = head.headers.get('content-type');
+  const cacheable = !hasNoStoreDirective(head.headers);
   if (isBitmapContentType(headType)) {
-    return null;
+    return { text: null, cacheable };
   }
-  if (headType && !isSvgContentType(headType)) {
+  if (!canProbeAvatarSvg(headType)) {
     return RETRY_LATER_AVATAR_RESULT;
   }
   const contentLength = positiveHeaderNumber(head.headers.get('content-length'));
@@ -112,7 +110,7 @@ async function loadRemoteAvatarSvgTextUncached(
     const document = await fetchBoundedSvgDocument(uri, requestHeaders, remaining, 'avatar');
     if (document !== undefined) {
       const bytes = document ? decodeLooseBase64(document.base64) : null;
-      return avatarSvgText(bytes);
+      return avatarSvgText(bytes, cacheable && !document?.noStore);
     }
   }
   const response = await fetchWithTimeout(uri, { headers: requestHeaders }, { fetcher, signal, timeoutMs: 0 });
@@ -124,17 +122,31 @@ async function loadRemoteAvatarSvgTextUncached(
     void response.body?.cancel().catch(() => undefined);
     return RETRY_LATER_AVATAR_RESULT;
   }
-  if (isBitmapContentType(response.headers.get('content-type'))) {
+  const responseType = response.headers.get('content-type');
+  const cacheResponse = cacheable && !hasNoStoreDirective(response.headers);
+  if (!canProbeAvatarSvg(responseType)) {
     void response.body?.cancel().catch(() => undefined);
-    return null;
+    return isBitmapContentType(responseType) ? { text: null, cacheable: cacheResponse } : RETRY_LATER_AVATAR_RESULT;
   }
-  return avatarSvgText(await readAvatarBody(response, signal));
+  return avatarSvgText(await readAvatarBody(response, signal), cacheResponse);
 }
 
-function avatarSvgText(bytes: Uint8Array | null) {
+function canProbeAvatarSvg(contentType: string | null) {
+  const type = contentType?.split(';', 1)[0].trim().toLowerCase();
+  return !type || type === 'application/octet-stream' || isSvgContentType(type);
+}
+
+function avatarSvgText(bytes: Uint8Array | null, cacheable: boolean) {
   if (!bytes || bytes.length > MAX_AVATAR_SVG_BYTES) return RETRY_LATER_AVATAR_RESULT;
   const text = decodeResponseUtf8(bytes);
-  return /<svg[\s>]/i.test(text) ? text : RETRY_LATER_AVATAR_RESULT;
+  let root = text.trimStart();
+  while (root.startsWith('<?') || root.startsWith('<!--')) {
+    const terminator = root.startsWith('<?') ? '?>' : '-->';
+    const end = root.indexOf(terminator);
+    if (end < 0) return RETRY_LATER_AVATAR_RESULT;
+    root = root.slice(end + terminator.length).trimStart();
+  }
+  return /^<svg(?=[\s/>])/i.test(root) ? { text, cacheable } : RETRY_LATER_AVATAR_RESULT;
 }
 
 async function readAvatarBody(response: Response, signal: AbortSignal) {

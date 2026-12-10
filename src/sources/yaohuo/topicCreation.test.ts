@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { emptyTopicDraft, type CreateTopicInput, type YaohuoTopicKind } from '@/domain/forum/topicComposer';
+import { uploadTransportFromInit } from '@/platform/network/request';
 import { createYaohuoTopic, loadYaohuoTopicCreationContext } from './topicCreation';
 
 const paths: Record<YaohuoTopicKind, string> = {
@@ -49,6 +50,22 @@ function form(kind: YaohuoTopicKind, action = `/bbs/${paths[kind]}.aspx`, catego
 }
 
 describe('Yaohuo topic creation', () => {
+  it('distinguishes a file post redirect to the real login page from an unverified destination without resending', async () => {
+    for (const [location, login] of [
+      ['/waplogin.aspx?siteid=1000', true],
+      ['/bbs-12.html', false]
+    ] as const) {
+      const fetcher = vi.fn(async (_url: string, init?: RequestInit) =>
+        init?.method === 'GET'
+          ? new Response(form('files'))
+          : new Response('<div class="tip">发布失败</div>', { status: 303, headers: { location } })
+      );
+      const result = await createYaohuoTopic({ input: input('files'), fetcher, userAgent: 'test' });
+      expect(result.status).toBe('unknown');
+      expect(result.message.includes('登录')).toBe(login);
+      expect(fetcher.mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'POST']);
+    }
+  });
   it('discovers posting categories from the quick-post directory before opening a category form', async () => {
     const categories = [
       { id: '177', name: '版块甲' },
@@ -108,6 +125,7 @@ describe('Yaohuo topic creation', () => {
       expect(fetcher).toHaveBeenCalledTimes(2);
       const [url, init] = fetcher.mock.calls[1]!;
       expect(url).toBe(`https://www.yaohuo.me/bbs/${paths[kind]}.aspx`);
+      expect(uploadTransportFromInit(init)).toBeUndefined();
       const fields = new URLSearchParams(String(init?.body));
       expect(fields.get('__CSRFToken')).toBe('fresh-token');
       expect(fields.get('book_content')).toContain('\r\n');
@@ -144,6 +162,8 @@ describe('Yaohuo topic creation', () => {
     );
     expect(fetcher).toHaveBeenCalledTimes(2);
     const init = fetcher.mock.calls[1]![1];
+    expect(uploadTransportFromInit(fetcher.mock.calls[0]![1])).toBeUndefined();
+    expect(uploadTransportFromInit(init)).toBeDefined();
     expect(init?.body).toBeInstanceOf(FormData);
     expect(new Headers(init?.headers).has('content-type')).toBe(false);
     const fields = init?.body as FormData;
@@ -158,7 +178,8 @@ describe('Yaohuo topic creation', () => {
     ['<title>访问验证</title><input name="captcha">', 'unknown'],
     ['<p>身份失效了，请重新登录网站</p>', 'unknown'],
     ['<div class="tip">妖晶不足</div>', 'rejected'],
-    ['<div class="tip">发表成功，但发生错误，等待审核</div>', 'rejected'],
+    ['<div class="tip">发表成功，但发生错误，等待审核</div>', 'unknown'],
+    ['<div class="tip">发布成功，请勿重复提交</div>', 'unknown'],
     ['<div class="tip">发表成功，等待审核</div>', 'enqueued']
   ])('classifies submission response %s as %s', async (html, status) => {
     const fetcher = vi.fn(

@@ -26,6 +26,7 @@ import {
   List,
   Minus,
   Quote,
+  Smile,
   SmilePlus,
   Strikethrough,
   Table,
@@ -34,9 +35,12 @@ import {
   Wallet,
   Wrench,
   LayoutTemplate,
+  Video,
+  Paperclip,
+  AtSign,
   type LucideIcon
 } from 'lucide-react-native';
-import type { ComposerIntent, ComposerSite } from '@/domain/forum/structuredComposer';
+import { isTopicReplyIntent, type ComposerIntent, type ComposerSite } from '@/domain/forum/structuredComposer';
 import { recordUserInteraction } from '@/platform/network/userPresence';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import {
@@ -47,11 +51,14 @@ import {
   textSizeStyle
 } from '@/ui/theme/tokens';
 import type { ComposerToolbarAction, ComposerToolbarState } from './structuredComposerBridge';
+import { YAOHUO_FACE_ITEMS } from './expressionCatalogs';
 
 export type ComposerToolbarProps = {
   state: ComposerToolbarState | null;
   site: ComposerSite;
   intentKind: ComposerIntent['kind'];
+  yaohuoFace?: string;
+  onPickAttachment?: () => void;
   disabled: boolean;
   onAction: (action: ComposerToolbarAction) => void;
   viewportRef: RefObject<ViewInstance | null>;
@@ -61,7 +68,7 @@ export type ComposerToolbarProps = {
 
 type MenuKind = 'heading' | 'list';
 type ToolbarButton = {
-  action: ComposerToolbarAction | 'heading-menu' | 'list-menu';
+  action: ComposerToolbarAction | 'heading-menu' | 'list-menu' | 'pick-attachment';
   label: string;
   icon?: LucideIcon;
   text?: string;
@@ -87,7 +94,9 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
       justifyContent: 'center'
     },
     topic: { height: 56, backgroundColor: theme.surface },
+    yaohuoReply: { height: 56, backgroundColor: theme.surface },
     row: { alignItems: 'center', paddingHorizontal: 8, gap: 8 },
+    yaohuoReplyRow: { gap: 2 },
     topicRow: { flex: 1, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 8 },
     button: {
       minWidth: 48,
@@ -100,6 +109,10 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
       borderRadius: readerRadii.control
     },
     topicButton: { flex: 1 },
+    yaohuoReplyButton: { flexDirection: 'column', gap: 2, paddingHorizontal: 3 },
+    yaohuoReplyLabel: {
+      ...textSizeStyle(Math.round(11 * settings.uiFontScale))
+    },
     selected: { backgroundColor: theme.primarySoft },
     disabled: { opacity: 0.45 },
     text: {
@@ -134,6 +147,8 @@ export function ComposerToolbar({
   state,
   site,
   intentKind,
+  yaohuoFace,
+  onPickAttachment,
   disabled,
   onAction,
   viewportRef,
@@ -148,6 +163,9 @@ export function ComposerToolbar({
   const unavailable = disabled || !state;
   const rich = state?.mode === 'rich';
   const topic = intentKind === 'create-topic' || intentKind === 'edit-topic';
+  const fixedRow = topic && site !== 'yaohuo';
+  const inlineUpload = isTopicReplyIntent(intentKind);
+  const yaohuoReply = site === 'yaohuo' && intentKind === 'reply';
   const closeMenu = useCallback(() => {
     requestGeneration.current += 1;
     setMenu(null);
@@ -220,67 +238,117 @@ export function ComposerToolbar({
   };
   const image: ToolbarButton = {
     action: 'upload-image',
-    label: state?.imageBusy ? '上传中…' : '图片',
+    label: !inlineUpload && state?.imageBusy ? '上传中…' : '图片',
     icon: ImagePlus
   };
   const emoji: ToolbarButton = {
     action: 'emoji',
     label: '表情',
     icon: SmilePlus,
-    active: state?.builder === 'emoji' || state?.builder === 'stickers'
+    active: state?.builder === 'emoji' || state?.builder === 'stickers' || state?.builder === 'yaohuo-emoji'
   };
-  const buttons: ToolbarButton[] = topic
-    ? [
-        image,
-        emoji,
-        { action: 'format', label: '文字格式', icon: Type, active: state?.builder === 'format' },
-        { action: 'focus-editor', label: '输入正文', icon: Keyboard },
-        { action: 'more', label: '更多编辑工具', icon: Ellipsis, active: state?.builder === 'more' }
-      ]
-    : [
-        emoji,
-        image,
-        { action: 'bold', label: '粗体', icon: Bold, active: rich && state?.bold },
-        { action: 'italic', label: '斜体', icon: Italic, active: rich && state?.italic },
-        {
-          action: 'heading-menu',
-          label: '段落与标题',
-          text: rich && state?.heading ? `标题 ${state.heading}` : '正文'
-        },
-        { action: 'strike', label: '删除线', icon: Strikethrough, active: rich && state?.strike },
-        ...(site === 'linuxdo'
-          ? [{ action: 'underline' as const, label: '下划线', icon: Underline, active: rich && state?.underline }]
-          : []),
-        { action: 'link', label: '链接', icon: Link, active: rich && state?.link },
-        { action: 'quote', label: '引用', icon: Quote, active: rich && state?.blockquote },
-        { action: 'code', label: '代码', icon: Code, active: rich && state?.code },
-        {
-          action: 'list-menu',
-          label: '列表选项',
-          icon: List,
-          active: rich && Boolean(state?.bulletList || state?.orderedList || state?.taskList)
-        },
-        { action: 'code-block', label: '代码块', icon: CodeXml, active: rich && state?.codeBlock },
-        { action: 'divider', label: '分隔线', icon: Minus },
-        { action: 'table', label: '表格', icon: Table, active: rich && state?.table },
-        ...(site === 'nodeseek' && intentKind !== 'private-message'
-          ? [
-              { action: 'poll' as const, label: '投票', text: '投票', icon: ChartNoAxesColumn },
-              { action: 'stardust' as const, label: 'Stardust 收款', text: 'Stardust 收款', icon: Wallet }
-            ]
-          : []),
-        ...(site === 'linuxdo'
-          ? [
-              { action: 'poll' as const, label: '投票', text: '投票', icon: ChartNoAxesColumn },
-              { action: 'private' as const, label: '正文工具', text: '正文工具', icon: Wrench },
-              { action: 'templates' as const, label: '动态模板', text: '动态模板', icon: LayoutTemplate }
-            ]
-          : [])
-      ];
+  const selectedFace = yaohuoFace ? YAOHUO_FACE_ITEMS.find((item) => item.value === yaohuoFace)?.label : undefined;
+  const faceText = selectedFace ? (yaohuoReply ? selectedFace : `经典 · ${selectedFace}`) : '经典';
+  const buttons: ToolbarButton[] =
+    site === 'yaohuo'
+      ? [
+          {
+            action: 'yaohuo-face',
+            label: selectedFace ? `经典表情，已选${selectedFace}` : '经典表情',
+            text: faceText,
+            icon: Smile,
+            active: state?.builder === 'yaohuo-face' || Boolean(selectedFace)
+          },
+          { ...emoji, label: '正文表情', text: yaohuoReply ? '表情' : '表情包' },
+          { ...image, text: yaohuoReply ? '图片' : undefined, active: state?.builder === 'yaohuo-image' },
+          {
+            action: 'upload-video',
+            label: '视频',
+            icon: Video,
+            text: yaohuoReply ? '视频' : undefined,
+            active: state?.builder === 'yaohuo-video'
+          },
+          ...(onPickAttachment
+            ? [{ action: 'pick-attachment' as const, label: '添加附件', text: '附件', icon: Paperclip }]
+            : []),
+          ...(topic
+            ? []
+            : [
+                {
+                  action: 'mention' as const,
+                  label: '提及用户',
+                  icon: AtSign,
+                  text: yaohuoReply ? '提及' : undefined,
+                  active: state?.builder === 'yaohuo-mention'
+                }
+              ]),
+          {
+            action: 'format',
+            label: 'UBB 工具',
+            icon: Type,
+            text: yaohuoReply ? 'UBB' : undefined,
+            active: state?.builder === 'yaohuo-tools'
+          },
+          ...(topic
+            ? [
+                { action: 'toggle-mode' as const, label: rich ? '切换到源码' : '切换到可视化', icon: CodeXml },
+                { action: 'focus-editor' as const, label: '输入正文', icon: Keyboard }
+              ]
+            : [])
+        ]
+      : topic
+        ? [
+            image,
+            emoji,
+            { action: 'format', label: '文字格式', icon: Type, active: state?.builder === 'format' },
+            { action: 'focus-editor', label: '输入正文', icon: Keyboard },
+            { action: 'more', label: '更多编辑工具', icon: Ellipsis, active: state?.builder === 'more' }
+          ]
+        : [
+            emoji,
+            image,
+            { action: 'bold', label: '粗体', icon: Bold, active: rich && state?.bold },
+            { action: 'italic', label: '斜体', icon: Italic, active: rich && state?.italic },
+            {
+              action: 'heading-menu',
+              label: '段落与标题',
+              text: rich && state?.heading ? `标题 ${state.heading}` : '正文'
+            },
+            { action: 'strike', label: '删除线', icon: Strikethrough, active: rich && state?.strike },
+            ...(site === 'linuxdo'
+              ? [{ action: 'underline' as const, label: '下划线', icon: Underline, active: rich && state?.underline }]
+              : []),
+            { action: 'link', label: '链接', icon: Link, active: rich && state?.link },
+            { action: 'quote', label: '引用', icon: Quote, active: rich && state?.blockquote },
+            { action: 'code', label: '代码', icon: Code, active: rich && state?.code },
+            {
+              action: 'list-menu',
+              label: '列表选项',
+              icon: List,
+              active: rich && Boolean(state?.bulletList || state?.orderedList || state?.taskList)
+            },
+            { action: 'code-block', label: '代码块', icon: CodeXml, active: rich && state?.codeBlock },
+            { action: 'divider', label: '分隔线', icon: Minus },
+            { action: 'table', label: '表格', icon: Table, active: rich && state?.table },
+            ...(site === 'nodeseek' && intentKind !== 'private-message'
+              ? [
+                  { action: 'poll' as const, label: '投票', text: '投票', icon: ChartNoAxesColumn },
+                  { action: 'stardust' as const, label: 'Stardust 收款', text: 'Stardust 收款', icon: Wallet }
+                ]
+              : []),
+            ...(site === 'linuxdo'
+              ? [
+                  { action: 'poll' as const, label: '投票', text: '投票', icon: ChartNoAxesColumn },
+                  { action: 'private' as const, label: '正文工具', text: '正文工具', icon: Wrench },
+                  { action: 'templates' as const, label: '动态模板', text: '动态模板', icon: LayoutTemplate }
+                ]
+              : [])
+          ];
   const renderedButtons = buttons.map(({ action, label, icon: Icon, text, active }) => {
     const menuKind = action === 'heading-menu' ? 'heading' : action === 'list-menu' ? 'list' : null;
-    const busy = action === 'upload-image' && Boolean(state?.imageBusy);
-    const blocked = unavailable || busy;
+    const mediaBusy = (action === 'upload-image' || action === 'upload-video') && Boolean(state?.imageBusy);
+    const busy = !inlineUpload && mediaBusy;
+    const blocked = unavailable || mediaBusy;
     return (
       <Pressable
         key={action}
@@ -295,14 +363,18 @@ export function ComposerToolbar({
         disabled={blocked}
         style={[
           styles.button,
-          topic && styles.topicButton,
+          fixedRow && styles.topicButton,
+          yaohuoReply && styles.yaohuoReplyButton,
           active && styles.selected,
-          unavailable && !busy && styles.disabled
+          blocked && !busy && styles.disabled
         ]}
         onPress={() => {
           if (action === 'heading-menu' || action === 'list-menu')
             openMenu(action === 'heading-menu' ? 'heading' : 'list');
-          else dispatch(action);
+          else if (action === 'pick-attachment') {
+            closeMenu();
+            onPickAttachment?.();
+          } else dispatch(action);
         }}
       >
         {busy ? (
@@ -310,7 +382,14 @@ export function ComposerToolbar({
         ) : Icon ? (
           <Icon size={20} strokeWidth={1.8} color={active ? styles.selectedText.color : theme.ink} />
         ) : null}
-        {text ? <Text style={[styles.text, active && styles.selectedText]}>{text}</Text> : null}
+        {text ? (
+          <Text
+            numberOfLines={1}
+            style={[styles.text, yaohuoReply && styles.yaohuoReplyLabel, active && styles.selectedText]}
+          >
+            {text}
+          </Text>
+        ) : null}
         {menuKind ? <ChevronDown size={14} color={theme.muted} /> : null}
       </Pressable>
     );
@@ -336,7 +415,7 @@ export function ComposerToolbar({
         testID="composer-toolbar"
         accessibilityRole="toolbar"
         accessibilityLabel={topic ? '发帖常用工具栏' : '回复常用工具栏'}
-        style={[styles.root, topic && styles.topic]}
+        style={[styles.root, topic && styles.topic, yaohuoReply && styles.yaohuoReply]}
         onTouchStart={recordUserInteraction}
         onLayout={
           menu
@@ -353,7 +432,7 @@ export function ComposerToolbar({
             : undefined
         }
       >
-        {topic ? (
+        {fixedRow ? (
           <View style={styles.topicRow}>{renderedButtons}</View>
         ) : (
           <ScrollView
@@ -362,7 +441,7 @@ export function ComposerToolbar({
             keyboardShouldPersistTaps="always"
             keyboardDismissMode="none"
             showsHorizontalScrollIndicator={false}
-            contentContainerStyle={styles.row}
+            contentContainerStyle={[styles.row, yaohuoReply && styles.yaohuoReplyRow]}
           >
             {renderedButtons}
           </ScrollView>

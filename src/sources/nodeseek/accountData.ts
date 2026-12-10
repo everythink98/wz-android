@@ -45,7 +45,9 @@ function accountOptions(options: AccountDataOptions): NodeSeekOptions {
   return { ...options, browserFetchIntent: { owner: 'user', priority: 'foreground' } };
 }
 
-export async function getNodeSeekAccountOverview(options: AccountDataOptions): Promise<NodeSeekAccountOverview> {
+export async function getNodeSeekAccountOverview(
+  options: AccountDataOptions & { homepage?: NodeSeekAccountOverview }
+): Promise<NodeSeekAccountOverview> {
   const detail = await getNodeSeekProfileRecord(options.userId, accountOptions(options)).catch((error) => {
     if (options.signal?.aborted || normalizeDiagnosticReason(error) !== 'timeout') throw error;
     return null;
@@ -58,10 +60,24 @@ export async function getNodeSeekAccountOverview(options: AccountDataOptions): P
   ) {
     return accountOverviewFromUser(options.userId, detail);
   }
+  const homepage = options.homepage;
+  if (homepage?.userId === options.userId && (homepage.coin !== undefined || homepage.stardust !== undefined)) {
+    if (!detail || String(detail.member_id ?? detail.id) !== options.userId) return homepage;
+    const profile = accountOverviewFromUser(options.userId, detail);
+    return {
+      ...homepage,
+      profile: profile.profile,
+      coin: profile.coin ?? homepage.coin,
+      stardust: profile.stardust ?? homepage.stardust,
+      follows: profile.follows ?? homepage.follows,
+      fans: profile.fans ?? homepage.fans,
+      collectionCount: profile.collectionCount ?? homepage.collectionCount
+    };
+  }
   return getNodeSeekPageAccountOverview(options);
 }
 
-function accountOverviewFromUser(userId: string, user: Record<string, unknown>): NodeSeekAccountOverview {
+export function accountOverviewFromUser(userId: string, user: Record<string, unknown>): NodeSeekAccountOverview {
   return {
     source: 'nodeseek',
     userId,

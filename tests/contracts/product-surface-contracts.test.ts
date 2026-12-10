@@ -1,4 +1,5 @@
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
@@ -390,17 +391,98 @@ describe('Android manifest and plugin third-party intentFilter guard', () => {
     expect(intentFilters).toEqual([]);
   });
 
-  it('injects zero third-party forum intent-filters or App Links from Expo config plugins', () => {
+  it('injects zero third-party forum intent-filters or App Links from Expo config plugins', async () => {
     const pluginDir = path.join(rootDir, 'plugins');
     const pluginFiles = readdirSync(pluginDir).filter((file) => /\.[cm]?js$/.test(file));
     expect(pluginFiles.length).toBeGreaterThan(0);
 
     for (const file of pluginFiles) {
       const content = readRepoFile('plugins', file);
-      expect(content).not.toMatch(/intent-?filter/i);
       for (const host of forbiddenForumHosts) {
         expect(content.toLowerCase()).not.toContain(host);
       }
+      if (file === 'withDiscourseAuthRedirect.js') {
+        expect(content).not.toMatch(/autoVerify/i);
+        expect(content).not.toMatch(/['"`]https?['"`]/i);
+        expect(content).not.toMatch(/https?:\/\//i);
+        continue;
+      }
+      expect(content).not.toMatch(/intent-?filter/i);
     }
+
+    const nodeRequire = createRequire(import.meta.url);
+    const withDiscourseAuthRedirect = nodeRequire('../../plugins/withDiscourseAuthRedirect') as (config: {
+      name: string;
+      slug: string;
+    }) => {
+      mods: {
+        android: {
+          manifest: (input: {
+            name: string;
+            slug: string;
+            modResults: {
+              manifest: {
+                application: {
+                  activity: {
+                    $: Record<string, string>;
+                    'intent-filter': {
+                      $?: Record<string, string>;
+                      action?: { $: Record<string, string> }[];
+                      category?: { $: Record<string, string> }[];
+                      data?: { $: Record<string, string> }[];
+                    }[];
+                  }[];
+                }[];
+              };
+            };
+          }) => Promise<{
+            modResults: {
+              manifest: {
+                application: {
+                  activity: {
+                    'intent-filter': {
+                      $?: Record<string, string>;
+                      action?: { $: Record<string, string> }[];
+                      category?: { $: Record<string, string> }[];
+                      data?: { $: Record<string, string> }[];
+                    }[];
+                  }[];
+                }[];
+              };
+            };
+          }>;
+        };
+      };
+    };
+    const pluginConfig = withDiscourseAuthRedirect({ name: 'test', slug: 'test' });
+    const transformed = await pluginConfig.mods.android.manifest({
+      name: 'test',
+      slug: 'test',
+      modResults: {
+        manifest: {
+          application: [
+            {
+              activity: [
+                {
+                  $: { 'android:name': '.MainActivity' },
+                  'intent-filter': []
+                }
+              ]
+            }
+          ]
+        }
+      }
+    });
+    const addedFilters = transformed.modResults.manifest.application[0].activity[0]['intent-filter'];
+    expect(addedFilters).toHaveLength(1);
+    expect(addedFilters[0].$).toBeUndefined();
+    expect(addedFilters[0]).toEqual({
+      action: [{ $: { 'android:name': 'android.intent.action.VIEW' } }],
+      category: [
+        { $: { 'android:name': 'android.intent.category.DEFAULT' } },
+        { $: { 'android:name': 'android.intent.category.BROWSABLE' } }
+      ],
+      data: [{ $: { 'android:scheme': 'discourse', 'android:host': 'auth_redirect' } }]
+    });
   });
 });

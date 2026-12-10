@@ -121,6 +121,7 @@ export type ForumContentAncestorFrame =
       readonly defaultTabId: string;
       readonly kind: 'terminalTab';
       readonly reportSemanticId: string;
+      readonly singleTerminalBlock?: true;
       readonly tabId: string;
     });
 
@@ -229,6 +230,7 @@ export type CompiledForumContentRow =
       referrerPolicy?: MediaReferrerPolicy;
       src: string;
       type: 'video';
+      contentType?: 'hls';
     })
   | (ForumSemanticRowBase & {
       readonly copyText?: string;
@@ -1487,8 +1489,14 @@ function standaloneForumVideo(html: string) {
   const src = fallbackAttribute(attributes, 'src');
   if (!src) return null;
   const poster = fallbackAttribute(attributes, 'poster');
+  const contentType = rawFallbackAttribute(attributes, 'data-stream-type') === 'hls' ? ('hls' as const) : undefined;
   const referrerPolicy = normalizeMediaReferrerPolicy(rawFallbackAttribute(attributes, 'referrerpolicy'));
-  return { src, ...(poster ? { poster } : {}), ...(referrerPolicy ? { referrerPolicy } : {}) };
+  return {
+    src,
+    ...(contentType ? { contentType } : {}),
+    ...(poster ? { poster } : {}),
+    ...(referrerPolicy ? { referrerPolicy } : {})
+  };
 }
 
 function compileRoleIncludesPolls(role: ForumContentCompileRole, source: Source) {
@@ -1601,6 +1609,7 @@ type ForumContentAncestorFrameSeed =
       readonly kind: 'terminalTab';
       readonly reportSemanticId: string;
       readonly semanticId: string;
+      readonly singleTerminalBlock?: true;
       readonly tabId: string;
     };
 
@@ -2205,7 +2214,16 @@ function terminalReportRows(
     );
     return prependAncestorFrame(
       rows,
-      { defaultTabId: tabs[0].id, kind: 'terminalTab', reportSemanticId, semanticId: tabId, tabId },
+      {
+        defaultTabId: tabs[0].id,
+        kind: 'terminalTab',
+        reportSemanticId,
+        semanticId: tabId,
+        ...(rows.length === 1 && rows[0].type === 'codeBlock' && rows[0].variant === 'terminal'
+          ? { singleTerminalBlock: true }
+          : {}),
+        tabId
+      },
       true
     );
   });

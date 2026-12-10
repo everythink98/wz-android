@@ -229,8 +229,7 @@ describe('visual scenario catalog', () => {
         });
       }
       await waitFor(() => expect(getNativeAnimatedStyle(panel).opacity).toBe(1));
-      const editor = id.includes('.yaohuo.') ? 'yaohuo-reply-composer-toolbar' : 'structured-composer-webview';
-      expect(within(panel).getByTestId(editor)).toBeOnTheScreen();
+      expect(within(panel).getByTestId('structured-composer-webview')).toBeOnTheScreen();
     } else {
       // This gallery wrapper has no text of its own. Portal content also belongs to the scenario.
       const visibleText = view.queryAllByText(/\S/).find((text) => {

@@ -14,6 +14,7 @@ import { ManagedTopicMediaImage } from './ManagedTopicMediaImage';
 
 export function ManagedTopicContentVideo({
   boundarySpacing,
+  contentType,
   mediaContext,
   nodeSeekMediaUserAgent,
   poster,
@@ -22,6 +23,7 @@ export function ManagedTopicContentVideo({
   theme
 }: {
   boundarySpacing?: StyleProp<ViewStyle>;
+  contentType?: 'hls';
   mediaContext: ForumMediaRequestContext;
   nodeSeekMediaUserAgent?: string;
   poster?: string;
@@ -38,6 +40,7 @@ export function ManagedTopicContentVideo({
   );
   return (
     <ForumContentVideo
+      contentType={contentType}
       admission={admission}
       boundarySpacing={boundarySpacing}
       mediaContext={mediaContext}

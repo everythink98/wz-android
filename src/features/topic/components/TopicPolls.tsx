@@ -1,4 +1,5 @@
 import type { TopicStyles } from '../styles';
+import { useMemo, useState } from 'react';
 import { Pressable, Text, View } from 'react-native';
 import { useMappingHelper } from '@shopify/flash-list';
 import { CheckCircle, CheckSquare, Circle, Square } from 'lucide-react-native';
@@ -92,6 +93,12 @@ export function TopicPolls({
   theme: ReaderTheme;
 }) {
   const { getMappingKey } = useMappingHelper();
+  const [rankedKey, setRankedKey] = useState<string>();
+  const rankedOptions = useMemo(() => {
+    if (!rankedKey || source !== 'yaohuo') return;
+    const poll = polls.find((item, index) => keyPrefix + '-' + topicPollKey(item, index) === rankedKey);
+    if (poll) return [...poll.options].sort((a, b) => (b.count ?? 0) - (a.count ?? 0));
+  }, [keyPrefix, polls, rankedKey, source]);
   if (!polls.length) {
     return null;
   }
@@ -107,16 +114,17 @@ export function TopicPolls({
         const showPollLock =
           source === 'nodeseek' && !poll.closed && manageDecision?.allowed === true && Boolean(onLockPoll);
         const pollKey = `${keyPrefix}-${topicPollKey(poll, index)}`;
-        const hasCounts = poll.options.some((option) => typeof option.count === 'number');
+        const yaohuoResults = source === 'yaohuo' && Boolean(poll.voted || poll.readonly);
         const totalVotes = pollTotalVotes(poll);
         const selectedOptionIds = selectedPollOptions(poll, pollSelections[pollKey]);
         const selectedSet = new Set(selectedOptionIds);
         const discoursePollReady = !isDiscourseSource(source) || Boolean(poll.postId && poll.name);
         const pollReadonly = Boolean(poll.readonly || decision.reason === 'unsupported');
         const voteAvailable = !pollReadonly && !poll.closed && !poll.voted && discoursePollReady;
-        const canParticipate = voteAvailable && decision.allowed;
+        const checking = isDiscourseSource(source) && decision.allowed && decision.reason === 'verify';
+        const canParticipate = voteAvailable && decision.allowed && !checking;
         const votePending = voteAvailable && decision.reason === 'pending';
-        const showVoteAction = canParticipate || votePending;
+        const showVoteAction = canParticipate || votePending || checking;
         const pollOptionDisabled = actionBusy || !canParticipate;
         const selectionRangeStatus = pollSelectionRangeStatus(poll, selectedOptionIds.length);
         const pollStatus = poll.closed
@@ -144,23 +152,40 @@ export function TopicPolls({
           typeof poll.public === 'boolean' ? (poll.public ? '公开' : '不公开') : undefined
         ].filter((item): item is string => Boolean(item));
         const pollParticipation = pollParticipationLabel(poll);
-        const submitLabel = selectionRangeStatus || '提交投票';
-        const submitDisabled = pollOptionDisabled || !selectedOptionIds.length || Boolean(selectionRangeStatus);
+        const submitLabel = checking ? '核对原站投票状态' : selectionRangeStatus || '提交投票';
+        const submitDisabled = checking
+          ? actionBusy
+          : pollOptionDisabled || !selectedOptionIds.length || Boolean(selectionRangeStatus);
         return (
           <View
             key={getMappingKey(pollKey, index)}
             style={[styles.pollBlock, embeddedInArticle && index === 0 && styles.pollBlockFirstInArticle]}
           >
-            <View style={styles.pollHeader}>
-              <Text style={styles.pollTitle}>{poll.title || '投票'}</Text>
+            <View style={[styles.pollHeader, yaohuoResults && styles.pollResultHeader]}>
+              <Text style={[styles.pollTitle, yaohuoResults && styles.pollResultHeading]}>
+                {source === 'yaohuo' ? (poll.multiple ? '多选投票' : '单选投票') : poll.title || '投票'}
+                {source === 'yaohuo' && typeof poll.participantCount === 'number'
+                  ? ' · 共 ' + poll.participantCount + ' 人参与'
+                  : ''}
+              </Text>
+              {yaohuoResults && totalVotes !== undefined && poll.options.length > 1 ? (
+                <AppButton
+                  compact
+                  variant="ghost"
+                  label={rankedKey === pollKey ? '恢复原顺序' : '按票数排序'}
+                  onPress={() => setRankedKey((current) => (current === pollKey ? undefined : pollKey))}
+                />
+              ) : null}
             </View>
             <View style={styles.pollOptionList}>
-              {poll.options.map((option, optionIndex) => {
+              {((rankedKey === pollKey && rankedOptions) || poll.options).map((option, optionIndex) => {
                 const selected = selectedSet.has(option.id);
                 const OptionIcon = poll.multiple ? (selected ? CheckSquare : Square) : selected ? CheckCircle : Circle;
                 const percentValue =
-                  hasCounts && totalVotes > 0 && typeof option.count === 'number'
-                    ? Math.round((option.count / totalVotes) * 100)
+                  totalVotes !== undefined && totalVotes > 0 && typeof option.count === 'number'
+                    ? yaohuoResults
+                      ? Math.round((option.count / totalVotes) * 10000) / 100
+                      : Math.round((option.count / totalVotes) * 100)
                     : undefined;
                 const countText =
                   typeof option.count === 'number'
@@ -169,8 +194,8 @@ export function TopicPolls({
                 return (
                   <Pressable
                     key={getMappingKey(option.id, optionIndex)}
-                    accessibilityRole={poll.multiple ? 'checkbox' : 'radio'}
-                    accessibilityState={{ checked: selected, disabled: pollOptionDisabled }}
+                    accessibilityRole={yaohuoResults ? 'text' : poll.multiple ? 'checkbox' : 'radio'}
+                    accessibilityState={yaohuoResults ? undefined : { checked: selected, disabled: pollOptionDisabled }}
                     disabled={pollOptionDisabled}
                     style={[
                       styles.pollOptionRow,
@@ -182,14 +207,25 @@ export function TopicPolls({
                     }}
                   >
                     {percentValue !== undefined ? (
-                      <View pointerEvents="none" style={[styles.pollOptionProgress, { width: `${percentValue}%` }]} />
+                      <View
+                        pointerEvents="none"
+                        style={[
+                          yaohuoResults ? styles.pollResultProgress : styles.pollOptionProgress,
+                          { width: `${percentValue}%` }
+                        ]}
+                      />
                     ) : null}
-                    <View style={styles.pollOptionContent}>
-                      <View style={styles.pollOptionIcon}>
-                        <OptionIcon size={18} color={selected ? theme.primary : theme.muted} strokeWidth={1.8} />
-                      </View>
-                      <View style={styles.pollOptionTextBlock}>
-                        <Text style={styles.pollOptionText}>{option.label}</Text>
+                    <View style={[styles.pollOptionContent, yaohuoResults && styles.pollResultContent]}>
+                      {!yaohuoResults || selected ? (
+                        <View style={styles.pollOptionIcon}>
+                          <OptionIcon size={18} color={selected ? theme.primary : theme.muted} strokeWidth={1.8} />
+                        </View>
+                      ) : null}
+                      <View style={[styles.pollOptionTextBlock, yaohuoResults && styles.pollResultValues]}>
+                        <Text style={[styles.pollOptionText, yaohuoResults && styles.pollResultLabel]}>
+                          {option.label}
+                          {yaohuoResults && selected ? ' · 已选' : ''}
+                        </Text>
                         {countText ? <Text style={styles.pollOptionCount}>{countText}</Text> : null}
                       </View>
                     </View>
@@ -199,13 +235,18 @@ export function TopicPolls({
             </View>
             <View style={styles.pollFooter}>
               <View style={styles.pollMetaWrap}>
-                {pollParticipation ? <Text style={styles.pollMetaSummary}>{pollParticipation}</Text> : null}
-                {pollMetaItems.length ? (
+                {pollParticipation && (source !== 'yaohuo' || poll.participantCount === undefined) ? (
+                  <Text style={styles.pollMetaSummary}>{pollParticipation}</Text>
+                ) : null}
+                {pollMetaItems.length && source !== 'yaohuo' ? (
                   <Text style={styles.pollMetaSummary}>
                     {pollParticipation ? `· ${pollMetaItems.join(' · ')}` : pollMetaItems.join(' · ')}
                   </Text>
                 ) : null}
                 {pollStatus ? <Text style={styles.pollStatePill}>{pollStatus}</Text> : null}
+                {yaohuoResults && poll.voted && !selectedSet.size ? (
+                  <Text style={styles.pollMetaSummary}>原站未提供所选项</Text>
+                ) : null}
               </View>
               {showPollSubmit && (showVoteAction || showPollLock) ? (
                 <View style={styles.pollSubmitRow}>

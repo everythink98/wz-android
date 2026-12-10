@@ -596,7 +596,7 @@ export function isTopicCreationViewReady(nodes, source) {
   const native = JSON.stringify(nodes);
   return (
     native.includes(`Local ${source} topic proof`) &&
-    nodes.some((node) => node.label === (source === 'yaohuo' ? '图片' : '发帖常用工具栏')) &&
+    nodes.some((node) => node.label === '发帖常用工具栏') &&
     !/正在初始化编辑器|编辑器初始化中|正在恢复草稿|正在读取原站发帖规则/.test(native)
   );
 }
@@ -631,6 +631,7 @@ export const topicCreationCases = [
   })),
   { id: 'topic-switch-drafts', source: 'nodeseek', entry: 'topic', stress: 'switch' },
   { id: 'topic-restart-drafts', source: 'yaohuo', entry: 'topic', stress: 'restart' },
+  { id: 'topic-yaohuo-ubb-roundtrip', source: 'yaohuo', entry: 'topic', stress: 'ubb-roundtrip' },
   { id: 'topic-nodeseek-panel-keyboard', source: 'nodeseek', entry: 'topic', stress: 'panel-keyboard' },
   { id: 'topic-linuxdo-panel-keyboard', source: 'linuxdo', entry: 'topic', stress: 'panel-keyboard', dark: true },
   ...['nodeseek', 'linuxdo'].map((source) => ({
@@ -785,6 +786,7 @@ export function composerSourceHash(sourceRoot = root) {
     'tests/ui/composerMessageFixture.tsx',
     'tests/ui/topicCreationFixture.tsx',
     'tests/helpers/topicCreationTransport.ts',
+    'tests/helpers/uploadReceipt.ts',
     'tests/helpers/topicEditingTransport.ts',
     'tests/helpers/jsonResponse.ts',
     'tests/helpers/accountSessions.ts',
@@ -1507,7 +1509,94 @@ export async function runComposerDeviceProof() {
           openComposerFixture(agent, '打开测试发帖');
           await waitForTitle(scenario.source, 'opened');
           capture(directory, 'opened');
-          if (scenario.stress === 'pinyin') {
+          if (scenario.stress === 'ubb-roundtrip') {
+            const before = await receipt(token, (value) => typeof value.topic?.drafts.yaohuo?.body === 'string');
+            const raw = before.topic.drafts.yaohuo.body;
+            if (!raw.startsWith('A \t\r\nB\rC\n')) throw new Error('Invalid mixed-line-ending UBB fixture');
+            const expected = 'Z' + raw.slice(1);
+            const rich = () => agent(['press', 'label="切换到可视化"']);
+            const source = () => agent(['press', 'label="切换到源码"']);
+            const verify = async (dom, step, expectedBody) => {
+              let actual = '';
+              const deadline = Date.now() + 3000;
+              do {
+                const snapshot = await dom.snapshot('ubb-' + step);
+                actual = snapshot.payload.snapshot?.markdown ?? '';
+                if (actual === expectedBody) return;
+                await delay(50);
+              } while (Date.now() < deadline);
+              const offset =
+                [...Array(Math.min(actual.length, expectedBody.length)).keys()].find(
+                  (index) => actual[index] !== expectedBody[index]
+                ) ?? Math.min(actual.length, expectedBody.length);
+              throw new Error(
+                step +
+                  ': UBB differs at ' +
+                  offset +
+                  ' (length ' +
+                  actual.length +
+                  ' vs ' +
+                  expectedBody.length +
+                  ', character ' +
+                  String(actual.charCodeAt(offset)) +
+                  ' vs ' +
+                  String(expectedBody.charCodeAt(offset)) +
+                  ')'
+              );
+            };
+            let dom = await connectComposerImeDom(adb);
+            try {
+              await verify(dom, 'initial', raw);
+              // Use one live CodeMirror transaction to isolate the UBB codec from IME selection behavior.
+              const edited = await dom.evaluate(
+                "(function(){const view=document.querySelector('.cm-content')?.cmTile?.root?.view; if(view?.state.doc.sliceString(0,1)!=='A') return false; view.dispatch({changes:{from:0,to:1,insert:'Z'},selection:{anchor:1},userEvent:'input.type'}); return true;})()"
+              );
+              if (!edited) throw new Error('Could not apply the source edit to the live CodeMirror document');
+              await verify(dom, 'source-edit', expected);
+              await dom.evaluate(
+                "window.ubbCspViolations=0; document.addEventListener('securitypolicyviolation',()=>window.ubbCspViolations++); true"
+              );
+              rich();
+              await verify(dom, 'rich', expected);
+              const media = await dom.evaluate(
+                "(function(){const cards=[...document.querySelectorAll('.yaohuo-video-card')];return {cards:cards.length,video:document.querySelectorAll('video').length,cover:cards[0]?.querySelector('img')?.getAttribute('referrerpolicy'),connect:document.querySelector('meta[http-equiv=\"Content-Security-Policy\"]')?.content,violations:window.ubbCspViolations};})()"
+              );
+              if (
+                media.cards !== 2 ||
+                media.video !== 0 ||
+                media.violations !== 0 ||
+                media.cover !== 'no-referrer' ||
+                !media.connect?.includes("media-src 'none'") ||
+                !media.connect?.includes("connect-src 'none'")
+              )
+                throw new Error('Static UBB video card or editor content security policy did not match');
+              source();
+              await verify(dom, 'source', expected);
+              rich();
+              await verify(dom, 'rich-again', expected);
+              await receipt(token, (value) => value.topic?.drafts.yaohuo?.body === expected);
+            } finally {
+              dom.close();
+            }
+            agent(['press', 'label="返回"']);
+            await receipt(token, (value) => value.topic?.route === 'MainTabs');
+            launch("'wzcomposerproof://" + token + "?source=yaohuo&entry=topic&stress=ubb-roundtrip'");
+            await receipt(
+              token,
+              (value) =>
+                value.topic?.ready && value.topic?.route === 'MainTabs' && value.topic?.drafts.yaohuo?.body === expected
+            );
+            openComposerFixture(agent, '打开测试发帖');
+            await waitForTitle('yaohuo', 'ubb-restarted');
+            dom = await connectComposerImeDom(adb);
+            try {
+              await verify(dom, 'reopened', expected);
+              source();
+              await verify(dom, 'reopened-source', expected);
+            } finally {
+              dom.close();
+            }
+          } else if (scenario.stress === 'pinyin') {
             // The coordinates come from the current device's Pinyin keyboard, including the candidate tap.
             if (!values['pinyin-taps'])
               throw new Error('Supply --pinyin-taps with the current keyboard coordinates and expected candidate');
@@ -1751,7 +1840,7 @@ export async function runComposerDeviceProof() {
             agent(['press', 'label="关闭发帖选项"']);
             agent(['press', 'label="附件与草稿"']);
             snapshot(directory, 'more-actions');
-            agent(['press', 'label="图片上传记录"']);
+            agent(['press', scenario.source === 'yaohuo' ? 'label="图片与视频上传记录"' : 'label="图片上传记录"']);
             snapshot(directory, 'image-records');
             capture(directory, 'image-records');
             agent(['press', 'label="关闭发帖选项"']);
@@ -1783,14 +1872,24 @@ export async function runComposerDeviceProof() {
             capture(directory, 'restarted');
           }
           if (
-            ['switch', 'restart', 'panel-keyboard', 'expressions', 'pinyin', 'image-gestures'].includes(scenario.stress)
+            [
+              'switch',
+              'restart',
+              'panel-keyboard',
+              'expressions',
+              'pinyin',
+              'image-gestures',
+              'ubb-roundtrip'
+            ].includes(scenario.stress)
           ) {
             const settled = await receipt(token, (value) => value.topic?.route === 'TopicComposer');
             assertTopicCreationReceipt(settled, {
               token,
               buildId: artifact.buildId,
               noWrites: true,
-              editedSource: ['pinyin', 'image-gestures'].includes(scenario.stress) ? scenario.source : undefined
+              editedSource: ['pinyin', 'image-gestures', 'ubb-roundtrip'].includes(scenario.stress)
+                ? scenario.source
+                : undefined
             });
             writeFileSync(path.join(directory, 'settled.json'), JSON.stringify(settled));
           } else {
@@ -1859,7 +1958,7 @@ export async function runComposerDeviceProof() {
           const before = capture(directory, 'before');
           replay('open-editor', submitLabel, launcher);
           await receipt(token, (value) => value.keyboardShown === true);
-          if (scenario.source !== 'yaohuo')
+          if (scenario.source !== 'yaohuo' || !message)
             agent(['press', `label="${scenario.mode === 'source' ? '源码' : '富文本'}"`]);
           if (message) {
             // agent-device caches its test IME ownership after open. Restore that IME only

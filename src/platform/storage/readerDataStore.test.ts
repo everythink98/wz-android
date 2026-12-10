@@ -146,7 +146,7 @@ function closeTestConnections() {
   harness.connections = [];
 }
 
-function setStoredVersion(version: 1 | 2) {
+function setStoredVersion(version: 1 | 2 | 3) {
   const db = new DatabaseSync(join(harness.directory, 'reader-data.db'));
   try {
     db.exec(`PRAGMA user_version = ${version}`);
@@ -1117,7 +1117,7 @@ describe('reader data storage authority', () => {
         expect(alice.ordinal).toBe(before.alice.ordinal);
         expect(inspect(bobRow)).toEqual(before.bob);
       }
-      expect(inspect('PRAGMA user_version')).toEqual({ user_version: 3 });
+      expect(inspect('PRAGMA user_version')).toEqual({ user_version: 4 });
       expect(inspect('SELECT COUNT(*) AS count FROM reader_deleted')).toEqual({ count: 0 });
       closeTestConnections();
 
@@ -1140,6 +1140,203 @@ describe('reader data storage authority', () => {
         Buffer.byteLength(JSON.stringify(other));
       expect(inspect('SELECT bytes FROM reader_meta')).toEqual({ bytes: rawBytes });
       expect(readFileSync(join(harness.directory, 'reader-data.db')).includes(privateRecord.topic.title)).toBe(false);
+    }
+  );
+
+  it.each(['favorite', 'profile'] as const)(
+    'scrubs v3 unmarked copies of a topic identified as private in the %s',
+    async (marker) => {
+      const data = createEmptyReaderData();
+      const entry = privateRecord.topic;
+      const followed = {
+        user: {
+          source: 'linuxdo' as const,
+          id: 'test',
+          username: 'test',
+          url: '/u/test',
+          topics: [entry, { ...entry, id: '2', title: '保留主题', url: 'https://linux.do/t/2' }]
+        },
+        followedAt: at
+      };
+      data.favorites['linuxdo:1'] = privateRecord;
+      data.followedUsers['linuxdo:test'] = followed;
+      seed(data);
+      await (await reopen()).loadReaderState();
+      closeTestConnections();
+      if (marker === 'favorite')
+        replaceStoredRecord('linuxdo:1', 'favorites', {
+          ...privateRecord,
+          topic: { ...entry, isPrivateMessage: true }
+        });
+      else
+        replaceStoredRecord('linuxdo:test', 'followedUsers', {
+          ...followed,
+          user: { ...followed.user, topics: [{ ...entry, isPrivateMessage: true }, followed.user.topics[1]!] }
+        });
+      setStoredVersion(3);
+      const store = await reopen();
+      expect((await store.loadReaderState()).counts).toEqual({ history: 0, favorites: 0, followedUsers: 1 });
+      const saved = JSON.parse(await store.exportReaderDataBackup()) as ReaderData;
+      expect(saved.followedUsers['linuxdo:test']?.user.topics.map(({ id }) => id)).toEqual(['2']);
+      expect(readFileSync(join(harness.directory, 'reader-data.db')).includes(entry.title)).toBe(false);
+      expect((await (await reopen()).loadReaderState()).counts.followedUsers).toBe(1);
+    }
+  );
+
+  it('excludes all copies of a private topic while following a user and removes a matching local favorite during backup restore', async () => {
+    const store = await reopen();
+    const entry = privateRecord.topic;
+    const marked = { ...entry, isPrivateMessage: true };
+    const user = { source: 'linuxdo' as const, id: 'test', username: 'test', url: '/u/test', topics: [entry, marked] };
+    await store.commitReaderCommand({ type: 'follow', user, enabled: true, at });
+    const current = JSON.parse(await store.exportReaderDataBackup()) as ReaderData;
+    expect(current.followedUsers['linuxdo:test']?.user.topics).toEqual([]);
+
+    await store.commitReaderCommand({ type: 'favorite', topic: entry, enabled: true, at });
+    const incoming = createEmptyReaderData();
+    incoming.followedUsers['linuxdo:other'] = {
+      user: { ...user, id: 'other', username: 'other', topics: [marked] },
+      followedAt: at
+    };
+    expect((await store.importReaderDataBackup(JSON.stringify(incoming))).counts).toEqual({
+      favorites: 0,
+      history: 0,
+      followedUsers: 2
+    });
+    const restored = JSON.parse(await (await reopen()).exportReaderDataBackup()) as ReaderData;
+    expect(restored.deletedRecords.favorites).toEqual({});
+    expect(restored.favorites).toEqual({});
+    expect(Object.values(restored.followedUsers).flatMap(({ user }) => user.topics)).toEqual([]);
+  });
+
+  it.each([
+    { from: 'AsyncStorage', recovery: false },
+    { from: 'AsyncStorage', recovery: true },
+    { from: 'SQLite v3', recovery: false },
+    { from: 'SQLite v3', recovery: true }
+  ] as const)(
+    'carries a private topic identified in $from through a cold backup merge (recovery=$recovery)',
+    async ({ from, recovery }) => {
+      const local = createEmptyReaderData();
+      local.favorites['linuxdo:1'] = privateRecord;
+      const marked = { ...privateRecord, topic: { ...privateRecord.topic, isPrivateMessage: true } };
+      if (from === 'AsyncStorage') {
+        local.favorites['linuxdo:1'] = marked;
+        seed(local);
+      } else {
+        seed(local);
+        await (await reopen()).loadReaderState();
+        closeTestConnections();
+        replaceStoredRecord('linuxdo:1', 'favorites', marked);
+        setStoredVersion(3);
+      }
+      const incoming = createEmptyReaderData();
+      incoming.history['linuxdo:1'] = privateRecord;
+      incoming.deletedRecords.favorites['linuxdo:1'] = at;
+      const user = {
+        source: 'linuxdo' as const,
+        id: 'test',
+        username: 'test',
+        url: '/u/test',
+        topics: [privateRecord.topic]
+      };
+      incoming.followedUsers['linuxdo:test'] = { user, followedAt: at };
+      const store = await reopen();
+      const imported = await store.importReaderDataBackup(JSON.stringify(incoming), recovery);
+      expect(imported.counts).toEqual({ favorites: 0, history: 0, followedUsers: 1 });
+      const result: ReaderData = JSON.parse(await store.exportReaderDataBackup());
+      expect(result.deletedRecords.favorites).toEqual({});
+      expect(result.followedUsers['linuxdo:test']?.user.topics).toEqual([]);
+    }
+  );
+
+  it.each(['startup', 'import', 'recovery', 'retry', 'read failure'] as const)(
+    'uses remaining private markers before finishing a v3 legacy handoff on %s',
+    async (entry) => {
+      const data = createEmptyReaderData();
+      const copy = privateRecord.topic;
+      const publicSnapshot = { ...copy, id: '2', title: '保留的公开主题', url: 'https://linux.do/t/2' };
+      data.followedUsers['linuxdo:test'] = {
+        user: { source: 'linuxdo', id: 'test', username: 'test', url: '/u/test', topics: [copy, publicSnapshot] },
+        followedAt: at
+      };
+      seed(data);
+      await (await reopen()).loadReaderState();
+      closeTestConnections();
+      setStoredVersion(3);
+      changeStoredValue('UPDATE reader_meta SET status=?', 'cleanup_pending');
+      const legacy = createEmptyReaderData();
+      legacy.favorites['linuxdo:1'] = { ...privateRecord, topic: { ...copy, isPrivateMessage: true } };
+      legacy.favorites['linuxdo:unrelated'] = { topic: { ...copy, id: 'unrelated' }, savedAt: at };
+      seed(legacy);
+      let store = await reopen();
+      const incoming = createEmptyReaderData();
+      incoming.history['linuxdo:1'] = privateRecord;
+      incoming.history['nodeseek:1'] = { topic, savedAt: at };
+      if (entry === 'retry') {
+        harness.fail.push('INSERT INTO reader_records');
+        await expect(store.importReaderDataBackup(JSON.stringify(incoming), true)).rejects.toThrow();
+        expect(harness.legacy.has('reader-data')).toBe(true);
+        expect(inspect('PRAGMA user_version')).toEqual({ user_version: 3 });
+        store = await reopen();
+      }
+      if (entry === 'read failure') {
+        const storage = (await import('@react-native-async-storage/async-storage')).default;
+        vi.mocked(storage.getItem).mockRejectedValueOnce(new Error('legacy temporarily unavailable'));
+        await expect(store.loadReaderState()).rejects.toThrow('legacy temporarily unavailable');
+        expect(inspect('PRAGMA user_version')).toEqual({ user_version: 3 });
+        expect(harness.legacy.has('reader-data')).toBe(true);
+        store = await reopen();
+      }
+      if (entry === 'startup') await store.loadReaderState();
+      else await store.importReaderDataBackup(JSON.stringify(incoming), entry !== 'import');
+      const restored: ReaderData = JSON.parse(await store.exportReaderDataBackup());
+      expect(restored.followedUsers['linuxdo:test']?.user.topics.map(({ id }) => id)).toEqual(['2']);
+      expect(restored.favorites).toEqual({});
+      expect(Object.keys(restored.history)).toEqual(entry === 'startup' ? [] : ['nodeseek:1']);
+      expect(inspect('SELECT status FROM reader_meta')).toEqual({ status: 'ready' });
+      expect(harness.legacy.size).toBe(0);
+    }
+  );
+
+  it.each(['startup', 'import', 'recovery'] as const)(
+    'ignores the obsolete legacy copy once v3 migration is ready on %s',
+    async (entry) => {
+      const data = createEmptyReaderData();
+      data.history['linuxdo:1'] = privateRecord;
+      seed(data);
+      await (await reopen()).loadReaderState();
+      closeTestConnections();
+      setStoredVersion(3);
+      const stale = createEmptyReaderData();
+      stale.favorites['linuxdo:1'] = { ...privateRecord, topic: { ...privateRecord.topic, isPrivateMessage: true } };
+      seed(stale);
+      const storage = (await import('@react-native-async-storage/async-storage')).default;
+      vi.mocked(storage.getItem).mockClear();
+      const store = await reopen();
+      if (entry === 'startup') await store.loadReaderState();
+      else await store.importReaderDataBackup(JSON.stringify(createEmptyReaderData()), entry === 'recovery');
+      expect(JSON.parse(await store.exportReaderDataBackup()).history['linuxdo:1']).toBeDefined();
+      expect(storage.getItem).not.toHaveBeenCalledWith('reader-data');
+      expect(harness.legacy.get('reader-data')).toBe(JSON.stringify(stale));
+    }
+  );
+
+  it.each([true, false])(
+    'can retry a failed cold merge without losing the local private marker (recovery=%s)',
+    async (recovery) => {
+      await seedPrivateRecord();
+      setStoredVersion(3);
+      const incoming = createEmptyReaderData();
+      incoming.history['linuxdo:1'] = privateRecord;
+      incoming.history['nodeseek:1'] = { topic, savedAt: at };
+      harness.fail.push('INSERT INTO reader_records');
+      const failed = await reopen();
+      await expect(failed.importReaderDataBackup(JSON.stringify(incoming), recovery)).rejects.toThrow();
+      expect(inspect('PRAGMA user_version')).toEqual({ user_version: 3 });
+      const retried = await reopen();
+      expect((await retried.importReaderDataBackup(JSON.stringify(incoming), recovery)).counts.history).toBe(1);
+      expect(Object.keys(JSON.parse(await retried.exportReaderDataBackup()).history)).toEqual(['nodeseek:1']);
     }
   );
 
@@ -1294,7 +1491,7 @@ describe('reader data storage authority', () => {
 
     expect(harness.queries).toContain('VACUUM');
     expect(harness.queries.filter((sql) => sql === 'PRAGMA wal_checkpoint(TRUNCATE)')).toHaveLength(2);
-    expect(inspect('PRAGMA user_version')).toEqual({ user_version: 3 });
+    expect(inspect('PRAGMA user_version')).toEqual({ user_version: 4 });
     expect(inspect("SELECT value, bytes FROM reader_records WHERE kind='history'")).toEqual(before);
     const page = await store.queryReaderPage({
       collection: 'history',
@@ -1321,7 +1518,7 @@ describe('reader data storage authority', () => {
       if (entry === 'initialization') await store.loadReaderState();
       else await store.importReaderDataBackup(JSON.stringify(createEmptyReaderData()), true);
 
-      expect(inspect('PRAGMA user_version')).toEqual({ user_version: 3 });
+      expect(inspect('PRAGMA user_version')).toEqual({ user_version: 4 });
       expect(harness.queries).toContain('VACUUM');
       expect(harness.queries.filter((sql) => sql === 'PRAGMA wal_checkpoint(TRUNCATE)')).toHaveLength(2);
     }
@@ -1368,7 +1565,7 @@ describe('reader data storage authority', () => {
             marker
           ).toBe(false);
         }
-        expect(inspect('PRAGMA user_version')).toEqual({ user_version: 3 });
+        expect(inspect('PRAGMA user_version')).toEqual({ user_version: 4 });
         expect(binaries[1]).toHaveLength(0);
       } finally {
         legacy.close();
@@ -1405,7 +1602,7 @@ describe('reader data storage authority', () => {
       harness.queries.length = 0;
       await expect((await reopen()).loadReaderState()).resolves.toMatchObject({ counts: { favorites: 0 } });
       expect(harness.queries).toContain('VACUUM');
-      expect(inspect('PRAGMA user_version')).toEqual({ user_version: 3 });
+      expect(inspect('PRAGMA user_version')).toEqual({ user_version: 4 });
       expect(inspect('SELECT status FROM reader_meta')).toEqual({ status: 'ready' });
     }
   );
@@ -1510,6 +1707,20 @@ describe('reader data storage authority', () => {
     expect(harness.legacy.size).toBe(0);
     expect(inspect('SELECT status FROM reader_meta')).toEqual({ status: 'ready' });
   });
+
+  it.each([null, '{broken', '{}', '{"contentSources":[]}'])(
+    'does not authorize background sources from missing legacy preferences during recovery: %j',
+    async (rawSettings) => {
+      harness.legacy.set('reader-data', '{broken');
+      if (rawSettings !== null) harness.legacy.set('reader-settings', rawSettings);
+      const store = await reopen();
+      await expect(store.loadReaderState()).rejects.toThrow();
+      await store.withReaderSettings(async (read) => {
+        expect((await read()).contentSources.filter(({ enabled }) => enabled)).toEqual([]);
+      });
+      expect(harness.legacy.get('reader-data')).toBe('{broken');
+    }
+  );
 
   it('reads current database settings in a fresh background lifecycle after legacy cleanup', async () => {
     const store = await reopen();
@@ -2184,6 +2395,38 @@ describe('reader data storage authority', () => {
     );
     await expect(store.queryReaderCategories({ collection: 'history', sources: [] })).resolves.toEqual([]);
     expect(harness.queries.some((sql) => /FROM reader_records/.test(sql))).toBe(false);
+  });
+
+  it('uses the latest recorded nonempty category name after a rename', async () => {
+    const store = await reopen();
+    for (const [id, category, savedAt] of [
+      ['1', '旧名称', '2025-01-01T08:00:00Z'],
+      ['2', '新名称', '2025-02-01T08:00:00Z'],
+      ['3', '', '2025-03-01T08:00:00Z']
+    ] as const) {
+      await store.commitReaderCommand({
+        type: 'favorite',
+        enabled: true,
+        at: savedAt,
+        topic: { ...topic, id, categoryId: 'same', category }
+      });
+    }
+    expect(await store.queryReaderCategories({ collection: 'favorites', sources: ['nodeseek'] })).toEqual([
+      { source: 'nodeseek', id: 'same', name: '新名称' }
+    ]);
+  });
+
+  it('clears old access badges in history and favorites when a full readable detail arrives', async () => {
+    const store = await reopen();
+    const restricted: Topic = { ...topic, accessRequirement: { type: 'permission', label: '需权限' } };
+    await store.commitReaderCommand({ type: 'favorite', enabled: true, topic: restricted, at });
+    await store.commitReaderCommand({ type: 'visit', topic: restricted, at });
+    const detail = { ...topic, contentHtml: '<p>公开正文</p>', replies: [] };
+    await store.commitReaderCommand({ type: 'topic-summary', topic: detail });
+    const saved: ReaderData = JSON.parse(await store.exportReaderDataBackup());
+    for (const collection of ['favorites', 'history'] as const) {
+      expect(saved[collection][topicKey(topic)]?.topic).not.toHaveProperty('accessRequirement');
+    }
   });
 
   it('paginates tied timestamps with stable cursors and filters category fallback', async () => {

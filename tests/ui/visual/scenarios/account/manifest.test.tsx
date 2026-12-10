@@ -1,4 +1,5 @@
-import { fireEvent, render } from '../../../render';
+import { Dimensions, StyleSheet } from 'react-native';
+import { act, fireEvent, render } from '../../../render';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { ReaderStyleProvider } from '@/ui/theme/ReaderStyleProvider';
 import { resolveReaderStyleSettings, createTheme } from '@/ui/theme/tokens';
@@ -86,5 +87,50 @@ describe('account visual scenarios', () => {
     await fireEvent.press(view.getByRole('button', { name: '关闭' }));
     expect(view.queryByText(title)).toBeNull();
     await view.unmount();
+  });
+
+  it.each([
+    ['nodeseek.form', 'light', 'custom-login-account-input', '原站网页登录'],
+    ['linuxdo.form', 'dark', 'custom-login-account-input', '浏览器授权登录'],
+    ['yaohuo.form', 'light', 'custom-login-account-input', 'EngageLab，已选择'],
+    ['linuxdo.two-factor', 'dark', 'two-factor-code-input', '改用原站网页登录']
+  ] as const)('renders the %s form with %s large text and local controls only', async (id, theme, input, action) => {
+    const scenario = accountVisualScenarios.find(({ id: scenarioId }) => scenarioId === `account.login.${id}`);
+    if (scenario?.kind !== 'rendered') throw new Error('Login form visual scene is missing');
+    const settings = { ...createEmptyReaderData().settings, uiFontScale: 1.4, theme };
+    const view = await render(
+      <ReaderStyleProvider value={{ settings: resolveReaderStyleSettings(settings), theme: createTheme(settings) }}>
+        {scenario.render()}
+      </ReaderStyleProvider>
+    );
+    expect(view.getByTestId(input).props.value).toBe('');
+    expect(view.getByRole('button', { name: new RegExp(`^${action}`) })).toBeTruthy();
+    expect(view.getByRole('button', { name: '关闭' })).toBeTruthy();
+    expect(view.queryByTestId('inline-turnstile-webview')).toBeNull();
+    await view.unmount();
+  });
+
+  it('reflows verifier choices when a narrow window uses larger text', async () => {
+    const scenario = accountVisualScenarios.find(({ id }) => id === 'account.login.yaohuo.form');
+    if (scenario?.kind !== 'rendered') throw new Error('Yaohuo login visual scene is missing');
+    const original = Dimensions.get('window');
+    Dimensions.set({ window: { ...original, width: 390, fontScale: 1 } });
+    try {
+      const settings = createEmptyReaderData().settings;
+      const view = await render(
+        <ReaderStyleProvider value={{ settings: resolveReaderStyleSettings(settings), theme: createTheme(settings) }}>
+          {scenario.render()}
+        </ReaderStyleProvider>
+      );
+      const direction = () =>
+        StyleSheet.flatten(view.getByTestId('yaohuo-captcha-engine-rail').props.style).flexDirection;
+      expect(direction()).toBe('row');
+      await act(() => Dimensions.set({ window: { ...original, width: 320, fontScale: 1.4 } }));
+      expect(direction()).toBe('column');
+      expect(view.getByRole('button', { name: 'EngageLab，已选择' })).toBeTruthy();
+      await view.unmount();
+    } finally {
+      await act(() => Dimensions.set({ window: original }));
+    }
   });
 });

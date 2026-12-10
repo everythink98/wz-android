@@ -25,6 +25,7 @@ docs/*
 !docs/operator-runbook.md
 !docs/domain-contracts.md
 !docs/code-cleanup-map.md
+!docs/forum-dom-plan.md
 !docs/performance/
 docs/performance/*
 !docs/performance/*.md

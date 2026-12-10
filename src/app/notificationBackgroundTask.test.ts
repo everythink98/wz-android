@@ -339,7 +339,7 @@ describe('notification background task account handoff', () => {
     }
   );
 
-  it.each(['missing', 'anonymous', 'mismatched', 'pending', 'invalid', 'unreadable'] as const)(
+  it.each(['missing', 'anonymous', 'mismatched', 'pending', 'logout-pending', 'invalid', 'unreadable'] as const)(
     'blocks private work without changing notification data when the stored account is %s',
     async (state) => {
       const source = 'nodeseek';
@@ -360,6 +360,7 @@ describe('notification background task account handoff', () => {
         await saveAccountSessionSnapshot({ ...snapshot, currentUser: { ...snapshot.currentUser!, id: '8' } });
       }
       if (state === 'pending') await markAccountSessionHandoffPending(source);
+      if (state === 'logout-pending') await saveAccountSessionSnapshot({ ...snapshot, logoutPending: true });
       if (state === 'invalid') mocks.storage.set(accountKey, '{');
       if (state === 'unreadable') {
         vi.mocked(AsyncStorage.getItem).mockImplementation(async (key) => {

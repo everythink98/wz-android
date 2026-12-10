@@ -160,6 +160,66 @@ describe('typed topic disclosure state', () => {
     expect(view.getByText('first body')).toBeTruthy();
   });
 
+  it('shows the last tab tapped before the first selection has rendered', async () => {
+    const hook = await renderHook(() => useTopicTerminalReport({ defaultTabId: 'basic', semanticId: 'report' }), {
+      wrapper: function ReportScope({ children }) {
+        const store = useTopicSplitDisclosureStore('topic');
+        return (
+          <TopicSplitDisclosureProvider value={store}>
+            <TopicSplitDisclosureScope scopeKey="opening">{children}</TopicSplitDisclosureScope>
+          </TopicSplitDisclosureProvider>
+        );
+      }
+    });
+    await act(() => {
+      hook.result.current.select('ip');
+      hook.result.current.select('basic');
+    });
+    expect(hook.result.current.activeTabId).toBe('basic');
+  });
+
+  it('leaves the displayed report in place if Android has already received a newer tap', async () => {
+    const hook = await renderHook(() => useTopicSplitDisclosureStore('topic'));
+    const tap = (id: string, accepted: boolean) =>
+      act(() => hook.result.current.selectTab('report', id, { defaultTabId: 'basic', confirm: async () => accepted }));
+    await tap('ip', true);
+    await tap('basic', false);
+    expect(hook.result.current.activeTabByKey.report).toBe('ip');
+    await tap('ip', true);
+    expect(hook.result.current.activeTabByKey.report).toBe('ip');
+    await tap('basic', true);
+    expect(hook.result.current.activeTabByKey.report).toBe('basic');
+  });
+
+  it('keeps the visible panel until its replacement is drawable and ignores a superseded request', async () => {
+    let finish = () => {};
+    const ready = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const hook = await renderHook(() => useTopicTerminalReport({ defaultTabId: 'basic', semanticId: 'report' }), {
+      wrapper: function ReportScope({ children }) {
+        const store = useTopicSplitDisclosureStore('topic', (_scope, _report, tab) =>
+          tab === 'ip' ? ready : undefined
+        );
+        return (
+          <TopicSplitDisclosureProvider value={store}>
+            <TopicSplitDisclosureScope scopeKey="opening">{children}</TopicSplitDisclosureScope>
+          </TopicSplitDisclosureProvider>
+        );
+      }
+    });
+    await act(() => hook.result.current.select('ip'));
+    expect(hook.result.current.activeTabId).toBe('basic');
+    await act(() => hook.result.current.select('basic'));
+    await act(async () => {
+      finish();
+      await ready;
+    });
+    expect(hook.result.current.activeTabId).toBe('basic');
+    await act(() => hook.result.current.select('ip'));
+    expect(hook.result.current.activeTabId).toBe('ip');
+  });
+
   it('keeps explicit frame edges and the title when expanded disclosures collapse', async () => {
     const fixtures = [
       {

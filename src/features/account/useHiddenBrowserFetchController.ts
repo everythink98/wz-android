@@ -437,7 +437,9 @@ export const LINUXDO_BROWSER_FETCH_SCRIPT = `
   const deadline = performance.now() + 8000;
   const waitForReadablePage = () => {
     if (!isCurrentDocument()) return;
-    if (hasReadablePage() || isChallengePage() || performance.now() >= deadline) {
+    // The current-session endpoint is a finished HTTP document and never hydrates into JSON.
+    const sessionDocumentComplete = location.pathname === '/session/current.json' && document.readyState === 'complete';
+    if (sessionDocumentComplete || hasReadablePage() || isChallengePage() || performance.now() >= deadline) {
       postResult();
       return;
     }

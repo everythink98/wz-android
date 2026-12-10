@@ -60,14 +60,15 @@ describe('write visual scenarios', () => {
     await linuxdo.unmount();
 
     const yaohuo = await renderScenario('write.composer.yaohuo.floor');
-    expect(yaohuo.getByText('回复 @示例用户 · #12')).toBeTruthy();
-    expect(yaohuo.getByTestId('yaohuo-reply-composer-toolbar')).toBeTruthy();
-    expect(yaohuo.getByPlaceholderText('输入楼层回复内容')).toBeTruthy();
+    expect(yaohuo.getByText('回复 #12 · @示例用户')).toBeTruthy();
+    expect(yaohuo.getByTestId('structured-composer-webview')).toBeTruthy();
+    expect(yaohuo.getByRole('tab', { name: '富文本', selected: true })).toBeTruthy();
+    expect(yaohuo.getByRole('checkbox', { name: '是否通知楼主' }).props.accessibilityState.checked).toBe(false);
     await yaohuo.unmount();
 
     const pending = await renderScenario('write.composer.yaohuo.pending');
-    expect(pending.getByLabelText('发送中').props.accessibilityState.disabled).toBe(true);
-    expect(pending.getByPlaceholderText('输入回复内容').props.editable).toBe(false);
+    expect(pending.getByLabelText('发送回复').props.accessibilityState.disabled).toBe(true);
+    expect(pending.getByText('发送中')).toBeTruthy();
     await pending.unmount();
   });
 

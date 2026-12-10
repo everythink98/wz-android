@@ -34,41 +34,44 @@ describe('HiddenBrowserHost linux.do transport', () => {
     mockWebViewPropsByUrl.clear();
   });
 
-  it('starts the account document window only after the requested NodeSeek homepage loads successfully', async () => {
-    const url = 'https://www.nodeseek.com/';
-    const loaded = jest.fn();
-    const props: React.ComponentProps<typeof HiddenBrowserHost> = {
-      blockedMessage: '',
-      failLinuxDoBrowserFetchById: jest.fn(),
-      failNodeSeekBrowserFetchById: jest.fn(),
-      handleLinuxDoBrowserFetchMessage: jest.fn(),
-      handleNodeSeekBrowserFetchMessage: jest.fn(),
-      linuxDoBrowserWebViewRef: createRef<WebView>(),
-      nodeSeekBrowserWebViewRef: createRef<WebView>(),
-      onLinuxDoHttpErrorStatus: jest.fn(),
-      onNodeSeekHttpErrorStatus: jest.fn(),
-      onNodeSeekAccountHomeLoaded: loaded,
-      state: {
-        linuxDo: { request: null, userAgent: '' },
-        nodeSeek: { request: { id: 7, url, owner: 'account' }, userAgent: '' }
-      },
-      styles: {} as never
-    };
-    const screen = await render(<HiddenBrowserHost {...props} />);
-    const page = mockWebViewPropsByUrl.get(url)!;
-    page.onMainFrameLoadStart({ nativeEvent: { url } });
-    page.onLoad(undefined);
-    page.onLoad({ nativeEvent: { url: 'not-a-url' } });
-    page.onLoad({ nativeEvent: { url: 'https://outside.invalid/' } });
-    page.onLoad({ nativeEvent: { url: url + 'setting' } });
-    expect(loaded).not.toHaveBeenCalled();
-    page.onLoad({ nativeEvent: { url } });
-    expect(loaded.mock.calls).toEqual([[7]]);
-    props.state.nodeSeek.request = { id: 8, url, owner: 'feed' };
-    await screen.rerender(<HiddenBrowserHost {...props} />);
-    mockWebViewPropsByUrl.get(url)!.onLoad({ nativeEvent: { url } });
-    expect(loaded).toHaveBeenCalledTimes(1);
-  });
+  it.each(['account', 'account-overview'] as const)(
+    'starts the %s document window only after the requested NodeSeek homepage loads successfully',
+    async (owner) => {
+      const url = 'https://www.nodeseek.com/';
+      const loaded = jest.fn();
+      const props: React.ComponentProps<typeof HiddenBrowserHost> = {
+        blockedMessage: '',
+        failLinuxDoBrowserFetchById: jest.fn(),
+        failNodeSeekBrowserFetchById: jest.fn(),
+        handleLinuxDoBrowserFetchMessage: jest.fn(),
+        handleNodeSeekBrowserFetchMessage: jest.fn(),
+        linuxDoBrowserWebViewRef: createRef<WebView>(),
+        nodeSeekBrowserWebViewRef: createRef<WebView>(),
+        onLinuxDoHttpErrorStatus: jest.fn(),
+        onNodeSeekHttpErrorStatus: jest.fn(),
+        onNodeSeekAccountHomeLoaded: loaded,
+        state: {
+          linuxDo: { request: null, userAgent: '' },
+          nodeSeek: { request: { id: 7, url, owner }, userAgent: '' }
+        },
+        styles: {} as never
+      };
+      const screen = await render(<HiddenBrowserHost {...props} />);
+      const page = mockWebViewPropsByUrl.get(url)!;
+      page.onMainFrameLoadStart({ nativeEvent: { url } });
+      page.onLoad(undefined);
+      page.onLoad({ nativeEvent: { url: 'not-a-url' } });
+      page.onLoad({ nativeEvent: { url: 'https://outside.invalid/' } });
+      page.onLoad({ nativeEvent: { url: url + 'setting' } });
+      expect(loaded).not.toHaveBeenCalled();
+      page.onLoad({ nativeEvent: { url } });
+      expect(loaded.mock.calls).toEqual([[7]]);
+      props.state.nodeSeek.request = { id: 8, url, owner: 'feed' };
+      await screen.rerender(<HiddenBrowserHost {...props} />);
+      mockWebViewPropsByUrl.get(url)!.onLoad({ nativeEvent: { url } });
+      expect(loaded).toHaveBeenCalledTimes(1);
+    }
+  );
 
   it.each(['nodeSeek', 'linuxDo'] as const)(
     'does not inject a retired %s load-end into the next renderer',
@@ -249,7 +252,7 @@ describe('HiddenBrowserHost linux.do transport', () => {
     });
     mockWebViewProps.onLoadEnd();
 
-    expect(onLinuxDoHttpErrorStatus).toHaveBeenCalledWith(7, 429);
+    expect(onLinuxDoHttpErrorStatus).toHaveBeenCalledWith(7, { url: mockWebViewProps.source.uri, statusCode: 429 });
     expect(failLinuxDoBrowserFetchById).not.toHaveBeenCalled();
     expect(mockInjectJavaScript).toHaveBeenCalledWith(expect.stringContaining('linuxdo-browser-fetch'));
   });
@@ -283,14 +286,14 @@ describe('HiddenBrowserHost linux.do transport', () => {
       nativeEvent: { statusCode: 429, url: mockWebViewProps.source.uri }
     });
     mockWebViewProps.onLoadStart?.({ nativeEvent: { url: mockWebViewProps.source.uri, loading: false } });
-    expect(onLinuxDoHttpErrorStatus.mock.calls).toEqual([[8, 429]]);
+    expect(onLinuxDoHttpErrorStatus.mock.calls).toEqual([[8, { url: mockWebViewProps.source.uri, statusCode: 429 }]]);
 
     mockWebViewProps.onMainFrameLoadStart({ nativeEvent: { url: mockWebViewProps.source.uri } });
-    expect(onLinuxDoHttpErrorStatus.mock.calls).toEqual([[8, 429]]);
+    expect(onLinuxDoHttpErrorStatus.mock.calls).toEqual([[8, { url: mockWebViewProps.source.uri, statusCode: 429 }]]);
 
     mockWebViewProps.onMainFrameLoadStart({ nativeEvent: { url: mockWebViewProps.source.uri } });
     expect(onLinuxDoHttpErrorStatus.mock.calls).toEqual([
-      [8, 429],
+      [8, { url: mockWebViewProps.source.uri, statusCode: 429 }],
       [8, undefined]
     ]);
   });

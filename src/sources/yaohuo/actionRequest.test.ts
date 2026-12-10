@@ -102,7 +102,7 @@ describe('yaohuo action request builders', () => {
       }
     });
     expect(params.get('content')).toBe('第一行[br]$ (第二行)');
-    expect(params.get('sendmsg')).toBe('0');
+    expect(params.has('sendmsg')).toBe(false);
     expect(params.get('action')).toBe('add');
     expect(params.get('id')).toBe('123');
     expect(params.get('classid')).toBe('177');

@@ -996,24 +996,30 @@ export function mergeRenderedNodeSeekReply(rendered: Reply, embedded?: Reply): R
 }
 
 export function matchingEmbeddedNodeSeekReply(reply: Reply, embeddedReplies: Reply[]) {
-  return embeddedReplies.find((item) =>
-    reply.commentId && item.commentId
-      ? item.commentId === reply.commentId
-      : Boolean(reply.floor && item.floor === reply.floor)
+  const sameId = reply.commentId && embeddedReplies.find((item) => item.commentId === reply.commentId);
+  return (
+    sameId ||
+    embeddedReplies.find((item) =>
+      Boolean(reply.floor && item.floor === reply.floor && (!item.commentId || !reply.commentId))
+    )
   );
 }
 
+export function withNodeSeekFallbackFloors(replies: Reply[], offset: number) {
+  return replies.map((reply, index) => (reply.floor === undefined ? { ...reply, floor: offset + index + 1 } : reply));
+}
+
 export function mergeRenderedNodeSeekTopic(rendered: TopicDetail, embedded?: TopicDetail): TopicDetail {
-  const renderedReplies = rendered.replies.map((reply, index) => ({
-    ...reply,
-    floor: reply.floor ?? index + 1
-  }));
+  const renderedReplies = rendered.replies;
   if (!embedded) {
-    return { ...rendered, replies: renderedReplies };
+    return { ...rendered, replies: withNodeSeekFallbackFloors(renderedReplies, 0) };
   }
   const replies = renderedReplies.length
-    ? renderedReplies.map((reply) =>
-        mergeRenderedNodeSeekReply(reply, matchingEmbeddedNodeSeekReply(reply, embedded.replies))
+    ? withNodeSeekFallbackFloors(
+        renderedReplies.map((reply) =>
+          mergeRenderedNodeSeekReply(reply, matchingEmbeddedNodeSeekReply(reply, embedded.replies))
+        ),
+        0
       )
     : embedded.replies;
   const useRenderedCursor = Boolean(rendered.replies.length && rendered.replyHasMore);

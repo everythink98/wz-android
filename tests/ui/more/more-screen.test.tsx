@@ -27,6 +27,7 @@ import { createAppQueryClient } from '@/platform/query/serverState';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import type { NodeSeekAccountOverview, NodeSeekAttendanceBoard } from '@/domain/forum/accountData';
 import { LinuxDoCreditError } from '@/domain/forum/linuxDoCredit';
+import { LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
 import { buildDiscourseLevelProfileFromSummary } from '@/sources/discourse/level';
 import { parseLinuxDoConnectProgress } from '@/sources/linuxdo/connectLevel';
 import { linuxDoConnectHtml } from '../../fixtures/linuxDoConnectEvidence';
@@ -538,7 +539,10 @@ function moreProps(overrides: MoreScreenOverrides = {}): MoreScreenProps {
         connectSilently: jest.fn<() => void>(),
         busy: false
       },
-      command: jest.fn(async () => undefined),
+      command: jest.fn<MoreScreenProps['account']['center']['command']>(async (command) => {
+        if (command.type === 'refresh')
+          await Promise.all((['nodeseek', 'linuxdo', 'yaohuo'] as const).map((site) => command.onSiteChecked?.(site)));
+      }),
       credentials: {
         summaries: emptyCredentialSummaries(),
         pendingFillSite: null,
@@ -1753,12 +1757,30 @@ describe('More screen state and actions', () => {
     expect(view.queryByRole('button', { name: '刷新 LDC 余额' })).toBeNull();
     expect(getBalance).toHaveBeenCalledTimes(1);
     expect(getTransactions).not.toHaveBeenCalled();
+
+    getBalance.mockRejectedValue(new LinuxDoCloudflareError());
+    await fireEvent.press(view.getByLabelText('刷新账号'));
+    await fireEvent.press(await view.findByRole('button', { name: '验证 L 站' }));
+    expect(props.account.center.command).toHaveBeenCalledWith({ type: 'open-linuxdo-verification' });
+    expect(props.account.center.linuxDoCredit.open).not.toHaveBeenCalled();
   });
 
-  it('refreshes the currently selected account tab after the shared session check settles', async () => {
+  it('refreshes the selected account as soon as its identity settles while other sites are still pending', async () => {
     const check = Promise.withResolvers<void>();
+    const otherSite = Promise.withResolvers<void>();
     const props = moreProps({
-      account: { read: { sessions: authorizedLinuxDoSessions }, center: { command: () => check.promise } }
+      account: {
+        enabledSessionSources: ['linuxdo', 'yaohuo'],
+        read: { sessions: authorizedLinuxDoSessions },
+        center: {
+          command: async (command) => {
+            if (command.type !== 'refresh') return;
+            await check.promise;
+            await command.onSiteChecked?.('linuxdo');
+            await otherSite.promise;
+          }
+        }
+      }
     });
     const getBalance = jest.fn<MoreScreenProps['account']['read']['gateway']['getLinuxDoCreditAccount']>(async () => ({
       userId: '7',
@@ -1784,6 +1806,7 @@ describe('More screen state and actions', () => {
     await waitFor(() => expect(getBalance).toHaveBeenCalledTimes(1));
     await act(async () => check.resolve());
     await waitFor(() => expect(getBalance).toHaveBeenCalledTimes(2));
+    await act(async () => otherSite.resolve());
   });
 
   it('requests background LDC connection and shows loading until that attempt releases the account barrier', async () => {
@@ -2585,7 +2608,10 @@ describe('More screen state and actions', () => {
     await waitFor(() => expect(getNodeSeekAttendanceBoard).toHaveBeenCalledTimes(2));
     expect(getUserDetails).not.toHaveBeenCalled();
     expect(getNodeSeekAccountOverview).toHaveBeenCalledTimes(2);
-    expect(props.account.center.command).toHaveBeenLastCalledWith({ type: 'refresh' });
+    expect(props.account.center.command).toHaveBeenLastCalledWith({
+      type: 'refresh',
+      onSiteChecked: expect.any(Function)
+    });
     await view.rerender(<MoreScreen {...props} account={{ ...props.account, active: false }} />);
     expect(view.getByLabelText('鸡腿 0')).toBeTruthy();
     expect(view.getByLabelText('主题 0')).toBeTruthy();
@@ -3581,7 +3607,7 @@ describe('More screen state and actions', () => {
       />
     );
     const action = view.getByRole('button', { name: '下载并安装' });
-    expect(view.queryByTestId('more-update-check')).toBeNull();
+    expect(view.getByTestId('more-update-check')).toBeEnabled();
     expect(view.getByText(`当前版本 ${CURRENT_APP_VERSION} → 1.4.0`)).toBeTruthy();
     expect(view.getByLabelText(`当前版本 ${CURRENT_APP_VERSION}，更新至 1.4.0`)).toBeTruthy();
     expect(view.queryByText('1.4.0')).toBeNull();

@@ -53,7 +53,10 @@ export function defaultContentSourcePreferences(): ContentSourcePreference[] {
   return defaultSources.map((source) => ({ source, enabled: true }));
 }
 
-export function normalizeContentSourcePreferences(value: unknown): ContentSourcePreference[] {
+export function normalizeContentSourcePreferences(
+  value: unknown,
+  enableMissingSources = true
+): ContentSourcePreference[] {
   const preferences = Array.isArray(value) ? value : [];
   const seen = new Set<Source>();
   const normalized: ContentSourcePreference[] = [];
@@ -80,7 +83,7 @@ export function normalizeContentSourcePreferences(value: unknown): ContentSource
 
   for (const source of defaultSources) {
     if (!seen.has(source)) {
-      normalized.push({ source, enabled: true });
+      normalized.push({ source, enabled: enableMissingSources });
     }
   }
   return normalized;

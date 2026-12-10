@@ -1,13 +1,28 @@
 import { createContext, type ReactNode, useCallback, useContext, useMemo, useState, useSyncExternalStore } from 'react';
 import type { CompiledForumContentRow, ForumContentAncestorFrame } from '@/domain/forum/topicContentSplit';
+import {
+  createTerminalReportPresentation,
+  type TerminalDocument,
+  type TerminalReportPresentation
+} from './TerminalText';
 
 type TopicSplitDisclosureKind = 'callout' | 'details';
+type PrepareTab = (
+  scopeKey: string,
+  reportId: string,
+  tabId: string,
+  publish?: (doc: TerminalDocument) => void
+) => Promise<unknown> | undefined;
+type ConfirmTab = () => Promise<boolean>;
+type SelectTabOptions = { defaultTabId?: string; ready?: Promise<unknown>; confirm?: ConfirmTab };
 
 type TopicSplitDisclosureStoreValue = {
   activeTabByKey: Readonly<Record<string, string>>;
   expandedByKey: Readonly<Record<string, boolean>>;
   galleries: Map<string, ReturnType<typeof createGalleryPosition>>;
-  selectTab: (key: string, tabId: string) => void;
+  reports: Map<string, TerminalReportPresentation>;
+  prepareTab?: PrepareTab;
+  selectTab: (key: string, tabId: string, options?: SelectTabOptions) => void;
   toggle: (key: string, defaultExpanded: boolean) => void;
 };
 
@@ -20,6 +35,8 @@ type TopicSplitDisclosureState = {
   scope: {
     identity?: string;
     galleries: Map<string, ReturnType<typeof createGalleryPosition>>;
+    reports: Map<string, TerminalReportPresentation>;
+    pendingTabs: Map<string, { tabId: string }>;
   };
 };
 
@@ -43,19 +60,38 @@ function createGalleryPosition() {
 }
 
 function initialDisclosureState(identity?: string): TopicSplitDisclosureState {
-  return { activeTabByKey: {}, expandedByKey: {}, scope: { identity, galleries: new Map() } };
+  return {
+    activeTabByKey: {},
+    expandedByKey: {},
+    scope: { identity, galleries: new Map(), reports: new Map(), pendingTabs: new Map() }
+  };
 }
 
-export function useTopicSplitDisclosureStore(identity?: string) {
+export function useTopicSplitDisclosureStore(identity?: string, prepareTab?: PrepareTab) {
   const [state, setState] = useState(() => initialDisclosureState(identity));
   const { activeTabByKey, expandedByKey, scope } = state;
   if (scope.identity !== identity) setState(initialDisclosureState(identity));
   const selectTab = useCallback(
-    (key: string, tabId: string) => {
-      setState((current) => {
-        if (current.scope !== scope || current.activeTabByKey[key] === tabId) return current;
-        return { ...current, activeTabByKey: { ...current.activeTabByKey, [key]: tabId } };
-      });
+    (key: string, tabId: string, { defaultTabId, ready, confirm }: SelectTabOptions = {}) => {
+      const request = { tabId };
+      scope.pendingTabs.set(key, request);
+      const finish = (accepted: boolean) => {
+        if (scope.pendingTabs.get(key) !== request) return;
+        scope.pendingTabs.delete(key);
+        if (!accepted) return;
+        setState((current) => {
+          if (current.scope !== scope || (current.activeTabByKey[key] ?? defaultTabId) === tabId) return current;
+          return { ...current, activeTabByKey: { ...current.activeTabByKey, [key]: tabId } };
+        });
+      };
+      const decide = () => {
+        if (scope.pendingTabs.get(key) !== request) return;
+        if (confirm) void confirm().then(finish, () => finish(false));
+        else finish(true);
+      };
+      // A failed background preparation can still render through the synchronous constructor.
+      if (ready) void ready.then(decide, decide);
+      else decide();
     },
     [scope]
   );
@@ -76,8 +112,16 @@ export function useTopicSplitDisclosureStore(identity?: string) {
     [scope]
   );
   return useMemo(
-    () => ({ activeTabByKey, expandedByKey, galleries: scope.galleries, selectTab, toggle }),
-    [activeTabByKey, expandedByKey, scope, selectTab, toggle]
+    () => ({
+      activeTabByKey,
+      expandedByKey,
+      galleries: scope.galleries,
+      reports: scope.reports,
+      prepareTab,
+      selectTab,
+      toggle
+    }),
+    [activeTabByKey, expandedByKey, scope, prepareTab, selectTab, toggle]
   );
 }
 
@@ -123,6 +167,18 @@ function topicSplitDisclosureKey(scopeKey: string, kind: TopicSplitDisclosureKin
 
 function topicTerminalReportKey(scopeKey: string, semanticId: string) {
   return `${scopeKey}\u0000terminalReport\u0000${semanticId}`;
+}
+
+export function useTerminalReportPresentation(semanticId?: string) {
+  const store = useContext(TopicSplitDisclosureStoreContext);
+  const scopeKey = useTopicSplitDisclosureScopeKey();
+  if (!store || !scopeKey || !semanticId || !createTerminalReportPresentation) return;
+  const key = topicTerminalReportKey(scopeKey, semanticId);
+  const existing = store.reports.get(key);
+  if (existing) return existing;
+  const report = createTerminalReportPresentation();
+  store.reports.set(key, report);
+  return report;
 }
 
 function frameExpanded(
@@ -172,14 +228,24 @@ export function useTopicSplitDisclosure({
 export function useTopicTerminalReport({ defaultTabId, semanticId }: { defaultTabId: string; semanticId: string }) {
   const store = useContext(TopicSplitDisclosureStoreContext);
   const scopeKey = useTopicSplitDisclosureScopeKey();
+  const presentation = useTerminalReportPresentation(semanticId);
   if (!store || !scopeKey) throw new Error('TopicSplitDisclosureProvider and scope are required');
   const key = topicTerminalReportKey(scopeKey, semanticId);
-  const activeTabId = store.activeTabByKey[key] || defaultTabId;
+  const { activeTabByKey, prepareTab, selectTab } = store;
+  const activeTabId = activeTabByKey[key] || defaultTabId;
   const select = useCallback(
-    (tabId: string) => {
-      if (tabId !== activeTabId) store.selectTab(key, tabId);
+    (tabId: string, eventTime = -1) => {
+      let document: TerminalDocument | null = null;
+      const ready = prepareTab?.(scopeKey, semanticId, tabId, (value) => {
+        document = value;
+      });
+      selectTab(key, tabId, {
+        defaultTabId,
+        ready,
+        confirm: presentation ? () => presentation.choose(tabId, eventTime, document) : undefined
+      });
     },
-    [activeTabId, key, store]
+    [defaultTabId, key, prepareTab, presentation, scopeKey, semanticId, selectTab]
   );
-  return { activeTabId, select };
+  return { activeTabId, presentation, select };
 }

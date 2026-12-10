@@ -15,6 +15,9 @@ jest.mock('lucide-react-native', () => ({
   ChevronDown: () => null,
   ChevronRight: () => null,
   ChevronUp: () => null,
+  KeyRound: () => null,
+  LogIn: () => null,
+  LogOut: () => null,
   RefreshCw: () => null,
   Settings2: () => null,
   X: () => null,
@@ -281,12 +284,12 @@ describe('Account center user authentication', () => {
     const view = await render(panel('nodeseek'));
 
     expect(settingsRender).not.toHaveBeenCalled();
-    expect(view.queryByText('自动填入', { includeHiddenElements: true })).toBeNull();
+    expect(view.queryByText('登录信息', { includeHiddenElements: true })).toBeNull();
     await fireEvent.press(view.getByLabelText('站点设置'));
     expect(view.getByLabelText('站点设置').props.accessibilityState.expanded).toBe(true);
     const inlineSettings = within(view.getByTestId('my-account')).getByTestId('account-site-settings');
     const settingsContent = within(inlineSettings).getByText('NS 低频设置');
-    expect(within(inlineSettings).getByText('自动填入')).toBeTruthy();
+    expect(within(inlineSettings).getByText('登录信息')).toBeTruthy();
     expect(view.queryByLabelText('关闭NodeSeek站点设置')).toBeNull();
     await fireEvent.press(view.getByLabelText('站点设置'));
     expect(view.getByLabelText('站点设置').props.accessibilityState.expanded).toBe(false);
@@ -296,12 +299,12 @@ describe('Account center user authentication', () => {
     await fireEvent.press(view.getByLabelText('站点设置'));
     expect(view.getByText('NS 低频设置')).toBe(settingsContent);
     await view.rerender(panel('linuxdo'));
-    expect(view.queryByText('自动填入', { includeHiddenElements: true })).toBeNull();
+    expect(view.queryByText('登录信息', { includeHiddenElements: true })).toBeNull();
     expect(view.queryByText('NS 低频设置', { includeHiddenElements: true })).toBeNull();
     const rendersBeforeReturn = settingsRender.mock.calls.length;
     await view.rerender(panel('nodeseek'));
     expect(settingsRender).toHaveBeenCalledTimes(rendersBeforeReturn);
-    expect(view.queryByText('自动填入', { includeHiddenElements: true })).toBeNull();
+    expect(view.queryByText('登录信息', { includeHiddenElements: true })).toBeNull();
     await fireEvent.press(view.getByLabelText('站点设置'));
     expect(view.getByText('NS 低频设置')).toBeTruthy();
   });
@@ -605,15 +608,82 @@ describe('Account center user authentication', () => {
     await fireEvent.press(view.getByLabelText('查看主页'));
     expect(onCommand).toHaveBeenLastCalledWith({ type: 'open-user', user: currentUser });
 
+    const logoutAlert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+    try {
+      await fireEvent.press(view.getByLabelText('站点设置'));
+      await fireEvent.press(view.getByTestId('account-site-logout'));
+      expect(onCommand).not.toHaveBeenCalledWith({ type: 'logout-site', site: 'nodeseek' });
+      await act(async () =>
+        logoutAlert.mock.calls[0][2]?.find((button) => button.style === 'destructive')?.onPress?.()
+      );
+      expect(onCommand).toHaveBeenLastCalledWith({ type: 'logout-site', site: 'nodeseek' });
+    } finally {
+      logoutAlert.mockRestore();
+    }
+
     await fireEvent.press(view.getByTestId('account-site-linuxdo'));
     expect(view.getByText('本次核对失败，可重试')).toBeTruthy();
     await fireEvent.press(view.getByLabelText('去验证'));
-    expect(onCommand).toHaveBeenLastCalledWith({ type: 'open-login', site: 'linuxdo' });
+    expect(onCommand).toHaveBeenLastCalledWith({ type: 'open-linuxdo-verification' });
 
     await fireEvent.press(view.getByTestId('account-site-yaohuo'));
     expect(view.getByText('已失效')).toBeTruthy();
-    await fireEvent.press(view.getByLabelText('重新登录并填入'));
-    expect(onCommand).toHaveBeenLastCalledWith({ type: 'open-login-with-fill', site: 'yaohuo' });
+    await fireEvent.press(view.getByLabelText('重新登录'));
+    expect(onCommand).toHaveBeenLastCalledWith({ type: 'open-login', site: 'yaohuo' });
+  });
+
+  it('keeps account checks, manual login, explicit fill and pending logout distinct inside site settings', async () => {
+    const signedIn = projectTestAccountSessions(
+      createSiteSessionStates({
+        linuxdo: {
+          site: 'linuxdo',
+          status: 'logged-in',
+          currentUser: testAccountUser('linuxdo'),
+          cookieSummary: [],
+          isVerifying: false
+        }
+      })
+    );
+    const credentials = emptyCredentialSummaries();
+    credentials.linuxdo = { site: 'linuxdo', state: 'saved', hasCredential: true, protection: 'biometric' };
+    const onCommand = jest.fn<() => void>();
+    const panel = (siteSession: typeof signedIn.linuxdo) => (
+      <AccountCenterPanel
+        credentials={credentials}
+        enabledSessionSources={allSessionSources}
+        active
+        selectedSite="linuxdo"
+        nodeSeekUserId={null}
+        sessions={{ ...signedIn, linuxdo: siteSession }}
+        siteContent={{}}
+        statusBusy={false}
+        styles={styles}
+        theme={theme}
+        onCommand={onCommand}
+      />
+    );
+    const view = await render(panel(signedIn.linuxdo));
+    const settings = () => within(view.getByTestId('account-site-settings'));
+    await fireEvent.press(view.getByLabelText('站点设置'));
+    await fireEvent.press(settings().getByRole('button', { name: '核对当前账号' }));
+    await fireEvent.press(settings().getByRole('button', { name: '重新登录' }));
+    await fireEvent.press(view.getByLabelText('站点设置'));
+    await fireEvent.press(settings().getByRole('button', { name: '填入已保存账号' }));
+    await fireEvent.press(view.getByLabelText('站点设置'));
+
+    await view.rerender(panel({ ...signedIn.linuxdo, logoutPending: true, isVerifying: true }));
+    const checking = settings().getByRole('button', { name: '核对退出结果' });
+    expect(checking).toBeDisabled();
+    expect(checking.props.accessibilityState.busy).toBe(true);
+    expect(settings().queryByTestId('account-site-logout')).toBeNull();
+    await view.rerender(panel({ ...signedIn.linuxdo, logoutPending: true }));
+    await fireEvent.press(settings().getByRole('button', { name: '核对退出结果' }));
+    expect(onCommand.mock.calls).toEqual([
+      [{ type: 'check-site', site: 'linuxdo' }],
+      [{ type: 'open-login', site: 'linuxdo' }],
+      [{ type: 'open-login-with-fill', site: 'linuxdo' }],
+      [{ type: 'check-site', site: 'linuxdo' }]
+    ]);
   });
 
   it('uses the canonical label and explains the confirmed device-encryption fallback', async () => {

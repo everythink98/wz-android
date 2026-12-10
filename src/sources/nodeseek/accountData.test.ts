@@ -30,6 +30,42 @@ const stardustRecord = {
 };
 
 describe('NodeSeek private account data', () => {
+  it('uses same-user homepage balances from the identity check after an incomplete profile', async () => {
+    const incompleteProfile = () => Response.json({ success: true, detail: { member_id: 7, member_name: 'alice' } });
+    const fetcher = vi.fn<Fetcher>(async () => incompleteProfile());
+    const homepage = {
+      source: 'nodeseek' as const,
+      userId: '7',
+      coin: 0,
+      stardust: 8,
+      profile: { source: 'nodeseek' as const, id: '7', username: 'alice', url: 'https://www.nodeseek.com/space/7' }
+    };
+    await expect(getNodeSeekAccountOverview({ userId: '7', fetcher, homepage })).resolves.toMatchObject({
+      coin: 0,
+      stardust: 8
+    });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    const other = { ...homepage, userId: '9' };
+    const currentHome = Buffer.from(
+      JSON.stringify({ user: { member_id: 7, member_name: 'alice', coin: 12, stardust: 0 } })
+    ).toString('base64');
+    const readCurrent = vi
+      .fn<Fetcher>()
+      .mockResolvedValueOnce(incompleteProfile())
+      .mockResolvedValueOnce(new Response(`<script>window.__config__ = '${currentHome}'</script>`));
+    await expect(
+      getNodeSeekAccountOverview({ userId: '7', fetcher: readCurrent, homepage: other })
+    ).resolves.toMatchObject({
+      userId: '7',
+      coin: 12,
+      stardust: 0
+    });
+    expect(readCurrent.mock.calls.map(([url]) => url)).toEqual([
+      'https://www.nodeseek.com/api/account/getInfo/7?readme=1',
+      'https://www.nodeseek.com/'
+    ]);
+  });
+
   it('reads the signed-in profile and both balances when the homepage times out', async () => {
     const fetcher = vi.fn<Fetcher>(async (url) => {
       if (String(url) === 'https://www.nodeseek.com/api/account/getInfo/7?readme=1') {

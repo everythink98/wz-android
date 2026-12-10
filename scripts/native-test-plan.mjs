@@ -15,6 +15,7 @@ const appClasses = [
   'ComposerWebViewInsetsTest',
   'ComposerWebViewPrewarmTest',
   'CreditWebViewNavigationTest',
+  'CustomLoginWebViewLockTest',
   'DocumentPickerThreadingTest',
   'SharingModuleTest'
 ]
@@ -48,6 +49,9 @@ export const nativeTestTasks = {
       file === 'src/platform/android/secureRandom.ts' ||
       file === 'src/platform/notifications/notificationSystem.ts' ||
       file === 'src/ui/media/PreviewRegionImage.tsx' ||
+      file === 'src/features/topic/components/TopicContentBlock.tsx' ||
+      file === 'src/features/topic/rendering/TerminalText.tsx' ||
+      file === 'src/features/topic/rendering/TopicSplitDisclosure.tsx' ||
       file.startsWith('src/platform/storage/backup') ||
       file === 'src/platform/storage/credentialVault.ts' ||
       file === 'src/platform/storage/readerFonts.ts' ||
@@ -63,6 +67,8 @@ export const nativeTestTasks = {
       'NetworkProxyRuntimeTest',
       'NetworkProxyProfileTest',
       'NetworkUserAgentTest',
+      'UserApiKeyCryptoBridgeTest',
+      'UserApiKeyCryptoModuleTest',
       'SvgRendererPolicyTest',
       'SvgPosterWebViewTest',
       'BackupExportTest',
@@ -78,6 +84,7 @@ export const nativeTestTasks = {
       'NotificationDigestReceiptTest',
       'PreviewRegionImageMathTest',
       'ForumPlatformPackageTest',
+      'ForumTerminalTextTest',
       'RetainedTabSceneTest',
       'SearchHistoryArtworkTest'
     ].map((name) => `com.wz.reader.${name}`)
@@ -105,6 +112,8 @@ export const nativeTestTasks = {
       file === 'src/ui/sheets/FixedComposerPanel.tsx' ||
       file === 'src/ui/sheets/ComposerBottomSheet.tsx' ||
       file === 'src/ui/composer/StructuredReplyComposer.tsx' ||
+      file === 'src/features/account/components/CaptchaOnlyWebView.tsx' ||
+      file === 'src/features/account/components/CleanAuthSubmitWebView.tsx' ||
       file.startsWith('src/platform/update/') ||
       file.startsWith('plugins/') ||
       file.startsWith('patches/') ||

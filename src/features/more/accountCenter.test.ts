@@ -29,8 +29,8 @@ describe('account center view', () => {
 
     expect(views.map((view) => view.site)).toEqual(['nodeseek', 'linuxdo', 'yaohuo']);
     expect(views[0]).toMatchObject({
-      primaryCommand: { type: 'open-login-with-fill', site: 'nodeseek' },
-      primaryLabel: '重新登录并填入'
+      primaryCommand: { type: 'open-login', site: 'nodeseek' },
+      primaryLabel: '重新登录'
     });
     expect(views[1]).toMatchObject({
       isLoggedIn: true,
@@ -39,6 +39,18 @@ describe('account center view', () => {
     });
     expect(views[2]).toMatchObject({ primaryCommand: { type: 'open-login', site: 'yaohuo' }, primaryLabel: '去验证' });
     expect(accountCenterSummary(views)).toBe('待处理 2 · 已登录 1/3');
+  });
+
+  it('opens an empty login form from each site even with protected credentials saved', () => {
+    const credentials = emptyCredentialSummaries();
+    for (const site of ['nodeseek', 'linuxdo', 'yaohuo'] as const) {
+      credentials[site] = { site, state: 'saved', hasCredential: true, protection: 'biometric' };
+    }
+    const sessions = projectTestAccountSessions(createSiteSessionStates());
+    for (const view of createSiteAccountViews(sessions, credentials)) {
+      expect(view.primaryCommand).toEqual({ type: 'open-login', site: view.site });
+      expect(view.primaryLabel).toBe('登录');
+    }
   });
 
   it('shows only the login count when no accounts require attention', () => {

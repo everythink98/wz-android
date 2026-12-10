@@ -1,5 +1,12 @@
-import { fetchWithTimeout, isDefinitiveHttpRejection, type Fetcher } from '@/platform/network/request';
+import {
+  fetchWithTimeout,
+  isDefinitiveHttpRejection,
+  withUploadTransport,
+  type Fetcher,
+  type UploadProgressEvent
+} from '@/platform/network/request';
 import { isRecord } from '@/domain/forum/html';
+import { assertUploadResponseOrigin } from '@/platform/network/uploadOutcome';
 import { withBrowserFetchIntent, type BrowserFetchIntent } from '@/platform/network/browserFetchIntent';
 import { discourseActionResponseMessage, type DiscourseActionRequest } from '@/sources/discourse/actionRequest';
 import {
@@ -190,6 +197,7 @@ export async function runLinuxDoAction({
   userAgent,
   csrfToken: suppliedCsrf,
   readingDiagnostics,
+  onUploadProgress,
   openingPostEdit = false,
   browserFetchIntent = { owner: 'write', priority: 'write' }
 }: {
@@ -200,9 +208,12 @@ export async function runLinuxDoAction({
   userAgent?: string;
   csrfToken?: string;
   readingDiagnostics?: { trace: DiagnosticTrace; topicId: string };
+  onUploadProgress?: (event: UploadProgressEvent) => void;
   openingPostEdit?: boolean;
   browserFetchIntent?: BrowserFetchIntent;
 }) {
+  const upload = request.method === 'POST' && request.path === '/uploads.json';
+  if (upload) onUploadProgress?.({ phase: 'preparing', indeterminate: true });
   const csrfToken =
     request.method === 'GET'
       ? ''
@@ -242,23 +253,25 @@ export async function runLinuxDoAction({
           return fetcher(input, init);
         })
       : fetcher;
+  const init = withBrowserFetchIntent(
+    {
+      method: request.method,
+      headers: {
+        ...LINUXDO_ACTION_HEADERS,
+        ...request.headers,
+        'User-Agent': await resolveWebViewUserAgent(userAgent, signal),
+        ...(csrfToken ? { 'X-CSRF-Token': csrfToken } : {})
+      },
+      body: request.body
+    },
+    browserFetchIntent
+  );
   const response = await fetchWithTimeout(
     `${LINUXDO_BASE_URL}${request.path}`,
-    withBrowserFetchIntent(
-      {
-        method: request.method,
-        headers: {
-          ...LINUXDO_ACTION_HEADERS,
-          ...request.headers,
-          'User-Agent': await resolveWebViewUserAgent(userAgent, signal),
-          ...(csrfToken ? { 'X-CSRF-Token': csrfToken } : {})
-        },
-        body: request.body
-      },
-      browserFetchIntent
-    ),
+    upload ? withUploadTransport(init, { onProgress: onUploadProgress }) : init,
     { fetcher: requestFetcher, signal, timeoutMs }
   );
+  if (upload) assertUploadResponseOrigin(response, LINUXDO_BASE_URL);
   const data = await readJsonResponse(
     response,
     responseDiagnostics,
@@ -266,13 +279,23 @@ export async function runLinuxDoAction({
     request.method === 'DELETE' && /^\/posts\/\d+\.json$/.test(request.path)
   );
   if (!response.ok) {
-    throw linuxDoActionError(
+    const error = linuxDoActionError(
       data,
       response,
       openingPostEdit &&
         request.method === 'PUT' &&
         (/^\/posts\/\d+\.json$/.test(request.path) || /^\/t\/-\/\d+\.json$/.test(request.path))
     );
+    // UploadsController returns 422 with validation errors for a file it could not create.
+    if (
+      upload &&
+      response.status === 422 &&
+      isRecord(data) &&
+      Array.isArray(data.errors) &&
+      data.errors.some((item) => typeof item === 'string' && item.trim())
+    )
+      Object.assign(error, { uploadOutcome: 'rejected' });
+    throw error;
   }
   return data;
 }

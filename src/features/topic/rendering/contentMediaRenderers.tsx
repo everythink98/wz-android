@@ -484,6 +484,7 @@ export function createContentMediaRenderers({
         mediaContext={mediaContext}
         nodeSeekMediaUserAgent={nodeSeekMediaUserAgent}
         poster={attributes.poster}
+        contentType={attributes['data-stream-type'] === 'hls' ? 'hls' : undefined}
         referrerPolicy={referrerPolicy}
         src={src}
         theme={theme}

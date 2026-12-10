@@ -620,17 +620,16 @@ function sanitizeNodeSeekStickerVideos(root: HTMLElement, baseUrl: string) {
   });
 }
 
-function mediaSourceUrl(node: HTMLElement, baseUrl: string) {
-  const candidates = [
-    htmlElementAttribute(node, 'src'),
-    ...node.querySelectorAll('source').map((source) => htmlElementAttribute(source, 'src'))
-  ];
-  return candidates.map((value) => sanitizedHttpMediaUrl(value, baseUrl)).find(Boolean) || '';
+function mediaSource(node: HTMLElement, baseUrl: string) {
+  for (const candidate of [node, ...node.querySelectorAll('source')]) {
+    const src = sanitizedHttpMediaUrl(htmlElementAttribute(candidate, 'src'), baseUrl);
+    if (src) return { src, type: htmlElementAttribute(candidate, 'type') };
+  }
 }
 
 function sanitizePlayableAudio(root: HTMLElement, baseUrl: string) {
   transformForumElements(root, root.querySelectorAll('audio'), (node) => {
-    const src = mediaSourceUrl(node, baseUrl);
+    const src = mediaSource(node, baseUrl)?.src;
     transformForumElements(node, node.querySelectorAll('source'), () => []);
     const fallbackHtml = node.innerHTML.trim();
     if (!src) {
@@ -645,13 +644,15 @@ function sanitizePlayableAudio(root: HTMLElement, baseUrl: string) {
 
 function sanitizePlayableVideos(root: HTMLElement, baseUrl: string) {
   transformForumElements(root, root.querySelectorAll('video'), (node) => {
-    const src = mediaSourceUrl(node, baseUrl);
-    if (!src) {
+    const source = mediaSource(node, baseUrl);
+    if (!source) {
       return [];
     }
+    const mediaType = (source.type || '').split(';', 1)[0].trim();
+    const hls = /^application\/(?:vnd\.apple\.mpegurl|x-mpegurl)$/i.test(mediaType);
     const poster = sanitizedUrlAttribute('src', htmlElementAttribute(node, 'poster') || '', baseUrl) || '';
     return replacementNodes(
-      `<${FORUM_VIDEO_TAG} src="${escapeHtmlAttribute(src)}"${poster ? ` poster="${escapeHtmlAttribute(poster)}"` : ''}${referrerPolicyHtmlAttribute('referrerpolicy', htmlElementAttribute(node, 'referrerpolicy'))}></${FORUM_VIDEO_TAG}>`
+      `<${FORUM_VIDEO_TAG} src="${escapeHtmlAttribute(source.src)}"${hls ? ' data-stream-type="hls"' : ''}${poster ? ` poster="${escapeHtmlAttribute(poster)}"` : ''}${referrerPolicyHtmlAttribute('referrerpolicy', htmlElementAttribute(node, 'referrerpolicy'))}></${FORUM_VIDEO_TAG}>`
     );
   });
 }

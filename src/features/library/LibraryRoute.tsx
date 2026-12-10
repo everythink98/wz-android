@@ -46,6 +46,7 @@ function useCollectionPages<RecordType extends LibraryRecord>(
     initialPageParam: undefined as ReaderPageRequest['after'],
     queryFn: ({ pageParam }) => queryReaderPage({ ...request, after: pageParam }),
     getNextPageParam: (last) => last.next,
+    refetchOnMount: true,
     staleTime: Infinity,
     retry: false
   });
@@ -123,6 +124,7 @@ export function LibraryRoute() {
       readerLibraryQueryKeys.collection(collection).every((part, index) => previousQuery?.queryKey[index] === part)
         ? previous
         : undefined,
+    refetchOnMount: true,
     staleTime: Infinity,
     retry: false
   });

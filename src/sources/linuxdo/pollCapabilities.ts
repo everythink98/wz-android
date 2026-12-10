@@ -4,10 +4,24 @@ import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAg
 import { withBrowserFetchIntent } from '@/platform/network/browserFetchIntent';
 import { fetchWithTimeout, type Fetcher } from '@/platform/network/request';
 import { isCloudflareChallengeResponse, LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
-import { acceptForumReadResponse, collectForumReadResponses } from '@/sources/forumSourceReadAttempt';
+import { acceptForumReadResponse, rejectForumReadResponse } from '@/sources/forumSourceReadAttempt';
 import { linuxDoPreloadedData, parseLinuxDoRecord } from './preloadedData';
 import { LINUXDO_BASE_URL, linuxDoRequestError } from './protocol';
 import { runLinuxDoAction } from './actionClient';
+
+export function linuxDoUploadExtensions(value: unknown) {
+  return typeof value === 'string'
+    ? value
+        .split('|')
+        .map((item) => item.trim().replace(/^\./, '').toLowerCase())
+        .filter(Boolean)
+    : [];
+}
+
+export function linuxDoUploadByteLimit(value: unknown) {
+  const bytes = (typeof value === 'number' || typeof value === 'string' ? Number(value) : 0) * 1024;
+  return Number.isSafeInteger(bytes) && bytes > 0 ? bytes : undefined;
+}
 
 function trustLevel(value: unknown) {
   if (typeof value !== 'number' && !(typeof value === 'string' && /^\d+$/.test(value.trim()))) return undefined;
@@ -64,15 +78,53 @@ export function normalizeLinuxDoPollCapabilities(siteValue: unknown, sessionValu
   };
 }
 
-type LinuxDoRuleOptions = { fetcher: Fetcher; signal?: AbortSignal; userAgent: string; expectedIdentityKey?: string };
+type LinuxDoRuleOptions = { fetcher: Fetcher; signal?: AbortSignal; userAgent?: string; expectedIdentityKey?: string };
+
+const LINUXDO_CURRENT_SESSION_PATH = '/session/current.json';
+
+function isLinuxDoResponseOrigin(responseUrl: string) {
+  try {
+    const parsed = new URL(responseUrl);
+    return parsed.origin === LINUXDO_BASE_URL && !parsed.username && !parsed.password;
+  } catch {
+    return false;
+  }
+}
+
+function isLinuxDoCurrentSessionResponseUrl(responseUrl: string) {
+  try {
+    const parsed = new URL(responseUrl);
+    return (
+      parsed.origin === LINUXDO_BASE_URL &&
+      !parsed.username &&
+      !parsed.password &&
+      parsed.pathname === LINUXDO_CURRENT_SESSION_PATH &&
+      responseUrl.split(/[?#]/, 1)[0] === `${LINUXDO_BASE_URL}${LINUXDO_CURRENT_SESSION_PATH}`
+    );
+  } catch {
+    return false;
+  }
+}
+
+function assertLinuxDoRuleResponseOrigin(response: Response, { allowEmpty }: { allowEmpty: boolean }) {
+  if (!response.url && allowEmpty) return;
+  if (isLinuxDoResponseOrigin(response.url)) return;
+  rejectForumReadResponse(response);
+  throw new Error('linux.do 发帖规则返回了其他站点的页面');
+}
+
+function assertLinuxDoCurrentSessionResponseUrl(response: Response) {
+  if (isLinuxDoCurrentSessionResponseUrl(response.url)) return;
+  rejectForumReadResponse(response);
+  throw new Error('linux.do 当前账号接口返回了其他页面');
+}
 
 export async function loadLinuxDoComposerRules(
   { fetcher, signal, userAgent, expectedIdentityKey }: LinuxDoRuleOptions,
   requireSettings: boolean
 ) {
-  const required = collectForumReadResponses(fetcher);
   const browserFetchIntent = { owner: 'topic', priority: 'foreground' } as const;
-  const settingsResponse = async () => {
+  const settingsResponse = async (): Promise<{ settings: Record<string, unknown>; accept?: () => void }> => {
     const response = await fetchWithTimeout(
       `${LINUXDO_BASE_URL}/latest`,
       withBrowserFetchIntent(
@@ -81,6 +133,7 @@ export async function loadLinuxDoComposerRules(
       ),
       { fetcher, signal }
     );
+    assertLinuxDoRuleResponseOrigin(response, { allowEmpty: true });
     const html = await response.text();
     const preload = linuxDoPreloadedData(html);
     const settings = parseLinuxDoRecord(preload.siteSettings ?? preload.site_settings);
@@ -92,29 +145,85 @@ export async function loadLinuxDoComposerRules(
           headers: response.headers,
           bodyText: html
         }))
-    )
+    ) {
+      rejectForumReadResponse(response);
       throw new LinuxDoCloudflareError(response);
-    if (!response.ok) throw linuxDoRequestError(`linux.do 发帖规则读取失败：HTTP ${response.status}`, response.status);
-    if (Object.keys(settings).length) acceptForumReadResponse(response);
-    return settings;
+    }
+    if (!response.ok) {
+      rejectForumReadResponse(response);
+      throw linuxDoRequestError(`linux.do 发帖规则读取失败：HTTP ${response.status}`, response.status);
+    }
+    assertLinuxDoRuleResponseOrigin(response, { allowEmpty: false });
+    return {
+      settings,
+      accept: Object.keys(settings).length ? () => acceptForumReadResponse(response) : undefined
+    };
   };
-  const [siteValue, sessionValue, bootSettings] = await Promise.all([
-    ...(['/site.json', '/session/current.json'] as const).map((path) =>
-      runLinuxDoAction({
-        fetcher: required.fetcher,
+  const readSite = async (): Promise<{ value: unknown; accept: () => void }> => {
+    let response: Response | undefined;
+    const siteFetcher: Fetcher = async (url, init) => {
+      const next = await fetcher(url, init);
+      response = next;
+      assertLinuxDoRuleResponseOrigin(next, { allowEmpty: true });
+      return next;
+    };
+    let value: unknown;
+    try {
+      value = await runLinuxDoAction({
+        fetcher: siteFetcher,
         signal,
         userAgent,
         browserFetchIntent,
-        request: { path, method: 'GET', headers: {} }
-      })
-    ),
+        request: { path: '/site.json', method: 'GET', headers: {} }
+      });
+    } catch (error) {
+      if (response) rejectForumReadResponse(response);
+      throw error;
+    }
+    const siteResponse = response;
+    if (!siteResponse) throw new Error('linux.do 发帖规则返回了其他站点的页面');
+    assertLinuxDoRuleResponseOrigin(siteResponse, { allowEmpty: false });
+    return { value, accept: () => acceptForumReadResponse(siteResponse) };
+  };
+  const readSession = async (): Promise<{ value: unknown; accept: () => void }> => {
+    let response: Response | undefined;
+    const sessionFetcher: Fetcher = async (url, init) => {
+      const next = await fetcher(url, init);
+      response = next;
+      if (next.url && !isLinuxDoResponseOrigin(next.url)) {
+        rejectForumReadResponse(next);
+        throw new Error('linux.do 当前账号接口返回了其他页面');
+      }
+      return next;
+    };
+    let value: unknown;
+    try {
+      value = await runLinuxDoAction({
+        fetcher: sessionFetcher,
+        signal,
+        userAgent,
+        browserFetchIntent,
+        request: { path: LINUXDO_CURRENT_SESSION_PATH, method: 'GET', headers: {} }
+      });
+    } catch (error) {
+      if (response) rejectForumReadResponse(response);
+      throw error;
+    }
+    const sessionResponse = response;
+    if (!sessionResponse) throw new Error('linux.do 当前账号接口返回了其他页面');
+    assertLinuxDoCurrentSessionResponseUrl(sessionResponse);
+    return { value, accept: () => acceptForumReadResponse(sessionResponse) };
+  };
+  const [siteResult, sessionResult, bootSettingsResult] = await Promise.all([
+    readSite(),
+    readSession(),
     settingsResponse().catch((error) => {
       if (requireSettings || signal?.aborted) throw error;
-      return {};
+      return { settings: {}, accept: undefined };
     })
   ]);
-  const site = parseLinuxDoRecord(siteValue);
-  const session = parseLinuxDoRecord(sessionValue);
+  const site = parseLinuxDoRecord(siteResult.value);
+  const session = parseLinuxDoRecord(sessionResult.value);
   const username = parseLinuxDoRecord(session.current_user).username;
   if (
     expectedIdentityKey &&
@@ -125,8 +234,10 @@ export async function loadLinuxDoComposerRules(
       reason: 'account-recheck-required',
       loginRequired: true
     });
-  const settings = { ...parseLinuxDoRecord(site.site_settings), ...parseLinuxDoRecord(bootSettings) };
-  required.accept();
+  const settings = { ...parseLinuxDoRecord(site.site_settings), ...parseLinuxDoRecord(bootSettingsResult.settings) };
+  siteResult.accept();
+  sessionResult.accept();
+  bootSettingsResult.accept?.();
   return {
     site,
     session,

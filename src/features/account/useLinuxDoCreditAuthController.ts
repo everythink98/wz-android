@@ -31,7 +31,9 @@ type CreditAuthDocument = { generation: number; userAgent: string } & (
 
 type CreditAuthState = {
   opening: { phase: 'idle' } | { phase: 'active'; opening: CreditAuthOpening };
-  closing: { phase: 'idle' } | { phase: 'settling'; promise: Promise<void>; mode: CreditAuthMode };
+  closing:
+    | { phase: 'idle' }
+    | { phase: 'settling'; promise: Promise<void>; mode: CreditAuthMode; reason: AuthSurfaceCloseReason };
   attempt: { phase: 'unattempted' } | { phase: 'attempted'; owner: string };
   revision: number;
   manualIntent: number;
@@ -41,6 +43,8 @@ type CreditAuthPreparation =
   | { phase: 'prepared'; document: CreditAuthDocument }
   | { phase: 'failed'; error: string };
 
+const creditQueryKinds = ['ldc-account', 'ldc-transactions'] as const;
+
 function creditOpening(state: CreditAuthState['opening']) {
   return state.phase === 'active' ? state.opening : null;
 }
@@ -49,7 +53,7 @@ function creditClosing(state: CreditAuthState['closing']) {
 }
 
 export function invalidateLinuxDoCreditQueries(refetchType: 'active' | 'none' = 'active') {
-  for (const kind of ['ldc-account', 'ldc-transactions'] as const) {
+  for (const kind of creditQueryKinds) {
     void appQueryClient.invalidateQueries({
       queryKey: forumQueryKeys.accountDataPrefix('linuxdo', kind),
       refetchType
@@ -62,6 +66,7 @@ export function useLinuxDoCreditAuthController({
   beginSurface,
   canStartSilent,
   finishSurface,
+  forumLoginGeneration,
   getUserAgent,
   notify,
   prepareCookieBarrier,
@@ -77,10 +82,11 @@ export function useLinuxDoCreditAuthController({
     reason: AuthSurfaceCloseReason,
     handoff?: AuthSurfaceHandoff
   ) => Promise<AccountReconcileResult> | null;
+  forumLoginGeneration: number | undefined;
   getUserAgent: () => string;
   notify: (message: string) => void;
   prepareCookieBarrier: () => Promise<void>;
-  prepareSurfaceOpen: () => void;
+  prepareSurfaceOpen: () => boolean | void;
   readRuntime: () => SessionRuntimeSnapshot;
   screenActive: boolean;
   surfaceVisible: boolean;
@@ -99,6 +105,13 @@ export function useLinuxDoCreditAuthController({
   const [preparation, setPreparation] = useState<CreditAuthPreparation>({ phase: 'idle' });
   const [connectionFeedback, setConnectionFeedback] = useState<'idle' | 'connecting'>('idle');
   const busy = connectionFeedback === 'connecting';
+  useLayoutEffect(() => {
+    if (forumLoginGeneration === undefined) return;
+    // A new forum login can replace the LDC session even when the confirmed forum user stays the same.
+    authRef.current.attempt = { phase: 'unattempted' };
+    for (const kind of creditQueryKinds)
+      appQueryClient.removeQueries({ queryKey: forumQueryKeys.accountDataPrefix('linuxdo', kind) });
+  }, [forumLoginGeneration]);
   const close = useCallback(
     (reason: AuthSurfaceCloseReason = 'close-button', handoff?: AuthSurfaceHandoff): Promise<void> => {
       ++authRef.current.manualIntent;
@@ -112,6 +125,7 @@ export function useLinuxDoCreditAuthController({
         webViewRef.current?.stopLoading();
       } finally {
         setPreparation({ phase: 'idle' });
+        if (reason === 'success') setConnectionFeedback('connecting');
         const reconciliation = handoff ? finishSurface(reason, handoff) : finishSurface(reason);
         const closing = Promise.resolve(reconciliation)
           .then((result) => {
@@ -139,7 +153,7 @@ export function useLinuxDoCreditAuthController({
             }
             if (authRef.current.revision === revision) setConnectionFeedback('idle');
           });
-        authRef.current.closing = { phase: 'settling', promise: closing, mode: opening.mode };
+        authRef.current.closing = { phase: 'settling', promise: closing, mode: opening.mode, reason };
       }
       return authRef.current.closing.promise;
     },
@@ -214,14 +228,13 @@ export function useLinuxDoCreditAuthController({
   const open = useCallback(
     async (originIsFocused?: () => boolean) => {
       if (originIsFocused?.() === false || creditOpening(authRef.current.opening)?.mode === 'manual') return;
+      const closing = creditClosing(authRef.current.closing);
+      if (closing?.mode === 'manual' && closing.reason === 'success') return closing.promise;
       const expected = readRuntime();
-      if (
-        creditOpening(authRef.current.opening)?.mode === 'silent' ||
-        creditClosing(authRef.current.closing)?.mode === 'silent'
-      ) {
-        const closing = close('switch-surface');
+      if (creditOpening(authRef.current.opening)?.mode === 'silent' || closing?.mode === 'silent') {
+        const completion = close('switch-surface');
         const closeIntent = authRef.current.manualIntent;
-        await closing;
+        await completion;
         if (authRef.current.manualIntent !== closeIntent || originIsFocused?.() === false) return;
       }
       const runtime = readRuntime();
@@ -236,7 +249,7 @@ export function useLinuxDoCreditAuthController({
         notify('请先登录 linux.do，再连接 LDC。');
         return;
       }
-      prepareSurfaceOpen();
+      if (prepareSurfaceOpen() === false) return;
       authRef.current.attempt = { phase: 'attempted', owner: runtime.identityKey + ':' + runtime.sessionEpoch };
       await start('manual', originIsFocused).prepared;
     },

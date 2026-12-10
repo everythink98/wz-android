@@ -29,12 +29,14 @@ export async function readLinuxDoAccountStatus({
   fetcher,
   readManagedCookieHeader,
   signal,
+  foreground,
   userAgent
 }: {
   fetcher: Fetcher;
   readManagedCookieHeader: (exactUrl: string) => Promise<ManagedCookieReadResult>;
   signal: AbortSignal;
   userAgent: string;
+  foreground?: boolean;
 }): Promise<AccountStatusObservation> {
   const trace = beginDiagnosticTrace('session', 'refresh', { source: 'linuxdo' });
   const readHeader = async () => {
@@ -55,6 +57,7 @@ export async function readLinuxDoAccountStatus({
       try {
         currentUser = await getCurrentUserIdentity({
           source: 'linuxdo',
+          browserFetchIntent: { owner: 'account', priority: foreground ? 'foreground' : 'background' },
           fetcher: withDiagnosticFetcher(trace, fetcher),
           discourseAuth: { userAgent },
           signal

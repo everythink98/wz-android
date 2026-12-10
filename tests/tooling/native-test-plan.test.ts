@@ -127,6 +127,7 @@ describe('Native behavior test selection', () => {
         'com.wz.reader.ComposerWebViewInsetsTest',
         'com.wz.reader.ComposerWebViewPrewarmTest',
         'com.wz.reader.CreditWebViewNavigationTest',
+        'com.wz.reader.CustomLoginWebViewLockTest',
         'com.reactnativecommunity.slider.ReaderSliderGestureTest',
         'com.wz.reader.DocumentPickerThreadingTest',
         'com.wz.reader.SharingModuleTest'
@@ -145,6 +146,7 @@ describe('Native behavior test selection', () => {
       'TopicShareCapture',
       'NetworkProxyProfile',
       'NetworkUserAgent',
+      'UserApiKeyCryptoModule',
       'ReaderFontsModule',
       'ReaderFontRendering',
       'ForumPlatformPackage'
@@ -181,6 +183,11 @@ describe('Native behavior test selection', () => {
     ['src/domain/reader/readerFonts.ts', ':forum-platform:testDebugUnitTest'],
     ['src/platform/notifications/notificationSystem.ts', ':forum-platform:testDebugUnitTest'],
     ['src/ui/media/PreviewRegionImage.tsx', ':forum-platform:testDebugUnitTest'],
+    ['src/features/topic/rendering/TerminalText.tsx', ':forum-platform:testDebugUnitTest'],
+    ['src/features/topic/components/TopicContentBlock.tsx', ':forum-platform:testDebugUnitTest'],
+    ['src/features/topic/rendering/TopicSplitDisclosure.tsx', ':forum-platform:testDebugUnitTest'],
+    ['src/features/account/components/CaptchaOnlyWebView.tsx', ':app:testReleaseUnitTest'],
+    ['src/features/account/components/CleanAuthSubmitWebView.tsx', ':app:testReleaseUnitTest'],
     ['src/ui/sheets/ComposerBottomSheet.tsx', ':app:testReleaseUnitTest'],
     ['src/ui/sheets/FixedComposerPanel.tsx', ':app:testReleaseUnitTest'],
     ['src/ui/hooks/useKeyboardHandoff.ts', ':app:testReleaseUnitTest'],

@@ -1,7 +1,7 @@
 import { recordUserInteraction } from '@/platform/network/userPresence';
 import { useEffect, useRef, useState } from 'react';
 import { StyleSheet, Text, type TextInputInstance, View } from 'react-native';
-import { CalendarCheck, Check, ChevronDown, Dices } from 'lucide-react-native';
+import { CalendarCheck, Check, ChevronDown, Dices, KeyRound, Save, Trash2 } from 'lucide-react-native';
 import { Divider, List, Menu } from 'react-native-paper';
 import type { NodeSeekAttendanceBoard, NodeSeekCheckInState } from '@/domain/forum/accountData';
 import { AppButton } from '@/ui/controls/ButtonControls';
@@ -64,7 +64,7 @@ export function NodeSeekServicesPanel({
   const thresholdButton = (
     <AppButton
       variant={thresholdMenuOpen ? 'primary' : 'default'}
-      compact
+      style={settingStyles.action}
       label={`${recoveryThreshold} 次`}
       accessibilityLabel="读取通道自愈阈值"
       expanded={thresholdMenuOpen}
@@ -159,7 +159,8 @@ export function NodeSeekServicesPanel({
         <ExpandableContent expanded={expanded} style={settingStyles.section}>
           <View style={settingStyles.actions}>
             <AppButton
-              compact
+              style={settingStyles.serviceAction}
+              icon={KeyRound}
               variant="primary"
               label={apiKeyBusy ? '授权处理中' : '获取 / 恢复授权'}
               accessibilityLabel="获取 / 恢复授权"
@@ -169,7 +170,8 @@ export function NodeSeekServicesPanel({
             />
             {apiKeySaved ? (
               <AppButton
-                compact
+                style={settingStyles.serviceAction}
+                icon={Trash2}
                 variant="danger"
                 label="清除 Key"
                 accessibilityLabel="清除 Key"
@@ -217,7 +219,8 @@ export function NodeSeekServicesPanel({
               />
               <View style={settingStyles.actions}>
                 <AppButton
-                  compact
+                  style={settingStyles.serviceAction}
+                  icon={Save}
                   variant="primary"
                   label={apiKeyBusy ? '保存中' : '保存 Key'}
                   accessibilityLabel={apiKeyBusy ? '保存中' : '保存 Key'}

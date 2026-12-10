@@ -72,6 +72,7 @@ const SECURE_STORE_ALLOWED_FILES = new Set([
   'features/account/useSessionController.ts',
   'platform/network/networkProxy.ts',
   'platform/storage/connectLevelSnapshot.ts',
+  'platform/storage/yaohuoPollChoice.ts',
   'platform/storage/credentialVault.ts',
   'platform/storage/legacyCookieSnapshotMigration.ts',
   'sources/nodeimage/credentials.ts',

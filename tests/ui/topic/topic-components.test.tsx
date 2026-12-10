@@ -1252,6 +1252,29 @@ describe('Topic real child components', () => {
     expect(view.getByLabelText('已关闭').props.accessibilityState.disabled).toBe(true);
   });
 
+  it('shows the Yaohuo participant count and restores the original order after sorting votes', async () => {
+    const poll = {
+      id: 'yaohuo-42',
+      voted: true,
+      readonly: true,
+      participantCount: 9,
+      options: [
+        { id: '1', label: '甲', count: 2 },
+        { id: '2', label: '乙', count: 5 },
+        { id: '3', label: '丙', count: 2 }
+      ]
+    };
+    const view = await render(<TopicPolls {...pollProps({ source: 'yaohuo', polls: [poll] })} />);
+    expect(view.getByText('单选投票 · 共 9 人参与')).toBeTruthy();
+    expect(view.getByText('原站未提供所选项')).toBeTruthy();
+    const order = () => view.getAllByText(/^[甲乙丙]$/).map((node) => node.props.children);
+    const original = order();
+    await fireEvent.press(view.getByLabelText('按票数排序'));
+    expect(order()).toEqual([original[1], original[0], original[2]]);
+    await fireEvent.press(view.getByLabelText('恢复原顺序'));
+    expect(order()).toEqual(original);
+  });
+
   it('shows poll constraints and submits only the controlled valid selection', async () => {
     const onTogglePollSelection = jest.fn();
     const onVotePoll = jest.fn();
@@ -2700,12 +2723,14 @@ describe('Topic real child components', () => {
       const onBackAfterClose = jest.fn();
       const onReplyComposerOpenChange = jest.fn();
       const onReplySnapshot = jest.fn();
+      const onCancelUpload = jest.fn();
       const intent = { kind: 'new' } as const;
       const sheet = (visible: boolean) => (
         <ReplyComposerSheet
           actionBusy={false}
           closeRequestRef={closeRequestRef}
           intent={intent}
+          onCancelUpload={onCancelUpload}
           onBackAfterClose={onBackAfterClose}
           onReplyComposerOpenChange={onReplyComposerOpenChange}
           onReplyContentChange={jest.fn()}
@@ -2760,6 +2785,13 @@ describe('Topic real child components', () => {
           .filter((entry: { type: string }) => entry.type === 'REQUEST_SNAPSHOT');
         expect(requests).toHaveLength(1);
         expect(requests[0].payload.closeDocumentEpoch).toBe(0);
+        const snapshotCall = webView.props.postMessageMock.mock.calls.findIndex(
+          ([raw]: [string]) => JSON.parse(raw).type === 'REQUEST_SNAPSHOT'
+        );
+        expect(onCancelUpload).toHaveBeenCalledTimes(1);
+        expect(onCancelUpload.mock.invocationCallOrder[0]).toBeLessThan(
+          webView.props.postMessageMock.mock.invocationCallOrder[snapshotCall]
+        );
         const snapshot = {
           revision: 1,
           markdown: '返回前最新正文',

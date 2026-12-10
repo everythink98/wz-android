@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import { act, renderHook, waitFor } from '@testing-library/react-native';
 import { createQueryTestWrapper } from '../QueryTestWrapper';
+import * as managedCookies from '@/platform/network/managedCookies';
 import { createAppQueryClient } from '@/platform/query/serverState';
 import { LinuxDoCreditError, type LinuxDoCreditEntry } from '@/domain/forum/linuxDoCredit';
 import { LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
@@ -81,6 +82,24 @@ async function setup(transactions = true, active = true) {
 }
 
 describe('LDC account and transaction ownership', () => {
+  it('offers connection locally and resumes reads after the separate Credit session is established', async () => {
+    const presence = jest
+      .spyOn(managedCookies, 'readManagedCookieHeader')
+      .mockResolvedValue({ status: 'ok', header: '' });
+    try {
+      const hook = await setup();
+      await waitFor(() => expect(hook.result.current.error).toMatchObject({ kind: 'disconnected' }));
+      expect(hook.getAccount).not.toHaveBeenCalled();
+      expect(hook.getTransactions).not.toHaveBeenCalled();
+      expect(hook.connectSilently).not.toHaveBeenCalled();
+      presence.mockResolvedValue({ status: 'ok', header: 'linux_do_credit_session_id=fixture' });
+      await act(async () => hook.result.current.refresh());
+      await waitFor(() => expect(hook.result.current.account).toEqual(account));
+    } finally {
+      presence.mockRestore();
+    }
+  });
+
   it('loads only the balance in the profile and sends nothing while inactive', async () => {
     const hook = await setup(false, false);
     expect(hook.getAccount).not.toHaveBeenCalled();
@@ -148,30 +167,28 @@ describe('LDC account and transaction ownership', () => {
     await waitFor(() => expect(signal?.aborted).toBe(true));
   });
 
-  it.each<LinuxDoCreditError['kind']>(['authorization-required', 'verification-required'])(
-    'settles a %s read before requesting silent connection and keeps that command outside query cancellation',
-    async (kind) => {
-      const hook = await setup(false, false);
-      const error = new LinuxDoCreditError(kind, '请恢复 LDC 会话');
-      hook.getAccount.mockRejectedValue(error);
-      hook.connectSilently.mockImplementation(() => new Promise(() => undefined));
-      await hook.rerender({ active: true, userId: 'alice', sessionEpoch: 0 });
-      await waitFor(() => expect(hook.connectSilently).toHaveBeenCalledTimes(1));
-      expect(hook.result.current.busy).toBe(false);
-      expect(hook.result.current.error).toBe(error);
-      expect(hook.getAccount).toHaveBeenCalledTimes(1);
+  it('settles an unauthorized read before requesting silent connection and keeps that command outside query cancellation', async () => {
+    const hook = await setup(false, false);
+    const error = new LinuxDoCreditError('authorization-required', '请恢复 LDC 会话');
+    hook.getAccount.mockRejectedValue(error);
+    hook.connectSilently.mockImplementation(() => new Promise(() => undefined));
+    await hook.rerender({ active: true, userId: 'alice', sessionEpoch: 0 });
+    await waitFor(() => expect(hook.connectSilently).toHaveBeenCalledTimes(1));
+    expect(hook.result.current.busy).toBe(false);
+    expect(hook.result.current.error).toBe(error);
+    expect(hook.getAccount).toHaveBeenCalledTimes(1);
 
-      await hook.rerender({ active: false, userId: 'alice', sessionEpoch: 0, connecting: true });
-      expect(hook.result.current.busy).toBe(true);
-      expect(hook.result.current.error).toBeNull();
-      expect(hook.connectSilently).toHaveBeenCalledTimes(1);
-      await hook.rerender({ active: false, userId: 'alice', sessionEpoch: 0 });
-      expect(hook.result.current.error).toBe(error);
-      expect(hook.connectSilently).toHaveBeenCalledTimes(1);
-    }
-  );
+    await hook.rerender({ active: false, userId: 'alice', sessionEpoch: 0, connecting: true });
+    expect(hook.result.current.busy).toBe(true);
+    expect(hook.result.current.error).toBeNull();
+    expect(hook.connectSilently).toHaveBeenCalledTimes(1);
+    await hook.rerender({ active: false, userId: 'alice', sessionEpoch: 0 });
+    expect(hook.result.current.error).toBe(error);
+    expect(hook.connectSilently).toHaveBeenCalledTimes(1);
+  });
 
   it.each([
+    new LinuxDoCreditError('verification-required', 'LDC 需要网页验证'),
     new LinuxDoCreditError('identity-mismatch', '账号不一致'),
     new LinuxDoCloudflareError(),
     new Error('网络连接失败')

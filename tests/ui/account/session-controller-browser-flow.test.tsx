@@ -10,6 +10,8 @@ import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import { useSessionController } from '@/features/account/useSessionController';
 import { HiddenBrowserHost } from '@/features/account/HiddenBrowserHost';
+import { getCurrentUserIdentity, getTopic } from '@/sources/sourceRead';
+import { isLinuxDoCloudflareError } from '@/sources/errors';
 import { useHiddenBrowserFetchController } from '@/features/account/useHiddenBrowserFetchController';
 import { createAccountHostStyles } from '@/features/account/accountHostStyles';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
@@ -502,6 +504,111 @@ describe('session controller browser flow', () => {
       await act(async () => controllers.forEach((controller) => controller.abort()));
       await Promise.all(requests);
       await hook.unmount();
+    }
+  });
+
+  it('recognizes a proven empty 404 for the current LinuxDo account without waiting for a browser body', async () => {
+    jest.useFakeTimers();
+    const hook = await renderSessionController(() => new Promise<Response>(() => {}));
+    const controller = new AbortController();
+    const read = getCurrentUserIdentity({
+      source: 'linuxdo',
+      fetcher: hook.result.current.forumFetchWithWebViewFallback,
+      discourseAuth: { userAgent: 'fixture' },
+      signal: controller.signal
+    }).catch((error: unknown) => error);
+    try {
+      await act(async () => jest.advanceTimersByTimeAsync(8_000));
+      const request = hook.result.current.hiddenBrowserFetchRequests.linuxDo;
+      const url = 'https://linux.do/session/current.json';
+      expect(request?.url).toBe(url);
+      const error = {
+        url,
+        title: '',
+        canGoBack: false,
+        canGoForward: false,
+        loading: true,
+        lockIdentifier: 0,
+        statusCode: 404,
+        description: 'Not Found'
+      };
+      await act(async () => {
+        hook.result.current.markLinuxDoBrowserFetchHttpError(request!.id, error);
+        hook.result.current.markLinuxDoBrowserFetchHttpError(request!.id, {
+          ...error,
+          url: 'https://linux.do/other',
+          hasEmptyResponseBody: true
+        });
+      });
+      expect(hook.result.current.hiddenBrowserFetchRequests.linuxDo?.id).toBe(request!.id);
+      await act(async () => {
+        hook.result.current.markLinuxDoBrowserFetchHttpError(request!.id, { ...error, hasEmptyResponseBody: true });
+      });
+      await expect(read).resolves.toMatchObject({ accountEvidence: 'session-404' });
+      expect(hook.result.current.hiddenBrowserFetchRequests.linuxDo).toBeNull();
+    } finally {
+      await act(async () => controller.abort());
+      await read;
+      await hook.unmount();
+      jest.useRealTimers();
+    }
+  });
+
+  it('reports a linux.do topic challenge from the main-frame response before load-end', async () => {
+    jest.useFakeTimers();
+    const hook = await renderSessionController(() => new Promise<Response>(() => {}));
+    const controller = new AbortController();
+    let failure: unknown;
+    const read = getTopic({
+      source: 'linuxdo',
+      id: '42',
+      fetcher: hook.result.current.forumFetchWithWebViewFallback,
+      signal: controller.signal
+    }).catch((error: unknown) => {
+      failure = error;
+    });
+    try {
+      await act(async () => jest.advanceTimersByTimeAsync(8_000));
+      const request = hook.result.current.hiddenBrowserFetchRequests.linuxDo;
+      expect(request?.url).toBe('https://linux.do/t/42.json');
+      const view = await render(
+        <HiddenBrowserHost
+          blockedMessage=""
+          failLinuxDoBrowserFetchById={hook.result.current.failLinuxDoBrowserFetchById}
+          failNodeSeekBrowserFetchById={jest.fn()}
+          handleLinuxDoBrowserFetchMessage={jest.fn()}
+          handleNodeSeekBrowserFetchMessage={jest.fn()}
+          linuxDoBrowserWebViewRef={createRef<WebView>()}
+          nodeSeekBrowserWebViewRef={createRef<WebView>()}
+          onLinuxDoHttpErrorStatus={hook.result.current.markLinuxDoBrowserFetchHttpError}
+          onNodeSeekHttpErrorStatus={jest.fn()}
+          onNodeSeekAccountHomeLoaded={jest.fn()}
+          state={{ linuxDo: { request, userAgent: '' }, nodeSeek: { request: null, userAgent: '' } }}
+          styles={createAccountHostStyles(
+            createTheme({ theme: 'light' }),
+            resolveReaderStyleSettings(createEmptyReaderData().settings)
+          )}
+        />
+      );
+      const page = view.getByTestId('hidden-browser');
+      const url = request!.url;
+      await fireEvent(page, 'mainFrameLoadStart', { nativeEvent: { url } });
+      await fireEvent(page, 'httpError', { nativeEvent: { url, statusCode: 403 } });
+      await fireEvent(page, 'httpError', {
+        nativeEvent: { url: 'https://outside.invalid/', statusCode: 403, hasCfMitigatedChallenge: true }
+      });
+      expect(hook.result.current.hiddenBrowserFetchRequests.linuxDo?.id).toBe(request!.id);
+      expect(failure).toBeUndefined();
+
+      await fireEvent(page, 'httpError', { nativeEvent: { url, statusCode: 403, hasCfMitigatedChallenge: true } });
+      expect(isLinuxDoCloudflareError(failure)).toBe(true);
+      expect(hook.result.current.hiddenBrowserFetchRequests.linuxDo).toBeNull();
+      expect(mockRecoverReadNetworkRuntime).not.toHaveBeenCalled();
+    } finally {
+      await act(async () => controller.abort());
+      await read;
+      await hook.unmount();
+      jest.useRealTimers();
     }
   });
 

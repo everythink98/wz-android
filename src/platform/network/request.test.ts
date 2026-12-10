@@ -3,10 +3,13 @@ import {
   cancelRequestTimeoutForFallback,
   fetchWithTimeout,
   isDefinitiveHttpRejection,
+  prepareDeferredRequestToSend,
   prepareRequestToSend,
   rejectUnauthorizedResponse,
+  uploadTransportFromInit,
   withAbortableTimeout,
   withRequestBeforeSend,
+  withUploadTransport,
   RequestCanceledError,
   REQUEST_CANCELED_MESSAGE,
   RequestTimeoutError
@@ -65,6 +68,27 @@ describe('Android request helpers', () => {
     current = true;
     expect(prepareRequestToSend(pending)).toEqual({ method: 'POST', body: 'payload' });
     expect(dispatch.mayHaveSent).toBe(true);
+  });
+
+  it('keeps a write unsent when its final guard cancels the request', async () => {
+    const controller = new AbortController();
+    const dispatch = { mayHaveSent: false };
+    const guard = vi
+      .fn()
+      .mockImplementationOnce(() => undefined)
+      .mockImplementation(() => controller.abort());
+    const request = withRequestBeforeSend(
+      async (_url, init) => {
+        prepareRequestToSend(init);
+        return new Response();
+      },
+      guard,
+      dispatch
+    );
+    await expect(
+      request('https://example.invalid/write', { method: 'POST', signal: controller.signal })
+    ).rejects.toThrow(RequestCanceledError);
+    expect(dispatch.mayHaveSent).toBe(false);
   });
 
   it('rejects a raw HTTP 401 only for the request forum origin', async () => {
@@ -532,5 +556,146 @@ describe('composed dispatch proof', () => {
     await expect(guarded('https://example.invalid/proof', { method: 'POST' })).rejects.toThrow('stale');
     expect(sends).toBe(1);
     expect([outer.mayHaveSent, inner.mayHaveSent]).toEqual([true, true]);
+  });
+
+  it('attaches upload transport options via local symbol and strips them in prepareRequestToSend', () => {
+    const onProgress = vi.fn();
+    const tagged = withUploadTransport(
+      { method: 'POST', credentials: 'omit', body: 'payload' },
+      { onProgress, stallTimeoutMs: 5_000, responseTimeoutMs: 8_000 }
+    );
+
+    expect(uploadTransportFromInit(tagged)).toEqual({
+      onProgress,
+      stallTimeoutMs: 5_000,
+      responseTimeoutMs: 8_000
+    });
+
+    const prepared = prepareRequestToSend(tagged);
+    expect(prepared).toEqual({ method: 'POST', credentials: 'omit', body: 'payload' });
+    expect(uploadTransportFromInit(prepared)).toBeUndefined();
+    expect(Reflect.ownKeys(prepared!)).not.toContain(Symbol.for('wz.uploadTransport'));
+  });
+
+  it('defers mayHaveSent until commitBeforeSend, strips guard symbols, preserves other symbols, and rechecks abort/identity', async () => {
+    const outer = { mayHaveSent: false };
+    const inner = { mayHaveSent: false };
+    const diagnosticSymbol = Symbol('wz.diagnosticRequest');
+    const diagnosticPayload = { traceId: 'trace-1' };
+    const controller = new AbortController();
+    let current = true;
+    const identityError = new Error('stale identity');
+    let capturedInit: RequestInit | undefined;
+
+    const transport = withRequestBeforeSend(
+      async (_input, init) => {
+        capturedInit = init;
+        return new Response('ok');
+      },
+      () => {
+        if (!current) throw identityError;
+      },
+      outer
+    );
+    const guarded = withRequestBeforeSend(transport, () => {}, inner);
+
+    const tagged = withUploadTransport(
+      {
+        method: 'POST',
+        body: 'payload',
+        signal: controller.signal,
+        [diagnosticSymbol]: diagnosticPayload
+      } as RequestInit,
+      { stallTimeoutMs: 5_000 }
+    );
+
+    await guarded('https://example.invalid/deferred', tagged);
+
+    const prepared = prepareDeferredRequestToSend(capturedInit);
+    expect([outer.mayHaveSent, inner.mayHaveSent]).toEqual([false, false]);
+    expect(Reflect.ownKeys(prepared.init!)).not.toContain(Symbol.for('wz.requestBeforeSend'));
+    expect(Reflect.ownKeys(prepared.init!)).not.toContain(Symbol.for('wz.requestDispatchState'));
+    expect(Reflect.ownKeys(prepared.init!)).not.toContain(Symbol.for('wz.uploadTransport'));
+    expect((prepared.init as Record<PropertyKey, unknown>)[diagnosticSymbol]).toBe(diagnosticPayload);
+
+    // Identity change before commitBeforeSend rejects with original error and keeps mayHaveSent=false.
+    current = false;
+    expect(() => prepared.commitBeforeSend()).toThrow(identityError);
+    expect([outer.mayHaveSent, inner.mayHaveSent]).toEqual([false, false]);
+
+    // Signal abort before commitBeforeSend rejects with RequestCanceledError and keeps mayHaveSent=false.
+    current = true;
+    controller.abort();
+    expect(() => prepared.commitBeforeSend()).toThrow(RequestCanceledError);
+    expect([outer.mayHaveSent, inner.mayHaveSent]).toEqual([false, false]);
+
+    // Fresh non-aborted request commits mayHaveSent=true across all observers on commitBeforeSend().
+    const freshController = new AbortController();
+    await guarded(
+      'https://example.invalid/deferred',
+      withUploadTransport({ method: 'POST', signal: freshController.signal }, {})
+    );
+    const freshPrepared = prepareDeferredRequestToSend(capturedInit);
+    expect([outer.mayHaveSent, inner.mayHaveSent]).toEqual([false, false]);
+    freshPrepared.commitBeforeSend();
+    expect([outer.mayHaveSent, inner.mayHaveSent]).toEqual([true, true]);
+
+    // Aborting inside beforeSend without throwing still prevents marking mayHaveSent=true.
+    const selfAbortOuter = { mayHaveSent: false };
+    const selfAbortController = new AbortController();
+    let selfAbortInit: RequestInit | undefined;
+    let shouldSelfAbort = false;
+    const selfAbortGuarded = withRequestBeforeSend(
+      async (_input, init) => {
+        selfAbortInit = init;
+        return new Response('ok');
+      },
+      () => {
+        if (shouldSelfAbort) selfAbortController.abort();
+      },
+      selfAbortOuter
+    );
+    await selfAbortGuarded('https://example.invalid/self-abort', {
+      method: 'POST',
+      signal: selfAbortController.signal
+    });
+    const selfAbortPrepared = prepareDeferredRequestToSend(selfAbortInit);
+    shouldSelfAbort = true;
+    expect(() => selfAbortPrepared.commitBeforeSend()).toThrow(RequestCanceledError);
+    expect(selfAbortOuter.mayHaveSent).toBe(false);
+
+    // Handles undefined init cleanly.
+    const empty = prepareDeferredRequestToSend(undefined);
+    expect(empty.init).toBeUndefined();
+    expect(() => empty.commitBeforeSend()).not.toThrow();
+  });
+
+  it('preserves inner RequestTimeoutError after outer timeout handoff while keeping parent abort cancellation', async () => {
+    vi.useFakeTimers();
+    try {
+      const parent = new AbortController();
+      const request = fetchWithTimeout(
+        'https://example.invalid/upload',
+        withUploadTransport({ method: 'POST' }, { responseTimeoutMs: 2_500 }),
+        {
+          signal: parent.signal,
+          timeoutMs: 1_000,
+          fetcher: (_input, init) => {
+            cancelRequestTimeoutForFallback(init);
+            return new Promise<Response>((_resolve, reject) => {
+              setTimeout(() => reject(new RequestTimeoutError()), 2_500);
+            });
+          }
+        }
+      );
+      const assertion = expect(request).rejects.toBeInstanceOf(RequestTimeoutError);
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(parent.signal.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await assertion;
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

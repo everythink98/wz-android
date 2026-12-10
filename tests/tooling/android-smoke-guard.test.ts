@@ -1126,7 +1126,7 @@ describe('Android release evidence guards', () => {
     expect(moreReplay.indexOf(defaultNodeSeekWait)).toBeGreaterThan(-1);
     expect(moreReplay.indexOf(defaultNodeSeekWait)).toBeLessThan(moreReplay.indexOf('press id="account-site-'));
     expect(moreReplay).toContain(
-      'press id="account-site-nodeseek"\npress label="站点设置"\nwait id="account-site-settings" 10000\nwait text="自动填入" 10000\nwait "label=\\"检测或重新登录\\" || label=\\"登录并填入\\"" 10000'
+      'press id="account-site-nodeseek"\npress label="站点设置"\nwait id="account-site-settings" 10000\nwait text="登录信息" 10000\nwait "label=\\"核对当前账号\\" || label=\\"登录\\"" 10000'
     );
     expect(moreReplay).toContain(
       'press id="account-site-linuxdo"\nwait "id=\\"account-site-linuxdo\\" label=\\"linux.do，已登录，已选择\\" || id=\\"account-site-linuxdo\\" label=\\"linux.do，本次核对失败，可重试，已选择\\"" 60000\nwait "text=\\"linux.do 等级\\"" 10000\npress label="站点设置"\nwait id="account-site-settings" 10000'
@@ -1210,8 +1210,8 @@ describe('Android release evidence guards', () => {
     }
 
     expect(moreReplay).not.toMatch(/(?:press|click|find)\b[^\r\n]*刷新账号状态/);
-    expect(moreReplay).toContain('wait "label=\\"检测或重新登录\\" || label=\\"登录并填入\\"" 10000');
-    expect(moreReplay).not.toMatch(/nodeseek-login-webview-settled|press label="检测或重新登录"|刷新页面/);
+    expect(moreReplay).toContain('wait "label=\\"核对当前账号\\" || label=\\"登录\\"" 10000');
+    expect(moreReplay).not.toMatch(/nodeseek-login-webview-settled|press label="核对当前账号"|刷新页面/);
   });
 
   it('keeps dynamic LinuxDo level transport out of fixed Replay', () => {

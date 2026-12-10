@@ -1,13 +1,23 @@
 import { useRef, useState } from 'react';
+import { ScrollView, StyleSheet, View } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import type { WebView } from 'react-native-webview';
 import { projectTestAccountSessions } from '../../../../helpers/accountSessions';
 import { linuxDoConnectHtml } from '../../../../fixtures/linuxDoConnectEvidence';
+import { sourceCatalog } from '@/domain/forum/sourceCatalog';
+import {
+  createCustomLoginState,
+  createUnknownAuthBaseline,
+  reduceCustomLoginState
+} from '@/domain/session/customLoginMachine';
 import type { SessionSite, SiteSessionViewModels } from '@/domain/session/siteSessionState';
 import { createSiteSessionStates } from '@/domain/session/siteSessionState';
 import { createAccountHostStyles } from '@/features/account/accountHostStyles';
+import { CustomLoginFormView } from '@/features/account/components/CustomLoginFormView';
 import { LinuxDoVerifyModal } from '@/features/account/components/LinuxDoVerifyModal';
+import { LoginFormHeader } from '@/features/account/components/LoginFormLayout';
 import { SiteLoginHost } from '@/features/account/components/SiteLoginHost';
+import { TwoFactorStepView } from '@/features/account/components/TwoFactorStepView';
 import { AccountCenterPanel } from '@/features/more/components/AccountCenterPanel';
 import { LinuxDoLevelPanel } from '@/features/more/components/LinuxDoLevelPanel';
 import { NodeSeekServicesPanel } from '@/features/more/components/NodeSeekServicesPanel';
@@ -22,6 +32,7 @@ import type { VisualScenarioDefinition } from '../../types';
 const FIXED_TIME = '2026-08-29T08:00:00.000Z';
 const noop = () => undefined;
 const noopAsync = async () => undefined;
+const loginScenarioStyles = StyleSheet.create({ surface: { flex: 1 } });
 
 function createAnonymousSessions() {
   return projectTestAccountSessions(createSiteSessionStates());
@@ -301,6 +312,61 @@ function LoginBlockedScenario({ site }: { site: 'nodeseek' | 'yaohuo' }) {
   );
 }
 
+function LoginFormScenario({ site, twoFactor }: { site: SessionSite; twoFactor?: boolean }) {
+  const { theme } = useReaderThemeStyles(createAccountHostStyles);
+  const sessionId = 'visual-login';
+  const state = reduceCustomLoginState(
+    createCustomLoginState({
+      site,
+      sessionId,
+      entryMode: 'account',
+      baseline: createUnknownAuthBaseline(site),
+      yaohuoEngine: 'engagelab'
+    }),
+    { type: 'prepare-ready', sessionId }
+  );
+  return (
+    <View style={[loginScenarioStyles.surface, { backgroundColor: theme.surface }]}>
+      <LoginFormHeader
+        title={`登录 ${sourceCatalog[site].label}`}
+        subtitle={twoFactor ? undefined : '未登录'}
+        compact={twoFactor}
+        onBack={twoFactor ? noop : undefined}
+        onClose={noop}
+      />
+      <ScrollView keyboardShouldPersistTaps="handled">
+        {twoFactor ? (
+          <TwoFactorStepView
+            challenge={{ site: 'linuxdo', enteredAccount: '', availableMethods: [1, 2] }}
+            codeValue=""
+            onCodeChange={noop}
+            onSubmit={noop}
+            onFallbackLegacy={noop}
+          />
+        ) : (
+          <CustomLoginFormView
+            state={state}
+            accountValue=""
+            secretValue=""
+            credentialSaved
+            proxyEnabled={false}
+            inlineCaptchaNonce=""
+            mountInlineCaptcha={false}
+            onAccountChange={noop}
+            onSecretChange={noop}
+            onFillSavedCredential={noop}
+            onSelectYaohuoEngine={noop}
+            onInlineCaptchaToken={noop}
+            onInlineCaptchaExpired={noop}
+            onSubmit={noop}
+            onOpenLegacyWebView={noop}
+          />
+        )}
+      </ScrollView>
+    </View>
+  );
+}
+
 export const accountVisualScenarios: readonly VisualScenarioDefinition[] = [
   {
     capabilityIds: ['ACCOUNT-01'],
@@ -401,6 +467,24 @@ export const accountVisualScenarios: readonly VisualScenarioDefinition[] = [
     title: '妖火登录·页面暂不可用',
     note: '仅渲染 App 登录工具、操作说明与底部操作，不挂载 WebView，不读取保存的登录信息。',
     render: () => <LoginBlockedScenario site="yaohuo" />
+  },
+  ...(['nodeseek', 'linuxdo', 'yaohuo'] as const).map((site): VisualScenarioDefinition => ({
+    capabilityIds: ['ACCOUNT-02', 'ACCOUNT-03'],
+    id: `account.login.${site}.form`,
+    kind: 'rendered',
+    tags: ['account', site, 'login', 'form', 'large-text'],
+    title: `${sourceCatalog[site].label} 登录表单`,
+    note: '空表单与模拟验证状态，不挂载 WebView，也不读取保存的登录信息。',
+    render: () => <LoginFormScenario site={site} />
+  })),
+  {
+    capabilityIds: ['ACCOUNT-02'],
+    id: 'account.login.linuxdo.two-factor',
+    kind: 'rendered',
+    tags: ['account', 'linuxdo', 'login', 'two-factor', 'large-text'],
+    title: 'linux.do 二步验证',
+    note: '只渲染空验证码输入和示例验证选项，不连接站点。',
+    render: () => <LoginFormScenario site="linuxdo" twoFactor />
   },
   {
     capabilityIds: ['ACCOUNT-02'],

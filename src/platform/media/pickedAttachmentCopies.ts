@@ -1,16 +1,20 @@
 import * as DocumentPicker from 'expo-document-picker';
 import { Directory, File, Paths } from 'expo-file-system';
+import { focusManager } from '@tanstack/react-query';
+import { RequestCanceledError, withAbortableTimeout } from '@/platform/network/request';
 
 type AttachmentPickerOptions = NonNullable<DocumentPicker.DocumentPickerOptions['copyLimits']> & {
   type: string;
+  signal: AbortSignal;
   multiple?: boolean;
   maxFilesMessage?: string;
 };
 
 export async function withPickedAttachmentCopies<T>(
-  { type, multiple = false, maxFilesMessage, ...copyLimits }: AttachmentPickerOptions,
+  { type, signal, multiple = false, maxFilesMessage, ...copyLimits }: AttachmentPickerOptions,
   consume: (result: DocumentPicker.DocumentPickerResult) => T | Promise<T>
 ): Promise<T> {
+  if (signal.aborted) throw new RequestCanceledError();
   const result = await DocumentPicker.getDocumentAsync({
     type,
     multiple,
@@ -29,6 +33,23 @@ export async function withPickedAttachmentCopies<T>(
     throw error;
   });
   try {
+    if (!result.canceled && !focusManager.isFocused()) {
+      // Android can deliver the picker result before React Native reports the app active.
+      const foreground = Promise.withResolvers<void>();
+      const unsubscribe = focusManager.subscribe((focused) => {
+        if (focused) foreground.resolve();
+      });
+      try {
+        await withAbortableTimeout(foreground.promise, {
+          signal,
+          timeoutMs: 5_000,
+          timeoutError: () => new RequestCanceledError()
+        });
+      } finally {
+        unsubscribe();
+      }
+    }
+    if (signal.aborted) throw new RequestCanceledError();
     return await consume(result);
   } finally {
     if (!result.canceled) {

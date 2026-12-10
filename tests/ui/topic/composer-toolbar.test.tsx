@@ -4,6 +4,9 @@ import { createRef } from 'react';
 import { BackHandler, Keyboard, View, type ViewInstance } from 'react-native';
 import { PortalHost } from '@gorhom/portal';
 import { ComposerToolbar, type ComposerToolbarProps } from '@/ui/composer/ComposerToolbar';
+import { createEmptyReaderData } from '@/domain/reader/readerData';
+import { ReaderStyleProvider } from '@/ui/theme/ReaderStyleProvider';
+import { createTheme, resolveReaderStyleSettings } from '@/ui/theme/tokens';
 import type { ComposerToolbarState } from '@/ui/composer/structuredComposerBridge';
 import { act, fireEvent, render } from '../render';
 
@@ -150,6 +153,31 @@ describe('Composer native toolbar', () => {
     }
   );
 
+  it.each(['create-topic', 'edit-topic', 'reply'] as const)(
+    'keeps Yaohuo tools reachable in %s',
+    async (intentKind) => {
+      const settings = { ...resolveReaderStyleSettings(createEmptyReaderData().settings), uiFontScale: 1.3 };
+      const p = props({
+        site: 'yaohuo',
+        intentKind,
+        yaohuoFace: '重拳出击.gif',
+        state: { ...ready, builder: 'yaohuo-image' }
+      });
+      const view = await render(
+        <ReaderStyleProvider value={{ settings, theme: createTheme(settings) }}>
+          <ComposerToolbar {...p} />
+        </ReaderStyleProvider>
+      );
+      expect(view.container.queryAll((node) => node.type.endsWith('ScrollView'))).toHaveLength(1);
+      expect(view.getByRole('button', { name: '图片' })).toBeSelected();
+      const face = view.getByText(intentKind === 'reply' ? '重拳出击' : '经典 · 重拳出击');
+      expect(face).toHaveProp('numberOfLines', 1);
+      if (intentKind === 'reply') expect(face).toHaveStyle({ fontSize: 14 });
+      await fireEvent.press(view.getByRole('button', { name: 'UBB 工具' }));
+      expect(p.onAction).toHaveBeenCalledWith('format');
+    }
+  );
+
   it('blocks unavailable state, host-disabled actions and duplicate upload taps', async () => {
     const p = props({ state: null });
     const view = await render(<ComposerToolbar {...p} />);
@@ -159,9 +187,10 @@ describe('Composer native toolbar', () => {
     await fireEvent.press(view.getByRole('button', { name: '粗体' }));
     expect(p.onAction).not.toHaveBeenCalled();
     await view.rerender(<ComposerToolbar {...p} state={{ ...ready, imageBusy: true }} />);
-    expect(view.getByRole('button', { name: '上传中…' })).toBeDisabled();
-    expect(view.getByRole('button', { name: '上传中…' })).toBeBusy();
-    await fireEvent.press(view.getByRole('button', { name: '上传中…' }));
+    const image = view.getByRole('button', { name: '图片' });
+    expect(image).toBeDisabled();
+    expect(image).not.toBeBusy();
+    await fireEvent.press(image);
     expect(p.onAction).not.toHaveBeenCalled();
     await view.rerender(<ComposerToolbar {...p} state={ready} />);
     expect(view.getByRole('button', { name: '图片' })).toHaveProp(

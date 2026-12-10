@@ -301,10 +301,12 @@ function renderFeed(
 const defaultControllerSources: Source[] = ['linuxdo'];
 
 function ControllerFeed({
+  catalogCategories = categories,
   enabledSources = defaultControllerSources,
   gateway,
   showLinuxDoVerification = () => undefined
 }: {
+  catalogCategories?: Category[];
   enabledSources?: Source[];
   gateway: ReadGateway;
   showLinuxDoVerification?: Parameters<typeof useFeedController>[0]['showLinuxDoVerification'];
@@ -326,7 +328,7 @@ function ControllerFeed({
     enabledSources,
     enabledSourcesKey: enabledSources.join('|'),
     active: true,
-    catalogCategories: categories,
+    catalogCategories,
     linuxDoVerificationActive: false,
     notify: jest.fn(),
     readerData: data,
@@ -338,6 +340,7 @@ function ControllerFeed({
   });
   return renderFeed(controller.feedBusy, controller.shownFeedItems, {
     categories: controller.feedCategories,
+    carouselTopics: controller.carouselTopics,
     categoryFilter: controller.categoryFilter,
     feedOutcomeKind: controller.feedOutcomeKind,
     feedRefreshFailed: controller.feedRefreshFailed,
@@ -1150,6 +1153,113 @@ describe('Feed loading', () => {
     expect(card.props.nativeBackgroundAndroid).toBeUndefined();
     await fireEvent.press(card);
     expect(onOpenTopic.mock.calls).toEqual([[richTopic]]);
+  });
+
+  it('shows the NodeSeek carousel with an aggregate reading filter and replaces it on category change', async () => {
+    const enabledSources: Source[] = ['nodeseek'];
+    const requestedPaths: string[] = [];
+    const categoryResponses: Record<string, { id: number; title: string }> = {
+      '/': { id: 90, title: '首页轮播帖' },
+      '/categories/daily': { id: 91, title: '日常版轮播帖' },
+      '/categories/tech': { id: 92, title: '技术版轮播帖' }
+    };
+    const fetcher = async (url: string) => {
+      const path = new URL(url).pathname;
+      requestedPaths.push(path);
+      const selected = categoryResponses[path];
+      if (!selected) throw new Error('Unexpected NodeSeek path');
+      const payload = Buffer.from(
+        JSON.stringify({
+          allCategory: [
+            { key: 'daily', cn_text: '日常' },
+            { key: 'tech', cn_text: '技术' }
+          ],
+          rotateTopics: [{ postId: selected.id, titleText: selected.title }]
+        })
+      ).toString('base64');
+      return new Response(
+        `<script>${payload}</script><div id="topic-carousel"></div><ul class="post-list"><li><a href="/post-200-1">普通主题</a></li></ul>`,
+        { headers: { 'Content-Type': 'text/html' } }
+      );
+    };
+    const gateway = createReadGateway({
+      fetcher,
+      anonymousFetcher: fetcher,
+      getEnabledSources: () => enabledSources,
+      nodeSeekUserAgent: () => 'test',
+      readSessionRuntimeSnapshot: (source) => ({
+        source,
+        sourceEnabled: true,
+        authenticated: false,
+        authSurfaceOpen: false,
+        identityKey: `${source}:anonymous`,
+        identityTrust: 'unknown',
+        sessionEpoch: 0
+      })
+    });
+    const view = await render(
+      <QueryTestWrapper>
+        <ControllerFeed
+          catalogCategories={[...categories, { source: 'nodeseek', id: 'tech', name: '技术' }]}
+          enabledSources={enabledSources}
+          gateway={gateway}
+        />
+      </QueryTestWrapper>
+    );
+    await fireEvent.press(view.getByText('未读'));
+    expect(view.getByLabelText('未读，已选择')).toBeTruthy();
+    await fireEvent.press(view.getByTestId('feed-source-nodeseek'));
+    await waitFor(() => expect(view.getByText('首页轮播帖')).toBeTruthy());
+    await fireEvent.press(view.getByText('日常'));
+    await waitFor(() => expect(view.getByText('日常版轮播帖')).toBeTruthy());
+    expect(view.queryByText('首页轮播帖')).toBeNull();
+    await fireEvent.press(view.getByText('技术'));
+    await waitFor(() => expect(view.getByText('技术版轮播帖')).toBeTruthy());
+    expect(view.queryByText('日常版轮播帖')).toBeNull();
+    await fireEvent.press(view.getByText('日常'));
+    await waitFor(() => expect(view.getByText('日常版轮播帖')).toBeTruthy());
+    expect(view.queryByText('技术版轮播帖')).toBeNull();
+    expect(requestedPaths).toEqual(expect.arrayContaining(['/categories/daily', '/categories/tech']));
+    await fireEvent.press(view.getByTestId('feed-source-all'));
+    expect(view.getByLabelText('未读，已选择')).toBeTruthy();
+  });
+
+  it('keeps NodeSeek carousel cards at one height and opens the full topic from an ellipsized title', async () => {
+    const first = {
+      ...topic,
+      source: 'nodeseek' as const,
+      id: '91',
+      pinned: true,
+      tags: ['轮播标签'],
+      title: '轮播帖第一条的完整长标题，用于验证省略号只影响卡片里的显示'
+    };
+    const second = { ...first, id: '90', title: '轮播帖第二条' };
+    const regular = { ...first, id: '10', pinned: false, title: '普通主题' };
+    const onOpenTopic = jest.fn();
+    const props = { feedSource: 'nodeseek' as const, carouselTopics: [first, second], onOpenTopic };
+    const view = await render(renderFeed(false, [regular], props));
+    const carousel = view.getByTestId('feed-topic-carousel');
+    const size = StyleSheet.flatten(carousel.props.style);
+    await fireEvent(carousel, 'layout', {
+      nativeEvent: { layout: { x: 0, y: 0, width: size.width, height: size.height } }
+    });
+    expect(view.getByLabelText('轮播帖，第 1 条，共 2 条')).toBeTruthy();
+    expect(view.queryByLabelText('上一条轮播帖')).toBeNull();
+    expect(view.queryByLabelText('下一条轮播帖')).toBeNull();
+    const pinnedCard = view.getByRole('button', { name: new RegExp(first.title) });
+    expect(within(pinnedCard).queryByText('NodeSeek')).toBeNull();
+    expect(within(pinnedCard).getByText('轮播标签')).toBeTruthy();
+    expect(within(pinnedCard).getByText(first.title)).toHaveProp('numberOfLines', 1);
+    expect(within(pinnedCard).getByText(first.title)).toHaveProp('ellipsizeMode', 'tail');
+    expect(pinnedCard).toHaveStyle({ height: size.height });
+    await fireEvent.press(pinnedCard);
+    expect(onOpenTopic).toHaveBeenCalledWith(first);
+    expect(within(view.getByTestId('feed-topic-first')).getByText(regular.title)).toHaveProp('numberOfLines', 2);
+
+    await view.rerender(renderFeed(false, [regular], { ...props, readingFilter: 'unread' }));
+    expect(view.getByTestId('feed-topic-carousel')).toBeTruthy();
+    await view.rerender(renderFeed(false, [regular], { ...props, feedSource: 'all' }));
+    expect(view.queryByTestId('feed-topic-carousel')).toBeNull();
   });
 
   it('keeps a distant source-bar target lightweight until its data arrives', async () => {

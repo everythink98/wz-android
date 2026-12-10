@@ -434,13 +434,18 @@ export const TopicScreen = memo(function TopicScreen({
         editRecoveryRef={commands.composer.editRecoveryRef}
         recoveryContent={state.replyEditRecovery}
         actionBusy={actionBusy}
-        uploadingImage={actions.replyImageUploading}
+        mediaBusy={actions.replyFilePickerPending || actions.replyImageUploading}
+        uploadProgress={actions.replyUploadProgress}
+        uploadUncertain={actions.replyUploadUncertain}
+        onCancelUpload={actions.cancelReplyUpload}
         discourseEmojiUrls={discourseEmojiUrls}
         intent={replyComposerIntent}
         nodeSeekMemberId={nodeSeekUserId ? String(nodeSeekUserId) : undefined}
         pendingNodeSeekPolls={state.replyPendingNodeSeekPolls}
         replyContent={state.replyContent}
         replyFace={state.replyFace}
+        replyFiles={state.replyFiles}
+        replyNotifyAuthor={state.replyNotifyAuthor}
         routeActive={composerRouteFocused}
         closeRequestRef={closeReplyComposerRequest}
         source={topic?.source}
@@ -452,6 +457,9 @@ export const TopicScreen = memo(function TopicScreen({
         onReplyComposerOpenChange={commands.composer.toggle}
         onReplyContentChange={commands.composer.changeContent}
         onReplyFaceChange={commands.composer.changeFace}
+        onRemoveReplyFile={commands.composer.removeFile}
+        onPickReplyFiles={topic?.source === 'yaohuo' ? actions.pickReplyFiles : undefined}
+        onReplyNotifyAuthorChange={commands.composer.changeNotifyAuthor}
         onReplySnapshot={commands.composer.changeSnapshot}
         onSubmitReply={actions.submitReply}
         onLoadLinuxDoPollCapabilities={item.source === 'linuxdo' ? actions.loadLinuxDoPollCapabilities : undefined}
@@ -459,12 +467,11 @@ export const TopicScreen = memo(function TopicScreen({
         onLoadLinuxDoTemplates={item.source === 'linuxdo' ? actions.loadLinuxDoTemplates : undefined}
         onUseLinuxDoTemplate={item.source === 'linuxdo' ? actions.useLinuxDoTemplate : undefined}
         onUploadReplyImage={
-          sourceSupportsTopicAction(topic?.source, 'upload')
-            ? topic?.source === 'linuxdo' || topic?.source === 'nodeseek'
-              ? actions.uploadReplyImageMarkup
-              : actions.uploadReplyImage
-            : undefined
+          sourceSupportsTopicAction(topic?.source, 'upload') ? actions.uploadReplyImageMarkup : undefined
         }
+        onUploadReplyVideo={topic?.source === 'yaohuo' ? actions.uploadReplyVideoMarkup : undefined}
+        onLoadYaohuoEmoji={topic?.source === 'yaohuo' ? actions.loadReplyEmoji : undefined}
+        onLoadYaohuoMentions={topic?.source === 'yaohuo' ? actions.searchReplyMentions : undefined}
       />
     </View>
   );

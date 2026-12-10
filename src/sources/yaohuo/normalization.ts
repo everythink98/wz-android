@@ -1,4 +1,5 @@
 import { elementText, parseHtml } from '@/domain/forum/html';
+import { yaohuoProfileName } from '@/domain/forum/userNavigation';
 import { YAOHUO_CATEGORIES } from './protocol';
 
 export const categoryNames = new Map(YAOHUO_CATEGORIES.map((category) => [category.id, category.name]));
@@ -192,17 +193,14 @@ export function yaohuoAuthorLevelLabel(text: string) {
   return undefined;
 }
 
-export function safeYaohuoProfileName(value: unknown) {
-  const text = String(value || '').trim();
-  if (!text || text.length > 32 || /正在论坛|查看更多|动态|人气|留言板|我的地盘|小时前|分钟前|今天|昨天/.test(text)) {
-    return '';
-  }
-  return text;
+export function safeYaohuoCurrentUserName(value: unknown) {
+  const text = yaohuoProfileName(value);
+  return text && !/^(我的|个人|空间|资料|消息|退出|用户中心|个人中心|我的地盘)$/.test(text) ? text : '';
 }
 
-export function safeYaohuoCurrentUserName(value: unknown) {
-  const text = safeYaohuoProfileName(value);
-  return text && !/^(我的|个人|空间|资料|消息|退出|用户中心|个人中心|我的地盘)$/.test(text) ? text : '';
+export function yaohuoFallbackProfileName(value: unknown) {
+  const text = safeYaohuoCurrentUserName(value);
+  return /正在论坛|查看更多|动态|人气|留言板|我的地盘|小时前|分钟前|今天|昨天/.test(text) ? '' : text;
 }
 
 export function topicTitle(root: ReturnType<typeof parseHtml>, content: string) {

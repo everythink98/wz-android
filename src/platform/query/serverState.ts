@@ -1,4 +1,12 @@
-import { hashKey, queryOptions, QueryClient, type InfiniteData, type QueryKey } from '@tanstack/react-query';
+import {
+  hashKey,
+  queryOptions,
+  QueryClient,
+  useQueryClient,
+  type InfiniteData,
+  type QueryKey
+} from '@tanstack/react-query';
+import { useCallback, useSyncExternalStore } from 'react';
 import type { LinuxDoPollCapabilities } from '@/domain/forum/linuxDoPoll';
 import type { SourceSearchFilter } from '@/domain/forum/searchFilters';
 import { isSessionSource, type DiscourseSource, type NotificationSource } from '@/domain/forum/sourceCatalog';
@@ -33,7 +41,8 @@ export const accountQueryKeys = {
 };
 
 type AccountDataSource = import('@/domain/session/siteSessionState').SessionSite;
-type AccountDataKind = 'overview' | 'attendance' | 'credits' | 'stardust-credits' | 'ldc-account' | 'ldc-transactions';
+type AccountDataKind =
+  'homepage-overview' | 'overview' | 'attendance' | 'credits' | 'stardust-credits' | 'ldc-account' | 'ldc-transactions';
 
 const accountDataPrefix = (source: AccountDataSource, kind: AccountDataKind) =>
   ['forum', source, 'account-data', kind] as const;
@@ -57,8 +66,19 @@ const writeReceiptSourceKey = (source: Source) => [...writeReceiptRootKey, sourc
 
 export const forumWriteReceiptKeys = {
   source: writeReceiptSourceKey,
+  topicActions: (source: AccountDataSource, scope: { identityKey: string; sessionEpoch: number; topicKey: string }) =>
+    [...writeReceiptSourceKey(source), 'topic-actions', scope] as const,
+  replySubmission: (
+    source: AccountDataSource,
+    scope: { identityKey: string; sessionEpoch: number; targetKey: string },
+    fingerprint: string
+  ) => [...writeReceiptSourceKey(source), 'reply-submission', scope, fingerprint] as const,
   replyChange: (source: AccountDataSource, scope: { identityKey: string; sessionEpoch: number; actionKey: string }) =>
     [...writeReceiptSourceKey(source), 'reply-change', scope] as const,
+  uploadUncertain: (
+    source: AccountDataSource,
+    scope: { identityKey: string; sessionEpoch: number; targetKey: string }
+  ) => [...writeReceiptSourceKey(source), 'upload-uncertain', scope] as const,
   nodeSeekPoll: (scope: { identityKey: string; sessionEpoch: number; pollId: string; kind: 'vote' | 'lock' }) =>
     [...writeReceiptSourceKey('nodeseek'), 'poll', scope] as const,
   discoursePolicy: (account?: { identityKey: string; sessionEpoch: number }) =>
@@ -69,19 +89,45 @@ export const forumWriteReceiptKeys = {
     ] as const
 };
 
+export function useWriteReceiptData<Value>(key: QueryKey | null) {
+  const client = useQueryClient();
+  const cache = client.getQueryCache();
+  const queryHash = key && client.defaultQueryOptions({ queryKey: key }).queryHash;
+  const subscribe = useCallback(
+    (listener: () => void) =>
+      queryHash === null
+        ? () => {}
+        : cache.subscribe(({ query }) => {
+            if (query.queryHash === queryHash) listener();
+          }),
+    [cache, queryHash]
+  );
+  return useSyncExternalStore(subscribe, () =>
+    queryHash === null ? undefined : cache.get<Value>(queryHash)?.state.data
+  );
+}
+
+export function useUploadReceiptLock(key: QueryKey | null) {
+  return useWriteReceiptData<boolean>(key) === true;
+}
+
+export function linuxDoPrivateConversationTarget(conversationId: string) {
+  return `linuxdo-pm:${conversationId}`;
+}
+
 export const forumQueryKeys = {
   all: ['forum'] as const,
-  topicActionReads: (
-    source?: AccountDataSource,
-    scope?: { identityKey?: string; sessionEpoch?: number; topicKey?: string }
-  ) => ['forum', source, 'topic-action-reads', scope] as const,
   linuxDoPollCapabilities: (identityKey: string | undefined, sessionEpoch: number | undefined) =>
     ['forum', 'linuxdo', 'poll-capabilities', { identityKey, sessionEpoch }] as const,
+  linuxDoUploadRules: (identityKey: string, sessionEpoch: number) =>
+    ['forum', 'linuxdo', 'upload-rules', { identityKey, sessionEpoch }] as const,
   source: (source: FeedSource) => ['forum', source] as const,
   v2exNodeDirectory: ['forum', 'v2ex', 'node-directory'] as const,
   searchAuthorLabels: (sessionEpoch: number, readPlanScope: string) =>
     ['forum', 'linuxdo', 'search-author-labels', { sessionEpoch, readPlanScope }] as const,
   accountDataPrefix,
+  nodeSeekHomepage: (userId: string, sessionEpoch: number) =>
+    [...accountDataPrefix('nodeseek', 'homepage-overview'), { userId, sessionEpoch }] as const,
   accountData: ({
     source,
     kind,

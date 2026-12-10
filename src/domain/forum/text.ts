@@ -22,7 +22,7 @@ export function searchTerms(query: string) {
     .sort((left, right) => right.length - left.length);
 }
 
-export function stripHtml(html: string | undefined) {
+export function stripHtml(html: string | undefined, { imageLabels = true }: { imageLabels?: boolean } = {}) {
   const preLineBreakToken = '\0WZ_PRE_NL\0';
   let preDepth = 0;
   const text = transformHtmlSegments(
@@ -44,6 +44,7 @@ export function stripHtml(html: string | undefined) {
         return '';
       }
       if (!closing && name === 'img') {
+        if (!imageLabels) return ' ';
         const label = htmlTagAttribute(tag, 'alt') || htmlTagAttribute(tag, 'title') || '';
         return label ? ` ${decodeHtmlAttribute(label)} ` : ' ';
       }

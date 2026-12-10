@@ -1,10 +1,12 @@
 import type { HTMLElement } from 'node-html-parser';
 import type { UserIdentity } from '@/domain/forum/models';
-import { elementText, parseHtml, textContentFromHtml } from '@/domain/forum/html';
+import { elementText, isRecord, parseHtml, textContentFromHtml } from '@/domain/forum/html';
 import {
   YAOHUO_BASE_URL as BASE_URL,
   YAOHUO_LOGIN_URL,
+  isYaohuoLoginRedirect,
   isYaohuoLoginUrl,
+  requireYaohuoRequestUrl,
   extractYaohuoUserIdFromHref as extractUserIdFromHref,
   yaohuoUserUrl as userUrl
 } from './protocol';
@@ -82,6 +84,29 @@ export function ensureYaohuoHtmlLoggedIn(html: string, responseUrl = '') {
   if (reason) {
     throw yaohuoLoginRequiredError(reason);
   }
+}
+
+export async function readYaohuoJsonResponse(
+  response: Response,
+  url: string,
+  invalidMessage: string
+): Promise<unknown> {
+  const responseUrl = requireYaohuoRequestUrl(response.url || url);
+  if (isYaohuoLoginRedirect(response, url)) throw yaohuoLoginRequiredError();
+  const body = await response.text();
+  let data: unknown;
+  try {
+    data = JSON.parse(body);
+  } catch {
+    ensureYaohuoHtmlLoggedIn(body, responseUrl);
+    if (response.ok) throw new Error(invalidMessage);
+  }
+  if (!response.ok) {
+    if (response.status === 401 && isRecord(data) && data.success === false && data.error === '请先登录')
+      throw yaohuoLoginRequiredError();
+    throw Object.assign(new Error(`HTTP ${response.status}`), { status: response.status });
+  }
+  return data;
 }
 
 function hasYaohuoSelfAccountNavigation(contextNode: HTMLElement) {

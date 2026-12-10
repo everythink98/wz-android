@@ -1,7 +1,9 @@
+import { Buffer } from 'node:buffer';
 import { describe, expect, it, vi } from 'vitest';
 
 import { getDefaultAndroidWebViewUserAgent } from '@/platform/android/androidWebViewUserAgent';
 import { loadRemoteAvatarSvgText, setDefaultAvatarFetcher } from './avatarImages';
+import * as svgPosterRenderer from './svgPosterRenderer';
 
 const nodeSeekMediaContext = {
   contentSource: 'nodeseek',
@@ -9,6 +11,56 @@ const nodeSeekMediaContext = {
 } as const;
 
 describe('Android remote avatar images', () => {
+  it.each(['HEAD', 'GET', 'native'] as const)('reacquires an avatar when %s reports no-store', async (noStoreAt) => {
+    const uri = 'https://www.nodeseek.com/avatar/62022.png';
+    const options = { mediaContext: { ...nodeSeekMediaContext, sessionIdentity: `avatar-no-store-${noStoreAt}` } };
+    let revision = 0;
+    const nextSvg = () => `<svg><desc>${++revision}</desc></svg>`;
+    const fetcher = vi.fn(async (_url: string, init?: RequestInit) => {
+      const method = init?.method || 'GET';
+      return new Response(method === 'HEAD' ? null : nextSvg(), {
+        headers: {
+          'content-type': 'image/svg+xml',
+          'cache-control': method === noStoreAt ? 'private, No-Store' : 'public'
+        }
+      });
+    });
+    const reset = setDefaultAvatarFetcher(fetcher);
+    const native = vi
+      .spyOn(svgPosterRenderer, 'fetchBoundedSvgDocument')
+      .mockImplementation(async () =>
+        noStoreAt === 'native' ? { base64: Buffer.from(nextSvg()).toString('base64'), noStore: true } : undefined
+      );
+    try {
+      expect(await loadRemoteAvatarSvgText(uri, fetcher, options)).toBe('<svg><desc>1</desc></svg>');
+      expect(await loadRemoteAvatarSvgText(uri, fetcher, options)).toBe('<svg><desc>2</desc></svg>');
+    } finally {
+      native.mockRestore();
+      reset();
+    }
+  });
+
+  it('recovers an avatar with generic binary MIME and keeps explicit non-image responses out', async () => {
+    const uri = 'https://www.nodeseek.com/avatar/62023.png';
+    const svg = '\uFEFF<?xml version="1.0"?><!--avatar--><svg viewBox="0 0 1 1"/>';
+    const responses = [
+      new Response(svg, { headers: { 'content-type': 'text/html' } }),
+      new Response('<html><svg viewBox="0 0 1 1"></svg></html>', {
+        headers: { 'content-type': 'application/octet-stream' }
+      }),
+      new Response(svg, { headers: { 'content-type': 'Application/Octet-Stream; charset=utf-8' } })
+    ];
+    const fetcher = vi.fn(async (_url: string, init?: RequestInit) =>
+      init?.method === 'HEAD'
+        ? new Response(null, { headers: { 'content-type': 'application/octet-stream' } })
+        : responses.shift()!
+    );
+    expect(await loadRemoteAvatarSvgText(uri, fetcher, { mediaContext: nodeSeekMediaContext })).toBeNull();
+    expect(await loadRemoteAvatarSvgText(uri, fetcher, { mediaContext: nodeSeekMediaContext })).toBeNull();
+    expect(await loadRemoteAvatarSvgText(uri, fetcher, { mediaContext: nodeSeekMediaContext })).toBe(svg);
+    expect(fetcher).toHaveBeenCalledTimes(6);
+  });
+
   it('loads NodeSeek default avatars when the avatar endpoint returns SVG', async () => {
     const fetcher = vi.fn(async (_input: string, init?: RequestInit) => {
       if (init?.method === 'HEAD') {

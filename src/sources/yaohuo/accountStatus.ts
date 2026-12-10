@@ -56,11 +56,13 @@ async function enrichYaohuoAccountName(user: UserIdentity, fetcher: Fetcher, sig
 export async function readYaohuoAccountStatus({
   fetcher,
   readManagedCookieHeader,
-  signal
+  signal,
+  identityOnly = false
 }: {
   fetcher: Fetcher;
   readManagedCookieHeader: (exactUrl: string) => Promise<ManagedCookieReadResult>;
   signal: AbortSignal;
+  identityOnly?: boolean;
 }): Promise<AccountStatusObservation> {
   const trace = beginDiagnosticTrace('session', 'refresh', { source: 'yaohuo' });
   try {
@@ -93,7 +95,7 @@ export async function readYaohuoAccountStatus({
     let currentUser = verifiedUser;
     let profileError: unknown;
     try {
-      currentUser = await enrichYaohuoAccountName(verifiedUser, diagnosticFetcher, signal);
+      if (!identityOnly) currentUser = await enrichYaohuoAccountName(verifiedUser, diagnosticFetcher, signal);
     } catch (error) {
       if (signal.aborted || isCanceledRequest(error)) throw error;
       profileError = error;

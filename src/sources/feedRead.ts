@@ -123,6 +123,7 @@ function deliverOriginalPage(result: FeedResponse, page: number, limit: number, 
   return copySourceDiagnosticSummary(
     {
       items: result.items.slice(0, limit),
+      ...(result.carouselTopics?.length ? { carouselTopics: result.carouselTopics } : {}),
       errors: result.errors,
       hasMore: true,
       nextPage: page,

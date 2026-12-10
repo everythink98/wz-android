@@ -111,7 +111,7 @@ function replay(trace: Event[]): Model {
         break;
     }
   }
-  expect(handoffs.snapshot.imagePending).toBe(handoffs.image !== null);
+  expect(handoffs.snapshot.image).toBe(handoffs.image);
   expect(handoffs.ownsImage(foreign)).toBe(false);
   const panelOwner = handoffs.panel === panel ? 'witness' : 'other';
   const imageOwner = handoffs.image === image ? 'witness' : 'other';

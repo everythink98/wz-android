@@ -58,9 +58,11 @@ import {
   mergeRenderedTopicsWithEmbedded,
   nextSearchPath,
   normalizeCategories,
+  nodeSeekListRows,
   parseHtmlCategories,
   parseHtmlTopics,
   parseNodeSeekSearchTopics,
+  nodeSeekCarouselTopics,
   searchPath
 } from './feedParser';
 import {
@@ -72,7 +74,8 @@ import {
   normalizePostData,
   normalizeReplies,
   parseRenderedNodeSeekTopicHtml,
-  prepareNodeSeekForumContent
+  prepareNodeSeekForumContent,
+  withNodeSeekFallbackFloors
 } from './topicParser';
 import {
   isNodeSeekLoggedOutRoot,
@@ -306,9 +309,12 @@ export async function getNodeSeekFeed(
   } = await fetchNodeSeekTextResult(listPath(page, options.category, feedFilter), requestOptions);
   const document = pageDocument ?? parseNodeSeekPageDocument(html);
   const embedded = document.embedded;
-  const renderedItems = parseHtmlTopics(document);
+  const rows = nodeSeekListRows(document);
+  const renderedItems = parseHtmlTopics(document, rows);
   const upstreamItems = embedded ? embeddedTopics(embedded) : [];
-  const items = renderedItems.length ? mergeRenderedTopicsWithEmbedded(renderedItems, upstreamItems) : upstreamItems;
+  const useRendered = renderedItems.length > 0 || Boolean(rows);
+  const items = useRendered ? mergeRenderedTopicsWithEmbedded(renderedItems, upstreamItems) : upstreamItems;
+  const carouselTopics = page === 1 && useRendered ? mergeTopics([], nodeSeekCarouselTopics(document)) : [];
   const filtered = options.category
     ? items.filter(
         (item) => !item.categoryId || item.categoryId === options.category || item.category === options.category
@@ -318,6 +324,7 @@ export async function getNodeSeekFeed(
   const hasMore = Boolean(nextPage);
   const result = {
     items: mergeTopics([], filtered),
+    ...(carouselTopics.length ? { carouselTopics } : {}),
     errors: {},
     hasMore,
     nextPage: nextPage || null
@@ -327,13 +334,16 @@ export async function getNodeSeekFeed(
       arrayField(embedded.topicList).length +
       arrayField(embedded.posts).length
     : 0;
-  const renderedCandidateCount = Math.max(
-    (html.match(/<li\b[^>]*\bpost-list-item\b/gi) || []).length,
-    (html.match(/<a\b[^>]*href=["'][^"']*post-/gi) || []).length
-  );
-  const candidateCount = renderedItems.length ? renderedCandidateCount : embeddedCandidateCount;
+  const candidateCount =
+    rows?.length ??
+    (useRendered
+      ? Math.max(
+          (html.match(/<li\b[^>]*\bpost-list-item\b/gi) || []).length,
+          (html.match(/<a\b[^>]*href=["'][^"']*post-/gi) || []).length
+        )
+      : embeddedCandidateCount);
   const parsed = annotateSourceDiagnosticSummary(result, {
-    parserVariant: renderedItems.length ? 'rendered-list' : 'embedded-list',
+    parserVariant: useRendered ? 'rendered-list' : 'embedded-list',
     candidateCount,
     validCount: result.items.length,
     droppedCount: Math.max(0, candidateCount - result.items.length),
@@ -957,10 +967,7 @@ async function getNodeSeekRepliesChronological(
     ]
       .map(optionalInteger)
       .filter((floor): floor is number => Boolean(floor && floor > 0));
-    const renderedSource = rendered.replies.map((reply, index) => ({
-      ...reply,
-      floor: reply.floor ?? (page <= 1 ? index + 1 : floorOffset + index + 1)
-    }));
+    const renderedSource = rendered.replies;
     const embeddedReplies = postData
       ? normalizeReplies(arrayField(postData.comments), {
           contentOverrides: renderedSource.filter((reply) => reply.contentHtml),
@@ -980,11 +987,14 @@ async function getNodeSeekRepliesChronological(
         ? renderedMatches[0]
           ? [mergeRenderedNodeSeekReply(renderedMatches[0], rawMatches[0])]
           : rawMatches
-        : embeddedReplies.length
-          ? renderedSource.map((reply) =>
-              mergeRenderedNodeSeekReply(reply, matchingEmbeddedNodeSeekReply(reply, embeddedReplies))
-            )
-          : renderedSource;
+        : withNodeSeekFallbackFloors(
+            embeddedReplies.length
+              ? renderedSource.map((reply) =>
+                  mergeRenderedNodeSeekReply(reply, matchingEmbeddedNodeSeekReply(reply, embeddedReplies))
+                )
+              : renderedSource,
+            page <= 1 ? 0 : floorOffset
+          );
     const orderedSource = options.orderedWindow
       ? projectNodeSeekOrderedPageItems(source, page, explicitFloors)
       : source;
@@ -1266,7 +1276,9 @@ function nodeSeekLoginExpiredError() {
   });
 }
 
-export async function getNodeSeekCurrentUserIdentity(options: NodeSeekOptions = {}): Promise<UserIdentity> {
+export async function getNodeSeekCurrentUserIdentity(
+  options: NodeSeekOptions & { onHomepageUser?: (id: string, user: Record<string, unknown>) => void } = {}
+): Promise<UserIdentity> {
   const requestOptions = withDefaultBrowserFetchIntent(options, 'account', 'background');
   for (const path of ['/', '/setting']) {
     const { pageDocument, response } = await fetchNodeSeekTextResult(path, requestOptions);
@@ -1276,6 +1288,8 @@ export async function getNodeSeekCurrentUserIdentity(options: NodeSeekOptions = 
     }
     const embeddedUser = nodeSeekCurrentUserFromConfig(pageDocument.embedded);
     if (embeddedUser) {
+      if (path === '/' && /^\d+$/.test(embeddedUser.id) && isRecord(pageDocument.embedded?.user))
+        options.onHomepageUser?.(embeddedUser.id, pageDocument.embedded.user);
       acceptForumReadResponse(response);
       return embeddedUser;
     }

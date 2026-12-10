@@ -37,14 +37,30 @@ import {
   markAccountSessionMigrationCompleted,
   saveAccountSessionSnapshot
 } from '@/platform/storage/accountSessionStore';
-import { accountQueryKeys, appQueryClient } from '@/platform/query/serverState';
+import { accountQueryKeys, appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
 import { browserFetchIntentFromInit } from '@/platform/network/browserFetchIntent';
 import type { Fetcher } from '@/platform/network/request';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { render, fireEvent } from '../render';
+import { mockUploadReceipt } from '../../helpers/uploadReceipt';
 
 const renderHook: typeof renderNativeHook = (callback, options) =>
   renderNativeHook(callback, { ...options, wrapper: QueryTestWrapper });
+
+jest.mock('expo-file-system', () => {
+  const native = jest.requireActual<typeof import('expo-file-system')>('expo-file-system');
+  return {
+    ...native,
+    File: class extends native.File {
+      constructor(...parts: ConstructorParameters<typeof native.File>) {
+        super(...parts);
+        if (this.uri === 'file:///private/draft/doc-1.pdf') {
+          Object.defineProperties(this, { exists: { value: true }, size: { value: 128 } });
+        }
+      }
+    }
+  };
+});
 
 jest.mock('react-native-safe-area-context', () => ({
   ...jest.requireActual<typeof import('react-native-safe-area-context')>('react-native-safe-area-context'),
@@ -175,10 +191,12 @@ async function setup(
         post_voting_enabled: true
       };
       const preload = JSON.stringify({ siteSettings: JSON.stringify(settings) }).replace(/"/g, '&quot;');
-      return new Response(`<div data-preloaded="${preload}"></div>`);
+      const res = new Response(`<div data-preloaded="${preload}"></div>`);
+      Object.defineProperty(res, 'url', { value: url, configurable: true });
+      return res;
     }
-    if (url.endsWith('/site.json'))
-      return new Response(
+    if (url.endsWith('/site.json')) {
+      const res = new Response(
         JSON.stringify({
           categories: [
             { id: 4, name: '技术', permission: 1 },
@@ -188,10 +206,16 @@ async function setup(
           can_create_tag: true
         })
       );
-    if (url.endsWith('/session/current.json'))
-      return new Response(
+      Object.defineProperty(res, 'url', { value: url, configurable: true });
+      return res;
+    }
+    if (url.endsWith('/session/current.json')) {
+      const res = new Response(
         JSON.stringify({ current_user: { id: 2, username: id, trust_level: 2, can_create_topic: true } })
       );
+      Object.defineProperty(res, 'url', { value: url, configurable: true });
+      return res;
+    }
     if (url.includes('/tags/filter/search'))
       return new Response(
         JSON.stringify({
@@ -386,6 +410,35 @@ it.each(['title', 'body'] as const)(
         expect(test.editTransport.writes()).toHaveLength(0);
         expect(test.result.current.errors.body).toContain('合并单元格');
       }
+    } finally {
+      await test.unmount();
+    }
+  }
+);
+
+it.each(['queued', 'failed', 'unknown'] as const)(
+  'saves a title-only edit and keeps the %s attachment in the stored draft',
+  async (status) => {
+    const test = await setup('linuxdo', true);
+    try {
+      await waitFor(() => expect(test.result.current.editContext).toBeTruthy());
+      const file = {
+        id: 'photo',
+        uri: 'file:///private/draft/photo.png',
+        name: 'photo.png',
+        mimeType: 'image/png',
+        size: 128,
+        kind: 'image',
+        status,
+        description: ''
+      } as const;
+      await act(() =>
+        test.result.current.change((draft) => ({ ...draft, title: '仅修改原帖标题', attachments: [file] }))
+      );
+      await act(async () => test.result.current.submit());
+      expect(test.editTransport.state.title).toBe('仅修改原帖标题');
+      const owner = siteSessionIdentityKey(test.runtime.sessions.linuxdo);
+      expect((await loadTopicDraft('linuxdo', owner, 'edit:123'))?.attachments).toEqual([file]);
     } finally {
       await test.unmount();
     }
@@ -648,7 +701,13 @@ describe('写入账号恢复接线', () => {
       await act(async () => {
         await test.chain().runtime.openAccount(source);
       });
-      await waitFor(() => expect(test.view.getByTestId('login-webview')).toBeTruthy());
+      if (source === 'yaohuo') {
+        await waitFor(() => expect(test.view.getByTestId('custom-login-form-view')).toBeTruthy());
+        await fireEvent.press(await test.view.findByTestId('login-method-legacy-webview'));
+        await waitFor(() => expect(test.view.getByTestId('unified-login-legacy-webview')).toBeTruthy());
+      } else {
+        await waitFor(() => expect(test.view.getByTestId('login-webview')).toBeTruthy());
+      }
       expect(test.chain().account.hosts.surfaces[source]).toBe(true);
       if (source === 'linuxdo')
         await fireEvent(test.view.getByTestId('login-webview'), 'message', {
@@ -756,12 +815,15 @@ describe('写入账号恢复接线', () => {
         prepareRequestToSend(init);
         uploadPosts += 1;
         if (challengeActive) {
-          return new Response('<html>验证</html>', {
-            status: 403,
-            headers: { 'content-type': 'text/html', 'cf-mitigated': 'challenge' }
-          });
+          return mockUploadReceipt(
+            new Response('<html>验证</html>', {
+              status: 403,
+              headers: { 'content-type': 'text/html', 'cf-mitigated': 'challenge' }
+            }),
+            input
+          );
         }
-        return new Response(JSON.stringify({ short_url: 'upload://verified.pdf' }));
+        return mockUploadReceipt(Response.json({ short_url: 'upload://verified.pdf' }), input);
       }
       return transport.fetcher(input, init);
     };
@@ -854,7 +916,7 @@ describe('写入账号恢复接线', () => {
       const challenge = await view.findByTestId('login-webview');
       expect(challenge.props.source.uri).toBe('https://cdk.linux.do/');
       expect(chain.account.hosts.surfaces.linuxdo).toBe(true);
-      expect(chain.controller.draft?.attachments[0]?.status).toBe('failed');
+      expect(chain.controller.draft?.attachments[0]?.status).toBe('unknown');
 
       challengeActive = false;
       await fireEvent(challenge, 'loadStart', {
@@ -890,9 +952,12 @@ describe('写入账号恢复接线', () => {
       });
       await waitFor(() => expect(chain.account.hosts.surfaces.linuxdo).toBe(false));
       expect(uploadPosts).toBe(1);
-      expect(chain.controller.draft?.attachments[0]?.status).toBe('failed');
+      expect(chain.controller.draft?.attachments[0]?.status).toBe('unknown');
 
       // Only an explicit user retry sends the second upload POST.
+      jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => {
+        buttons?.find((button) => button.text === '已核对，重新上传')?.onPress?.();
+      });
       await act(async () => {
         await chain.controller.uploadFiles(chain.controller.draft!.attachments, false);
       });
@@ -2440,6 +2505,14 @@ describe('创建主题发布控制器', () => {
       const test = await setup('linuxdo');
       await ready(test);
       const previousDraft = test.result.current.draft!;
+      const scopes = { scope: initialForumSessionEpochs, feedFilter: 'latest' };
+      const feedKeys = [
+        forumQueryKeys.feed({ ...scopes, source: 'linuxdo' }),
+        forumQueryKeys.feed({ ...scopes, source: 'all', enabledSourcesKey: 'linuxdo,v2ex' }),
+        forumQueryKeys.feed({ ...scopes, source: 'all', enabledSourcesKey: 'nodeseek,v2ex' }),
+        forumQueryKeys.feed({ ...scopes, source: 'v2ex' })
+      ];
+      for (const key of feedKeys) appQueryClient.setQueryData(key, { pages: [], pageParams: [] });
       let respond!: (response: Response) => void;
       test.response(
         () =>
@@ -2471,6 +2544,12 @@ describe('创建主题发布控制器', () => {
         await submitting;
       });
       expect((await readTopicSubmissionAttempt('linuxdo', previousDraft.identityKey))?.status).toBe(status);
+      expect(feedKeys.map((key) => appQueryClient.getQueryState(key)?.isInvalidated)).toEqual([
+        status === 'posted',
+        status === 'posted',
+        false,
+        false
+      ]);
       expect(test.onPosted).not.toHaveBeenCalled();
       expect(test.onAccepted).not.toHaveBeenCalled();
       await test.rerender({ value: test.runtime, active: true });

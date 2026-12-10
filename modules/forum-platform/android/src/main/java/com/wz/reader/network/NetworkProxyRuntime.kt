@@ -41,6 +41,7 @@ import java.net.InetAddress
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetSocketAddress
+import java.net.ProtocolException
 import java.net.Proxy
 import java.net.ProxySelector
 import java.net.ServerSocket
@@ -81,12 +82,15 @@ import okhttp3.Handshake
 import okhttp3.HttpUrl
 import okhttp3.Interceptor
 import okhttp3.JavaNetCookieJar
+import okhttp3.MediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.Response
 import okhttp3.ResponseBody
 import okio.Buffer
+import okio.BufferedSink
 import okio.ForwardingSource
 import okio.ForwardingTimeout
 import okio.Timeout
@@ -124,6 +128,7 @@ internal const val FORUM_MEDIA_GENERATION_HEADER = "X-WZ-Read-Network-Generation
 internal const val FORUM_READ_SOURCE_HEADER = "X-WZ-Forum-Read-Source"
 internal const val FORUM_READ_CANCEL_CLASS_HEADER = "X-WZ-Forum-Read-Cancel-Class"
 internal const val FORUM_READ_COOKIE_POLICY_HEADER = "X-WZ-Forum-Read-Cookie-Policy"
+internal const val UPLOAD_SINGLE_SHOT_HEADER = "X-WZ-Upload-Single-Shot"
 
 private class MediaRequestCookiePolicy(credentialSource: String?) {
   private sealed interface Access {
@@ -268,6 +273,118 @@ private object HoldYaohuoHistoryRedirect : Interceptor {
     if (!response.isRedirect) return response
     redirect.location = response.header("Location") ?: return response
     return response.newBuilder().removeHeader("Location").build()
+  }
+}
+
+private class SingleShotUploadState {
+  sealed interface HeldRetryAfter {
+    data object None : HeldRetryAfter
+    class Stripped(val values: List<String>) : HeldRetryAfter
+    class Masked408(val originalValues: List<String>) : HeldRetryAfter
+  }
+
+  val networkAttempts = AtomicInteger(0)
+  @Volatile var heldLocations: List<String> = emptyList()
+  @Volatile var heldRetryAfter: HeldRetryAfter = HeldRetryAfter.None
+}
+
+internal class OneShotRequestBody(
+  private val delegate: RequestBody
+) : RequestBody() {
+  private val written = AtomicBoolean(false)
+
+  override fun contentType(): MediaType? = delegate.contentType()
+
+  override fun contentLength(): Long = delegate.contentLength()
+
+  override fun isDuplex(): Boolean = delegate.isDuplex()
+
+  override fun isOneShot(): Boolean = true
+
+  override fun writeTo(sink: BufferedSink) {
+    if (!written.compareAndSet(false, true)) {
+      throw ProtocolException("Single-shot upload body cannot be written more than once")
+    }
+    delegate.writeTo(sink)
+  }
+}
+
+internal class SingleShotUploadInterceptor : Interceptor {
+  override fun intercept(chain: Interceptor.Chain): Response {
+    val request = chain.request()
+    val headerValues = request.headers(UPLOAD_SINGLE_SHOT_HEADER)
+    if (headerValues.isEmpty()) return chain.proceed(request)
+    val sanitizedBuilder = request.newBuilder().removeHeader(UPLOAD_SINGLE_SHOT_HEADER)
+    if (headerValues != listOf("1")) {
+      return chain.proceed(sanitizedBuilder.tag(SingleShotUploadState::class.java, null).build())
+    }
+    val state = SingleShotUploadState()
+    sanitizedBuilder.tag(SingleShotUploadState::class.java, state)
+    request.body?.let { body ->
+      sanitizedBuilder.method(
+        request.method,
+        if (body is OneShotRequestBody) body else OneShotRequestBody(body)
+      )
+    }
+    val response = chain.proceed(sanitizedBuilder.build())
+    return restoreHeldHeaders(response, state)
+  }
+
+  private fun restoreHeldHeaders(response: Response, state: SingleShotUploadState): Response {
+    val heldLocations = state.heldLocations
+    val heldRetryAfter = state.heldRetryAfter
+    if (heldLocations.isEmpty() && heldRetryAfter is SingleShotUploadState.HeldRetryAfter.None) {
+      return response
+    }
+    val builder = response.newBuilder()
+    if (heldLocations.isNotEmpty()) {
+      builder.removeHeader("Location")
+      heldLocations.forEach { value -> builder.addHeader("Location", value) }
+    }
+    when (heldRetryAfter) {
+      SingleShotUploadState.HeldRetryAfter.None -> Unit
+      is SingleShotUploadState.HeldRetryAfter.Stripped -> {
+        builder.removeHeader("Retry-After")
+        heldRetryAfter.values.forEach { value -> builder.addHeader("Retry-After", value) }
+      }
+      is SingleShotUploadState.HeldRetryAfter.Masked408 -> {
+        builder.removeHeader("Retry-After")
+        heldRetryAfter.originalValues.forEach { value -> builder.addHeader("Retry-After", value) }
+      }
+    }
+    return builder.build()
+  }
+}
+
+internal class SingleShotUploadNetworkGuard : Interceptor {
+  override fun intercept(chain: Interceptor.Chain): Response {
+    val request = chain.request()
+    val state = request.tag(SingleShotUploadState::class.java) ?: return chain.proceed(request)
+    if (state.networkAttempts.incrementAndGet() > 1) {
+      throw ProtocolException("Single-shot upload cannot be retried")
+    }
+    val response = chain.proceed(request)
+    if (response.isRedirect) {
+      val locations = response.headers("Location")
+      if (locations.isNotEmpty()) {
+        state.heldLocations = locations
+        return response.newBuilder().removeHeader("Location").build()
+      }
+      return response
+    }
+    if (response.code == 503) {
+      val retryAfters = response.headers("Retry-After")
+      if (retryAfters.isNotEmpty()) {
+        state.heldRetryAfter = SingleShotUploadState.HeldRetryAfter.Stripped(retryAfters)
+        return response.newBuilder().removeHeader("Retry-After").build()
+      }
+      return response
+    }
+    if (response.code == 408) {
+      state.heldRetryAfter = SingleShotUploadState.HeldRetryAfter.Masked408(response.headers("Retry-After"))
+      return response.newBuilder().header("Retry-After", "1").build()
+    }
+    return response
   }
 }
 
@@ -903,13 +1020,15 @@ private fun isManagedCookieUrl(url: String): Boolean = try {
   false
 }
 
+private val YAOHUO_SESSION_COOKIE_NAMES = listOf("sidyaohuo", "sidwww")
+
 internal fun hasActiveYaohuoLoginCookie(cookieHeader: String?): Boolean =
   cookieHeader.orEmpty()
     .split(";")
     .any { part ->
       val entry = part.trim().split("=", limit = 2)
       entry.size == 2 &&
-        entry[0].equals("sidyaohuo", ignoreCase = true) &&
+        entry[0].lowercase() in YAOHUO_SESSION_COOKIE_NAMES &&
         entry[1].trim().let { it.isNotEmpty() && it != "-2" }
     }
 
@@ -1021,7 +1140,7 @@ internal fun managedLoginCookieClearPlan(source: String): ManagedLoginCookieClea
     "yaohuo" -> Triple(
       listOf("https://www.yaohuo.me/", "https://yaohuo.me/"),
       listOf("yaohuo.me", "www.yaohuo.me"),
-      listOf("sidyaohuo", "ASP.NET_SessionId", "GUID")
+      YAOHUO_SESSION_COOKIE_NAMES + listOf("ASP.NET_SessionId", "GUID")
     )
     else -> throw IllegalArgumentException("不支持的 Cookie 来源")
   }
@@ -1702,6 +1821,7 @@ private class ReadNetworkRuntimeGeneration(
     builder.interceptors().removeAll { interceptor -> interceptor is ForumReadRequestInterceptor }
     builder.interceptors().removeAll { interceptor -> interceptor is ForumMediaRequestInterceptor }
     builder.interceptors().removeAll { interceptor -> interceptor is RequestDiagnosticInterceptor }
+    builder.interceptors().removeAll { interceptor -> interceptor is SingleShotUploadInterceptor }
     builder.addInterceptor(RequestDiagnosticInterceptor())
     builder.addInterceptor(ForumReadRequestInterceptor())
     builder.addInterceptor(ForumMediaRequestInterceptor())
@@ -1709,9 +1829,14 @@ private class ReadNetworkRuntimeGeneration(
     builder.networkInterceptors().removeAll { it is CookieResponseInterceptor }
     builder.networkInterceptors().removeAll { it is ForumReadClearanceInterceptor }
     builder.networkInterceptors().removeAll { it === HoldYaohuoHistoryRedirect }
+    builder.networkInterceptors().removeAll { it is SingleShotUploadNetworkGuard }
     builder.addInterceptor(CookieResponseContextInterceptor(LinuxDoCookieResponses.store))
+    if (lane == "forum") builder.addInterceptor(SingleShotUploadInterceptor())
     builder.addNetworkInterceptor(ForumReadClearanceInterceptor())
-    if (lane == "forum") builder.addNetworkInterceptor(HoldYaohuoHistoryRedirect)
+    if (lane == "forum") {
+      builder.addNetworkInterceptor(HoldYaohuoHistoryRedirect)
+      builder.addNetworkInterceptor(SingleShotUploadNetworkGuard())
+    }
     builder.addNetworkInterceptor(CookieResponseInterceptor(LinuxDoCookieResponses.store))
     builder.networkInterceptors().removeAll { it is ImageRuntimeGuardInterceptor }
     if (lane == "media") builder.addNetworkInterceptor(ImageRuntimeGuardInterceptor(this))

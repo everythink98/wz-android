@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo } from 'react';
 import { useQuery, useQueryClient, type QueryKey } from '@tanstack/react-query';
 import type { SessionSite, SiteSessionViewModel } from '@/domain/session/siteSessionState';
-import type { AccountOverview } from '@/domain/forum/accountData';
+import type { AccountOverview, NodeSeekAccountOverview } from '@/domain/forum/accountData';
 import type { ReadGateway } from '@/sources/readGateway';
 import type { ForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { forumQueryKeys } from '@/platform/query/serverState';
@@ -63,13 +63,25 @@ export function useAccountOverview({
     enabled: enabled && privatePlan.state === 'ready' && site !== 'linuxdo',
     queryFn: ({ signal }) => {
       const context = { plan: privatePlan };
-      if (site === 'nodeseek') return gateway.getNodeSeekAccountOverview({ userId, signal }, context);
+      if (site === 'nodeseek') {
+        const observed = queryClient.getQueryState<NodeSeekAccountOverview>(
+          forumQueryKeys.nodeSeekHomepage(userId, sessionEpochs.nodeseek)
+        );
+        const lastOverview = queryClient.getQueryState(privateKey)?.dataUpdatedAt || 0;
+        const homepage =
+          observed && observed.dataUpdatedAt > lastOverview && Date.now() - observed.dataUpdatedAt < 60_000
+            ? observed.data
+            : undefined;
+        return gateway.getNodeSeekAccountOverview({ userId, signal, ...(homepage ? { homepage } : {}) }, context);
+      }
       if (site === 'yaohuo') return gateway.getYaohuoAccountOverview({ userId, signal }, context);
       throw new Error('该站点没有私有概要');
     }
   });
   const readPublicProfile =
-    site !== 'nodeseek' || !showPrivate || (overviewQuery.isError && !overviewQuery.data?.profile);
+    site === 'linuxdo' ||
+    !showPrivate ||
+    ((overviewQuery.isError || overviewQuery.isSuccess) && !overviewQuery.data?.profile);
   const profileQuery = useQuery({
     gcTime: Infinity,
     queryKey: profileKey,

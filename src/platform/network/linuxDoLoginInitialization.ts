@@ -7,6 +7,7 @@ export type LinuxDoLoginPage = {
   documentInstance?: string;
   pageStatus: 'logged-in' | 'logged-out' | 'unknown';
   hasChallengeMarker?: boolean;
+  hasInterstitial?: boolean;
   hasSessionInitialization?: boolean;
 };
 

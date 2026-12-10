@@ -1,3 +1,4 @@
+import { accountOverviewFromUser } from './accountData';
 import { getCurrentUserIdentity } from '@/sources/sourceRead';
 import { summarizeCookieHeader } from '@/platform/network/cookieHeaderNames';
 import { sourceErrorFromUnknown } from '@/sources/sourceErrors';
@@ -20,12 +21,14 @@ export async function readNodeSeekAccountStatus({
   fetcher,
   readManagedCookieHeader,
   signal,
+  foreground,
   userAgent
 }: {
   fetcher: Fetcher;
   readManagedCookieHeader: (exactUrl: string) => Promise<ManagedCookieReadResult>;
   signal: AbortSignal;
   userAgent: string;
+  foreground?: boolean;
 }): Promise<AccountStatusObservation> {
   const trace = beginDiagnosticTrace('session', 'refresh', { source: 'nodeseek' });
   let cookieSummary: string[] = [];
@@ -35,9 +38,15 @@ export async function readNodeSeekAccountStatus({
     const summary = summarizeCookieHeader(cookieHeader);
     cookieSummary = summary.names;
     markDiagnosticStage(trace, 'credential', { source: 'nodeseek', hasCredential: summary.count > 0 });
+    let homepage: AccountStatusObservation['nodeSeekHomepage'];
     const currentUser = await getCurrentUserIdentity({
+      onHomepageUser: (id, user) => {
+        if ([user.coin, user.stardust].every((value) => typeof value !== 'number' || Number.isFinite(value)))
+          homepage = accountOverviewFromUser(id, user);
+      },
       source: 'nodeseek',
       nodeSeekAuthenticated: true,
+      browserFetchIntent: { owner: 'account', priority: foreground ? 'foreground' : 'background' },
       fetcher: withDiagnosticFetcher(trace, fetcher),
       nodeSeekUserAgent: userAgent,
       signal
@@ -45,6 +54,7 @@ export async function readNodeSeekAccountStatus({
     if (signal.aborted) throw new Error(REQUEST_CANCELED_MESSAGE);
     finishDiagnosticTrace(trace, 'success', { source: 'nodeseek' });
     return {
+      ...(homepage && homepage.userId === currentUser.id ? { nodeSeekHomepage: homepage } : {}),
       session: siteSessionStateFromEvents('nodeseek', [
         {
           type: 'cookie-loaded',

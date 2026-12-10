@@ -233,6 +233,7 @@ describe('Credit silent browser login', () => {
   });
 
   it.each([
+    [`${origin}/home`, '<div class="cf-turnstile"></div>'],
     ['https://connect.linux.do/oauth2/authorize', '<a href="/oauth2/approve/opaque">允许</a>'],
     ['https://linux.do/login', '<input type="password" />']
   ])('leaves consent, login and challenges to the user on %s', (url, html) => {

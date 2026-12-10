@@ -1,6 +1,12 @@
 import { expect, it } from 'vitest';
 import { isCloudflareChallengeResponse } from './cloudflareChallenge';
 
+it('requires the complete mitigation header value to identify a challenge by headers alone', () => {
+  const response = (value: string) => ({ status: 403, headers: new Headers({ 'CF-Mitigated': value }) });
+  expect(isCloudflareChallengeResponse(response(' Challenge '))).toBe(true);
+  expect(isCloudflareChallengeResponse(response('not-a-challenge'))).toBe(false);
+});
+
 it('does not classify ordinary articles by a waiting title or a passive detection script', () => {
   const headers = new Headers({ 'content-type': 'text/html' });
   for (const title of ['请稍候', 'Just a moment', '正在检查上次的结果']) {

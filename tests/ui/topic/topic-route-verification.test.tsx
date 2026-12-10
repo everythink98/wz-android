@@ -37,6 +37,7 @@ import type { ReadRecovery } from '@/platform/query/readRecovery';
 import { resolveReaderStyleSettings, createTheme } from '@/ui/theme/tokens';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { act, fireEvent, render, waitFor } from '../render';
+import { mockUploadReceipt } from '../../helpers/uploadReceipt';
 
 let mockStallHiddenRead = false;
 const mockTopicScreenMount = jest.fn();
@@ -75,6 +76,10 @@ jest.mock('@/features/topic/TopicScreen', () => {
 });
 jest.mock('@/ui/media/ImagePreviewModal', () => ({ ImagePreviewModal: () => null }));
 jest.mock('expo-document-picker', () => ({ getDocumentAsync: jest.fn() }));
+jest.mock('@/platform/media/boundedUploadImage', () => ({
+  prepareBoundedUploadImage: async (file: unknown) => ({ file, cleanup: () => undefined }),
+  validateUploadArtifact: () => 128
+}));
 jest.mock('@/features/topic-composer/useTopicComposerController', () => ({
   useTopicComposerController: ({ onEdited }: { onEdited: (source: string, id: string) => void }) => ({
     leave: async () => true,
@@ -184,6 +189,8 @@ async function mount(
     if (
       readInteraction &&
       (url === 'https://linux.do/latest' ||
+        url === 'https://linux.do/site.json' ||
+        url === 'https://linux.do/session/current.json' ||
         url === 'https://linux.do/session/csrf' ||
         /^https:\/\/linux\.do\/(?:posts\/\d+|uploads)\.json$/.test(url))
     )
@@ -803,14 +810,25 @@ it.each([
       async () => Response.json(topicData),
       undefined,
       async (url, init) => {
+        const withUrl = (response: Response) => {
+          Object.defineProperty(response, 'url', { value: url, configurable: true });
+          return response;
+        };
         if (url.endsWith('/csrf')) return Response.json({ csrf: 'fixture' });
-        if (url.endsWith('/latest')) return new Response('<html></html>');
+        if (url.endsWith('/latest')) return withUrl(new Response('<html></html>'));
+        if (url.endsWith('/site.json'))
+          return withUrl(Response.json({ site_settings: { authorized_extensions: 'png', max_image_size_kb: 4096 } }));
+        if (url.endsWith('/session/current.json'))
+          return withUrl(Response.json({ current_user: { id: 1, username: 'alice' } }));
         if (init?.method === 'GET' || !init?.method) return Response.json(edited);
         dispatched.push(`${init.method} ${new URL(String(url)).pathname}`);
-        return Response.json(
-          init.method === 'PUT'
-            ? { post: { ...edited, cooked: '<p>Revised text</p>' } }
-            : { short_url: 'upload://edit.png' }
+        return mockUploadReceipt(
+          Response.json(
+            init.method === 'PUT'
+              ? { post: { ...edited, cooked: '<p>Revised text</p>' } }
+              : { short_url: 'upload://edit.png' }
+          ),
+          url
         );
       },
       { topic: entry }

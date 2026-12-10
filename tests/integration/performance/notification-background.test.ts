@@ -55,6 +55,7 @@ vi.mock('expo-task-manager', () => ({
 }));
 vi.mock('expo-notifications', () => ({
   getPermissionsAsync: async () => ({ granted: true }),
+  getNotificationChannelAsync: async () => null,
   AndroidImportance: { DEFAULT: 'default' },
   AndroidNotificationVisibility: { PRIVATE: 'private' },
   setNotificationChannelAsync: async () => undefined

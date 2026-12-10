@@ -33,6 +33,7 @@ type LoginFormConfig = {
   passwordSelector: string;
   formName?: string;
   formMethod?: string;
+  acceptQueryless?: boolean;
   waitForMountMs?: number;
 };
 
@@ -64,9 +65,14 @@ const LOGIN_FORM_CONFIGS = {
     accountSelector: '#logname[name="logname"]',
     passwordSelector: '#password[name="logpass"]',
     formName: 'login',
-    formMethod: 'post'
+    formMethod: 'post',
+    acceptQueryless: true
   }
 } as const satisfies Record<CredentialSite, LoginFormConfig>;
+
+function allowedLoginFormSearches(config: LoginFormConfig, expected: URL) {
+  return config.acceptQueryless ? [expected.search, ''] : [expected.search];
+}
 
 function matchesConfigUrl(config: LoginFormConfig, url: string) {
   try {
@@ -77,7 +83,7 @@ function matchesConfigUrl(config: LoginFormConfig, url: string) {
       !actual.password &&
       actual.origin === expected.origin &&
       actual.pathname === expected.pathname &&
-      actual.search === expected.search
+      allowedLoginFormSearches(config, expected).includes(actual.search)
     );
   } catch {
     return false;
@@ -117,7 +123,7 @@ function createLoginFormScript(config: LoginFormConfig, attempt: number, credent
       && !pageUrl.password
       && pageUrl.origin === ${safeInjectedJson(expectedUrl.origin)}
       && pageUrl.pathname === ${safeInjectedJson(expectedUrl.pathname)}
-      && pageUrl.search === ${safeInjectedJson(expectedUrl.search)};
+      && ${safeInjectedJson(allowedLoginFormSearches(config, expectedUrl))}.includes(pageUrl.search);
   };
   const evaluate = () => {
     if (!isTrustedPage()) {

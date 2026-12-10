@@ -632,6 +632,31 @@ describe('Android local sources', () => {
     });
   });
 
+  it('preserves an explicit zero view count in V2EX structured HTML', async () => {
+    const fetcher = routeFetcher([
+      ['/api/topics/show.json', jsonResponse([{ id: 42, title: 'Topic', replies: 0 }])],
+      [
+        '/t/42',
+        html(
+          '<script type="application/ld+json">{"interactionStatistic":[{"interactionType":"ViewAction","userInteractionCount":0}]}</script>'
+        )
+      ]
+    ]);
+    expect(await getTopic({ source: 'v2ex', id: '42', fetcher })).toMatchObject({ id: '42', viewCount: 0 });
+  });
+
+  it('rejects a V2EX API topic belonging to a different detail or reply collection', async () => {
+    const fetcher = routeFetcher([
+      ['/api/topics/show.json', jsonResponse([{ id: 43, title: 'Other topic', replies: 0 }])],
+      ['/api/replies/show.json', jsonResponse([])],
+      ['/t/42', html('')]
+    ]);
+    await expect(getTopic({ source: 'v2ex', id: '42', fetcher })).rejects.toThrow('主题');
+    await expect(
+      getReplies({ source: 'v2ex', id: '42', order: 'oldest', position: { kind: 'start' }, fetcher })
+    ).rejects.toThrow('主题');
+  });
+
   it('trusts a complete V2EX origin reply snapshot over stale public JSON caches', async () => {
     const fetcher = routeFetcher([
       [

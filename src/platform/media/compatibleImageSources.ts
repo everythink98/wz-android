@@ -1,7 +1,7 @@
 import { fromByteArray } from 'base64-js';
 import { LRUCache } from 'lru-cache';
 import { decodeLooseBase64, decodeResponseUtf8 } from '@/platform/network/responseBytes';
-import { isSvgContentType, positiveHeaderNumber } from './imageResponseHeaders';
+import { hasNoStoreDirective, isSvgContentType, positiveHeaderNumber } from './imageResponseHeaders';
 import type { ImageURISource } from 'react-native';
 import { normalizeImagePreviewUrl } from './imageRequestSource';
 import { fetchWithTimeout, type Fetcher } from '@/platform/network/request';
@@ -249,10 +249,6 @@ async function loadCompatibleSvgArtifact(
   if (signal.aborted || !bytes || bytes.length > MAX_SVG_DOCUMENT_BYTES) {
     return null;
   }
-  const svg = decodeResponseUtf8(bytes);
-  if (!/<svg[\s>]/i.test(svg)) {
-    return null;
-  }
   const svgBase64 = fromByteArray(bytes);
   const remainingMs = remainingCompatibleSvgTime(deadlineAt);
   if (signal.aborted || remainingMs <= 0) {
@@ -265,7 +261,7 @@ async function loadCompatibleSvgArtifact(
   );
   return artifactWithPoster(
     {
-      animated: isAnimatedSvg(svg),
+      animated: isAnimatedSvg(decodeResponseUtf8(bytes)),
       noStore: document.noStore,
       dimensions: { height: poster.documentHeight, width: poster.documentWidth },
       documentDataUri: `data:image/svg+xml;base64,${svgBase64}`,
@@ -300,7 +296,7 @@ async function fetchCompatibleSvgBytes(
   }
   return {
     bytes: await boundedResponseBytes(response),
-    noStore: /(?:^|,)\s*no-store\s*(?:,|$)/i.test(response.headers.get('cache-control') || '')
+    noStore: hasNoStoreDirective(response.headers)
   };
 }
 

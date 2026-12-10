@@ -10,7 +10,7 @@ import { createSiteSessionStates, type SessionSite } from '@/domain/session/site
 import { LinuxDoCreditRoute } from '@/features/more/LinuxDoCreditRoute';
 import type { LinuxDoCreditGateway } from '@/features/more/useLinuxDoCredit';
 import { LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
-import { createAppQueryClient } from '@/platform/query/serverState';
+import { createAppQueryClient, forumQueryKeys } from '@/platform/query/serverState';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import { projectTestAccountSessions, testAccountUser } from '../../helpers/accountSessions';
@@ -118,7 +118,7 @@ async function openRoute() {
       </NavigationContainer>
     </QueryClientProvider>
   );
-  return { view, navigation };
+  return { view, navigation, client };
 }
 
 describe('LDC route access gates', () => {
@@ -167,6 +167,31 @@ describe('LDC route access gates', () => {
     expect(mockRuntime.account.center.linuxDoCredit.open).not.toHaveBeenCalled();
   });
 
+  it('rechecks balance and records invalidated while the LDC detail page was closed', async () => {
+    const { view, navigation, client } = await openRoute();
+    await view.findByText('暂无收支记录');
+    await act(async () => navigation.goBack());
+    await waitFor(() => expect(view.queryByText('暂无收支记录')).toBeNull());
+    const gateway = mockRuntime.account.read.gateway;
+    jest.mocked(gateway.getLinuxDoCreditAccount).mockResolvedValue({
+      userId: '42',
+      username: 'reader',
+      availableBalance: '99.00',
+      pendingBalance: '0'
+    });
+    for (const kind of ['ldc-account', 'ldc-transactions'] as const)
+      await client.invalidateQueries({
+        queryKey: forumQueryKeys.accountDataPrefix('linuxdo', kind),
+        refetchType: 'none'
+      });
+    expect(gateway.getLinuxDoCreditAccount).toHaveBeenCalledTimes(1);
+    await act(async () =>
+      navigation.navigate('LinuxDoCredit', { identityKey: 'linuxdo:42', userId: '42', username: 'reader' })
+    );
+    await waitFor(() => expect(gateway.getLinuxDoCreditAccount).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(gateway.getLinuxDoCreditTransactions).toHaveBeenCalledTimes(2));
+  });
+
   it('tries silent LDC connection before offering the explicit Account authorization action', async () => {
     jest
       .mocked(mockRuntime.account.read.gateway.getLinuxDoCreditAccount)
@@ -193,7 +218,7 @@ describe('LDC route access gates', () => {
     expect(mockRuntime.account.center.linuxDoCredit.open).not.toHaveBeenCalled();
   });
 
-  it('delegates a forum verification challenge to the forum login instead of the LDC website', async () => {
+  it('opens forum verification from a challenged LDC detail page', async () => {
     jest
       .mocked(mockRuntime.account.read.gateway.getLinuxDoCreditAccount)
       .mockRejectedValue(new LinuxDoCloudflareError());
@@ -204,7 +229,7 @@ describe('LDC route access gates', () => {
     expect(mockRuntime.account.center.command).not.toHaveBeenCalled();
     await fireEvent.press(view.getByRole('button', { name: '验证 L 站' }));
     expect(mockRuntime.account.center.command).toHaveBeenCalledTimes(1);
-    expect(mockRuntime.account.center.command).toHaveBeenCalledWith({ type: 'open-login', site: 'linuxdo' });
+    expect(mockRuntime.account.center.command).toHaveBeenCalledWith({ type: 'open-linuxdo-verification' });
     expect(mockRuntime.account.center.linuxDoCredit.open).not.toHaveBeenCalled();
   });
 });

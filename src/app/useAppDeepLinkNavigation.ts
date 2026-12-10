@@ -2,9 +2,22 @@ import { useCallback, useEffect, useRef } from 'react';
 import { Linking } from 'react-native';
 import { parseForumTopicDestination, parseInternalTopicOpenLink } from '@/domain/forum/links';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
+import { isDiscourseAuthRedirectUrl } from '@/platform/network/discourseUserApiAuth';
+import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { pushTopicRoute } from './appNavigation';
 import { beginDiagnosticTrace, finishDiagnosticTrace, markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
 import { diagnosticRef, type DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
+
+export type DiscourseAuthRedirectEvent = {
+  id: number;
+  origin: 'cold' | 'warm';
+  url: string;
+};
+
+export type AppDeepLinkNavigationOptions = {
+  onDiscourseAuthRedirect?: (event: DiscourseAuthRedirectEvent) => void;
+  onInitialAuthDeepLinkSettled?: (hasAuthRedirect: boolean) => void;
+};
 
 type InitialUrlReadState = { phase: 'waiting' } | { phase: 'destination-seen' } | { phase: 'retired' };
 type PendingDestination =
@@ -12,12 +25,28 @@ type PendingDestination =
 
 export function useAppDeepLinkNavigation(
   linking: Pick<typeof Linking, 'addEventListener' | 'getInitialURL'> = Linking,
-  pushTopic: typeof pushTopicRoute = pushTopicRoute
+  pushTopic: typeof pushTopicRoute = pushTopicRoute,
+  options?: AppDeepLinkNavigationOptions
 ) {
   const pendingDestinationRef = useRef<PendingDestination>({ phase: 'empty' });
+  const authRedirectSequenceRef = useRef(0);
+  const onDiscourseAuthRedirectRef = useCommittedRef(options?.onDiscourseAuthRedirect);
+  const onInitialAuthDeepLinkSettledRef = useCommittedRef(options?.onInitialAuthDeepLinkSettled);
   useEffect(() => {
     let initialRead: InitialUrlReadState = { phase: 'waiting' };
-    const openUrl = (url: string | null | undefined, trace: DiagnosticTrace) => {
+    const dispatchAuthRedirect = (url: string, origin: 'cold' | 'warm', trace: DiagnosticTrace) => {
+      finishDiagnosticTrace(trace, 'success', { source: 'linuxdo', state: 'applied' });
+      onDiscourseAuthRedirectRef.current?.({
+        id: ++authRedirectSequenceRef.current,
+        origin,
+        url: url.trim()
+      });
+    };
+    const openUrl = (url: string | null | undefined, origin: 'cold' | 'warm', trace: DiagnosticTrace) => {
+      if (url && isDiscourseAuthRedirectUrl(url)) {
+        dispatchAuthRedirect(url, origin, trace);
+        return;
+      }
       const destination = url ? parseInternalTopicOpenLink(url) || parseForumTopicDestination(url) : null;
       if (!destination) {
         finishDiagnosticTrace(trace, url ? 'blocked' : 'noop', { reason: url ? 'unsupported' : 'not_ready' });
@@ -45,7 +74,7 @@ export function useAppDeepLinkNavigation(
       } else finishDiagnosticTrace(trace, 'success', { state: 'applied' });
     };
     const subscription = linking.addEventListener('url', ({ url }) =>
-      openUrl(url, beginDiagnosticTrace('navigation', 'deep-link', { origin: 'warm' }))
+      openUrl(url, 'warm', beginDiagnosticTrace('navigation', 'deep-link', { origin: 'warm' }))
     );
     const trace = beginDiagnosticTrace('navigation', 'deep-link', { origin: 'cold' });
     void linking
@@ -55,13 +84,24 @@ export function useAppDeepLinkNavigation(
           finishDiagnosticTrace(trace, 'canceled', { reason: 'canceled' });
           return;
         }
+        if (url && isDiscourseAuthRedirectUrl(url)) {
+          dispatchAuthRedirect(url, 'cold', trace);
+          onInitialAuthDeepLinkSettledRef.current?.(true);
+          return;
+        }
+        onInitialAuthDeepLinkSettledRef.current?.(false);
         if (initialRead.phase === 'destination-seen') {
           finishDiagnosticTrace(trace, 'stale', { reason: 'superseded' });
           return;
         }
-        openUrl(url, trace);
+        openUrl(url, 'cold', trace);
       })
-      .catch(() => finishDiagnosticTrace(trace, 'failure', { reason: 'unknown' }));
+      .catch(() => {
+        if (initialRead.phase !== 'retired') {
+          onInitialAuthDeepLinkSettledRef.current?.(false);
+        }
+        finishDiagnosticTrace(trace, 'failure', { reason: 'unknown' });
+      });
     return () => {
       initialRead = { phase: 'retired' };
       subscription.remove();
@@ -70,7 +110,7 @@ export function useAppDeepLinkNavigation(
         finishDiagnosticTrace(pendingDestinationRef.current.trace, 'canceled', { reason: 'canceled' });
       pendingDestinationRef.current = { phase: 'empty' };
     };
-  }, [linking, pushTopic]);
+  }, [linking, onDiscourseAuthRedirectRef, onInitialAuthDeepLinkSettledRef, pushTopic]);
 
   return useCallback(() => {
     const pending = pendingDestinationRef.current;

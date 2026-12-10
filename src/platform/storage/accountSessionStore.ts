@@ -1,17 +1,30 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import type { UserIdentity } from '@/domain/forum/models';
+import { normalizeInitialAuthBaseline, type InitialAuthBaseline } from '@/domain/session/customLoginMachine';
 import type { AccountSessionSnapshot, SessionSite } from '@/domain/session/siteSessionState';
 import { createKeyedSerialRunner } from '@/platform/concurrency/keyedSerialRunner';
 import { beginDiagnosticTrace, finishDiagnosticTrace, markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
 
 const STORAGE_KEY_PREFIX = 'account-session.v1.';
 const MIGRATION_STORAGE_KEY = 'account-session.migration.v1';
+const PENDING_LINUXDO_OTP_AUTH_STORAGE_KEY = 'account-session.linuxdo-otp-pending.v1';
+export const PENDING_LINUXDO_OTP_AUTH_TTL_MS = 15 * 60 * 1000;
 const operations = createKeyedSerialRunner<string>();
+
+export type PendingLinuxDoOtpAuth = {
+  version: 1;
+  attemptId: string;
+  keyAlias: string;
+  nonce: string;
+  clientId: string;
+  createdAt: number;
+  initialBaseline: InitialAuthBaseline;
+};
 
 type StoredAccountIdentity = Pick<UserIdentity, 'avatar' | 'displayName' | 'id' | 'source' | 'url' | 'username'>;
 type StoredAccountSessionV1 = (
   { version: 1; state: 'authenticated'; identity: StoredAccountIdentity } | { version: 1; state: 'anonymous' }
-) & { handoffPending?: true };
+) & { handoffPending?: true; logoutPending?: true };
 
 function storageKey(site: SessionSite) {
   return `${STORAGE_KEY_PREFIX}${site}`;
@@ -73,6 +86,7 @@ function snapshotFromStored(value: unknown, site: SessionSite): AccountSessionSn
         isVerifying: false,
         identityTrust: stored.handoffPending ? 'unknown' : 'confirmed',
         ...pending,
+        ...(stored.logoutPending === true ? { logoutPending: true as const } : {}),
         currentUser: { ...identity }
       }
     : null;
@@ -81,7 +95,14 @@ function snapshotFromStored(value: unknown, site: SessionSite): AccountSessionSn
 function recordFromSnapshot(snapshot: AccountSessionSnapshot): StoredAccountSessionV1 | null {
   if (snapshot.status === 'logged-in' && snapshot.identityTrust === 'confirmed') {
     const identity = cleanIdentity(snapshot.currentUser, snapshot.site);
-    return identity ? { version: 1, state: 'authenticated', identity } : null;
+    return identity
+      ? {
+          version: 1,
+          state: 'authenticated',
+          identity,
+          ...(snapshot.logoutPending ? { logoutPending: true as const } : {})
+        }
+      : null;
   }
   return snapshot.identityTrust === 'none' ? { version: 1, state: 'anonymous' } : null;
 }
@@ -126,7 +147,13 @@ export function markAccountSessionHandoffPending(site: SessionSite) {
       }
       const identity = cleanIdentity(snapshot?.currentUser, site);
       const record: StoredAccountSessionV1 = identity
-        ? { version: 1, state: 'authenticated', identity, handoffPending: true }
+        ? {
+            version: 1,
+            state: 'authenticated',
+            identity,
+            handoffPending: true,
+            ...(snapshot?.logoutPending ? { logoutPending: true } : {})
+          }
         : { version: 1, state: 'anonymous', handoffPending: true };
       await AsyncStorage.setItem(storageKey(site), JSON.stringify(record));
       finishDiagnosticTrace(trace, 'success', { source: site, state: 'persisted', isRecovery: true });
@@ -137,7 +164,11 @@ export function markAccountSessionHandoffPending(site: SessionSite) {
   });
 }
 
-export function saveAccountSessionSnapshot(snapshot: AccountSessionSnapshot, completeHandoff?: () => boolean) {
+export function saveAccountSessionSnapshot(
+  snapshot: AccountSessionSnapshot,
+  completeHandoff?: () => boolean,
+  canPersist?: () => boolean
+) {
   return operations.run(snapshot.site, async () => {
     const trace = beginDiagnosticTrace('session', 'save', { source: snapshot.site, store: 'account-session' });
     const record = recordFromSnapshot(snapshot);
@@ -155,7 +186,7 @@ export function saveAccountSessionSnapshot(snapshot: AccountSessionSnapshot, com
       } catch {
         /* Replace damaged records with the confirmed identity. */
       }
-      if (completeHandoff && !completeHandoff()) {
+      if (canPersist?.() === false || completeHandoff?.() === false) {
         finishDiagnosticTrace(trace, 'stale', { source: snapshot.site, reason: 'superseded' });
         return false;
       }
@@ -192,6 +223,152 @@ export function markAccountSessionMigrationCompleted() {
       finishDiagnosticTrace(trace, 'success', { state: 'persisted' });
     } catch (error) {
       finishDiagnosticTrace(trace, 'failure', { reason: 'storage_error' });
+      throw error;
+    }
+  });
+}
+
+function cleanPendingLinuxDoOtpAuth(value: unknown): PendingLinuxDoOtpAuth | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const candidate = value as Partial<PendingLinuxDoOtpAuth>;
+  if (candidate.version !== 1) return null;
+  const attemptId = requiredString(candidate.attemptId);
+  const keyAlias = requiredString(candidate.keyAlias);
+  const nonce = requiredString(candidate.nonce);
+  const clientId = requiredString(candidate.clientId);
+  const createdAt =
+    typeof candidate.createdAt === 'number' && Number.isFinite(candidate.createdAt) && candidate.createdAt > 0
+      ? candidate.createdAt
+      : null;
+  const initialBaseline = normalizeInitialAuthBaseline(candidate.initialBaseline, 'linuxdo');
+  if (!attemptId || !keyAlias || !nonce || !clientId || createdAt === null || !initialBaseline) {
+    return null;
+  }
+  return {
+    version: 1,
+    attemptId,
+    keyAlias,
+    nonce,
+    clientId,
+    createdAt,
+    initialBaseline
+  };
+}
+
+function parsePendingLinuxDoOtpAuth(raw: string | null): PendingLinuxDoOtpAuth | null {
+  if (!raw) return null;
+  try {
+    return cleanPendingLinuxDoOtpAuth(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
+export function isPendingLinuxDoOtpAuthExpired(pending: Pick<PendingLinuxDoOtpAuth, 'createdAt'>, now = Date.now()) {
+  return now - pending.createdAt >= PENDING_LINUXDO_OTP_AUTH_TTL_MS;
+}
+
+export function savePendingLinuxDoOtpAuth(pending: PendingLinuxDoOtpAuth, isCurrent?: () => boolean) {
+  return operations.run(PENDING_LINUXDO_OTP_AUTH_STORAGE_KEY, async () => {
+    if (isCurrent?.() === false) throw new Error('浏览器授权已取消。');
+    const trace = beginDiagnosticTrace('session', 'save', { source: 'linuxdo', store: 'account-session' });
+    const record = cleanPendingLinuxDoOtpAuth(pending);
+    if (!record) {
+      finishDiagnosticTrace(trace, 'failure', { source: 'linuxdo', reason: 'invalid_request', state: 'invalid' });
+      throw new Error('待完成的 linux.do 浏览器授权记录无效。');
+    }
+    try {
+      await AsyncStorage.setItem(PENDING_LINUXDO_OTP_AUTH_STORAGE_KEY, JSON.stringify(record));
+      finishDiagnosticTrace(trace, 'success', { source: 'linuxdo', state: 'persisted' });
+      return record;
+    } catch (error) {
+      finishDiagnosticTrace(trace, 'failure', { source: 'linuxdo', reason: 'storage_error', state: 'failed' });
+      throw error;
+    }
+  });
+}
+
+export function loadPendingLinuxDoOtpAuth(now = Date.now()) {
+  return operations.run(PENDING_LINUXDO_OTP_AUTH_STORAGE_KEY, async () => {
+    const trace = beginDiagnosticTrace('session', 'load', { source: 'linuxdo', store: 'account-session' });
+    try {
+      const raw = await readStoredAccountKey(PENDING_LINUXDO_OTP_AUTH_STORAGE_KEY);
+      if (!raw) {
+        finishDiagnosticTrace(trace, 'success', { source: 'linuxdo', state: 'missing' });
+        return null;
+      }
+      const record = parsePendingLinuxDoOtpAuth(raw);
+      if (!record || isPendingLinuxDoOtpAuthExpired(record, now)) {
+        await AsyncStorage.removeItem(PENDING_LINUXDO_OTP_AUTH_STORAGE_KEY).catch(() => undefined);
+        finishDiagnosticTrace(trace, 'partial', {
+          source: 'linuxdo',
+          state: record ? 'cleared' : 'invalid',
+          reason: record ? 'stale' : 'invalid_response'
+        });
+        return null;
+      }
+      finishDiagnosticTrace(trace, 'success', { source: 'linuxdo', state: 'restored' });
+      return record;
+    } catch {
+      finishDiagnosticTrace(trace, 'failure', { source: 'linuxdo', reason: 'storage_error', state: 'failed' });
+      throw new Error('本机待完成授权记录读取失败。');
+    }
+  });
+}
+
+export function claimPendingLinuxDoOtpAuth(attemptId: string, now = Date.now()) {
+  return operations.run(PENDING_LINUXDO_OTP_AUTH_STORAGE_KEY, async () => {
+    const trace = beginDiagnosticTrace('session', 'clear', { source: 'linuxdo', store: 'account-session' });
+    const targetAttemptId = requiredString(attemptId);
+    if (!targetAttemptId) {
+      finishDiagnosticTrace(trace, 'noop', { source: 'linuxdo', state: 'unchanged', reason: 'invalid_request' });
+      return false;
+    }
+    try {
+      const raw = await AsyncStorage.getItem(PENDING_LINUXDO_OTP_AUTH_STORAGE_KEY);
+      const record = parsePendingLinuxDoOtpAuth(raw);
+      if (!record || record.attemptId !== targetAttemptId || isPendingLinuxDoOtpAuthExpired(record, now)) {
+        finishDiagnosticTrace(trace, 'stale', {
+          source: 'linuxdo',
+          state: 'unchanged',
+          reason: record && record.attemptId !== targetAttemptId ? 'superseded' : 'stale'
+        });
+        return false;
+      }
+      await AsyncStorage.removeItem(PENDING_LINUXDO_OTP_AUTH_STORAGE_KEY);
+      finishDiagnosticTrace(trace, 'success', { source: 'linuxdo', state: 'cleared' });
+      return true;
+    } catch (error) {
+      finishDiagnosticTrace(trace, 'failure', { source: 'linuxdo', reason: 'storage_error', state: 'failed' });
+      throw error;
+    }
+  });
+}
+
+export function clearPendingLinuxDoOtpAuthIfMatch(attemptId: string) {
+  return operations.run(PENDING_LINUXDO_OTP_AUTH_STORAGE_KEY, async () => {
+    const trace = beginDiagnosticTrace('session', 'clear', { source: 'linuxdo', store: 'account-session' });
+    const targetAttemptId = requiredString(attemptId);
+    if (!targetAttemptId) {
+      finishDiagnosticTrace(trace, 'noop', { source: 'linuxdo', state: 'unchanged', reason: 'invalid_request' });
+      return false;
+    }
+    try {
+      const raw = await AsyncStorage.getItem(PENDING_LINUXDO_OTP_AUTH_STORAGE_KEY);
+      const record = parsePendingLinuxDoOtpAuth(raw);
+      if (!record || record.attemptId !== targetAttemptId) {
+        finishDiagnosticTrace(trace, 'noop', {
+          source: 'linuxdo',
+          state: 'unchanged',
+          reason: record ? 'superseded' : 'missing_target'
+        });
+        return false;
+      }
+      await AsyncStorage.removeItem(PENDING_LINUXDO_OTP_AUTH_STORAGE_KEY);
+      finishDiagnosticTrace(trace, 'success', { source: 'linuxdo', state: 'cleared' });
+      return true;
+    } catch (error) {
+      finishDiagnosticTrace(trace, 'failure', { source: 'linuxdo', reason: 'storage_error', state: 'failed' });
       throw error;
     }
   });

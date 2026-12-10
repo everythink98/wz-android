@@ -1,13 +1,19 @@
 import type { TopicPoll } from './models';
 
 export function pollTotalVotes(poll: TopicPoll) {
-  return poll.options.reduce((total, option) => total + (typeof option.count === 'number' ? option.count : 0), 0);
+  if (!poll.options.length) return undefined;
+  let total = 0;
+  for (const option of poll.options) {
+    if (option.count === undefined) return undefined;
+    total += option.count;
+  }
+  return total;
 }
 
 export function pollParticipationLabel(poll: TopicPoll) {
   if (typeof poll.participantCount === 'number') {
     return `${poll.participantCount} 人参与`;
   }
-  const hasCounts = poll.options.some((option) => typeof option.count === 'number');
-  return hasCounts ? `${pollTotalVotes(poll)} 票` : undefined;
+  const total = pollTotalVotes(poll);
+  return total === undefined ? undefined : `${total} 票`;
 }

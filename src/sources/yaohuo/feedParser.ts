@@ -59,11 +59,18 @@ function parseListItem(
   const title = elementText(titleRoot);
   const resolvedClassId = classId || extractClassIdFromRow(element) || fallbackClassId;
   const accessRequirement = accessRequirementFromPlainText(text.replace(title, ' '));
-  const replyCount = yaohuoCount(
-    elementText(element.querySelector('.post-count a')) ||
-      elementText(element.querySelectorAll('a').find((item) => /^\d+$/.test(elementText(item))))
-  );
-  const countText = elementText(element.querySelector('.post-count')) || text;
+  const counts = element.querySelector('.post-count');
+  const countLink = (counts || element).querySelectorAll('a[href]').find((item) => {
+    const href = item.getAttribute('href') || '';
+    return (
+      /(?:^|\/)book_re\.aspx\?/i.test(href) &&
+      !/[?&](?:tofloor|reply)=/i.test(href) &&
+      extractTopicParts(href).id === id &&
+      /^\d+$/.test(elementText(item))
+    );
+  });
+  const replyCount = yaohuoCount(elementText(countLink));
+  const countText = elementText(counts) || text;
   const viewCount = yaohuoCount(
     countText.match(/阅\s*(\d+)/)?.[1] || countText.match(/(\d+)\s*阅/)?.[1] || countText.match(/\/\s*阅(\d+)/)?.[1]
   );

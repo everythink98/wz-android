@@ -18,6 +18,7 @@ import type { Reply, ReplyOrder, Source, Topic, TopicDetail } from '@/domain/for
 import { userFromReply, userFromTopic } from '@/domain/forum/userNavigation';
 import type { ComposerSnapshot, PendingNodeSeekPoll } from '@/domain/forum/structuredComposer';
 import { replyEditRecoveryText } from '@/domain/forum/structuredComposer';
+import type { YaohuoReplyFile } from '@/sources/composerGateway';
 
 export type ReplyComposerIntent =
   | { kind: 'closed'; target?: never }
@@ -29,6 +30,7 @@ type ReplyDraft = {
   content: string;
   face: string;
   polls: PendingNodeSeekPoll[];
+  files: readonly YaohuoReplyFile[];
 };
 
 type ReplyDraftOwner = { scope: string; edit: ReplyEditTarget | null };
@@ -37,23 +39,24 @@ type ReplyComposerState = {
   scope: string;
   reply: ReplyDraft;
   mode:
-    | { kind: 'reply'; intent: Exclude<ReplyComposerIntent, { kind: 'edit' }> }
+    | { kind: 'reply'; intent: Exclude<ReplyComposerIntent, { kind: 'edit' }>; notifyAuthor?: boolean }
     | { kind: 'edit'; intent: Extract<ReplyComposerIntent, { kind: 'edit' }>; draft: ReplyDraft }
     | { kind: 'recovery'; content: string };
 };
 
 type ReplyComposerTransition =
   | { type: 'reset'; scope: string }
-  | { type: 'open' }
+  | { type: 'open'; notifyAuthor?: boolean }
   | { type: 'close' }
-  | { type: 'reply-to-floor'; target: ReplyTarget }
+  | { type: 'reply-to-floor'; target: ReplyTarget; notifyAuthor?: boolean }
+  | { type: 'notify-topic-author'; scope: string; intent: ReplyComposerIntent; notifyAuthor: boolean }
   | { type: 'edit'; target: ReplyEditTarget }
   | { type: 'detach-edit'; target?: ReplyEditTarget; content?: string }
   | { type: 'complete-submission' }
   | { type: 'update'; owner: ReplyDraftOwner; update: (draft: ReplyDraft) => ReplyDraft };
 
 const CLOSED_REPLY_COMPOSER = { kind: 'reply', intent: { kind: 'closed' } } as const;
-const EMPTY_REPLY_DRAFT: ReplyDraft = { content: '', face: '', polls: [] };
+const EMPTY_REPLY_DRAFT: ReplyDraft = { content: '', face: '', polls: [], files: [] };
 
 function initialReplyComposer(scope: string): ReplyComposerState {
   return { scope, reply: EMPTY_REPLY_DRAFT, mode: CLOSED_REPLY_COMPOSER };
@@ -69,11 +72,27 @@ export function transitionReplyComposer(
       return state.scope === transition.scope ? state : initialReplyComposer(transition.scope);
     case 'open':
       if (mode.kind === 'reply' && mode.intent.kind === 'new') return state;
-      return { ...state, mode: { kind: 'reply', intent: { kind: 'new' } } };
+      return { ...state, mode: { kind: 'reply', intent: { kind: 'new' }, notifyAuthor: transition.notifyAuthor } };
     case 'close':
       return { ...state, mode: CLOSED_REPLY_COMPOSER };
     case 'reply-to-floor':
-      return { ...state, mode: { kind: 'reply', intent: { kind: 'floor', target: transition.target } } };
+      return {
+        ...state,
+        mode: {
+          kind: 'reply',
+          intent: { kind: 'floor', target: transition.target },
+          notifyAuthor: transition.notifyAuthor
+        }
+      };
+    case 'notify-topic-author':
+      if (
+        state.scope !== transition.scope ||
+        mode.kind !== 'reply' ||
+        mode.intent !== transition.intent ||
+        mode.notifyAuthor === undefined
+      )
+        return state;
+      return { ...state, mode: { ...mode, notifyAuthor: transition.notifyAuthor } };
     case 'edit':
       return {
         ...state,
@@ -93,6 +112,8 @@ export function transitionReplyComposer(
       return { ...state, mode: CLOSED_REPLY_COMPOSER };
     case 'complete-submission':
       if (mode.kind === 'recovery') return state;
+      if (mode.kind === 'reply' && mode.intent.kind === 'floor' && state.reply.files.length)
+        return { ...initialReplyComposer(state.scope), reply: { ...EMPTY_REPLY_DRAFT, files: state.reply.files } };
       return mode.kind === 'reply' ? initialReplyComposer(state.scope) : { ...state, mode: CLOSED_REPLY_COMPOSER };
     case 'update': {
       if (state.scope !== transition.owner.scope || mode.kind === 'recovery') return state;
@@ -173,6 +194,7 @@ export function useTopicSessionController({
     ownsDraft && composerState.scope === draftScope ? composerState : initialReplyComposer(draftScope);
   const replyDraft = mode.kind === 'edit' ? mode.draft : reply;
   const replyIntent = mode.kind === 'recovery' ? CLOSED_REPLY_COMPOSER.intent : mode.intent;
+  const committedIntent = useCommittedRef(replyIntent);
   const edit = mode.kind === 'edit' ? mode.intent.target : null;
   const owner = useMemo<ReplyDraftOwner>(() => ({ scope, edit }), [scope, edit]);
   const committedOwner = useCommittedRef(owner);
@@ -203,12 +225,14 @@ export function useTopicSessionController({
       const apply = () => {
         replyDraftRevisionRef.current += 1;
         queuedEdit.current = null;
-        dispatchReplyComposer({ type: open ? 'open' : 'close' });
+        dispatchReplyComposer(
+          open ? { type: 'open', notifyAuthor: topic.source === 'yaohuo' ? false : undefined } : { type: 'close' }
+        );
       };
       if (open) dismissal.open(committedOwner.current.edit === null, apply);
       else apply();
     },
-    [committedOwner, dismissal, ownsDraft, scope]
+    [committedOwner, dismissal, ownsDraft, scope, topic.source]
   );
 
   const replyToFloor = useCallback(
@@ -223,7 +247,8 @@ export function useTopicSessionController({
         queuedEdit.current = null;
         dispatchReplyComposer({
           type: 'reply-to-floor',
-          target: { floor, author: reply.author, authorId: reply.authorId }
+          target: { floor, author: reply.author, authorId: reply.authorId },
+          notifyAuthor: topic.source === 'yaohuo' ? false : undefined
         });
       });
     },
@@ -292,9 +317,11 @@ export function useTopicSessionController({
 
   const updateDraft = useCallback(
     (update: (draft: ReplyDraft) => ReplyDraft, fromSnapshot = false) => {
-      if (!ownsDraft || committedOwner.current !== owner || (fromSnapshot && queuedEdit.current !== owner.edit)) return;
+      if (!ownsDraft || committedOwner.current !== owner || (fromSnapshot && queuedEdit.current !== owner.edit))
+        return false;
       replyDraftRevisionRef.current += 1;
       dispatchReplyComposer({ type: 'update', owner: { scope: draftScope, edit: queuedEdit.current }, update });
+      return true;
     },
     [committedOwner, draftScope, owner, ownsDraft]
   );
@@ -306,17 +333,50 @@ export function useTopicSessionController({
     [updateDraft]
   );
   const changeReplyContent = useCallback(
-    (content: string) => updateDraft((draft) => (draft.content === content ? draft : { ...draft, content })),
+    (content: string) => {
+      updateDraft((draft) => (draft.content === content ? draft : { ...draft, content }));
+    },
     [updateDraft]
   );
   const changeReplySnapshot = useCallback(
-    (snapshot: ComposerSnapshot) =>
-      updateDraft((draft) => ({ ...draft, content: snapshot.markdown, polls: snapshot.pendingNodeSeekPolls }), true),
+    (snapshot: ComposerSnapshot) => {
+      updateDraft((draft) => ({ ...draft, content: snapshot.markdown, polls: snapshot.pendingNodeSeekPolls }), true);
+    },
     [updateDraft]
   );
   const changeReplyFace = useCallback(
-    (face: string) => updateDraft((draft) => (draft.face === face ? draft : { ...draft, face })),
+    (face: string) => {
+      updateDraft((draft) => (draft.face === face ? draft : { ...draft, face }));
+    },
     [updateDraft]
+  );
+  const updateReplyFiles = useCallback(
+    (update: (files: readonly YaohuoReplyFile[]) => readonly YaohuoReplyFile[]) =>
+      topic.source === 'yaohuo' &&
+      replyIntent.kind === 'new' &&
+      committedIntent.current === replyIntent &&
+      updateDraft((draft) => ({ ...draft, files: update(draft.files) }), true),
+    [committedIntent, replyIntent, topic.source, updateDraft]
+  );
+  const changeReplyFiles = useCallback(
+    (files: readonly YaohuoReplyFile[]) => updateReplyFiles(() => files),
+    [updateReplyFiles]
+  );
+  const removeReplyFile = useCallback(
+    (uri: string) => updateReplyFiles((files) => files.filter((file) => file.uri !== uri)),
+    [updateReplyFiles]
+  );
+  const changeReplyNotifyAuthor = useCallback(
+    (notifyAuthor: boolean) => {
+      if (!ownsDraft) return;
+      dispatchReplyComposer({
+        type: 'notify-topic-author',
+        scope: draftScope,
+        intent: replyIntent,
+        notifyAuthor
+      });
+    },
+    [draftScope, ownsDraft, replyIntent]
   );
 
   const changeQuoteExpanded = useCallback((key: string, expanded: boolean) => {
@@ -329,6 +389,9 @@ export function useTopicSessionController({
       changeContent: changeReplyContent,
       changeSnapshot: changeReplySnapshot,
       changeFace: changeReplyFace,
+      changeFiles: changeReplyFiles,
+      removeFile: removeReplyFile,
+      changeNotifyAuthor: changeReplyNotifyAuthor,
       completeSubmission: completeReplySubmission,
       dismissal,
       getDraftRevision: () => replyDraftRevisionRef.current,
@@ -343,6 +406,9 @@ export function useTopicSessionController({
       changeReplyContent,
       changeReplySnapshot,
       changeReplyFace,
+      changeReplyFiles,
+      removeReplyFile,
+      changeReplyNotifyAuthor,
       completeReplySubmission,
       dismissal,
       detachReplyEdit,
@@ -381,6 +447,8 @@ export function useTopicSessionController({
       replyComposerClosing,
       replyContent: replyDraft.content,
       replyFace: replyDraft.face,
+      replyFiles: reply.files,
+      replyNotifyAuthor: mode.kind === 'reply' ? mode.notifyAuthor : undefined,
       replyPendingNodeSeekPolls: replyDraft.polls,
       replyEditRecovery: mode.kind === 'recovery' ? mode.content : null,
       replyComposerScope: scope,

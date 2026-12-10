@@ -589,20 +589,30 @@ describe('source gateway reads', () => {
   ])('rechecks the account only for suspect composer rules: %j', async (scenario) => {
     const requestAccountRecheck = vi.fn();
     const onSessionExpired = vi.fn();
+    const withResponseUrl = (response: Response, url: string) => {
+      Object.defineProperty(response, 'url', { value: url, configurable: true });
+      return response;
+    };
     const fetcher = vi.fn(async (url: string, _init?: RequestInit) => {
       const pathname = new URL(url).pathname;
       if (pathname === scenario.path)
-        return scenario.challenge
-          ? new Response('<title>Just a moment...</title>', {
-              status: scenario.status,
-              headers: { 'Content-Type': 'text/html' }
-            })
-          : Response.json(scenario.status === 200 ? { current_user: null } : { errors: ['分类读取失败'] }, {
-              status: scenario.status
-            });
+        return withResponseUrl(
+          scenario.challenge
+            ? new Response('<title>Just a moment...</title>', {
+                status: scenario.status,
+                headers: { 'Content-Type': 'text/html' }
+              })
+            : Response.json(scenario.status === 200 ? { current_user: null } : { errors: ['分类读取失败'] }, {
+                status: scenario.status
+              }),
+          url
+        );
       if (pathname === '/latest')
-        return new Response(
-          `<script id="data-preloaded" type="application/json">${JSON.stringify({ siteSettings: { authorized_extensions: 'png' } })}</script>`
+        return withResponseUrl(
+          new Response(
+            `<script id="data-preloaded" type="application/json">${JSON.stringify({ siteSettings: { authorized_extensions: 'png' } })}</script>`
+          ),
+          url
         );
       if (pathname === '/t/1.json')
         return Response.json({
@@ -621,10 +631,13 @@ describe('source gateway reads', () => {
           raw: '原文',
           can_edit: true
         });
-      return Response.json(
-        pathname === '/site.json'
-          ? { categories: [{ id: 4, name: '技术', permission: 1 }] }
-          : { current_user: { id: 7, username: 'alice', trust_level: 2 } }
+      return withResponseUrl(
+        Response.json(
+          pathname === '/site.json'
+            ? { categories: [{ id: 4, name: '技术', permission: 1 }] }
+            : { current_user: { id: 7, username: 'alice', trust_level: 2 } }
+        ),
+        url
       );
     });
     const gateway = createReadGateway({
@@ -681,12 +694,19 @@ describe('source gateway reads', () => {
     const readBody = vi.spyOn(response, 'text');
     const requestAccountRecheck = vi.fn();
     const onSessionExpired = vi.fn();
+    const withResponseUrl = (target: Response, url: string) => {
+      Object.defineProperty(target, 'url', { value: url, configurable: true });
+      return target;
+    };
     const fetcher = vi.fn(async (url: string) =>
-      url.endsWith('/site.json')
-        ? response
-        : url.endsWith('/latest')
-          ? new Response('<html></html>')
-          : Response.json({ current_user: { id: 7, trust_level: 2 } })
+      withResponseUrl(
+        url.endsWith('/site.json')
+          ? response
+          : url.endsWith('/latest')
+            ? new Response('<html></html>')
+            : Response.json({ current_user: { id: 7, trust_level: 2 } }),
+        url
+      )
     );
     const gateway = createReadGateway({
       fetcher,
@@ -722,22 +742,28 @@ describe('source gateway reads', () => {
   });
 
   it('recovers authenticated creation rules through the existing browser fallback without sending writes', async () => {
+    const withResponseUrl = (target: Response, url: string) => {
+      Object.defineProperty(target, 'url', { value: url, configurable: true });
+      return target;
+    };
     const native = vi.fn(async (url: string, _init?: RequestInit) =>
-      url.endsWith('/latest')
-        ? new Response('<html><title>Just a moment...</title></html>', {
-            status: 403,
-            headers: { 'Content-Type': 'text/html' }
-          })
-        : Response.json(
-            url.endsWith('/site.json')
-              ? { categories: [{ id: 4, name: '技术', permission: 1 }] }
-              : { current_user: { id: 1, username: 'alice', trust_level: 2 } }
-          )
+      withResponseUrl(
+        url.endsWith('/latest')
+          ? new Response('<html><title>Just a moment...</title></html>', {
+              status: 403,
+              headers: { 'Content-Type': 'text/html' }
+            })
+          : Response.json(
+              url.endsWith('/site.json')
+                ? { categories: [{ id: 4, name: '技术', permission: 1 }] }
+                : { current_user: { id: 1, username: 'alice', trust_level: 2 } }
+            ),
+        url
+      )
     );
     const preload = JSON.stringify({ siteSettings: JSON.stringify({ authorized_extensions: 'png|pdf' }) });
-    const browser = vi.fn(
-      async (_url: string, _init?: RequestInit) =>
-        new Response(`<script id="data-preloaded" type="application/json">${preload}</script>`)
+    const browser = vi.fn(async (url: string, _init?: RequestInit) =>
+      withResponseUrl(new Response(`<script id="data-preloaded" type="application/json">${preload}</script>`), url)
     );
     let authenticated = true;
     const gateway = createReadGateway({

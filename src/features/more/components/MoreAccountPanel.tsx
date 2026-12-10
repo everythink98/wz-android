@@ -140,8 +140,9 @@ export function MoreAccountPanel({
     connecting: runtime.center.linuxDoCredit.busy
   });
   const observeBoard = useLatestCallback(runtime.center.nodeSeek.observeBoard);
-  const refreshVisibleSite = useLatestCallback(() => {
-    if (!dataActive) return;
+  const refreshVisibleSite = useLatestCallback((checkedSite: SessionSite, owner: string, epoch: number) => {
+    if (!dataActive || site !== checkedSite || siteOwner !== owner || runtime.read.sessionEpochs[site] !== epoch)
+      return;
     if (site !== 'linuxdo') return data.refresh();
     const level = runtime.center.linuxDoLevel;
     return Promise.all([
@@ -151,8 +152,13 @@ export function MoreAccountPanel({
     ]);
   });
   const handleCommand = useLatestCallback(async (command: AccountCenterCommand) => {
-    await runtime.center.command(command);
-    if (command.type === 'refresh') await refreshVisibleSite();
+    if (command.type !== 'refresh') return runtime.center.command(command);
+    const epoch = runtime.read.sessionEpochs[site];
+    await runtime.center.command({
+      ...command,
+      onSiteChecked: (checkedSite) =>
+        checkedSite === site ? refreshVisibleSite(checkedSite, siteOwner, epoch) : undefined
+    });
   });
   useEffect(() => {
     if (dataActive && data.board) observeBoard(data.board);
@@ -227,7 +233,7 @@ export function MoreAccountPanel({
                     onOpen={runtime.center.openLinuxDoCredit}
                     onConnect={() => {
                       if (credit.forumVerificationRequired)
-                        void runtime.center.command({ type: 'open-login', site: 'linuxdo' });
+                        void runtime.center.command({ type: 'open-linuxdo-verification' });
                       else void runtime.center.linuxDoCredit.open();
                     }}
                     onRefresh={() => void credit.refresh()}

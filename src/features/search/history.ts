@@ -2,7 +2,12 @@ export const MAX_RECENT_SEARCHES = 20;
 export const MAX_SEARCH_HISTORY_QUERY_LENGTH = 120;
 
 export function normalizeSearchHistoryEntry(text: string) {
-  const query = text.trim().slice(0, MAX_SEARCH_HISTORY_QUERY_LENGTH).trimEnd();
+  // In Unicode mode this range matches only unpaired surrogates, including ones saved by older versions.
+  const query = text
+    .trim()
+    .slice(0, MAX_SEARCH_HISTORY_QUERY_LENGTH)
+    .replace(/[\uD800-\uDFFF]/gu, '')
+    .trimEnd();
   return { query, key: query.toLowerCase() };
 }
 

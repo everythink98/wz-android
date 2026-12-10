@@ -91,6 +91,7 @@ export function FeedRoute() {
       feedHasMore={controller.activeFeedState.hasMore && controller.feedAllowsRemotePagination}
       feedManualContinuation={controller.activeFeedState.manualContinuation}
       feedItems={controller.shownFeedItems}
+      carouselTopics={controller.carouselTopics}
       feedOutcomeKind={controller.feedOutcomeKind}
       feedRefreshFailed={controller.feedRefreshFailed}
       feedPage={controller.activeFeedState.page}

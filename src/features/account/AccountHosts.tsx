@@ -1,15 +1,19 @@
-import type { RefObject } from 'react';
+import { useCallback, useMemo, type RefObject } from 'react';
 import type { WebView, WebViewMessageEvent } from 'react-native-webview';
 import type { LoginNavigationRequest } from '@/domain/session/loginNavigation';
+import type { Stage2ResultMessage } from '@/platform/network/customLoginScripts';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { AccountHost } from './AccountHost';
 import { HiddenBrowserHost } from './HiddenBrowserHost';
 import { createAccountHostStyles } from './accountHostStyles';
 import { SiteLoginHost } from './components/SiteLoginHost';
 import { LinuxDoCreditAuthModal } from './components/LinuxDoCreditAuthModal';
+import { UnifiedLoginModal } from './components/UnifiedLoginModal';
+import { CleanAuthSubmitWebView, type CleanAuthSubmitRequest } from './components/CleanAuthSubmitWebView';
 import type { useAccountController } from './useAccountController';
 import type { useAccountCredentialController } from './useAccountCredentialController';
 import type { useAccountStatusController } from './useAccountStatusController';
+import type { CustomLoginController } from './useCustomLoginController';
 import type { useNodeImageAuthController } from './useNodeImageAuthController';
 import type { useLinuxDoCreditAuthController } from './useLinuxDoCreditAuthController';
 import type { useSessionController } from './useSessionController';
@@ -52,10 +56,18 @@ export type AccountHostsProps = {
   account: ReturnType<typeof useAccountController>;
   blockedMessage: string;
   credentials: ReturnType<typeof useAccountCredentialController>;
+  customLogin?: CustomLoginController;
+  logout?: {
+    request: CleanAuthSubmitRequest;
+    onResult: (result: Stage2ResultMessage) => void;
+    canSubmit: () => boolean;
+  };
   loginNavigation: Record<
     'linuxdo' | 'nodeimage' | 'nodeseek' | 'yaohuo',
     (request: LoginNavigationRequest) => boolean
-  >;
+  > & {
+    linuxdoOAuth?: (request: LoginNavigationRequest) => boolean;
+  };
   nodeImage: ReturnType<typeof useNodeImageAuthController>;
   linuxDoCredit: ReturnType<typeof useLinuxDoCreditAuthController>;
   session: ReturnType<typeof useSessionController>;
@@ -69,6 +81,8 @@ export function AccountHosts({
   authSurfaceBlockMessages = {},
   blockedMessage,
   credentials,
+  customLogin,
+  logout,
   loginNavigation,
   linuxDoCredit,
   nodeImage,
@@ -82,8 +96,87 @@ export function AccountHosts({
   const authBlock = (source: 'nodeseek' | 'linuxdo' | 'yaohuo') =>
     blockedMessage || authSurfaceBlockMessages[source] || '';
 
+  const { clearLinuxDoCookie, clearLogin, clearYaohuoLogin } = account;
+  const { openAccountLogin, retireCredentialFillDocument } = credentials;
+  const { changeNodeSeekLoginPanel, changeYaohuoLoginPanel, checkNodeSeekLoginAndRetry, checkYaohuoLoginAndClose } =
+    view;
+
+  const handleClearLinuxDoCookie = useCallback(() => {
+    void clearLinuxDoCookie();
+  }, [clearLinuxDoCookie]);
+  const handleLinuxDoLoginFormDocumentRetired = useCallback(
+    (attempt: number) => retireCredentialFillDocument('linuxdo', attempt),
+    [retireCredentialFillDocument]
+  );
+  const handleRequestLinuxDoCredentialFill = useCallback(() => openAccountLogin('linuxdo', true), [openAccountLogin]);
+
+  const handleCheckNodeSeekLogin = useCallback(() => {
+    void checkNodeSeekLoginAndRetry();
+  }, [checkNodeSeekLoginAndRetry]);
+  const handleClearNodeSeekLogin = useCallback(() => {
+    void clearLogin();
+  }, [clearLogin]);
+  const handleCloseNodeSeekLogin = useCallback(() => changeNodeSeekLoginPanel(false), [changeNodeSeekLoginPanel]);
+  const handleNodeSeekLoginFormDocumentRetired = useCallback(
+    (attempt: number) => retireCredentialFillDocument('nodeseek', attempt),
+    [retireCredentialFillDocument]
+  );
+  const handleRequestNodeSeekCredentialFill = useCallback(() => openAccountLogin('nodeseek', true), [openAccountLogin]);
+
+  const handleCheckYaohuoLogin = useCallback(() => {
+    void checkYaohuoLoginAndClose();
+  }, [checkYaohuoLoginAndClose]);
+  const handleClearYaohuoLogin = useCallback(() => {
+    void clearYaohuoLogin();
+  }, [clearYaohuoLogin]);
+  const handleCloseYaohuoLogin = useCallback(() => changeYaohuoLoginPanel(false), [changeYaohuoLoginPanel]);
+  const handleYaohuoLoginFormDocumentRetired = useCallback(
+    (attempt: number) => retireCredentialFillDocument('yaohuo', attempt),
+    [retireCredentialFillDocument]
+  );
+  const handleRequestYaohuoCredentialFill = useCallback(() => openAccountLogin('yaohuo', true), [openAccountLogin]);
+
+  const hiddenBrowserState = useMemo(
+    () => ({
+      linuxDo: {
+        request: session.hiddenBrowserFetchRequests.linuxDo,
+        userAgent: view.linuxDoWebViewUserAgent
+      },
+      nodeSeek: {
+        request: session.hiddenBrowserFetchRequests.nodeSeek,
+        userAgent: view.nodeSeekWebViewUserAgent
+      }
+    }),
+    [
+      session.hiddenBrowserFetchRequests.linuxDo,
+      session.hiddenBrowserFetchRequests.nodeSeek,
+      view.linuxDoWebViewUserAgent,
+      view.nodeSeekWebViewUserAgent
+    ]
+  );
+
+  const customLoginLinuxDoActive = Boolean(customLogin?.visible && customLogin.site === 'linuxdo');
+  const customLoginNodeSeekActive = Boolean(customLogin?.visible && customLogin.site === 'nodeseek');
+  const customLoginYaohuoActive = Boolean(customLogin?.visible && customLogin.site === 'yaohuo');
+  const customLoginSessionSummary = customLogin?.site ? accountSessionViewModels[customLogin.site].summaryLabel : '';
+
   return (
     <>
+      {customLogin ? (
+        <UnifiedLoginModal
+          controller={customLogin}
+          credentials={credentials}
+          sessionSummary={customLoginSessionSummary}
+        />
+      ) : null}
+      {logout ? (
+        <CleanAuthSubmitWebView
+          request={logout.request}
+          onResult={logout.onResult}
+          canSubmit={logout.canSubmit}
+          testID="site-logout-webview"
+        />
+      ) : null}
       <LinuxDoCreditAuthModal
         key={linuxDoCredit.panel.generation}
         panel={linuxDoCredit.panel}
@@ -98,16 +191,7 @@ export function AccountHosts({
         handleNodeSeekBrowserFetchMessage={view.handleNodeSeekBrowserFetchMessage}
         linuxDoBrowserWebViewRef={view.linuxDoBrowserWebViewRef}
         nodeSeekBrowserWebViewRef={view.nodeSeekBrowserWebViewRef}
-        state={{
-          linuxDo: {
-            request: session.hiddenBrowserFetchRequests.linuxDo,
-            userAgent: view.linuxDoWebViewUserAgent
-          },
-          nodeSeek: {
-            request: session.hiddenBrowserFetchRequests.nodeSeek,
-            userAgent: view.nodeSeekWebViewUserAgent
-          }
-        }}
+        state={hiddenBrowserState}
         styles={styles}
         onLinuxDoHttpErrorStatus={session.markLinuxDoBrowserFetchHttpError}
         onNodeSeekHttpErrorStatus={session.markNodeSeekBrowserFetchHttpError}
@@ -126,13 +210,11 @@ export function AccountHosts({
         }
         credentialFillPending={credentials.pendingCredentialFillSite === 'linuxdo'}
         checkLinuxDoCookie={verification.checkLinuxDoCookie}
-        clearLinuxDoCookie={() => {
-          void account.clearLinuxDoCookie();
-        }}
+        clearLinuxDoCookie={handleClearLinuxDoCookie}
         handleLinuxDoMessage={verification.handleLinuxDoMessage}
         handleLinuxDoNavigation={loginNavigation.linuxdo}
         handleCredentialLoginFormMessage={credentials.handleCredentialLoginFormMessage}
-        onLinuxDoLoginFormDocumentRetired={(attempt) => credentials.retireCredentialFillDocument('linuxdo', attempt)}
+        onLinuxDoLoginFormDocumentRetired={handleLinuxDoLoginFormDocumentRetired}
         handleNodeImageAuthMessage={nodeImage.panel.handleMessage}
         handleNodeImageAuthNavigation={loginNavigation.nodeimage}
         linuxDoCredentialSaved={credentials.credentialSummaries.linuxdo.hasCredential}
@@ -153,12 +235,12 @@ export function AccountHosts({
         setLoadingLinuxDoPageForSession={verification.setLoadingLinuxDoPageForSession}
         setLoadingNodeImageAuthPage={nodeImage.panel.setLoading}
         failNodeImageAuthPage={nodeImage.panel.fail}
-        showLinuxDoPanel={view.showLinuxDoPanel}
+        showLinuxDoPanel={view.showLinuxDoPanel && !customLoginLinuxDoActive}
         showNodeImageAuthPanel={nodeImage.panel.visible}
         styles={styles}
         webViewBlockMessage={authBlock('linuxdo')}
         changeLinuxDoPanel={verification.changeLinuxDoPanel}
-        requestLinuxDoCredentialFill={() => credentials.openAccountLogin('linuxdo', true)}
+        requestLinuxDoCredentialFill={handleRequestLinuxDoCredentialFill}
         closeNodeImageAuthPanel={nodeImage.panel.close}
       />
       <SiteLoginHost
@@ -174,21 +256,17 @@ export function AccountHosts({
         loading={view.loadingLoginPage}
         session={accountSessionViewModels.nodeseek}
         styles={styles}
-        visible={view.showLoginPanel}
+        visible={view.showLoginPanel && !customLoginNodeSeekActive}
         webViewBlockMessage={authBlock('nodeseek')}
         webViewRef={view.webViewRef}
-        onCheck={() => {
-          void view.checkNodeSeekLoginAndRetry();
-        }}
-        onClear={() => {
-          void account.clearLogin();
-        }}
-        onClose={() => view.changeNodeSeekLoginPanel(false)}
+        onCheck={handleCheckNodeSeekLogin}
+        onClear={handleClearNodeSeekLogin}
+        onClose={handleCloseNodeSeekLogin}
         onHandleMessage={account.handleLoginMessage}
-        onLoginFormDocumentRetired={(attempt) => credentials.retireCredentialFillDocument('nodeseek', attempt)}
+        onLoginFormDocumentRetired={handleNodeSeekLoginFormDocumentRetired}
         onLoginFormMessage={credentials.handleCredentialLoginFormMessage}
         onNavigation={loginNavigation.nodeseek}
-        onRequestCredentialFill={() => credentials.openAccountLogin('nodeseek', true)}
+        onRequestCredentialFill={handleRequestNodeSeekCredentialFill}
         onSetLoading={view.setLoadingLoginPage}
         onWebViewState={account.recordNodeSeekLoginWebViewState}
       />
@@ -205,20 +283,16 @@ export function AccountHosts({
         prompt={view.yaohuoLoginPrompt}
         session={accountSessionViewModels.yaohuo}
         styles={styles}
-        visible={view.showYaohuoLoginPanel}
+        visible={view.showYaohuoLoginPanel && !customLoginYaohuoActive}
         webViewBlockMessage={authBlock('yaohuo')}
         webViewRef={view.yaohuoWebViewRef}
-        onCheck={() => {
-          void view.checkYaohuoLoginAndClose();
-        }}
-        onClear={() => {
-          void account.clearYaohuoLogin();
-        }}
-        onClose={() => view.changeYaohuoLoginPanel(false)}
-        onLoginFormDocumentRetired={(attempt) => credentials.retireCredentialFillDocument('yaohuo', attempt)}
+        onCheck={handleCheckYaohuoLogin}
+        onClear={handleClearYaohuoLogin}
+        onClose={handleCloseYaohuoLogin}
+        onLoginFormDocumentRetired={handleYaohuoLoginFormDocumentRetired}
         onLoginFormMessage={credentials.handleCredentialLoginFormMessage}
         onNavigation={loginNavigation.yaohuo}
-        onRequestCredentialFill={() => credentials.openAccountLogin('yaohuo', true)}
+        onRequestCredentialFill={handleRequestYaohuoCredentialFill}
         onSetLoading={view.setLoadingYaohuoLoginPage}
         onWebViewState={account.recordYaohuoLoginWebViewState}
       />

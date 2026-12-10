@@ -4,11 +4,17 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import type { AccountSessionSnapshot } from '@/domain/session/siteSessionState';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import {
+  claimPendingLinuxDoOtpAuth,
+  clearPendingLinuxDoOtpAuthIfMatch,
   loadAccountSessionMigrationCompleted,
   loadAccountSessionSnapshot,
+  loadPendingLinuxDoOtpAuth,
   markAccountSessionMigrationCompleted,
   markAccountSessionHandoffPending,
-  saveAccountSessionSnapshot
+  PENDING_LINUXDO_OTP_AUTH_TTL_MS,
+  saveAccountSessionSnapshot,
+  savePendingLinuxDoOtpAuth,
+  type PendingLinuxDoOtpAuth
 } from './accountSessionStore';
 
 vi.mock('@react-native-async-storage/async-storage', () => {
@@ -19,6 +25,9 @@ vi.mock('@react-native-async-storage/async-storage', () => {
       setItem: vi.fn(async (key: string, value: string) => {
         store.set(key, value);
       }),
+      removeItem: vi.fn(async (key: string) => {
+        store.delete(key);
+      }),
       __store: store
     }
   };
@@ -27,6 +36,23 @@ vi.mock('@react-native-async-storage/async-storage', () => {
 const asyncStorage = AsyncStorage as typeof AsyncStorage & { __store: Map<string, string> };
 
 describe('account session store', () => {
+  it('retains a pending logout across a later handoff marker and restore', async () => {
+    await saveAccountSessionSnapshot({
+      site: 'linuxdo',
+      status: 'logged-in',
+      identityTrust: 'confirmed',
+      cookieSummary: [],
+      isVerifying: false,
+      currentUser: { source: 'linuxdo', id: '7', username: 'alice', url: 'https://linux.do/u/alice' },
+      logoutPending: true
+    });
+    await markAccountSessionHandoffPending('linuxdo');
+    await expect(loadAccountSessionSnapshot('linuxdo')).resolves.toMatchObject({
+      handoffPending: true,
+      logoutPending: true
+    });
+  });
+
   it('retains the saved identity and pending handoff across ordinary account saves until current completion', async () => {
     const snapshot: AccountSessionSnapshot = {
       site: 'linuxdo',
@@ -241,5 +267,109 @@ describe('account session store', () => {
 
     await expect(loadAccountSessionMigrationCompleted()).resolves.toBe(true);
     expect([...asyncStorage.__store.keys()]).toEqual(['account-session.migration.v1']);
+  });
+});
+
+describe('pending linux.do OTP auth store', () => {
+  beforeEach(() => {
+    asyncStorage.__store.clear();
+    vi.clearAllMocks();
+  });
+
+  function makePending(overrides: Partial<PendingLinuxDoOtpAuth> = {}): PendingLinuxDoOtpAuth {
+    return {
+      version: 1,
+      attemptId: 'attempt-a',
+      keyAlias: 'wz_linuxdo_otp_rsa_attempt-a',
+      nonce: '0123456789abcdef0123456789abcdef',
+      clientId: 'wz-reader-android-linuxdo',
+      createdAt: 1_700_000_000_000,
+      initialBaseline: {
+        site: 'linuxdo',
+        status: 'logged-in',
+        identityTrust: 'confirmed',
+        identityKey: 'linuxdo:7',
+        userId: '7',
+        username: 'alice'
+      },
+      ...overrides
+    };
+  }
+
+  it('persists only whitelisted non-sensitive metadata and strips unexpected secret fields', async () => {
+    const withUnexpectedSecrets = {
+      ...makePending(),
+      otp: 'deadbeef',
+      apiKey: 'secret-api-key',
+      decryptedPayload: 'secret-payload'
+    } as PendingLinuxDoOtpAuth;
+
+    const saved = await savePendingLinuxDoOtpAuth(withUnexpectedSecrets);
+    expect(saved).toEqual(makePending());
+
+    const storedRaw = [...asyncStorage.__store.values()].join('');
+    expect(storedRaw).not.toContain('deadbeef');
+    expect(storedRaw).not.toContain('secret-api-key');
+    expect(storedRaw).not.toContain('secret-payload');
+
+    await expect(loadPendingLinuxDoOtpAuth(1_700_000_000_000 + 60_000)).resolves.toEqual(makePending());
+  });
+
+  it('cleans up expired or invalid pending OTP records on load', async () => {
+    const pending = makePending({ createdAt: 1_700_000_000_000 });
+    await savePendingLinuxDoOtpAuth(pending);
+
+    await expect(loadPendingLinuxDoOtpAuth(1_700_000_000_000 + PENDING_LINUXDO_OTP_AUTH_TTL_MS)).resolves.toBeNull();
+    expect(AsyncStorage.removeItem).toHaveBeenCalledTimes(1);
+    expect(asyncStorage.__store.size).toBe(0);
+
+    asyncStorage.__store.set('account-session.linuxdo-otp-pending.v1', '{damaged json');
+    await expect(loadPendingLinuxDoOtpAuth(1_700_000_000_000)).resolves.toBeNull();
+    expect(asyncStorage.__store.size).toBe(0);
+  });
+
+  it('enforces atomic serial CAS claim so only one concurrent caller wins and stale claims never delete a newer attempt', async () => {
+    const attemptA = makePending({ attemptId: 'attempt-a', keyAlias: 'wz_linuxdo_otp_rsa_attempt-a' });
+    await savePendingLinuxDoOtpAuth(attemptA);
+
+    const [firstClaim, secondClaim] = await Promise.all([
+      claimPendingLinuxDoOtpAuth('attempt-a', attemptA.createdAt + 1_000),
+      claimPendingLinuxDoOtpAuth('attempt-a', attemptA.createdAt + 1_000)
+    ]);
+    expect([firstClaim, secondClaim]).toEqual([true, false]);
+    expect(asyncStorage.__store.size).toBe(0);
+
+    // Attempt B replaces A: stale claim for A must return false WITHOUT deleting B.
+    const attemptB = makePending({
+      attemptId: 'attempt-b',
+      keyAlias: 'wz_linuxdo_otp_rsa_attempt-b',
+      createdAt: attemptA.createdAt + 2_000
+    });
+    await savePendingLinuxDoOtpAuth(attemptB);
+    vi.mocked(AsyncStorage.removeItem).mockClear();
+
+    await expect(claimPendingLinuxDoOtpAuth('attempt-a', attemptB.createdAt + 1_000)).resolves.toBe(false);
+    expect(AsyncStorage.removeItem).not.toHaveBeenCalled();
+    await expect(loadPendingLinuxDoOtpAuth(attemptB.createdAt + 1_000)).resolves.toEqual(attemptB);
+
+    // Expired claim returns false without deleting.
+    await expect(
+      claimPendingLinuxDoOtpAuth('attempt-b', attemptB.createdAt + PENDING_LINUXDO_OTP_AUTH_TTL_MS)
+    ).resolves.toBe(false);
+    expect(AsyncStorage.removeItem).not.toHaveBeenCalled();
+  });
+
+  it('conditionally clears only a matching attemptId and never deletes a newer attempt B', async () => {
+    const attemptB = makePending({ attemptId: 'attempt-b', keyAlias: 'wz_linuxdo_otp_rsa_attempt-b' });
+    await savePendingLinuxDoOtpAuth(attemptB);
+    vi.mocked(AsyncStorage.removeItem).mockClear();
+
+    await expect(clearPendingLinuxDoOtpAuthIfMatch('attempt-a')).resolves.toBe(false);
+    expect(AsyncStorage.removeItem).not.toHaveBeenCalled();
+    await expect(loadPendingLinuxDoOtpAuth(attemptB.createdAt + 1_000)).resolves.toEqual(attemptB);
+
+    await expect(clearPendingLinuxDoOtpAuthIfMatch('attempt-b')).resolves.toBe(true);
+    expect(AsyncStorage.removeItem).toHaveBeenCalledTimes(1);
+    await expect(loadPendingLinuxDoOtpAuth(attemptB.createdAt + 1_000)).resolves.toBeNull();
   });
 });

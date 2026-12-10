@@ -1,4 +1,10 @@
-import { fetchWithTimeout, type Fetcher } from '@/platform/network/request';
+import {
+  fetchWithTimeout,
+  isDefinitiveHttpRejection,
+  withUploadTransport,
+  type Fetcher,
+  type UploadProgressEvent
+} from '@/platform/network/request';
 import {
   appendFileToFormData,
   MAX_REPLY_IMAGE_UPLOAD_BYTES,
@@ -6,8 +12,11 @@ import {
 } from '@/sources/imageUpload';
 import { prepareUploadImage } from '@/platform/media/prepareUploadImage';
 import { isHttpOrHttpsUrl } from '@/platform/media/imageRequestSource';
+import { assertUploadResponseOrigin } from '@/platform/network/uploadOutcome';
+import { isCloudflareChallengeResponse } from '@/platform/network/cloudflareChallenge';
 
 const NODEIMAGE_UPLOAD_URL = 'https://api.nodeimage.com/api/upload';
+export const NODEIMAGE_API_KEY_UNAVAILABLE_MESSAGE = 'NodeImage API Key 不可用，请到账号中心重新获取授权或手动粘贴';
 type NodeImageUploadError = Error & { nodeImageApiKeyExpired?: boolean };
 type NodeImageApiKeyProvider = () => Promise<string | null | undefined>;
 
@@ -24,14 +33,16 @@ export function nodeImageUrlFromUploadResponse(data: unknown) {
   return url;
 }
 
+function nodeImageSiteError(data: unknown) {
+  return data && typeof data === 'object' && 'error' in data && typeof data.error === 'string' ? data.error.trim() : '';
+}
+
 export function nodeImageUploadErrorMessage(data: unknown, status: number) {
-  if (data && typeof data === 'object') {
-    const record = data as Record<string, unknown>;
-    const message = String(record.message || record.error || '').trim();
-    if (message) {
-      return message;
-    }
-  }
+  const siteError = nodeImageSiteError(data);
+  if (siteError) return siteError;
+  if (data && typeof data === 'object' && 'message' in data && typeof data.message === 'string' && data.message.trim())
+    return data.message.trim();
+  if (status === 401 || status === 403) return NODEIMAGE_API_KEY_UNAVAILABLE_MESSAGE;
   return `NodeImage 上传失败：HTTP ${status}`;
 }
 
@@ -50,52 +61,63 @@ export async function uploadNodeSeekReplyImage({
   file,
   fetcher = fetch,
   signal,
+  onProgress,
   timeoutMs = 30_000
 }: {
   apiKey: string;
   file: NormalizedReplyImageAsset;
   fetcher?: Fetcher;
   signal?: AbortSignal;
+  onProgress?: (event: UploadProgressEvent) => void;
   timeoutMs?: number;
 }) {
   const cleanApiKey = apiKey.trim();
   if (!cleanApiKey) {
     throw new Error('请先保存 NodeImage API Key');
   }
+  onProgress?.({ phase: 'preparing', indeterminate: true });
   const prepared = await prepareUploadImage(file, MAX_REPLY_IMAGE_UPLOAD_BYTES, signal);
   try {
     const body = new FormData();
     appendFileToFormData(body, 'image', prepared.file);
     const response = await fetchWithTimeout(
       NODEIMAGE_UPLOAD_URL,
-      {
-        method: 'POST',
-        headers: {
-          Accept: 'application/json',
-          'X-API-Key': cleanApiKey
+      withUploadTransport(
+        {
+          method: 'POST',
+          credentials: 'omit',
+          headers: { Accept: 'application/json', 'X-API-Key': cleanApiKey },
+          body
         },
-        body
-      },
+        { onProgress }
+      ),
       {
         fetcher,
         signal,
         timeoutMs
       }
     );
+    assertUploadResponseOrigin(response, NODEIMAGE_UPLOAD_URL);
+    const bodyText = await response.text();
+    if (isCloudflareChallengeResponse({ status: response.status, headers: response.headers, bodyText }))
+      throw Object.assign(new Error('NodeImage 需要完成 Cloudflare 验证'), { reason: 'verification_required' });
     let data: unknown;
     try {
-      data = await response.json();
+      data = JSON.parse(bodyText);
     } catch {
       data = null;
     }
     const rejected = data !== null && typeof data === 'object' && 'success' in data && data.success === false;
     if (!response.ok || rejected) {
+      const confirmed =
+        (response.ok || isDefinitiveHttpRejection(response.status)) && (rejected || nodeImageSiteError(data));
       const error = new Error(nodeImageUploadErrorMessage(data, response.status)) as NodeImageUploadError;
       error.nodeImageApiKeyExpired = response.status === 401 || response.status === 403;
       Object.assign(error, {
+        ...(confirmed && { uploadOutcome: 'rejected' }),
         reason: error.nodeImageApiKeyExpired
           ? 'missing_credential'
-          : response.status < 500
+          : confirmed || (response.status >= 400 && response.status < 500)
             ? 'upload_rejected'
             : 'http_error'
       });
@@ -112,17 +134,19 @@ export async function uploadNodeSeekReplyImageWithApiKey({
   file,
   fetcher = fetch,
   signal,
+  onProgress,
   timeoutMs = 30_000
 }: {
   ensureApiKey: NodeImageApiKeyProvider;
   file: NormalizedReplyImageAsset;
   fetcher?: Fetcher;
   signal?: AbortSignal;
+  onProgress?: (event: UploadProgressEvent) => void;
   timeoutMs?: number;
 }) {
   const apiKey = await ensureApiKey();
   if (!apiKey) {
     return '';
   }
-  return uploadNodeSeekReplyImage({ apiKey, file, fetcher, signal, timeoutMs });
+  return uploadNodeSeekReplyImage({ apiKey, file, fetcher, signal, onProgress, timeoutMs });
 }

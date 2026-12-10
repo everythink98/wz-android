@@ -278,6 +278,12 @@ export function TopicCreationFixture({
             body: topicProofBody(site),
             categoryId: site === 'nodeseek' ? 'tech' : site === 'linuxdo' ? '4' : '213'
           };
+          if (draft.source === 'yaohuo' && kind === 'ubb-roundtrip') {
+            const video = '[movie]https://proof.invalid/a.mp4|https://proof.invalid/cover.png[/movie]';
+            draft.mode = 'source';
+            draft.body =
+              'A \t\r\nB\rC\ninline ' + video + ' end\r\n' + video + '\n[code]\r' + video + '\r[/code]\r\n\n';
+          }
           if (draft.source === 'yaohuo' && ['gift', 'poll', 'resources', 'files'].includes(kind)) {
             draft.kind = kind as YaohuoTopicKind;
             draft.gift = { total: '2000', perPerson: '200' };
@@ -369,7 +375,7 @@ export function TopicCreationFixture({
               value.image = inspectPickedImage(draft, topicProofBody(site));
             value.drafts[site] = {
               exists: Boolean(draft),
-              ...(kind === 'pinyin' && site === source ? { body: draft?.body } : {}),
+              ...((kind === 'pinyin' || kind === 'ubb-roundtrip') && site === source ? { body: draft?.body } : {}),
               retained: draft?.title === topicProofTitle(site) && draft.body === topicProofBody(site),
               empty: !draft || (!draft.title && !draft.body)
             };

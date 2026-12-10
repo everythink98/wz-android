@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
+import { focusManager } from '@tanstack/react-query';
 import { useLayoutEffect, useState } from 'react';
 import { Alert } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
@@ -481,7 +482,7 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
       }
     }
   );
-  it.each(['leave', 'switch'] as const)('locks the native Yaohuo draft while %s waits for storage', async (action) => {
+  it.each(['leave', 'switch'] as const)('locks the Yaohuo UBB draft while %s waits for storage', async (action) => {
     const accountId = String(70000 + ++sequence);
     const transport = createTopicEditTransport('yaohuo', accountId);
     const runtime = createRuntime({ accountId, fetcher: transport.fetcher });
@@ -498,13 +499,13 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
     const storage = Promise.withResolvers<void>();
     let pending: Promise<unknown> | undefined;
     try {
-      const body = await view.findByLabelText('帖子正文');
-      await fireEvent.changeText(body, '保留这段');
+      const bridge = await attachWebViewBridge(await view.findByTestId('structured-composer-webview'));
+      await bridge.emitUserEdit('保留这段');
       mockDraftWriteGate = storage.promise;
       await act(() => {
         pending = action === 'leave' ? controller.leave() : controller.switchSource('nodeseek');
       });
-      expect(view.getByLabelText('帖子正文').props.editable).toBe(false);
+      await waitFor(() => expect(bridge.state.readOnly).toBe(true));
       expect(controller.draft?.body).toBe('保留这段');
     } finally {
       mockDraftWriteGate = undefined;
@@ -1039,7 +1040,7 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
     }
   });
 
-  it('loads remote body into Yaohuo native editor after offline retry with 0 extra SQLite writes', async () => {
+  it('loads remote body into the Yaohuo UBB editor after offline retry with 0 extra SQLite writes', async () => {
     const accountId = String(70000 + ++sequence);
     const { transport, identity, olderDraft } = await seedOlderUntouchedEditDraft({
       source: 'yaohuo',
@@ -1071,8 +1072,9 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
     try {
       await waitFor(() => expect(controller.loading).toBe(false));
       await waitFor(() => expect(controller.contextError).toContain('网络连接失败'));
-      expect(view.getByLabelText('帖子正文').props.value).toBe('妖火旧草稿正文');
-      expect(view.getByLabelText('帖子正文').props.editable).toBe(false);
+      const bridge = await attachWebViewBridge(await view.findByTestId('structured-composer-webview'));
+      expect(bridge.state.markdown).toBe('妖火旧草稿正文');
+      expect(bridge.state.readOnly).toBe(true);
       expect(controller.saveStatus).toBe('已恢复本机草稿');
 
       mockDraftWriteCount = 0;
@@ -1086,8 +1088,8 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
         title: '妖火原站新标题',
         body: '妖火原站新正文'
       });
-      expect(view.getByLabelText('帖子正文').props.value).toBe('妖火原站新正文');
-      expect(view.getByLabelText('帖子正文').props.editable).toBe(true);
+      expect(bridge.state.markdown).toBe('妖火原站新正文');
+      expect(bridge.state.readOnly).toBe(false);
       await act(async () => {
         await new Promise((resolve) => setTimeout(resolve, 450));
         await controller.flush();
@@ -1098,6 +1100,56 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
         revision: 0,
         body: '妖火旧草稿正文'
       });
+      expect(transport.writes()).toHaveLength(0);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each(['blur', 'local input'] as const)('cancels a hydrated replacement on %s before READY', async (change) => {
+    const accountId = String(70000 + ++sequence);
+    const { transport, olderDraft } = await seedOlderUntouchedEditDraft({ source: 'yaohuo', accountId });
+    transport.state.body = '原站更新后的正文';
+    let offline = true;
+    const runtime = createRuntime({
+      accountId,
+      fetcher: async (url, init) => {
+        if (offline) throw new Error('离线');
+        return transport.fetcher(url, init);
+      }
+    });
+    let controller!: Controller;
+    const screen = (active: boolean) => (
+      <ComposerTestHost
+        runtime={runtime}
+        active={active}
+        intent={{ kind: 'edit', source: 'yaohuo', topicId: '123' }}
+        onController={(value) => {
+          controller = value;
+        }}
+      />
+    );
+    const view = await render(screen(true));
+    try {
+      await waitFor(() => expect(controller.contextError).toContain('离线'));
+      const bridge = await attachWebViewBridge(await view.findByTestId('structured-composer-webview'), {
+        deferReady: true
+      });
+      await bridge.emitReady();
+      offline = false;
+      await act(() => controller.retryDraft());
+      await waitFor(() => expect(controller.replacementDocument?.draft.body).toBe('原站更新后的正文'));
+
+      if (change === 'blur') {
+        offline = true;
+        await view.rerender(screen(false));
+        await view.rerender(screen(true));
+        expect(controller.draft?.body).toBe(olderDraft.body);
+      } else {
+        await bridge.emitUserEdit('本机刚编辑的正文');
+        expect(controller.draft?.body).toBe('本机刚编辑的正文');
+      }
+      expect(controller.replacementDocument).toBeUndefined();
       expect(transport.writes()).toHaveLength(0);
     } finally {
       await view.unmount();
@@ -1143,8 +1195,11 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
     const view = await render(screen(true));
     try {
       await waitFor(() => expect(controller.draft?.id).toBe(olderDraft.id));
+      await attachWebViewBridge(await view.findByTestId('structured-composer-webview'));
       offline = false;
-      await act(() => controller.retryDraft());
+      await act(() => {
+        void controller.retryDraft();
+      });
       await reading.promise;
       await view.rerender(screen(false));
       await act(async () => {
@@ -1784,6 +1839,9 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
       await waitFor(() => expect(controller.editContext).not.toBeNull());
       expect(controller.attempt).toMatchObject({ id: 'att-foreground-other', status: 'unknown' });
 
+      await act(() => {
+        focusManager.setFocused(false);
+      });
       await view.rerender(
         <ComposerTestHost
           runtime={{ ...runtime, appActive: false }}
@@ -1802,6 +1860,9 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
         'edit:123'
       );
 
+      await act(() => {
+        focusManager.setFocused(true);
+      });
       await view.rerender(
         <ComposerTestHost
           runtime={{ ...runtime, appActive: true }}
@@ -1822,6 +1883,7 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
       expect(transport.writes()).toHaveLength(0);
     } finally {
       await view.unmount();
+      focusManager.setFocused(undefined);
     }
   });
 

@@ -5,7 +5,17 @@ import {
 } from '@/ui/hooks/useComposerKeyboardSource';
 import { AppSwitch as Switch, AppTextInput } from '@/ui/controls/InputControls';
 import { ActivityIndicator } from 'react-native-paper';
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore
+} from 'react';
+import { focusManager } from '@tanstack/react-query';
 import {
   Image,
   Keyboard,
@@ -62,7 +72,8 @@ import { ModalSheetFrame, ModalSheetHeader } from '@/ui/controls/ModalSheetFrame
 import { TOUCH_HIT_SLOP } from '@/ui/controls/touchTarget';
 import { NavigationBackdropProvider, NavigationGlass } from '@/ui/navigation/NavigationGlass';
 import { StructuredReplyComposer } from '@/ui/composer/StructuredReplyComposer';
-import { YaohuoReplyComposer } from '@/ui/composer/YaohuoReplyComposer';
+import { UploadFeedback } from '@/ui/composer/UploadFeedback';
+import { UNKNOWN_UPLOAD_FILE_MISSING } from '@/platform/media/topicDraftAttachments';
 import { ComposerKeyboardHost, type ComposerKeyboardHostHandle } from '@/ui/composer/ComposerKeyboardHost';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import {
@@ -524,8 +535,10 @@ export function TopicComposerScreen({
   const settleKeyboard = useKeyboardHandoff(pickerReady, active && panel === null, keyboardHost);
   const awaitModalKeyboardSettled = useKeyboardHandoff(modalPickerReady, active && panel !== null, modalKeyboardHost);
   const [preview, setPreview] = useState(false);
+  const uploading = c.attachmentPhase === 'uploading';
+  const attachmentBusy = c.attachmentPhase !== 'idle';
   const togglePreview = () => {
-    if (c.busy || c.uploading) return;
+    if (c.busy || attachmentBusy) return;
     Keyboard.dismiss();
     setPreview((value) => !value);
   };
@@ -543,6 +556,7 @@ export function TopicComposerScreen({
     }
   }, [settleKeyboard, titleEditing]);
   const { draft, context, searchTags } = c;
+  const appFocused = useSyncExternalStore(focusManager.subscribe, () => focusManager.isFocused());
   const rulesLoading = c.contextLoading && !context;
   const editorObscured = Boolean(
     draft &&
@@ -554,7 +568,7 @@ export function TopicComposerScreen({
   const tagSearch = useTopicTagSearch({
     context,
     draft,
-    enabled: active && panel === 'tags' && !editorObscured,
+    enabled: active && appFocused && panel === 'tags' && !editorObscured,
     query: tagQuery,
     search: searchTags
   });
@@ -564,8 +578,9 @@ export function TopicComposerScreen({
   const titleEditable = !c.busy && !c.traveling && allowed('title');
   const bodyReadOnly = c.busy || c.traveling || preview || !allowed('body');
   useEffect(() => {
-    if (titleEditing || !active || panel !== null || bodyReadOnly || editorObscured) setEditorFocusPending(false);
-  }, [active, bodyReadOnly, editorFocusPending, editorObscured, panel, titleEditing]);
+    if (titleEditing || !active || !appFocused || panel !== null || bodyReadOnly || editorObscured)
+      setEditorFocusPending(false);
+  }, [active, appFocused, bodyReadOnly, editorFocusPending, editorObscured, panel, titleEditing]);
   const draftErrors = useMemo(
     () =>
       draft && context
@@ -591,7 +606,9 @@ export function TopicComposerScreen({
   const tagsHint = tagsError ? undefined : tagsMessage;
   const category = context?.categories.find((item) => item.id === draft?.categoryId);
   const mediaTitle = draft?.source === 'linuxdo' ? '附件' : '文件';
-  const imageAttachments = draft?.attachments.filter((file) => file.kind === 'image') || [];
+  const imageAttachments = draft?.attachments.filter((file) => file.kind === 'image' || file.kind === 'video') || [];
+  const imageHistoryLabel = draft?.source === 'yaohuo' ? '图片与视频上传记录' : '图片上传记录';
+  const unresolvedAttachment = draft?.attachments.find((file) => file.status === 'unknown');
   const fileAttachments =
     draft?.attachments.filter((file) =>
       draft.source === 'linuxdo'
@@ -658,7 +675,7 @@ export function TopicComposerScreen({
     setInsertionError('');
     try {
       await (panel === null ? awaitKeyboardSettled() : awaitModalKeyboardSettled());
-      if (!currentPanelAccess(request)) return;
+      if (!currentPanelAccess(request) || !focusManager.isFocused()) return;
       if (next === 'attachments' || next === 'images') setPreview(false);
       if (next === 'categories') setCategoryQuery('');
       if (next === 'tags' && !tagSearch.rulesCurrent) tagSearch.retry();
@@ -677,7 +694,7 @@ export function TopicComposerScreen({
     setInsertionError('');
     try {
       await awaitModalKeyboardSettled();
-      if (!currentPanelAccess(request)) return;
+      if (!currentPanelAccess(request) || !focusManager.isFocused()) return;
       await c.pickAttachments(kind);
     } catch (cause) {
       if (currentPanelAccess(request))
@@ -701,11 +718,11 @@ export function TopicComposerScreen({
     setEditorFocusPending(false);
   }, [draft?.id, presentPanel]);
   useEffect(() => {
-    if (c.uploading) {
+    if (uploading) {
       panelFlow.uploadStarted();
       publishPanels();
     }
-  }, [c.uploading, panelFlow, publishPanels]);
+  }, [uploading, panelFlow, publishPanels]);
   useEffect(() => {
     if (editorObscured || (routeFocus && !routeFocus.isFocused())) return;
     if (c.errors.title) titleRef.current?.focus();
@@ -758,7 +775,7 @@ export function TopicComposerScreen({
     categories: '选择版块',
     tags: '选择标签',
     attachments: mediaTitle,
-    images: '图片上传记录'
+    images: imageHistoryLabel
   };
   const footerActions = (
     <View style={styles.tools}>
@@ -768,7 +785,7 @@ export function TopicComposerScreen({
           iconOnly
           iconSize={21}
           label={preview ? '继续编辑' : '预览'}
-          disabled={c.busy || c.uploading}
+          disabled={c.busy || attachmentBusy}
           onPress={togglePreview}
         />
       ) : null}
@@ -784,7 +801,7 @@ export function TopicComposerScreen({
       </View>
       <Text numberOfLines={1} style={styles.muted}>
         {c.session?.currentUser?.username || c.session?.statusLabel || '选择发帖账号'}
-        {draft ? ` · ${c.uploading ? '上传中…' : c.saveStatus}` : ''}
+        {draft ? ` · ${uploading ? '上传中…' : c.saveStatus}` : ''}
       </Text>
     </View>
   );
@@ -797,7 +814,7 @@ export function TopicComposerScreen({
     c.loading ||
     c.contextLoading ||
     Boolean(c.replacementDocument) ||
-    c.uploading ||
+    attachmentBusy ||
     unresolved ||
     !c.session?.canWrite ||
     !c.enabled;
@@ -1187,40 +1204,45 @@ export function TopicComposerScreen({
                       </Text>
                     ) : null}
                     <View style={styles.editor}>
-                      {!editorEnabled && draft.source !== 'yaohuo' ? (
+                      {unresolvedAttachment ? (
+                        <AppButton
+                          variant="ghost"
+                          label="上传结果待核对，查看记录"
+                          onPress={() =>
+                            void openPanel(
+                              unresolvedAttachment.kind === 'image' || unresolvedAttachment.kind === 'video'
+                                ? 'images'
+                                : 'attachments'
+                            )
+                          }
+                        />
+                      ) : null}
+                      {!editorEnabled ? (
                         <View style={styles.center}>
                           <LoadingState compact text="准备正文中" />
                         </View>
-                      ) : draft.source === 'yaohuo' ? (
-                        <YaohuoReplyComposer
-                          key={draft.id}
-                          presentation="embedded"
-                          dismissPanels={titleEditing || panel !== null}
-                          faceMode="inline"
-                          actionBusy={c.busy || c.traveling || !allowed('body')}
-                          focusSignal={bodyFocusSignal}
-                          content={draft.body}
-                          inputAccessibilityLabel="帖子正文"
-                          placeholder="写下正文…"
-                          onContentChange={(body) => c.change((value) => ({ ...value, body }))}
-                          pendingImageRef={c.yaohuoImagePending}
-                          onUploadImage={() => c.pickAttachments('image', true)}
-                          awaitKeyboardSettled={awaitKeyboardSettled}
-                          onPanelChange={changeEditorPanel}
-                          onReturnToEditor={returnToEditor}
-                        />
                       ) : (
                         <StructuredReplyComposer
+                          uploadProgress={c.attachmentProgress?.event}
+                          onCancelUpload={c.cancelAttachmentUpload}
                           key={draft.id}
                           ref={c.editorRef}
                           presentation="embedded"
                           dismissPanels={titleEditing || panel !== null}
+                          keepImageUploadWhileObscured={active && !editorObscured && (titleEditing || panel !== null)}
+                          attachmentUploadActivity={{
+                            busy: uploading || c.attachmentPhase === 'reviewing' || c.attachmentPhase === 'picking',
+                            isInProgress: c.isAttachmentUploadInProgress
+                          }}
+                          mediaUploadBlockedReason={
+                            context?.source === draft.source ? undefined : '请先加载当前站点的发帖设置'
+                          }
                           footerActions={footerActions}
                           onTogglePreview={togglePreview}
                           onPanelChange={changeEditorPanel}
                           onReturnToEditor={returnToEditor}
                           actionBusy={c.busy || c.traveling}
-                          visible={active && panel === null}
+                          visible={active && !editorObscured && panel === null}
                           content={c.replacementDocument?.draft.body ?? draft.body}
                           initialMode={c.replacementDocument?.draft.mode ?? draft.mode}
                           readOnly={bodyReadOnly}
@@ -1247,6 +1269,12 @@ export function TopicComposerScreen({
                           onPendingBodyChange={(pending) => setPendingBodyDraft(pending ? draft.id : null)}
                           pickerRoute={routeFocus}
                           onUploadImage={(onPickerOpening) => c.pickAttachments('image', true, onPickerOpening)}
+                          onUploadVideo={
+                            draft.source === 'yaohuo'
+                              ? (onPickerOpening) => c.pickAttachments('video', true, onPickerOpening)
+                              : undefined
+                          }
+                          onLoadYaohuoEmoji={draft.source === 'yaohuo' ? c.editorServices.loadYaohuoEmoji : undefined}
                           awaitKeyboardSettled={awaitKeyboardSettled}
                           onLoadLinuxDoPollCapabilities={c.editorServices.loadPollCapabilities}
                           onLoadLinuxDoTemplates={c.editorServices.loadTemplates}
@@ -1389,7 +1417,7 @@ export function TopicComposerScreen({
                       ) : null}
                       <Pressable
                         accessibilityRole="button"
-                        accessibilityLabel="图片上传记录"
+                        accessibilityLabel={imageHistoryLabel}
                         accessibilityState={{ disabled: c.busy }}
                         disabled={c.busy}
                         style={[styles.option, styles.optionRow]}
@@ -1397,14 +1425,15 @@ export function TopicComposerScreen({
                       >
                         <ImagePlus size={20} color={theme.ink} />
                         <Text style={styles.text}>
-                          图片上传记录{imageAttachments.length ? ` · ${imageAttachments.length}` : ''}
+                          {imageHistoryLabel}
+                          {imageAttachments.length ? ` · ${imageAttachments.length}` : ''}
                         </Text>
                       </Pressable>
                       <Pressable
                         accessibilityRole="button"
                         accessibilityLabel="丢弃草稿"
-                        accessibilityState={{ disabled: c.busy || c.uploading }}
-                        disabled={c.busy || c.uploading}
+                        accessibilityState={{ disabled: c.busy || attachmentBusy }}
+                        disabled={c.busy || attachmentBusy}
                         style={[styles.option, styles.optionRow]}
                         onPress={panelAction(() => {
                           presentPanel(null);
@@ -1595,7 +1624,7 @@ export function TopicComposerScreen({
                             <Text style={styles.muted}>选择 1–9 个文件，发布时一起上传。</Text>
                             <AppButton
                               label="管理文件"
-                              disabled={c.busy || c.uploading}
+                              disabled={c.busy || attachmentBusy}
                               onPress={panelAction(() => presentPanel('attachments'))}
                             />
                           </>
@@ -1663,7 +1692,7 @@ export function TopicComposerScreen({
                       {c.errors.attachments && imageAttachments.length && fileAttachments.length ? (
                         <AppButton
                           variant="ghost"
-                          label={panel === 'images' ? `查看${mediaTitle}` : '查看图片记录'}
+                          label={panel === 'images' ? `查看${mediaTitle}` : `查看${imageHistoryLabel}`}
                           onPress={() => openPanel(panel === 'images' ? 'attachments' : 'images')}
                         />
                       ) : null}
@@ -1675,7 +1704,7 @@ export function TopicComposerScreen({
                               label="添加附件"
                               accessibilityLabel="选择附件"
                               style={styles.mediaPicker}
-                              disabled={c.busy || c.uploading || preview || !allowed('body')}
+                              disabled={c.busy || attachmentBusy || preview || !allowed('body')}
                               onPress={() => void pickPanelAttachment('attachment')}
                             />
                           ) : null}
@@ -1685,7 +1714,7 @@ export function TopicComposerScreen({
                               label="添加文件"
                               accessibilityLabel="选择本地文件"
                               style={styles.mediaPicker}
-                              disabled={c.busy || c.uploading || !context}
+                              disabled={c.busy || attachmentBusy || !context}
                               onPress={() => void pickPanelAttachment('yaohuo-file')}
                             />
                           ) : null}
@@ -1695,6 +1724,7 @@ export function TopicComposerScreen({
                         <Text style={styles.muted}>读取原站规则后即可选择文件。已保存的内容会继续保留。</Text>
                       ) : null}
                       {preview ? <Text style={styles.muted}>继续编辑后可添加文件或插入正文。</Text> : null}
+                      <UploadFeedback progress={c.attachmentProgress?.event} onCancel={c.cancelAttachmentUpload} />
                       {panel === 'attachments' && context?.source === 'linuxdo' && !canPickFiles ? (
                         <Text style={styles.muted}>当前账号和站点规则不支持普通附件。</Text>
                       ) : null}
@@ -1709,7 +1739,7 @@ export function TopicComposerScreen({
                             <Paperclip size={32} color={theme.muted} />
                           )}
                           <Text style={styles.text}>
-                            {panel === 'images' ? '还没有图片上传记录' : '还没有添加文件'}
+                            {panel === 'images' ? '还没有' + imageHistoryLabel : '还没有添加文件'}
                           </Text>
                         </View>
                       ) : null}
@@ -1731,8 +1761,14 @@ export function TopicComposerScreen({
                                     file.status === 'failed' || file.status === 'unknown' ? styles.error : styles.muted
                                   }
                                 >
-                                  {file.kind === 'yaohuo-file' ? '随帖文件' : file.kind === 'image' ? '图片' : '附件'} ·{' '}
-                                  {fileSize(file.size)} ·{' '}
+                                  {file.kind === 'yaohuo-file'
+                                    ? '随帖文件'
+                                    : file.kind === 'image'
+                                      ? '图片'
+                                      : file.kind === 'video'
+                                        ? '视频'
+                                        : '附件'}{' '}
+                                  · {fileSize(file.size)} ·{' '}
                                   {file.kind === 'yaohuo-file' && file.status === 'queued'
                                     ? '发布时上传'
                                     : {
@@ -1765,18 +1801,20 @@ export function TopicComposerScreen({
                                   <Pencil size={20} color={theme.muted} />
                                 </Pressable>
                               ) : null}
-                              {file.kind !== 'yaohuo-file' && !['uploaded', 'uploading'].includes(file.status) ? (
+                              {file.kind !== 'yaohuo-file' &&
+                              file.error !== UNKNOWN_UPLOAD_FILE_MISSING &&
+                              !['uploaded', 'uploading'].includes(file.status) ? (
                                 <Pressable
                                   accessibilityRole="button"
                                   accessibilityLabel={`${file.status === 'failed' ? '重试上传' : file.status === 'unknown' ? '核对后重传' : '上传并插入'} ${file.name}`}
                                   accessibilityState={{
-                                    disabled: c.busy || c.uploading || preview || !allowed('body')
+                                    disabled: c.busy || attachmentBusy || preview || !allowed('body')
                                   }}
                                   style={[
                                     styles.attachmentAction,
-                                    (c.busy || c.uploading || preview || !allowed('body')) && styles.disabled
+                                    (c.busy || attachmentBusy || preview || !allowed('body')) && styles.disabled
                                   ]}
-                                  disabled={c.busy || c.uploading || preview || !allowed('body')}
+                                  disabled={c.busy || attachmentBusy || preview || !allowed('body')}
                                   onPress={panelAction(() => c.uploadFiles([file]))}
                                 >
                                   {file.status === 'queued' ? (
@@ -1804,9 +1842,9 @@ export function TopicComposerScreen({
                               <Pressable
                                 accessibilityRole="button"
                                 accessibilityLabel={`移出草稿 ${file.name}`}
-                                accessibilityState={{ disabled: c.busy || c.uploading }}
-                                style={[styles.attachmentAction, (c.busy || c.uploading) && styles.disabled]}
-                                disabled={c.busy || c.uploading}
+                                accessibilityState={{ disabled: c.busy || attachmentBusy }}
+                                style={[styles.attachmentAction, (c.busy || attachmentBusy) && styles.disabled]}
+                                disabled={c.busy || attachmentBusy}
                                 onPress={panelAction(() => c.removeAttachment(file))}
                               >
                                 <X size={20} color={theme.muted} />

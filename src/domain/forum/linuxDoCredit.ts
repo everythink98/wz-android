@@ -29,7 +29,8 @@ export class LinuxDoCreditError extends Error {
   readonly name = 'LinuxDoCreditError';
 
   constructor(
-    readonly kind: 'authorization-required' | 'identity-mismatch' | 'verification-required' | 'unavailable',
+    readonly kind:
+      'disconnected' | 'authorization-required' | 'identity-mismatch' | 'verification-required' | 'unavailable',
     message: string
   ) {
     super(message);

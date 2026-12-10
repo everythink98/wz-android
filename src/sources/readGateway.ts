@@ -1183,7 +1183,10 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
         context
       );
     },
-    getNodeSeekAccountOverview(options: ManagedAccountDataOptions, context?: ReadGatewayReadContext) {
+    getNodeSeekAccountOverview(
+      options: ManagedAccountDataOptions & Pick<Parameters<typeof getNodeSeekAccountOverviewDirect>[0], 'homepage'>,
+      context?: ReadGatewayReadContext
+    ) {
       return readAccountData(
         'nodeseek',
         'getAccountOverview',

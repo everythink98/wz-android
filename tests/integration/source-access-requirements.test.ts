@@ -519,6 +519,19 @@ describe('Android local access requirement detection', () => {
     });
   });
 
+  it.each([
+    '使用普通账号读取该文件时，系统提示权限不足，请在文件属性中修改所有者。',
+    '权限不足时请用管理员身份运行，再查看'
+  ])('does not classify a Yaohuo permission troubleshooting article or a quoted reply as a site notice: %s', (body) => {
+    const html =
+      '<div class="content"><div class="bbscontent"><!--listS--><p>' +
+      body +
+      '</p><!--listE--></div></div><div class="recontent"><div class="notice">权限不足</div></div>';
+    const topic = parseYaohuoTopicHtml(html, { id: '42' });
+    expect(topic.contentHtml).toContain(body);
+    expect(topic.accessRequirement).toBeUndefined();
+  });
+
   it('keeps yaohuo login requirement text without marking login tutorials', () => {
     const topic = parseYaohuoTopicHtml(
       `

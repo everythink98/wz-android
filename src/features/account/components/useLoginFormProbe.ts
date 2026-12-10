@@ -14,7 +14,7 @@ export function useLoginFormProbe({
 }: {
   adapter: LoginFormAdapter;
   enabled: boolean;
-  webViewKey: number;
+  webViewKey: number | string;
   webViewRef: RefObject<WebView | null>;
   onRetired?: (attempt: number) => void;
 }) {

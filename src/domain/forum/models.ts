@@ -210,6 +210,8 @@ export interface Reply {
   canEdit?: boolean;
   canDelete?: boolean;
   deletePath?: string;
+  yaohuoDeleteViewerId?: string;
+  yaohuoDeleteQuote?: { userId: string; money: number; experience: number; currency: string; attachments: number };
   disliked?: boolean;
   isOp?: boolean;
   hot?: boolean;
@@ -283,6 +285,8 @@ export interface TopicPollOption {
 }
 
 export interface TopicPoll {
+  /** Account identified by the site on this poll's result page. */
+  viewerId?: string;
   restrictedGroups?: string[];
   id?: string;
   ownerId?: string;
@@ -302,6 +306,7 @@ export interface TopicPoll {
 }
 
 export interface TopicDetail extends Topic {
+  editHistory?: { author: string; authorId: string; time: string }[];
   postType?: Reply['postType'];
   policy?: DiscoursePostPolicy;
   canEdit?: boolean;
@@ -381,6 +386,7 @@ export interface UserProfile extends UserDetails, UserTopicsPage, UserRepliesPag
 
 export interface FeedResponse {
   items: Topic[];
+  carouselTopics?: Topic[];
   topicUpdates?: Topic[];
   errors: SourceErrors;
   validSources?: Source[];

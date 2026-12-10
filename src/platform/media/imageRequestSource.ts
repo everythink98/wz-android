@@ -164,7 +164,7 @@ export function imageSourceFromUrl(url: string, options: ImageSourceOptions) {
 
 export async function forumMediaPlayerSourceFromUrl(
   url: string,
-  options: ImageRequestOptions & { kind: 'audio' | 'video'; runtimeGeneration: number }
+  options: ImageRequestOptions & { kind: 'audio' | 'video'; contentType?: 'hls'; runtimeGeneration: number }
 ) {
   const headers: Record<string, string> = {
     ...(imageRequestHeadersForUrl(url, options) || {}),
@@ -180,7 +180,10 @@ export async function forumMediaPlayerSourceFromUrl(
     uri: url,
     useCaching: true,
     ...(Object.keys(headers).length ? { headers } : {}),
-    contentType: 'progressive' as const
+    contentType:
+      options.kind === 'video' && (options.contentType === 'hls' || /\.m3u8$/i.test(url.split(/[?#]/, 1)[0]))
+        ? ('hls' as const)
+        : ('progressive' as const)
   };
 }
 

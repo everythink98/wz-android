@@ -82,6 +82,7 @@ function ComposerScenario({
       pendingNodeSeekPolls={[]}
       replyContent={replyContent}
       replyFace=""
+      replyNotifyAuthor={source === 'yaohuo' ? false : undefined}
       source={source}
       styles={styles}
       theme={theme}
@@ -92,6 +93,7 @@ function ComposerScenario({
       onReplyComposerOpenChange={noop}
       onReplyContentChange={noop}
       onReplyFaceChange={noop}
+      onReplyNotifyAuthorChange={noop}
       onReplySnapshot={noop}
       onSubmitReply={noop}
       onUploadReplyImage={noop}
@@ -162,7 +164,7 @@ export const writeVisualScenarios: readonly VisualScenarioDefinition[] = [
     id: 'write.composer.yaohuo.floor',
     kind: 'rendered',
     tags: ['write', 'composer', 'yaohuo', 'floor', 'ubb'],
-    title: '妖火纯文本回复·楼层回复',
+    title: '妖火 UBB 回复·楼层回复',
     render: () => <ComposerScenario intent={createFloorIntent()} source="yaohuo" />
   },
   {
@@ -170,7 +172,7 @@ export const writeVisualScenarios: readonly VisualScenarioDefinition[] = [
     id: 'write.composer.yaohuo.pending',
     kind: 'rendered',
     tags: ['write', 'composer', 'yaohuo', 'pending'],
-    title: '妖火纯文本回复·提交中',
+    title: '妖火 UBB 回复·提交中',
     render: () => <ComposerScenario actionBusy intent={{ kind: 'new' }} source="yaohuo" />
   },
   {

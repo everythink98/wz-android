@@ -14,8 +14,8 @@ wait "id=\"account-site-nodeseek\" label=\"NodeSeek，已登录，已选择\" ||
 press id="account-site-nodeseek"
 press label="站点设置"
 wait id="account-site-settings" 10000
-wait text="自动填入" 10000
-wait "label=\"检测或重新登录\" || label=\"登录并填入\"" 10000
+wait text="登录信息" 10000
+wait "label=\"核对当前账号\" || label=\"登录\"" 10000
 press label="站点设置"
 wait label="站点设置" 10000
 

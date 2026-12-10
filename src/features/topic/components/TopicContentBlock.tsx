@@ -2,6 +2,7 @@ import { memo, type ReactNode, useMemo } from 'react';
 import * as Clipboard from 'expo-clipboard';
 import {
   Pressable,
+  processColor,
   ScrollView,
   StyleSheet,
   Text,
@@ -14,7 +15,6 @@ import { Copy } from 'lucide-react-native';
 import { RenderHTMLSource } from 'react-native-render-html';
 import type {
   CompiledForumContentRow,
-  ForumCodeTextRun,
   ForumContentAncestorFrame,
   ForumContentPart
 } from '@/domain/forum/topicContentSplit';
@@ -23,7 +23,11 @@ import { fontFamilyValue, lineHeightMultiplier, readerRadii, textSizeStyle } fro
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { createTopicStyles } from '../styles';
 import { TopicContentPresentationProvider } from '../rendering/TopicContentPresentation';
-import { useTopicSplitDisclosure, useTopicTerminalReport } from '../rendering/TopicSplitDisclosure';
+import {
+  useTerminalReportPresentation,
+  useTopicSplitDisclosure,
+  useTopicTerminalReport
+} from '../rendering/TopicSplitDisclosure';
 import {
   TopicHorizontalScroll,
   TopicTableRowKeyContext,
@@ -33,6 +37,7 @@ import { useTopicSelectionRowActive } from '../selection/TopicSelectionSurface';
 import { ForumContentWidthBoundary, useForumContentWidth } from '@/ui/content/ForumContentWidth';
 import { DisclosureChevron } from '@/ui/controls/ExpandableControls';
 import { TopicImageGallery } from './TopicImageGallery';
+import { highlightedCodeRuns, NativeTerminalReportHeader, TerminalText } from '../rendering/TerminalText';
 
 export type TopicRenderableContentRow = Exclude<CompiledForumContentRow, { type: 'poll' | 'quote' }>;
 
@@ -68,33 +73,6 @@ function continuationFrameStyle(part: ForumContentPart, radius: number): ViewSty
   };
 }
 
-function codeRunNodes(runs: readonly ForumCodeTextRun[], query: string, highlightColor: string) {
-  const needle = query.trim();
-  if (!needle) {
-    return runs.map((run, index) => (
-      <Text key={index} style={run.style}>
-        {run.text}
-      </Text>
-    ));
-  }
-  const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const pattern = new RegExp(`(${escaped})`, 'gi');
-  const normalizedNeedle = needle.toLocaleLowerCase();
-  return runs.flatMap((run, runIndex) =>
-    run.text.split(pattern).map((text, partIndex) => (
-      <Text
-        key={`${runIndex}:${partIndex}`}
-        style={[
-          run.style,
-          text.toLocaleLowerCase() === normalizedNeedle ? { backgroundColor: highlightColor } : undefined
-        ]}
-      >
-        {text}
-      </Text>
-    ))
-  );
-}
-
 function CodeBlock({
   contentWidth,
   query,
@@ -108,10 +86,22 @@ function CodeBlock({
 }) {
   const { settings, theme } = useReaderThemeStyles(createTopicStyles);
   const terminal = row.variant === 'terminal';
+  const tab = terminal
+    ? row.ancestorFrames.find((frame) => frame.kind === 'terminalTab' && frame.singleTerminalBlock)
+    : undefined;
+  const presentation = useTerminalReportPresentation(tab?.kind === 'terminalTab' ? tab.reportSemanticId : undefined);
+  const runs = useMemo(
+    () => (terminal && TerminalText ? row.runs : highlightedCodeRuns(row.runs, query, theme.primarySoft)),
+    [terminal, row.runs, query, theme.primarySoft]
+  );
+  const fontSize = Math.round((terminal ? 13 : 14) * settings.fontScale);
+  const lineHeight = Math.round((terminal ? 19 : 21) * settings.fontScale);
+  const paddingHorizontal = terminal ? 14 : 12;
+  const paddingTop = row.part === 'first' || row.part === 'only' ? 12 : 0;
   const radius = readerRadii.content;
   const copy = () => {
     if (row.copyText === undefined) return;
-    void Clipboard.setStringAsync(row.copyText)
+    void Clipboard.setStringAsync(presentation?.copyText ?? row.copyText)
       .then(() => ToastAndroid.show('代码已复制', ToastAndroid.SHORT))
       .catch(() => ToastAndroid.show('复制失败', ToastAndroid.SHORT));
   };
@@ -173,23 +163,41 @@ function CodeBlock({
         <View
           style={{
             minWidth: contentWidth,
-            paddingHorizontal: terminal ? 14 : 12,
-            paddingTop: row.part === 'first' || row.part === 'only' ? 12 : 0,
+            paddingHorizontal,
+            paddingTop,
             paddingBottom: row.part === 'last' || row.part === 'only' ? 12 : 0
           }}
           testID="topic-code-frame"
         >
-          <Text
-            selectable={selectable}
-            style={{
-              color: terminal ? '#d1d5db' : theme.ink,
-              fontFamily: 'monospace',
-              fontSize: Math.round((terminal ? 13 : 14) * settings.fontScale),
-              lineHeight: Math.round((terminal ? 19 : 21) * settings.fontScale)
-            }}
-          >
-            {codeRunNodes(row.runs, query, theme.primarySoft)}
-          </Text>
+          {terminal && TerminalText ? (
+            <TerminalText
+              fontScale={settings.fontScale}
+              highlightColor={theme.primarySoft}
+              insetLeft={paddingHorizontal}
+              insetTop={paddingTop}
+              query={query}
+              row={row}
+              report={presentation}
+              tabId={tab?.kind === 'terminalTab' ? tab.tabId : undefined}
+              selectable={selectable}
+            />
+          ) : (
+            <Text
+              selectable={selectable}
+              style={{
+                color: terminal ? '#d1d5db' : theme.ink,
+                fontFamily: 'monospace',
+                fontSize,
+                lineHeight
+              }}
+            >
+              {runs.map((run, index) => (
+                <Text key={index} style={run.style}>
+                  {run.text}
+                </Text>
+              ))}
+            </Text>
+          )}
         </View>
       </TopicHorizontalScroll>
     </View>
@@ -199,48 +207,75 @@ function CodeBlock({
 function TerminalReportHeader({ row }: { row: Extract<CompiledForumContentRow, { type: 'terminalReportHeader' }> }) {
   const { settings, theme } = useReaderThemeStyles(createTopicStyles);
   const report = useTopicTerminalReport({ defaultTabId: row.defaultTabId, semanticId: row.semanticId });
-  return (
-    <View style={{ alignSelf: 'stretch', marginTop: 8 }}>
-      <ScrollView overScrollMode="never" horizontal showsHorizontalScrollIndicator={false}>
-        {row.tabs.map((tab, index) => {
-          const active = report.activeTabId === tab.id;
-          return (
-            <Pressable
-              key={tab.id}
-              accessibilityLabel={tab.title}
-              accessibilityRole="tab"
-              accessibilityState={{ selected: active }}
-              style={{
-                alignItems: 'center',
-                backgroundColor: active ? theme.surface : theme.surface2,
-                borderColor: theme.line,
-                borderTopLeftRadius: index === 0 ? readerRadii.content : 0,
-                borderTopRightRadius: index === row.tabs.length - 1 ? readerRadii.content : 0,
-                borderWidth: StyleSheet.hairlineWidth,
-                justifyContent: 'center',
-                marginRight: index === row.tabs.length - 1 ? 0 : -StyleSheet.hairlineWidth,
-                minHeight: 48,
-                paddingHorizontal: 12,
-                zIndex: active ? 2 : 1
-              }}
-              onPress={() => report.select(tab.id)}
+  const palette = useMemo(
+    () => [theme.surface, theme.surface2].map((color) => Number(processColor(color))),
+    [theme.surface, theme.surface2]
+  );
+  const labelStyle = {
+    fontFamily: fontFamilyValue(settings.fontFamily),
+    ...textSizeStyle(Math.round(14 * settings.fontScale)),
+    fontWeight: '700'
+  } as const;
+  const tabs = (
+    <ScrollView overScrollMode="never" horizontal showsHorizontalScrollIndicator={false}>
+      {row.tabs.map((tab, index) => {
+        const active = report.activeTabId === tab.id;
+        return (
+          <Pressable
+            key={tab.id}
+            nativeID={NativeTerminalReportHeader ? tab.id : undefined}
+            accessibilityLabel={tab.title}
+            accessibilityRole="tab"
+            accessibilityState={{ selected: active }}
+            style={{
+              alignItems: 'center',
+              backgroundColor: report.presentation ? undefined : active ? theme.surface : theme.surface2,
+              borderColor: theme.line,
+              borderTopLeftRadius: index === 0 ? readerRadii.content : 0,
+              borderTopRightRadius: index === row.tabs.length - 1 ? readerRadii.content : 0,
+              borderWidth: StyleSheet.hairlineWidth,
+              justifyContent: 'center',
+              marginRight: index === row.tabs.length - 1 ? 0 : -StyleSheet.hairlineWidth,
+              minHeight: 48,
+              paddingHorizontal: 12,
+              zIndex: active ? 2 : 1
+            }}
+            onPress={(event) => {
+              const touch = event?.nativeEvent;
+              report.select(tab.id, touch?.identifier != null ? touch.timestamp : undefined);
+            }}
+          >
+            <Text
+              numberOfLines={1}
+              importantForAccessibility={report.presentation ? 'no' : undefined}
+              style={[labelStyle, { color: active && !report.presentation ? theme.primaryStrong : theme.ink }]}
             >
-              <Text
-                numberOfLines={1}
-                style={{
-                  color: active ? theme.primaryStrong : theme.ink,
-                  fontFamily: fontFamilyValue(settings.fontFamily),
-                  ...textSizeStyle(Math.round(14 * settings.fontScale)),
-                  fontWeight: '700'
-                }}
+              {tab.title}
+            </Text>
+            {report.presentation ? (
+              <View
+                collapsable={false}
+                importantForAccessibility="no-hide-descendants"
+                pointerEvents="none"
+                style={[StyleSheet.absoluteFill, { alignItems: 'center', justifyContent: 'center' }]}
               >
-                {tab.title}
-              </Text>
-            </Pressable>
-          );
-        })}
-      </ScrollView>
-    </View>
+                <Text numberOfLines={1} style={[labelStyle, { color: theme.primaryStrong }]}>
+                  {tab.title}
+                </Text>
+              </View>
+            ) : null}
+          </Pressable>
+        );
+      })}
+    </ScrollView>
+  );
+  const style = { alignSelf: 'stretch', marginTop: 8 } as const;
+  return NativeTerminalReportHeader && report.presentation ? (
+    <NativeTerminalReportHeader report={report.presentation} palette={palette} style={style} tabId={report.activeTabId}>
+      {tabs}
+    </NativeTerminalReportHeader>
+  ) : (
+    <View style={style}>{tabs}</View>
   );
 }
 

@@ -61,7 +61,7 @@ const draftBase = {
       name: z.string(),
       mimeType: z.string(),
       size: counter,
-      kind: z.enum(['image', 'attachment', 'yaohuo-file']),
+      kind: z.enum(['image', 'video', 'attachment', 'yaohuo-file']),
       status: z.enum(['queued', 'uploading', 'uploaded', 'failed', 'unknown']),
       description: z.string(),
       markup: z.string().optional(),
@@ -464,7 +464,13 @@ export function settleTopicSubmissionAttempt(
       );
       if (submissionCompleted(savedResult.status)) {
         const draft = await read(db, 'topic_drafts', attempt.source, attempt.identityKey, attempt.target || 'create');
-        if (draft?.id === attempt.draftId && draft.revision === attempt.revision) {
+        if (
+          draft?.id === attempt.draftId &&
+          draft.revision === attempt.revision &&
+          !draft.attachments.some(
+            (file) => file.status === 'unknown' || (savedResult.status === 'saved' && file.status !== 'uploaded')
+          )
+        ) {
           await removeDraft(db, draft);
           updated.canResumeRemovedDraft = true;
         }

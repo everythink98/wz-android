@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   handler: vi.fn(),
   nativeDismiss: vi.fn(async (_identifier: string) => undefined),
   nativePresent: vi.fn(async (identifier: string) => identifier),
+  getChannel: vi.fn<() => Promise<{ importance: number } | null>>(async () => null),
   register: vi.fn(async () => undefined),
   schedule: vi.fn(async ({ identifier }: { identifier: string }) => identifier),
   setChannel: vi.fn(async () => undefined),
@@ -32,10 +33,11 @@ vi.mock('expo-task-manager', () => ({
   isTaskRegisteredAsync: vi.fn(async () => mocks.registered)
 }));
 vi.mock('expo-notifications', () => ({
-  AndroidImportance: { DEFAULT: 'default' },
+  AndroidImportance: { DEFAULT: 5, NONE: 2 },
   AndroidNotificationVisibility: { PRIVATE: 'private' },
   dismissNotificationAsync: mocks.dismiss,
   getPermissionsAsync: vi.fn(async () => ({ granted: false })),
+  getNotificationChannelAsync: mocks.getChannel,
   requestPermissionsAsync: vi.fn(async () => ({ granted: false })),
   scheduleNotificationAsync: mocks.schedule,
   setNotificationHandler: mocks.handler,
@@ -97,6 +99,16 @@ describe('Android notification system', () => {
     await expect(callerC).rejects.toBe(bridgeError);
     await expect(callerD).rejects.toBe(bridgeError);
     expect(requestPermissionsAsync).toHaveBeenCalledTimes(2);
+  });
+  it('requires the Android message channel for both silent and requested permission', async () => {
+    const allowed = { granted: true, status: 'granted' } as Awaited<ReturnType<typeof getPermissionsAsync>>;
+    vi.mocked(getPermissionsAsync).mockResolvedValueOnce(allowed).mockResolvedValueOnce(allowed);
+    vi.mocked(requestPermissionsAsync).mockResolvedValueOnce(allowed);
+    mocks.getChannel.mockResolvedValueOnce({ importance: 2 }).mockResolvedValueOnce({ importance: 2 });
+    await expect(notificationPermissionGranted()).resolves.toBe(false);
+    await expect(requestNotificationPermission()).resolves.toBe(false);
+    expect(mocks.getChannel).toHaveBeenCalledWith('message-notifications');
+    await expect(notificationPermissionGranted()).resolves.toBe(true);
   });
   it('records a failed registration and a later successful registration without exposing the failure text', async () => {
     const state = defaultNotificationState();

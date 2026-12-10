@@ -15,7 +15,7 @@ import {
   userKey,
   userSummary,
   sanitizeReaderSettings,
-  validateStoredReaderData,
+  readStoredReaderSnapshot,
   validateStoredReaderRecords,
   type ReaderData,
   type ReaderSettings,
@@ -54,7 +54,7 @@ interface PrivateReaderCleanup {
   followedUpdates: Omit<CleanupRow, 'kind'>[];
 }
 
-export const READER_DATABASE_VERSION = 3;
+export const READER_DATABASE_VERSION = 4;
 export const readerSchema = `
 CREATE TABLE IF NOT EXISTS reader_meta (
   id INTEGER PRIMARY KEY CHECK(id = 1), status TEXT NOT NULL,
@@ -147,7 +147,10 @@ async function validateReaderCleanupAccounting(sql: ReaderSql) {
   return settings;
 }
 
-export async function validatePrivateReaderCleanupInput(sql: ReaderSql): Promise<PrivateReaderCleanup> {
+export async function validatePrivateReaderCleanupInput(
+  sql: ReaderSql,
+  knownPrivateKeys?: ReadonlySet<string>
+): Promise<PrivateReaderCleanup> {
   const settings = await validateReaderCleanupAccounting(sql);
   const records = await sql.getAllAsync<CleanupRow>('SELECT kind, key, value, bytes FROM reader_records');
   const deleted = await sql.getAllAsync<CleanupRow>('SELECT kind, key, value, bytes FROM reader_deleted');
@@ -160,29 +163,34 @@ export async function validatePrivateReaderCleanupInput(sql: ReaderSql): Promise
     throw new Error('本机资料记录字节数核对失败，未修改原资料。');
   }
   const raw = decodeReaderSnapshot(settings, records, deleted);
-  const privateKeys = [...privateReaderTopicKeys(raw)];
-  for (const key of privateKeys) {
-    delete raw.favorites[key];
-    delete raw.history[key];
-    delete raw.deletedRecords.favorites[key];
-    delete raw.deletedRecords.history[key];
-  }
-  const { followedUsers } = validateStoredReaderData(raw);
+  const {
+    data: { followedUsers },
+    privateTopicKeys: privateKeys
+  } = readStoredReaderSnapshot(raw, knownPrivateKeys);
   const followedUpdates: PrivateReaderCleanup['followedUpdates'] = [];
   for (const [key, record] of Object.entries(raw.followedUsers)) {
-    if (!hasPrivateFollowedTopics(record)) continue;
+    if (!hasPrivateFollowedTopics(record, privateKeys)) continue;
     const value = JSON.stringify(followedUsers[key]);
     followedUpdates.push({ key, value, bytes: readerRowBytes(key, value) });
   }
-  return { privateKeys, followedUpdates };
+  return { privateKeys: [...privateKeys], followedUpdates };
 }
 
-export async function verifyPrivateReaderCleanup(sql: ReaderSql) {
+export async function verifyPrivateReaderCleanup(sql: ReaderSql, knownPrivateKeys: ReadonlySet<string>) {
   await validateReaderCleanupAccounting(sql);
   const records = decodeReaderCollections(
     await sql.getAllAsync<PayloadRow>('SELECT kind, key, value FROM reader_records')
   );
-  if (privateReaderTopicKeys(records).size || Object.values(records.followedUsers).some(hasPrivateFollowedTopics)) {
+  const deleted = knownPrivateKeys.size
+    ? await sql.getAllAsync<{ key: string }>(`SELECT key FROM reader_deleted WHERE ${topicCollectionRows}`)
+    : [];
+  if (
+    privateReaderTopicKeys(records).size ||
+    Object.keys(records.favorites).some((key) => knownPrivateKeys.has(key)) ||
+    Object.keys(records.history).some((key) => knownPrivateKeys.has(key)) ||
+    deleted.some(({ key }) => knownPrivateKeys.has(key)) ||
+    Object.values(records.followedUsers).some((record) => hasPrivateFollowedTopics(record, knownPrivateKeys))
+  ) {
     throw new Error('本机私信清理核对失败。');
   }
 }
@@ -215,7 +223,7 @@ export async function readReaderSnapshotWithRows(sql: ReaderSql) {
     'SELECT kind, key, value, ordinal FROM reader_deleted ORDER BY ordinal'
   );
   return {
-    data: validateStoredReaderData(decodeReaderSnapshot(settings, records, deleted)),
+    ...readStoredReaderSnapshot(decodeReaderSnapshot(settings, records, deleted)),
     rows: { records, deleted }
   };
 }
@@ -268,9 +276,12 @@ export async function readReaderCategories(
     categoryKey: string;
     categoryLabel: string;
   }>(
-    `SELECT source, categoryKey, MAX(categoryLabel) AS categoryLabel FROM reader_records
-    WHERE kind = ? AND source IN (${request.sources.map(() => '?').join(',')}) AND categoryKey <> (source || ':')
-    GROUP BY source, categoryKey ORDER BY source, categoryKey`,
+    `SELECT source, categoryKey, categoryLabel FROM (
+      SELECT source, categoryKey, categoryLabel,
+        ROW_NUMBER() OVER (PARTITION BY categoryKey ORDER BY (categoryLabel <> '') DESC, time DESC, ordinal DESC) AS position
+      FROM reader_records
+      WHERE kind = ? AND source IN (${request.sources.map(() => '?').join(',')}) AND categoryKey <> (source || ':')
+    ) WHERE position = 1 ORDER BY source, categoryKey`,
     [request.collection, ...request.sources]
   );
   return rows.map((row) => {

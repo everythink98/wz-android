@@ -1150,6 +1150,7 @@ export function useFeedController({
 
   return {
     activeFeedState,
+    carouselTopics: feedSourceRequestEnabled && feedSource === 'nodeseek' ? pages[0]?.carouselTopics : undefined,
     categories,
     categoryFilter,
     changeFeedSource,

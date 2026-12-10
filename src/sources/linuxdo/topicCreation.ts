@@ -12,7 +12,7 @@ import type {
 import type { Fetcher } from '@/platform/network/request';
 import { LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
 import { runLinuxDoAction } from './actionClient';
-import { loadLinuxDoComposerRules } from './pollCapabilities';
+import { linuxDoUploadByteLimit, linuxDoUploadExtensions, loadLinuxDoComposerRules } from './pollCapabilities';
 import { LINUXDO_BASE_URL } from './protocol';
 
 type Options = { fetcher: Fetcher; userAgent: string; signal?: AbortSignal; expectedIdentityKey?: string };
@@ -77,10 +77,7 @@ export async function loadLinuxDoTopicCreationContext(options: Options): Promise
     ];
   });
   if (!categories.length) throw new Error('linux.do 未返回可发帖版块');
-  const allowedExtensions = String(settings.authorized_extensions || '')
-    .split('|')
-    .map((extension) => extension.trim().replace(/^\./, '').toLowerCase())
-    .filter(Boolean);
+  const allowedExtensions = linuxDoUploadExtensions(settings.authorized_extensions);
   if (!allowedExtensions.length) throw new Error('linux.do 未返回附件类型规则');
   return {
     source: 'linuxdo',
@@ -96,8 +93,8 @@ export async function loadLinuxDoTopicCreationContext(options: Options): Promise
     canCreateTag: settings.tagging_enabled !== false && site.can_create_tag === true,
     postVotingEnabled: settings.post_voting_enabled === true,
     allowedExtensions,
-    maxImageBytes: positive(settings.max_image_size_kb, 4096) * 1024,
-    maxAttachmentBytes: positive(settings.max_attachment_size_kb, 4096) * 1024,
+    maxImageBytes: linuxDoUploadByteLimit(settings.max_image_size_kb) ?? 4 * 1024 * 1024,
+    maxAttachmentBytes: linuxDoUploadByteLimit(settings.max_attachment_size_kb) ?? 4 * 1024 * 1024,
     canUploadAttachments: staff || Number(currentUser.trust_level) > 0 || Number(settings.newuser_max_attachments) > 0,
     pollCapabilities
   };
@@ -248,7 +245,7 @@ export async function createLinuxDoTopic({
       author: discourseDisplayName(post) || username,
       authorId: username || undefined,
       url: `${LINUXDO_BASE_URL}/t/${topicId}`,
-      createdAt: typeof post.created_at === 'string' ? post.created_at : new Date().toISOString(),
+      createdAt: typeof post.created_at === 'string' ? post.created_at : '',
       categoryId: draft.categoryId,
       tags: draft.tags.map((tag) => tag.name)
     }

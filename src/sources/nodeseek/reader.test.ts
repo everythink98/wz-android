@@ -207,6 +207,34 @@ describe('NodeSeek reader', () => {
     expect(dated[0].lastReplyAt).toBe('2025-02-01T00:00:00.000Z');
   });
 
+  it('reads every distinct row in the current list when only some row classes change', async () => {
+    const { parseHtmlTopics, parseNodeSeekSearchTopics } = await import('./feedParser');
+    const { parseNodeSeekPageDocument } = await import('./protocol');
+    const rows = Array.from(
+      { length: 250 },
+      (_, index) =>
+        '<li class="' +
+        (index % 2 ? 'redesigned' : 'post-list-item') +
+        '"><a href="/post-' +
+        (index + 1) +
+        '-1">Topic ' +
+        index +
+        '</a></li>'
+    ).join('');
+    const outside = '<aside><ul class="post-list"><li><a href="/post-9999-1">Related</a></li></ul></aside>';
+    const carousel =
+      '<ul class="post-list topic-carousel-panel"><li class="post-list-item"><a href="/post-9998-1">轮播</a></li><div class="carousel-mask"></div></ul>';
+    const page = parseNodeSeekPageDocument(
+      carousel + outside + '<ul class="post-list">' + rows + '<li><a href="/post-1-2">same topic</a></li></ul>'
+    );
+    const ids = Array.from({ length: 250 }, (_, i) => String(i + 1));
+    expect(parseHtmlTopics(page).map((item) => item.id)).toEqual(ids);
+    expect(parseNodeSeekSearchTopics(page).items.map((item) => item.id)).toEqual(ids);
+    expect(parseHtmlTopics(parseNodeSeekPageDocument('<ul class="post-list"></ul>' + outside))).toEqual([]);
+    const renamed = parseNodeSeekPageDocument(carousel + outside + '<main><ul>' + rows + '</ul></main>');
+    expect(parseHtmlTopics(renamed).map((item) => item.id)).toEqual(ids);
+  });
+
   it('keeps an escaped permission example literal after reading a rendered feed row', async () => {
     const [
       { parseHtml },
@@ -665,6 +693,22 @@ describe('NodeSeek contract fixes (pre-fix regressions)', () => {
     expect(adminTopic.closed).toBe(true);
     expect(adminTopic.canEdit).toBe(true);
     expect(adminTopic.replies[0]?.canEdit).toBe(true);
+  });
+
+  it('reads nested results in feed and search while ignoring a carousel inside the list', async () => {
+    const { getNodeSeekFeed, searchNodeSeek } = await import('./reader');
+    const html = `<div class="post-list">
+      <div class="topic-carousel-wrapper"><a href="/post-99-1">轮播</a></div>
+      <ul>
+        <li class="post-list-item"><a href="/post-11-1">第一条</a></li>
+        <li class="post-list-item"><a href="/post-12-1">第二条</a></li>
+      </ul>
+    </div>`;
+    const fetcher = async () => new Response(html);
+    const feed = await getNodeSeekFeed({ fetcher });
+    const search = await searchNodeSeek('测试', { authenticated: true, fetcher });
+    expect(feed.items.map(({ id }) => id)).toEqual(['11', '12']);
+    expect(search.items.map(({ id }) => id)).toEqual(['11', '12']);
   });
 
   it('preserves ISO createdAt on 0-reply rows in both NodeSeek feed and search (#21)', async () => {

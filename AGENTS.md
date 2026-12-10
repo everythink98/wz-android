@@ -32,5 +32,6 @@
 - 启动或冷重启 Android 模拟器时必须保留可见桌面窗口（禁止 `-no-window` 或隐藏窗口的无头模式），便于用户实时查看并直接人工介入验证或登录。
 - Android WebView 共用进程级 Cookie、WebStorage 与缓存，清除站点数据只允许由用户在账号中心主动按站发起，功能 WebView 不得清理进程级状态。
 - 真机测试遇 Cloudflare 验证时保留 App 内验证页。网页要求点选时，由测试人员亲自点击；App 确认放行后，仅继续仍有效的原只读请求一次。登录、密码、验证码与支付密码由本人操作；非密码类 OAuth 授权默认由本人操作，仅在用户当次明确授权的调试/验收中可由测试代理点击，写请求不得自动重放。阻塞与失败按 [Agent Live](tests/live/agent-live.md#全局边界与授权门禁) 分开记录。
-- 凭据、Cookie、token、密码、keystore、`.env.release.local` 等签名材料，以及 SQLite 数据库、原始日志、截图、临时 bundle、生成目录与发布产物不得输出到回复或提交到 Git（凭据/登录/代理页禁截图与 UI dump）。
+- 登录与认证页可截图或导出 UI hierarchy，用于本地验收。凭据管理页与代理配置页禁止截图或导出 UI hierarchy。
+- 凭据、Cookie、token、密码、keystore、`.env.release.local` 等签名材料，以及 SQLite 数据库、原始日志、截图、临时 bundle、生成目录与发布产物不得输出到回复或提交到 Git。
 - 启动常驻工具前记录本机与设备进程基线；结束仅清理本任务创建且可确认归属的进程与临时文件，保留共享 MCP、模拟器、ADB 与归属不明进程。

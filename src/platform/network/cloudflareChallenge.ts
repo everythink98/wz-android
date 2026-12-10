@@ -25,13 +25,22 @@ export function responseRetryAfterMs(headers: Pick<Headers, 'get'>) {
   return Number.isFinite(delay) ? Math.max(0, delay) : undefined;
 }
 
-export function cloudflareChallengeDiagnostics(response: Pick<Response, 'status' | 'headers'>, body: string) {
+function hasCfMitigatedChallenge(headers: Pick<Headers, 'get'> | undefined) {
+  const value = headers?.get?.('cf-mitigated') || headers?.get?.('CF-Mitigated');
+  return value?.trim().toLowerCase() === 'challenge';
+}
+
+export function cloudflareChallengeDiagnostics(response: Pick<Response, 'status' | 'headers'>, body?: string) {
   const ray = response.headers.get('cf-ray');
   return {
     status: response.status,
-    hasCfMitigatedChallenge: /challenge/i.test(response.headers.get('cf-mitigated') || ''),
-    hasCfChallengeBody:
-      canContainCloudflareChallengePage(response.headers) && isCloudflareChallengeBody(body, response.status),
+    hasCfMitigatedChallenge: hasCfMitigatedChallenge(response.headers),
+    ...(body === undefined
+      ? {}
+      : {
+          hasCfChallengeBody:
+            canContainCloudflareChallengePage(response.headers) && isCloudflareChallengeBody(body, response.status)
+        }),
     retryAfterMs: responseRetryAfterMs(response.headers),
     ...(ray && /^[a-f0-9]{16,32}-[A-Z]{3}$/i.test(ray) ? { cfRay: ray } : {})
   };
@@ -92,10 +101,7 @@ export function canContainCloudflareChallengePage(headers: Pick<Headers, 'get'> 
 }
 
 export function isCloudflareChallengeResponse(response: Pick<Response, 'status' | 'headers'> & { bodyText?: string }) {
-  const mitigated = response.headers?.get?.('cf-mitigated') || response.headers?.get?.('CF-Mitigated');
-  if (mitigated && /challenge/i.test(mitigated)) {
-    return true;
-  }
+  if (hasCfMitigatedChallenge(response.headers)) return true;
   if (
     typeof response.bodyText === 'string' &&
     !/^\s*[{[]/.test(response.bodyText) &&

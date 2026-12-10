@@ -176,7 +176,7 @@ export function TopicComposerRoute({ route, navigation }: NativeStackScreenProps
   }, [exitAction, getTopRouteKey, navigation, route.key]);
   return (
     <TopicComposerScreen
-      active={focused && runtime.appActive}
+      active={focused}
       routeFocus={navigation}
       editorEnabled={entered}
       controller={controller}

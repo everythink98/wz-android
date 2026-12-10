@@ -1,5 +1,6 @@
 import { useEffect, useRef, type ComponentRef } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
+import type { LucideIcon } from 'lucide-react-native';
 import { TouchableRipple } from 'react-native-paper';
 import { ScrollView } from 'react-native-gesture-handler';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
@@ -49,6 +50,37 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
       fontWeight: '500'
     },
     pillTextActive: { color: selectedColor, fontWeight: '600' },
+    segmentRail: {
+      flexDirection: 'row',
+      gap: 3,
+      padding: 3,
+      backgroundColor: theme.surface2,
+      borderRadius: readerRadii.control
+    },
+    segmentStack: { flexDirection: 'column' },
+    segmentTarget: { flex: 1, minWidth: 0, alignItems: 'stretch', borderRadius: readerRadii.content },
+    stackTarget: { flex: 0, paddingVertical: 1 },
+    segment: {
+      flex: 1,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 6,
+      paddingHorizontal: 5,
+      paddingVertical: 6,
+      borderRadius: readerRadii.content
+    },
+    stackSegment: { justifyContent: 'flex-start', paddingHorizontal: 13 },
+    segmentActive: { backgroundColor: theme.surface },
+    segmentText: {
+      color: theme.muted,
+      fontFamily,
+      ...textSizeStyle(fontSize(13), fontSize(18)),
+      textAlign: 'center',
+      flexShrink: 1,
+      fontWeight: '500'
+    },
+    stackText: { textAlign: 'left' },
     subtabRail: { gap: 0, paddingRight: 0, paddingVertical: 0 },
     wrappingRail: { flexDirection: 'row', flexWrap: 'wrap', paddingRight: 0, rowGap: 4 },
     subtab: {
@@ -115,58 +147,77 @@ export function PillRail({
 }: {
   compactTabs?: boolean;
   disabled?: boolean;
-  items: { value: string; label: string }[];
-  layout?: 'scroll' | 'wrap';
-  variant?: 'pills' | 'tabs' | 'subtabs';
+  items: { value: string; label: string; icon?: LucideIcon }[];
+  layout?: 'scroll' | 'wrap' | 'stack';
+  variant?: 'pills' | 'tabs' | 'subtabs' | 'segments';
   value: string;
   resetScrollKey?: string | number;
   testIDPrefix?: string;
   onChange: (value: string) => void;
 }) {
-  const { styles } = useReaderThemeStyles(createStyles);
+  const { styles, theme } = useReaderThemeStyles(createStyles);
   const isTabs = variant === 'tabs';
   const isSubtabs = variant === 'subtabs';
+  const isSegments = variant === 'segments';
+  const isStacked = isSegments && layout === 'stack';
   const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
   useEffect(() => {
     if (resetScrollKey !== undefined) scrollRef.current?.scrollTo({ x: 0, animated: false });
   }, [resetScrollKey]);
   const railStyle = isTabs ? styles.tabRail : isSubtabs ? styles.subtabRail : styles.pillRail;
-  const content = items.map((item, index) => (
-    <TouchableRipple
-      testID={testIDPrefix ? `${testIDPrefix}-${item.value}` : undefined}
-      hitSlop={TOUCH_HIT_SLOP}
-      key={index}
-      accessibilityLabel={`${item.label}${value === item.value ? '，已选择' : ''}`}
-      accessibilityRole="button"
-      accessibilityState={{ disabled, selected: value === item.value }}
-      disabled={disabled}
-      style={[styles.touchTarget, isSubtabs && styles.subtabTarget]}
-      onPress={() => onChange(item.value)}
-    >
-      <View
-        testID={testIDPrefix ? `${testIDPrefix}-${item.value}-container` : undefined}
-        style={
-          isTabs
-            ? [styles.tab, compactTabs && styles.compactTab, value === item.value && styles.tabActive]
-            : isSubtabs
-              ? [styles.subtab, value === item.value && styles.subtabActive]
-              : [styles.pill, value === item.value && styles.pillActive]
-        }
+  const accent = theme.dark ? theme.primary : theme.primaryStrong;
+  const content = items.map((item, index) => {
+    const selected = value === item.value;
+    const Icon = isSegments ? item.icon : undefined;
+    const itemStyle = isSegments
+      ? [styles.segment, isStacked && styles.stackSegment, selected && styles.segmentActive]
+      : isTabs
+        ? [styles.tab, compactTabs && styles.compactTab, selected && styles.tabActive]
+        : isSubtabs
+          ? [styles.subtab, selected && styles.subtabActive]
+          : [styles.pill, selected && styles.pillActive];
+    const textStyle = isSegments
+      ? [styles.segmentText, isStacked && styles.stackText, selected && styles.pillTextActive]
+      : isTabs
+        ? [styles.tabText, selected && styles.tabTextActive]
+        : isSubtabs
+          ? [styles.subtabText, selected && styles.subtabTextActive]
+          : [styles.pillText, selected && styles.pillTextActive];
+    return (
+      <TouchableRipple
+        testID={testIDPrefix ? `${testIDPrefix}-${item.value}` : undefined}
+        hitSlop={TOUCH_HIT_SLOP}
+        key={index}
+        accessibilityLabel={`${item.label}${selected ? '，已选择' : ''}`}
+        accessibilityRole="button"
+        accessibilityState={{ disabled, selected }}
+        disabled={disabled}
+        style={[
+          styles.touchTarget,
+          isSubtabs && styles.subtabTarget,
+          isSegments && styles.segmentTarget,
+          isStacked && styles.stackTarget
+        ]}
+        onPress={() => onChange(item.value)}
       >
-        <Text
-          style={
-            isTabs
-              ? [styles.tabText, value === item.value && styles.tabTextActive]
-              : isSubtabs
-                ? [styles.subtabText, value === item.value && styles.subtabTextActive]
-                : [styles.pillText, value === item.value && styles.pillTextActive]
-          }
-        >
-          {item.label}
-        </Text>
+        <View testID={testIDPrefix ? `${testIDPrefix}-${item.value}-container` : undefined} style={itemStyle}>
+          {Icon ? (
+            <Icon size={16} color={selected ? accent : theme.muted} strokeWidth={1.8} accessible={false} />
+          ) : null}
+          <Text style={textStyle}>{item.label}</Text>
+        </View>
+      </TouchableRipple>
+    );
+  });
+  if (isSegments)
+    return (
+      <View
+        testID={testIDPrefix ? `${testIDPrefix}-rail` : undefined}
+        style={[styles.segmentRail, isStacked && styles.segmentStack]}
+      >
+        {content}
       </View>
-    </TouchableRipple>
-  ));
+    );
   if (layout === 'wrap')
     return (
       <View style={[railStyle, styles.wrappingRail, isSubtabs && styles.subtabScroll, isTabs && styles.tabScroll]}>

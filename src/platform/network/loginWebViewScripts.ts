@@ -11,10 +11,26 @@ export const NODESEEK_LOGIN_PROBE_SCRIPT = String.raw`
     current.report();
     return;
   }
-  current?.observer.disconnect();
+  if (current) {
+    if (typeof current.disconnect === 'function') current.disconnect();
+    else current.observer.disconnect();
+  }
   let previousState = '';
+  const THROTTLE_MS = 120;
+  let throttleTimer = null;
+  let lastReportAt = 0;
+  let disconnected = false;
+  const cancelScheduled = () => {
+    if (throttleTimer !== null) {
+      clearTimeout(throttleTimer);
+      throttleTimer = null;
+    }
+  };
   ${NODESEEK_BROWSER_GUEST_CONTROLS}
   const report = () => {
+    if (disconnected) return;
+    cancelScheduled();
+    lastReportAt = Date.now();
     if (String(location.href || "") + ":" + String(performance.timeOrigin || 0) !== documentKey) return;
     const configUser = window.__config__ && typeof window.__config__ === 'object'
       && window.__config__.user && typeof window.__config__.user === 'object'
@@ -39,9 +55,30 @@ export const NODESEEK_LOGIN_PROBE_SCRIPT = String.raw`
       userAgent: navigator.userAgent || ''
     }));
   };
-  const observer = new MutationObserver(report);
-  observer.observe(document.documentElement, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['class', 'id', 'src', 'href', 'name', 'method', 'hidden', 'inert', 'aria-hidden', 'style'] });
-  window.__WZ_ACCOUNT_PAGE_OBSERVER__ = { documentKey, type, observer, report };
+  const scheduleReport = () => {
+    if (disconnected) return;
+    const elapsed = Date.now() - lastReportAt;
+    if (elapsed >= THROTTLE_MS) {
+      report();
+      return;
+    }
+    if (throttleTimer === null) {
+      throttleTimer = setTimeout(() => {
+        throttleTimer = null;
+        if (!disconnected && window.__WZ_ACCOUNT_PAGE_OBSERVER__?.observer === observer) {
+          report();
+        }
+      }, THROTTLE_MS - elapsed);
+    }
+  };
+  const observer = new MutationObserver(scheduleReport);
+  const disconnect = () => {
+    disconnected = true;
+    cancelScheduled();
+    observer.disconnect();
+  };
+  window.__WZ_ACCOUNT_PAGE_OBSERVER__ = { documentKey, type, observer, report, disconnect };
+  observer.observe(document.documentElement, { subtree: true, childList: true, attributes: true, attributeFilter: ['class', 'id', 'src', 'href', 'name', 'method', 'hidden', 'inert', 'aria-hidden', 'style'] });
   report();
 })();
 true;
@@ -119,8 +156,14 @@ true;
 
 export const LINUXDO_WEBVIEW_PROBE_SCRIPT = `
 (() => {
+  if (window.top !== window || !window.ReactNativeWebView || !document.documentElement) return;
+  const origin = String(location.origin || "");
+  const isForumOrigin = origin === 'https://linux.do';
+  const isChallengeOrigin = origin === 'https://cdk.linux.do';
+  if (!isForumOrigin && !isChallengeOrigin) return;
   const probeId = Number(window.__WZ_LINUXDO_LOGIN_PROBE_ID__);
   delete window.__WZ_LINUXDO_LOGIN_PROBE_ID__;
+  window.__WZ_LINUXDO_PAGE_OBSERVER_CANCEL__?.();
   window.__WZ_LINUXDO_PAGE_OBSERVER__?.disconnect();
   if (window.__WZ_LINUXDO_SESSION_INIT_LISTENER__) {
     window.removeEventListener('wz-linuxdo-session-initialization', window.__WZ_LINUXDO_SESSION_INIT_LISTENER__);
@@ -128,61 +171,97 @@ export const LINUXDO_WEBVIEW_PROBE_SCRIPT = `
     window.removeEventListener('hashchange', window.__WZ_LINUXDO_SESSION_INIT_LISTENER__);
   }
   let previousState = '';
-  const report = () => {
-  const hasLoggedInMarker = Boolean(document.querySelector('.d-header .current-user, header .current-user, #current-user'));
-  const hasLoggedOutMarker = Boolean(document.querySelector('.d-header .login-button, header .login-button, button.login-button'));
-  const status = hasLoggedInMarker ? "logged-in" : hasLoggedOutMarker ? "logged-out" : "unknown";
-  // Embedded Turnstile widgets can remain mounted after validation.
-  const hasChallengeMarker = Boolean(window._cf_chl_opt && typeof window._cf_chl_opt === 'object')
-    || Boolean(document.querySelector('#challenge-form, #cf-challenge-running, #challenge-stage'))
-    || Array.from(document.querySelectorAll('.cf-turnstile, iframe[src^="https://challenges.cloudflare.com/"]')).some((widget) => {
-      const rect = widget.getBoundingClientRect();
-      const visibility = getComputedStyle(widget).visibility;
-      if (rect.width <= 0 || rect.height <= 0 || visibility === 'hidden' || visibility === 'collapse') return false;
-      for (let element = widget; element; element = element.parentElement) {
-        const style = getComputedStyle(element);
-        if (style.display === 'none' || style.opacity === '0' || style.contentVisibility === 'hidden') return false;
-      }
-      return true;
-    });
-  const hasSessionInitialization = window.__WZ_LINUXDO_SESSION_INITIALIZED__ === true;
-  const href = String(location.href || "");
-  const state = href + ':' + status + ':' + hasChallengeMarker + ':' + hasSessionInitialization;
-  if (state === previousState) return;
-  previousState = state;
-  window.ReactNativeWebView.postMessage(JSON.stringify({
-    type: "linuxdo-webview",
-    probeId: Number.isInteger(probeId) && probeId > 0 ? probeId : undefined,
-    documentKey: href + ":" + String(performance.timeOrigin || 0),
-    status,
-    hasChallengeMarker,
-    hasSessionInitialization,
-    loggedIn: status === "logged-in" ? true : status === "logged-out" ? false : undefined,
-    userAgent: navigator.userAgent || ""
-  }));
-  };
-  const observer = new MutationObserver(report);
-  observer.observe(document.documentElement, { subtree: true, childList: true, attributes: true, attributeFilter: ['class', 'id', 'src', 'style', 'hidden', 'width', 'height'] });
-  window.__WZ_LINUXDO_PAGE_OBSERVER__ = observer;
-  window.__WZ_LINUXDO_SESSION_INIT_LISTENER__ = report;
-  window.__WZ_LINUXDO_REPORT_ROUTE__ = report;
-  if (!window.__WZ_LINUXDO_HISTORY_PATCHED__ && window.history) {
-    window.__WZ_LINUXDO_HISTORY_PATCHED__ = true;
-    for (const method of ['pushState', 'replaceState']) {
-      const original = window.history[method];
-      if (typeof original !== 'function') continue;
-      try {
-        window.history[method] = function() {
-          const result = original.apply(this, arguments);
-          try { window.__WZ_LINUXDO_REPORT_ROUTE__?.(); } catch {}
-          return result;
-        };
-      } catch {}
+  const THROTTLE_MS = 120;
+  let throttleTimer = null;
+  let lastReportAt = 0;
+  let stopped = false;
+  const cancelScheduled = () => {
+    if (throttleTimer !== null) {
+      clearTimeout(throttleTimer);
+      throttleTimer = null;
     }
+  };
+  const report = () => {
+    if (stopped) return;
+    cancelScheduled();
+    lastReportAt = Date.now();
+    const hasLoggedInMarker = Boolean(document.querySelector('.d-header .current-user, header .current-user, #current-user'));
+    const hasLoggedOutMarker = Boolean(document.querySelector('.d-header .login-button, header .login-button, button.login-button'));
+    const status = hasLoggedInMarker ? "logged-in" : hasLoggedOutMarker ? "logged-out" : "unknown";
+    // Embedded Turnstile widgets can remain mounted after validation.
+    const hasInterstitial = Boolean(window._cf_chl_opt && typeof window._cf_chl_opt === 'object')
+      || Boolean(document.querySelector('#challenge-form, #cf-challenge-running, #challenge-stage'));
+    const hasChallengeMarker = hasInterstitial || Array.from(document.querySelectorAll('.cf-turnstile, iframe[src^="https://challenges.cloudflare.com/"]')).some((widget) => {
+        const rect = widget.getBoundingClientRect();
+        const visibility = getComputedStyle(widget).visibility;
+        if (rect.width <= 0 || rect.height <= 0 || visibility === 'hidden' || visibility === 'collapse') return false;
+        for (let element = widget; element; element = element.parentElement) {
+          const style = getComputedStyle(element);
+          if (style.display === 'none' || style.opacity === '0' || style.contentVisibility === 'hidden') return false;
+        }
+        return true;
+      });
+    const hasSessionInitialization = isForumOrigin && window.__WZ_LINUXDO_SESSION_INITIALIZED__ === true;
+    const href = String(location.href || "");
+    const state = href + ':' + status + ':' + hasChallengeMarker + ':' + hasInterstitial + ':' + hasSessionInitialization;
+    if (state === previousState) return;
+    previousState = state;
+    window.ReactNativeWebView.postMessage(JSON.stringify({
+      type: "linuxdo-webview",
+      probeId: Number.isInteger(probeId) && probeId > 0 ? probeId : undefined,
+      documentKey: href + ":" + String(performance.timeOrigin || 0),
+      status,
+      hasChallengeMarker,
+      hasInterstitial,
+      hasSessionInitialization,
+      loggedIn: status === "logged-in" ? true : status === "logged-out" ? false : undefined,
+      userAgent: navigator.userAgent || ""
+    }));
+  };
+  const scheduleReport = () => {
+    if (stopped || window.__WZ_LINUXDO_PAGE_OBSERVER__ !== observer) return;
+    const elapsed = Date.now() - lastReportAt;
+    if (elapsed >= THROTTLE_MS) {
+      report();
+      return;
+    }
+    if (throttleTimer === null) {
+      throttleTimer = setTimeout(() => {
+        throttleTimer = null;
+        if (!stopped && window.__WZ_LINUXDO_PAGE_OBSERVER__ === observer) {
+          report();
+        }
+      }, THROTTLE_MS - elapsed);
+    }
+  };
+  const observer = new MutationObserver(scheduleReport);
+  window.__WZ_LINUXDO_PAGE_OBSERVER__ = observer;
+  window.__WZ_LINUXDO_PAGE_OBSERVER_CANCEL__ = () => {
+    stopped = true;
+    cancelScheduled();
+  };
+  observer.observe(document.documentElement, { subtree: true, childList: true, attributes: true, attributeFilter: ['class', 'id', 'src', 'style', 'hidden', 'width', 'height'] });
+  if (isForumOrigin) {
+    window.__WZ_LINUXDO_SESSION_INIT_LISTENER__ = report;
+    window.__WZ_LINUXDO_REPORT_ROUTE__ = report;
+    if (!window.__WZ_LINUXDO_HISTORY_PATCHED__ && window.history) {
+      window.__WZ_LINUXDO_HISTORY_PATCHED__ = true;
+      for (const method of ['pushState', 'replaceState']) {
+        const original = window.history[method];
+        if (typeof original !== 'function') continue;
+        try {
+          window.history[method] = function() {
+            const result = original.apply(this, arguments);
+            try { window.__WZ_LINUXDO_REPORT_ROUTE__?.(); } catch {}
+            return result;
+          };
+        } catch {}
+      }
+    }
+    window.addEventListener('wz-linuxdo-session-initialization', report);
+    window.addEventListener('popstate', report);
+    window.addEventListener('hashchange', report);
   }
-  window.addEventListener('wz-linuxdo-session-initialization', report);
-  window.addEventListener('popstate', report);
-  window.addEventListener('hashchange', report);
   report();
 })();
 true;

@@ -1,4 +1,5 @@
 import { captureDiagnosticEvents } from '../../tests/helpers/diagnosticEvents';
+import { mockUploadReceipt, mockYaohuoUploadCapability } from '../../tests/helpers/uploadReceipt';
 import { describe, expect, it, vi } from 'vitest';
 
 import type { NotificationAdapter, NotificationAdapterAccess } from './notificationAdapter';
@@ -18,6 +19,13 @@ vi.mock('@/platform/media/prepareUploadImage', () => ({
     cleanup: vi.fn()
   }))
 }));
+vi.mock('./linuxdo/imageUpload', () => ({
+  loadLinuxDoUploadRules: async () => ({ allowedExtensions: ['png'], maxImageBytes: 4 * 1024 * 1024 }),
+  prepareLinuxDoUploadImage: async (file: unknown) => ({ file, cleanup: () => undefined })
+}));
+vi.mock('@/platform/media/boundedUploadImage', () => ({
+  validateUploadArtifact: () => 128
+}));
 
 function createNotificationGateway(
   options: Omit<GatewayOptions, 'privateAccessAllowed' | 'sourceAllowed'> &
@@ -25,6 +33,20 @@ function createNotificationGateway(
 ) {
   return createProductionNotificationGateway({
     ...options,
+    readAccess: async (source) => {
+      const access = await options.readAccess(source);
+      if (!access?.fetcher) return access;
+      const fetcher = access.fetcher;
+      return {
+        ...access,
+        fetcher: async (url, init) => {
+          const response = await fetcher(url, init);
+          return init?.method === 'POST' && /\/(?:uploads\.json|api\/upload|upload\.php|uploadmt)$/.test(url)
+            ? mockUploadReceipt(response, url)
+            : response;
+        }
+      };
+    },
     privateAccessAllowed: options.privateAccessAllowed || (() => true),
     sourceAllowed: options.sourceAllowed || (() => true)
   });
@@ -1356,7 +1378,7 @@ describe('notification gateway', () => {
     ]);
 
     const yaohuoSessionExpired = vi.fn();
-    const yaohuoFetcher = vi.fn(
+    const yaohuoFetcher = vi.fn<Fetcher>(
       async () =>
         new Response(JSON.stringify({ code: 200, data: { url: 'https://img.meituan.net/yaohuo-pm.jpg' } }), {
           status: 200,
@@ -1366,7 +1388,8 @@ describe('notification gateway', () => {
     const yaohuoGateway = createNotificationGateway({
       onSessionExpired: yaohuoSessionExpired,
       readAccess: async () => ({
-        fetcher: yaohuoFetcher,
+        fetcher: (input, init) =>
+          init?.method === 'OPTIONS' ? Promise.resolve(mockYaohuoUploadCapability(input)) : yaohuoFetcher(input, init),
         identityKey: 'yaohuo:7',
         userId: '7'
       })

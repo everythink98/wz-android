@@ -111,12 +111,12 @@ export function useAppRuntime() {
     typographySettings,
     width
   );
-  const baseFetcher = useMemo(() => withLinuxDoPresence(fetch), []);
-  const networkRuntime = useNetworkProxyRuntime({ notify, baseFetcher });
+  const networkRuntime = useNetworkProxyRuntime({ notify, decorateTransport: withLinuxDoPresence });
   const {
     ensureNetworkProxyReady,
     networkProxyFetcher,
     proxyState: networkProxyState,
+    readCurrentNetworkProxyStatus,
     webViewBlockMessage: networkProxyWebViewBlockMessage
   } = networkRuntime;
   const settingsTrusted = readerStatus === 'ready';
@@ -145,13 +145,18 @@ export function useAppRuntime() {
     appActive,
     beforeRequest: ensureNetworkProxyReady,
     contentSourcesReady: settingsTrusted,
+    discourseAuthRedirect: lifecycle.discourseAuthRedirect ?? null,
     enabledSources,
     fetcher: networkProxyFetcher,
+    initialAuthDeepLinkSettled: lifecycle.initialAuthDeepLinkSettled ?? true,
     isAccountCenterFocused,
     loginNavigation: lifecycle.loginNavigation,
     notify,
     nodeSeekRecoveryThreshold: readerData.settings.nodeSeekRecoveryThreshold,
+    onInitialAuthDeepLinkSettled: lifecycle.settleInitialAuthDeepLink,
     openUser: openUserRoute,
+    proxyEnabled: networkProxyState.enabled,
+    readCurrentNetworkProxyStatus,
     ready: readerDataLoaded,
     recoveryNavigation: {
       getPublishedRoute: lifecycle.getPublishedRecoveryRoute,

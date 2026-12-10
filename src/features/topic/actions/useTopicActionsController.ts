@@ -10,13 +10,29 @@ import {
   useDiscoursePolicyState
 } from '@/platform/query/discoursePolicyCache';
 import { resolveLinuxDoUpload as fetchLinuxDoUploadUrl } from '@/sources/linuxdo/uploadUrls';
+import {
+  loadLinuxDoUploadRules,
+  prepareLinuxDoUploadImage,
+  loadYaohuoEmoji,
+  loadYaohuoMentions,
+  MAX_YAOHUO_VIDEO_UPLOAD_BYTES,
+  YAOHUO_FILE_REPLY_PATH,
+  YAOHUO_REPLY_FILE_LIMIT,
+  normalizeYaohuoVideoAsset,
+  uploadYaohuoReplyImage,
+  uploadYaohuoVideo,
+  type YaohuoReplyFile
+} from '@/sources/composerGateway';
+import { validateUploadArtifact } from '@/platform/media/boundedUploadImage';
+import { isConfirmedUploadRejection, uploadOutcomeIsUnknown } from '@/platform/network/uploadOutcome';
+import { confirmUploadRetry, confirmVideoCompatibility } from '@/ui/composer/UploadFeedback';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Alert } from 'react-native';
 import { createStardustPayments } from './stardustPayments';
 import { nodeSeekInteractionCheckKey, nodeSeekInteractionChecks } from './nodeSeekInteractionChecks';
 import {
   queryOptions,
-  skipToken,
+  focusManager,
   useMutation,
   useMutationState,
   useQuery,
@@ -49,6 +65,7 @@ import {
 } from '@/sources/yaohuo/actionRequest';
 import {
   buildDiscourseActionRequest,
+  discourseActionResponseMessage,
   discourseImageUrlFromUploadResponse,
   type DiscourseAction
 } from '@/sources/discourse/actionRequest';
@@ -72,6 +89,13 @@ import {
   runNodeSeekAction
 } from '@/sources/nodeseek/actionClient';
 import { runYaohuoAction } from '@/sources/yaohuo/actionClient';
+import { yaohuoFileBytePolicy } from '@/domain/forum/topicComposer';
+import {
+  assertReplyAttachmentFiles,
+  reclaimOrphanedReplyFiles,
+  removeReplyAttachmentFiles,
+  stageReplyAttachmentFile
+} from '../replyAttachmentFiles';
 import {
   applyBookmarkToTopic,
   applyInteractionToReplies,
@@ -90,7 +114,13 @@ import {
   discourseReactionPreview,
   type DiscourseInteractionPatch
 } from '@/domain/forum/discourseInteractions';
-import { discoursePostFields, discourseVoteReceipt } from '@/sources/discourse/model';
+import {
+  discourseLikeReceipt,
+  discoursePolls,
+  discoursePostFields,
+  discourseVoteReceipt
+} from '@/sources/discourse/model';
+import { isRecord } from '@/domain/forum/html';
 import { linuxDoBoostFromData } from '@/sources/linuxdo/boosts';
 import type { DiscoursePostPolicy } from '@/domain/forum/discoursePolicy';
 import { setLinuxDoPolicyAcceptance } from '@/sources/linuxdo/policy';
@@ -103,10 +133,11 @@ import {
   withFetchGuard,
   withRequestBeforeSend,
   type Fetcher,
-  type RequestDispatchState
+  type RequestDispatchState,
+  type UploadProgressEvent
 } from '@/platform/network/request';
 import type { ReadGateway } from '@/sources/readGateway';
-import { errorMessage } from '@/platform/network/errors';
+import { errorMessage, isCanceledRequest } from '@/platform/network/errors';
 import { canToggleDiscourseLike } from '@/sources/discourse/permissions';
 import { isDiscourseSource, isSessionSource, sourceSupportsTopicAction } from '@/domain/forum/sourceCatalog';
 import {
@@ -115,10 +146,14 @@ import {
   replyImageMarkupForSource
 } from '@/sources/imageUpload';
 import { withPickedAttachmentCopies } from '@/platform/media/pickedAttachmentCopies';
-import { isNodeImageApiKeyExpiredError, uploadNodeSeekReplyImageWithApiKey } from '@/sources/nodeimage/upload';
-import { uploadYaohuoReplyImage } from '@/sources/yaohuo/imageUpload';
+import {
+  isNodeImageApiKeyExpiredError,
+  NODEIMAGE_API_KEY_UNAVAILABLE_MESSAGE,
+  uploadNodeSeekReplyImageWithApiKey
+} from '@/sources/nodeimage/upload';
 import { currentNodeImageApiKeyGeneration } from '@/sources/nodeimage/credentials';
 import type { SessionSite, SiteSessionViewModels } from '@/domain/session/siteSessionState';
+import { yaohuoOriginalFloorUrl } from '@/domain/forum/links';
 import { nodeSeekUserIdForSession, siteSessionIdentityKey } from '@/domain/session/siteSessionState';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import {
@@ -158,7 +193,10 @@ import {
   forumQueryKeys,
   forumReplyWindowKeys,
   forumWriteReceiptKeys,
-  linuxDoPollCapabilitiesQuery
+  linuxDoPollCapabilitiesQuery,
+  linuxDoPrivateConversationTarget,
+  useUploadReceiptLock,
+  useWriteReceiptData
 } from '@/platform/query/serverState';
 import type { ForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import type { LinuxDoVerificationRequest } from '@/platform/query/readRecovery';
@@ -184,6 +222,8 @@ import {
   yaohuoFavoriteActionKey
 } from './actionHelpers';
 import { WritableSessionBlockedError, type WritableSessionTicket } from '@/domain/session/writableSessionGate';
+import { prepareForumReplySubmission } from '@/platform/query/forumReplySubmission';
+import { rememberYaohuoChoice } from '@/platform/storage/yaohuoPollChoice';
 import { readManagedCookieHeader } from '@/platform/network/managedCookies';
 import { YAOHUO_BASE_URL } from '@/sources/yaohuo/protocol';
 import { LINUXDO_BASE_URL } from '@/sources/linuxdo/protocol';
@@ -227,7 +267,11 @@ type MutationVariables = ActionCacheKeys & {
 
 type MutationInput = Omit<MutationVariables, keyof ActionCacheKeys | 'ticket' | 'source' | 'topicId'>;
 
-const NODEIMAGE_API_KEY_UNAVAILABLE_MESSAGE = 'NodeImage API Key 不可用，请到账号中心重新获取授权或手动粘贴';
+type ReplyMediaUpload = {
+  controller: AbortController;
+  phase: 'preparing' | 'picking' | 'uploading';
+};
+
 const STALE_REPLY_EDIT_MESSAGE = '回复内容或编辑权限已变化。草稿已保留，请复制需要的内容后重新打开编辑。';
 
 class HandledMutationError extends Error {
@@ -242,8 +286,13 @@ class HandledMutationError extends Error {
   }
 }
 
+function canceledRequest(error: unknown) {
+  return isCanceledRequest(error) || (error instanceof Error && error.name === 'AbortError');
+}
+
 function mutationFailure(error: unknown, outcome: HandledMutationError['outcome'] = 'failure') {
   if (error instanceof HandledMutationError) return error;
+  if (canceledRequest(error)) return new HandledMutationError(errorMessage(error), 'canceled', 'canceled');
   return new HandledMutationError(errorMessage(error), outcome, normalizeDiagnosticReason(error));
 }
 
@@ -273,12 +322,15 @@ type NodeSeekRequestOptions = {
 };
 
 type LinuxDoRequestOptions = {
+  interactionReceipt?: { key: string; accepts: (body: unknown, status?: number) => boolean };
   beforeSend?: () => void;
   dispatchState?: RequestDispatchState;
   replyDelivery?: ReplyDelivery;
   replyChangeTopicId?: string;
   replyTopic?: Topic;
   editedReply?: ReplyEditTarget;
+  signal?: AbortSignal;
+  onUploadProgress?: (event: UploadProgressEvent) => void;
 };
 
 function assertReplyChangeReceipt(receipt: ReplyWriteReceipt) {
@@ -418,6 +470,8 @@ function isLoginRequiredError(error: unknown) {
 }
 
 function topicDeleteReplyActionKey(topic: Topic, target: ReplyRefreshTarget) {
+  if (topic.source === 'yaohuo' && target.kind === 'comment-id')
+    return 'delete-reply:yaohuo:' + topic.id + ':reply-id:' + target.commentId;
   if (target.kind === 'comment-id') return `delete-reply:${topicKey(topic)}:comment-id:${target.commentId}`;
   try {
     const { topicId, replyId } = yaohuoReplyDeleteIdentity(target.deletePath, topic.id);
@@ -527,6 +581,7 @@ function replyEditTargetIsCurrent(
 
 type TopicActionsRuntime = {
   active: boolean;
+  openOriginalPage?: (url: string) => void;
   isRouteFocused?: () => boolean;
   sessionEpochs: ForumSessionEpochs;
   linuxDoUserAgent: () => string;
@@ -578,11 +633,11 @@ type PollResultApplication = {
   confirmedPoll?: TopicPoll;
   optionIds: string[];
   poll: TopicPoll;
-  preserveUnknownCounts?: boolean;
 };
 type NodeSeekPollWriteReceipt = 'sending' | 'awaiting-read';
 type TopicPollActionsInput = Pick<TopicActionsRuntime, 'topicDetail' | 'getNodeSeekUserAgent' | 'notify'> &
   TopicActionRequests & {
+    setUnknownAction(actionKey: string, unknown: boolean): void;
     selectedTopic: TopicSessionController['state']['selectedTopic'];
     executeMutation: TopicActionExecutor;
     decisionFor: TopicActionDecisionFor;
@@ -594,6 +649,7 @@ type TopicPollActionsInput = Pick<TopicActionsRuntime, 'topicDetail' | 'getNodeS
 type TopicReplyActionsInput = Pick<
   TopicActionsRuntime,
   | 'active'
+  | 'openOriginalPage'
   | 'linuxDoUserAgent'
   | 'requestAccountRecheck'
   | 'showLinuxDoVerification'
@@ -633,6 +689,7 @@ type TopicReplyActionsInput = Pick<
 function useTopicPollActions({
   topicDetail,
   selectedTopic,
+  setUnknownAction,
   getNodeSeekUserAgent,
   notify,
   executeMutation,
@@ -747,16 +804,19 @@ function useTopicPollActions({
         ...(actionTopic ? { source: actionTopic.source } : {}),
         selectedCount: optionIds.length
       });
-      if (!canVotePollOnTopic(actionTopic) || !optionIds.length) {
+      const checking =
+        isDiscourseSource(actionTopic?.source) && decisionFor({ action: 'vote', poll }).reason === 'verify';
+      if (!canVotePollOnTopic(actionTopic) || (!checking && !optionIds.length)) {
         if (!optionIds.length) notify('请选择投票选项');
         finishDiagnosticTrace(trace, 'blocked', { reason: 'not_ready' });
         return;
       }
+      const actionKey = topicPollVoteActionKey(topicKey(actionTopic), poll);
       const submit = async (isCurrent?: () => boolean) => {
         await executeMutation(actionTopic as TopicDetail, {
-          actionKey: topicPollVoteActionKey(topicKey(actionTopic), poll),
+          actionKey,
           busy: true,
-          decision: { action: 'vote', poll, targetPresent: optionIds.length > 0 },
+          decision: { action: 'vote', poll, targetPresent: checking || optionIds.length > 0 },
           trace,
           isCurrent,
           task: async (ticket) => {
@@ -776,9 +836,29 @@ function useTopicPollActions({
                   throw new HandledMutationError('当前投票信息不完整，刷新主题后再试。', 'blocked', 'not_ready');
                 }
                 const target = { postId: poll.postId, pollName: poll.name };
-                const receipt = await runLinuxDoRequest({ type: 'vote', ...target, optionIds }, trace, ticket);
-                const confirmedPoll = discourseVoteReceipt(receipt, target);
-                return { confirmedPoll, refreshFailed: !confirmedPoll };
+                if (checking) {
+                  const post = await runLinuxDoRequest({ type: 'get-post', postId: target.postId }, trace, ticket);
+                  const current =
+                    isRecord(post) && String(post.id) === target.postId && String(post.topic_id) === actionTopic.id
+                      ? discoursePolls(post)?.find(
+                          (item) =>
+                            item.name === target.pollName && (!poll.id || poll.id === poll.name || item.id === poll.id)
+                        )
+                      : undefined;
+                  if (!current) throw new Error('原站仍未确认该投票状态');
+                  return { confirmedPoll: current, refreshFailed: false };
+                }
+                let confirmedPoll: TopicPoll | undefined;
+                await runLinuxDoRequest({ type: 'vote', ...target, optionIds }, trace, ticket, {
+                  interactionReceipt: {
+                    key: actionKey,
+                    accepts: (receipt) => {
+                      confirmedPoll = discourseVoteReceipt(receipt, { ...target, pollId: poll.id, optionIds });
+                      return Boolean(confirmedPoll);
+                    }
+                  }
+                });
+                return { confirmedPoll, refreshFailed: false };
               }
               await runYaohuoRequest(
                 () =>
@@ -790,21 +870,24 @@ function useTopicPollActions({
                 trace,
                 ticket
               );
+              await rememberYaohuoChoice(ticket.identityKey, actionTopic.id, poll, optionIds).catch(() =>
+                notify('投票已提交，本机未能保存所选项。')
+              );
               return { confirmedPoll: undefined, refreshFailed: false };
             })();
             return {
               applyResult: () => {
                 const voteResult = result;
+                if (checking) setUnknownAction(actionKey, false);
                 applyPollResult({
                   actionTopic: actionTopic as TopicDetail,
                   confirmedPoll: voteResult.confirmedPoll,
                   optionIds,
-                  poll,
-                  preserveUnknownCounts: voteResult.refreshFailed
+                  poll
                 });
                 if (voteResult.refreshFailed) notify('提交成功但结果刷新失败，请手动刷新。');
               },
-              successMessage: () => (result.refreshFailed ? '' : '投票已提交')
+              successMessage: () => (checking ? '已核对原站投票状态' : result.refreshFailed ? '' : '投票已提交')
             };
           }
         });
@@ -826,10 +909,12 @@ function useTopicPollActions({
       applyPollResult,
       executeMutation,
       captureConfirmation,
+      decisionFor,
       notify,
       runLinuxDoRequest,
       runYaohuoRequest,
       selectedTopic,
+      setUnknownAction,
       topicDetail,
       writeNodeSeekPoll
     ]
@@ -911,8 +996,23 @@ function useTopicPollActions({
   return { votePoll, lockNodeSeekPoll };
 }
 
+function canDeleteTopicReply(
+  source: Source | undefined,
+  reply: Reply | undefined,
+  session: SiteSessionViewModels['yaohuo']
+) {
+  if (source !== 'yaohuo' || !reply?.commentId) return reply?.canDelete === true;
+  const userId = session.currentUser?.id;
+  return Boolean(
+    session.isLoggedIn &&
+    userId &&
+    (userId === reply.authorId || (reply.deletePath && reply.yaohuoDeleteViewerId === userId))
+  );
+}
+
 function useTopicReplyActions({
   active,
+  openOriginalPage,
   authenticatedFetcher,
   linuxDoUserAgent,
   requestAccountRecheck,
@@ -939,14 +1039,13 @@ function useTopicReplyActions({
   runYaohuoRequest
 }: TopicReplyActionsInput) {
   const {
-    state: { replyComposerIntent, replyContent, replyFace, selectedTopic },
+    state: { replyComposerIntent, replyContent, replyFace, replyFiles, replyNotifyAuthor, selectedTopic },
     commands: { composer: topicComposer, topic: topicCommands }
   } = topicSession;
   const detail = currentTopicActionTopic(topicDetail, selectedTopic);
   const editOpenScope =
     detail && isSessionSource(detail.source) ? `${topicKey(detail)}:${sessionEpochs[detail.source]}` : '';
   const pendingEditOpen = useRef<{ controller: AbortController; commentId: number } | null>(null);
-  const uncertainReplies = useRef(new Set<string>());
   useLayoutEffect(
     () => () => {
       pendingEditOpen.current?.controller.abort();
@@ -1323,6 +1422,7 @@ function useTopicReplyActions({
       const content = submittedContent;
       const face = replyFace;
       const target = floorTarget;
+      const files = isYaohuoActionTopic(actionTopic) && !target ? replyFiles : [];
       const discourseReply = isDiscourseSource(actionTopic.source);
       await executeMutation(actionTopic as TopicDetail, {
         actionKey: topicReplyActionKey(actionTopicKey),
@@ -1330,16 +1430,31 @@ function useTopicReplyActions({
         decision: { action: 'reply' },
         trace,
         task: async (ticket) => {
-          const key = JSON.stringify([
-            actionTopicKey,
-            ticket.identityKey,
-            target?.floor,
-            target?.authorId,
-            face,
-            content.trim(),
-            submittedNodeSeekPolls.map(({ localId, fingerprint }) => [localId, fingerprint])
-          ]);
-          if (uncertainReplies.current.has(key)) {
+          const replyOptions = isYaohuoActionTopic(actionTopic)
+            ? [
+                target?.floor,
+                target?.authorId,
+                face,
+                files.map(({ name, size, mimeType }) => [name, size, mimeType]),
+                !files.length && replyNotifyAuthor === true
+              ]
+            : isNodeSeekActionTopic(actionTopic)
+              ? [target?.floor, target?.author, submittedNodeSeekPolls.map(({ fingerprint }) => fingerprint)]
+              : target
+                ? [target.floor]
+                : undefined;
+          const submission = prepareForumReplySubmission(
+            queryClient,
+            ticket.source,
+            {
+              identityKey: ticket.identityKey,
+              sessionEpoch: ticket.sessionEpoch,
+              targetKey: topicReplyTargetKey(actionTopic, null)
+            },
+            content,
+            replyOptions
+          );
+          if (submission.phase === 'uncertain') {
             const confirmed =
               canConfirm() &&
               (await new Promise<boolean>((resolve) =>
@@ -1354,6 +1469,9 @@ function useTopicReplyActions({
             if (!confirmed || !acceptConfirmation())
               throw new HandledMutationError('已取消重新发送回复', 'canceled', 'canceled');
           }
+          const settleReceipt = submission.begin();
+          if (!settleReceipt)
+            throw new HandledMutationError('回复提交状态已变化，请先核对原帖。', 'blocked', 'not_ready');
           const replyDelivery: ReplyDelivery = { dispatchState: { mayHaveSent: false } };
           let sentContent = content;
           const send = async () => {
@@ -1367,12 +1485,21 @@ function useTopicReplyActions({
                     face,
                     sid: extractYaohuoSid(cookieHeader),
                     replyFloor: target?.floor,
-                    toUserId: target?.authorId
+                    toUserId: target?.authorId,
+                    notifyTopicAuthor: files.length ? undefined : replyNotifyAuthor,
+                    files
                   }),
                 trace,
                 ticket,
                 replyDelivery,
-                beforeSend
+                () => {
+                  beforeSend();
+                  if (files.length) {
+                    if (!ownsConfirmation() || getReplyComposerIntent() !== replyComposerIntent)
+                      throw new RequestCanceledError();
+                    assertReplyAttachmentFiles(files);
+                  }
+                }
               );
             }
             if (discourseReply) {
@@ -1427,11 +1554,20 @@ function useTopicReplyActions({
               throw new HandledMutationError(receipt.message, 'failure', 'invalid_response', false, true);
             }
             if (receipt.kind === 'unconfirmed') throw new Error(receipt.message);
-            uncertainReplies.current.delete(key);
+            settleReceipt('confirmed');
           } catch (error) {
-            if (replyDeliveryIsUnconfirmed(replyDelivery, error)) {
-              uncertainReplies.current.add(key);
-              const message = '回复可能已发送，草稿已保留。请先刷新原帖核对，避免重复回复。';
+            const uncertain = replyDeliveryIsUnconfirmed(replyDelivery, error);
+            if (error instanceof HandledMutationError && error.serverConfirmed) settleReceipt('confirmed');
+            else settleReceipt(uncertain ? 'uncertain' : 'failed');
+            if (uncertain) {
+              const failure = mutationFailure(error);
+              if (failure.outcome === 'canceled') throw error;
+              const message =
+                isYaohuoActionTopic(actionTopic) &&
+                files.length &&
+                (failure.reason === 'login_required' || failure.reason === 'verification_required')
+                  ? '妖火返回登录或访问验证页，回复可能已发送，草稿已保留。请先刷新原帖核对，避免重复回复。'
+                  : '回复可能已发送，草稿已保留。请先刷新原帖核对，避免重复回复。';
               if (ownsConfirmation()) notify(message);
               if (isLinuxDoCloudflareError(error)) throw error;
               throw new HandledMutationError(message, 'failure', 'unconfirmed');
@@ -1489,6 +1625,8 @@ function useTopicReplyActions({
       getReplyComposerIntent,
       replyContent,
       replyFace,
+      replyFiles,
+      replyNotifyAuthor,
       runLinuxDoRequest,
       runNodeSeekRequest,
       runYaohuoRequest,
@@ -1507,7 +1645,7 @@ function useTopicReplyActions({
         return;
       }
       const actionTopic = currentTopicActionTopic(topicDetail, selectedTopic);
-      if (!actionTopic || !reply.canDelete) {
+      if (!actionTopic || !canDeleteTopicReply(actionTopic.source, reply, siteSessionViewModels.yaohuo)) {
         notify(actionTopic ? '当前回复不能删除' : '主题尚未加载');
         finishDiagnosticTrace(trace, 'blocked', { reason: actionTopic ? 'permission_denied' : 'not_ready' });
         return;
@@ -1527,9 +1665,10 @@ function useTopicReplyActions({
         finishDiagnosticTrace(trace, 'blocked', { source: actionTopic.source, reason: 'not_ready' });
         return;
       }
-      const refreshTarget: ReplyRefreshTarget = isYaohuoActionTopic(actionTopic)
-        ? { kind: 'delete-path', deletePath: reply.deletePath! }
-        : { kind: 'comment-id', commentId: reply.commentId! };
+      const refreshTarget: ReplyRefreshTarget =
+        isYaohuoActionTopic(actionTopic) && !reply.commentId
+          ? { kind: 'delete-path', deletePath: reply.deletePath! }
+          : { kind: 'comment-id', commentId: reply.commentId! };
       const actionKey = topicDeleteReplyActionKey(actionTopic, refreshTarget);
       const targetPosition = replyCursorFor(
         queryClient.getQueryData<ReplyCache>(cacheKeys(actionTopic as TopicDetail).repliesKey),
@@ -1570,6 +1709,7 @@ function useTopicReplyActions({
                       buildYaohuoDeleteReplyRequest({
                         deletePath: reply.deletePath || '',
                         expectedTopicId: actionTopic.id,
+                        expectedReplyId: reply.commentId,
                         sid: extractYaohuoSid(cookieHeader)
                       }),
                     trace,
@@ -1615,6 +1755,7 @@ function useTopicReplyActions({
       refreshRepliesAfterWrite,
       runLinuxDoRequest,
       runYaohuoRequest,
+      siteSessionViewModels.yaohuo,
       selectedTopic,
       topicDetail
     ]
@@ -1622,21 +1763,40 @@ function useTopicReplyActions({
   const deleteReply = useCallback(
     (reply: Reply) => {
       const trace = beginDiagnosticTrace('reply', 'delete', detail ? { source: detail.source } : {});
-      if (!reply.canDelete) {
+      if (!canDeleteTopicReply(detail?.source, reply, siteSessionViewModels.yaohuo)) {
         notify('当前回复不能删除');
         finishDiagnosticTrace(trace, 'blocked', { reason: 'permission_denied' });
+        return;
+      }
+      const quote = detail?.source === 'yaohuo' ? reply.yaohuoDeleteQuote : undefined;
+      if (
+        detail?.source === 'yaohuo' &&
+        (!quote || !reply.deletePath || quote.userId !== siteSessionViewModels.yaohuo.currentUser?.id)
+      ) {
+        if (openOriginalPage) openOriginalPage(yaohuoOriginalFloorUrl(detail, reply.floor));
+        else notify('请在原站查看删除费用并确认。');
+        finishDiagnosticTrace(trace, 'blocked', { reason: 'not_ready' });
         return;
       }
       const isCurrent = captureConfirmation();
       confirmTopicAction(
         '删除回复',
-        '确认删除这条回复？',
+        quote
+          ? '删除此回复将扣除 ' +
+              quote.money +
+              ' ' +
+              quote.currency +
+              ' 和 ' +
+              quote.experience +
+              ' 经验。' +
+              (quote.attachments ? '同时删除 ' + quote.attachments + ' 个附件。' : '')
+          : '确认删除这条回复？',
         '删除',
         () => void deleteReplyConfirmed(reply, trace, isCurrent),
         () => finishDiagnosticTrace(trace, 'canceled', { reason: 'canceled' })
       );
     },
-    [captureConfirmation, deleteReplyConfirmed, detail, notify]
+    [captureConfirmation, deleteReplyConfirmed, detail, notify, openOriginalPage, siteSessionViewModels.yaohuo]
   );
   useEffect(() => {
     if (
@@ -1689,8 +1849,16 @@ function useTopicReplyActions({
   return { editReply, submitReply, deleteReply };
 }
 
+function topicReplyTargetKey(topic: Topic, edit: ReplyEditTarget | null) {
+  if (topic.source === 'linuxdo' && (edit?.isPrivateMessage ?? ('isPrivateMessage' in topic && topic.isPrivateMessage)))
+    return linuxDoPrivateConversationTarget(topic.id);
+  const key = topicKey(topic);
+  return edit ? 'topic-edit-reply:' + key + ':' + edit.commentId : 'topic-reply:' + key;
+}
+
 export function useTopicActionsController({
   active,
+  openOriginalPage,
   isRouteFocused,
   sessionEpochs,
   linuxDoUserAgent,
@@ -1764,19 +1932,16 @@ export function useTopicActionsController({
   const confirmationTopic = active && detail ? topicKey(detail) : undefined;
   const actionReceiptKey = useMemo(
     () =>
-      forumQueryKeys.topicActionReads(confirmationSource, {
-        topicKey: confirmationTopic,
-        identityKey: confirmationIdentity,
-        sessionEpoch: confirmationEpoch
-      }),
+      confirmationSource && confirmationTopic && confirmationIdentity && confirmationEpoch !== undefined
+        ? forumWriteReceiptKeys.topicActions(confirmationSource, {
+            topicKey: confirmationTopic,
+            identityKey: confirmationIdentity,
+            sessionEpoch: confirmationEpoch
+          })
+        : null,
     [confirmationSource, confirmationTopic, confirmationIdentity, confirmationEpoch]
   );
-  const { data: unknownActions } = useQuery<Record<string, true>>({
-    queryKey: actionReceiptKey,
-    queryFn: skipToken,
-    enabled: false,
-    subscribed: active
-  });
+  const unknownActions = useWriteReceiptData<Record<string, true>>(actionReceiptKey);
   const pendingNodeSeekChecks = useSyncExternalStore(
     nodeSeekInteractionChecks.subscribe,
     nodeSeekInteractionChecks.snapshot
@@ -1788,17 +1953,24 @@ export function useTopicActionsController({
             confirmationIdentity &&
             pendingNodeSeekChecks.has(nodeSeekInteractionCheckKey(confirmationIdentity, actionKey))
           )
-        : Boolean(unknownActions?.[actionKey]),
-    [confirmationIdentity, confirmationSource, pendingNodeSeekChecks, unknownActions]
+        : Boolean(
+            unknownActions?.[actionKey] ||
+            (actionReceiptKey && queryClient.getQueryData<Record<string, true>>(actionReceiptKey)?.[actionKey])
+          ),
+    [actionReceiptKey, confirmationIdentity, confirmationSource, pendingNodeSeekChecks, queryClient, unknownActions]
   );
   const setUnknownAction = useCallback(
     (actionKey: string, unknown: boolean) => {
-      queryClient.setQueryData<Record<string, true>>(actionReceiptKey, (previous) => {
+      if (!actionReceiptKey) return;
+      const previous = queryClient.getQueryData<Record<string, true>>(actionReceiptKey);
+      if (unknown) {
+        if (!previous?.[actionKey]) queryClient.setQueryData(actionReceiptKey, { ...previous, [actionKey]: true });
+      } else if (previous?.[actionKey]) {
         const next = { ...previous };
-        if (unknown) next[actionKey] = true;
-        else delete next[actionKey];
-        return next;
-      });
+        delete next[actionKey];
+        if (Object.keys(next).length) queryClient.setQueryData(actionReceiptKey, next);
+        else queryClient.removeQueries({ queryKey: actionReceiptKey, exact: true });
+      }
     },
     [actionReceiptKey, queryClient]
   );
@@ -1936,7 +2108,7 @@ export function useTopicActionsController({
           request.reply?.commentId && (request.reply.contentMarkdown || actionTopic?.source === 'linuxdo')
         );
       } else if (request.action === 'delete') {
-        objectAllowed ??= request.reply?.canDelete === true;
+        objectAllowed ??= canDeleteTopicReply(actionTopic?.source, request.reply, siteSessionViewModels.yaohuo);
         targetPresent ??= Boolean(request.reply?.commentId || request.reply?.deletePath || request.reply?.floor);
       } else if (request.action === 'like' && interactionTarget) {
         objectAllowed ??= isDiscourseSource(actionTopic?.source)
@@ -2089,18 +2261,6 @@ export function useTopicActionsController({
         serverConfirmed: true,
         ...(refreshed === false ? { reason: 'refresh_failed' } : {})
       });
-    },
-    onError: (error, variables) => {
-      const verificationRequired = isLinuxDoCloudflareError(error);
-      const failure = mutationFailure(error, verificationRequired ? 'blocked' : 'failure');
-      const credentialIsCurrent = isWritableSessionTicketCurrent(variables.ticket) && variables.isCurrent?.() !== false;
-      if (credentialIsCurrent && !verificationRequired && !(error instanceof HandledMutationError))
-        notify(failure.message);
-      finishDiagnosticTrace(variables.trace, credentialIsCurrent ? failure.outcome : 'stale', {
-        source: variables.source,
-        reason: credentialIsCurrent ? failure.reason : 'stale',
-        ...(failure.serverConfirmed ? { serverConfirmed: true } : {})
-      });
     }
   });
 
@@ -2136,8 +2296,8 @@ export function useTopicActionsController({
       const discourseBookmarkIncomplete =
         request.action === 'bookmark' &&
         isDiscourseSource(actionTopic?.source) &&
-        (actionTopic as TopicDetail).bookmarked === true &&
-        !(actionTopic as TopicDetail).bookmarkId;
+        ((actionTopic as TopicDetail).bookmarked === undefined ||
+          ((actionTopic as TopicDetail).bookmarked === true && !(actionTopic as TopicDetail).bookmarkId));
       const verify =
         Boolean(actionKey && needsActionCheck(actionKey)) ||
         discourseBookmarkIncomplete ||
@@ -2205,14 +2365,13 @@ export function useTopicActionsController({
   );
 
   const applyPollResult = useCallback(
-    ({ actionTopic, confirmedPoll, optionIds, poll, preserveUnknownCounts }: PollResultApplication) => {
+    ({ actionTopic, confirmedPoll, optionIds, poll }: PollResultApplication) => {
       const patch = {
         pollId: poll.id,
         pollName: poll.name,
         pollPostId: poll.postId,
         optionIds,
-        ...(confirmedPoll ? { confirmedPoll } : {}),
-        ...(preserveUnknownCounts ? { preserveUnknownCounts: true } : {})
+        ...(confirmedPoll ? { confirmedPoll } : {})
       };
       const { detailKey, replyKeys } = cacheKeys(actionTopic);
       queryClient.setQueryData<TopicDetail>(
@@ -2305,11 +2464,12 @@ export function useTopicActionsController({
         return false;
       }
       pendingActionReservationsRef.current.add(reservationKey);
+      let ticket: WritableSessionTicket | undefined;
       try {
         if (!isSessionSource(actionTopic.source)) {
           throw new WritableSessionBlockedError('当前来源不支持写操作', 'login_required');
         }
-        const ticket = await ensureWritableSession(actionTopic.source);
+        ticket = await ensureWritableSession(actionTopic.source);
         const keys = cacheKeys(actionTopic, ticket, variables.editTarget?.floor);
         if (variables.isCurrent?.() === false) {
           finishDiagnosticTrace(variables.trace, 'canceled', { source: actionTopic.source, reason: 'canceled' });
@@ -2344,31 +2504,26 @@ export function useTopicActionsController({
         });
         return true;
       } catch (error) {
-        if (variables.isCurrent?.() === false) {
-          finishDiagnosticTrace(variables.trace, 'canceled', { source: actionTopic.source, reason: 'canceled' });
-        } else if (error instanceof HandledMutationError) {
-          // Mutation callbacks already own diagnostics and user feedback.
-        } else if (isLinuxDoCloudflareError(error)) {
-          const isCurrent = () => ownsConfirmation() && variables.isCurrent?.() !== false;
-          const current = isCurrent();
-          finishDiagnosticTrace(variables.trace, current ? 'blocked' : 'stale', {
-            source: actionTopic.source,
-            reason: current ? 'verification_required' : 'stale'
-          });
-          if (current) showLinuxDoVerification(errorMessage(error), { kind: 'website', isCurrent });
-        } else if (error instanceof WritableSessionBlockedError) {
-          notify(error.message);
-          finishDiagnosticTrace(variables.trace, 'blocked', {
-            source: actionTopic.source,
-            reason: normalizeDiagnosticReason(error)
-          });
-        } else {
-          notify(errorMessage(error));
-          finishDiagnosticTrace(variables.trace, 'failure', {
-            source: actionTopic.source,
-            reason: normalizeDiagnosticReason(error)
-          });
-        }
+        const challenge = isLinuxDoCloudflareError(error);
+        const failure = mutationFailure(
+          error,
+          challenge || error instanceof WritableSessionBlockedError ? 'blocked' : 'failure'
+        );
+        const verificationCurrent = () => ownsConfirmation() && variables.isCurrent?.() !== false;
+        const current =
+          (!ticket || writableTicketCurrentRef.current(ticket)) &&
+          variables.isCurrent?.() !== false &&
+          (!challenge || verificationCurrent());
+        if (current && challenge)
+          showLinuxDoVerification(failure.message, { kind: 'website', isCurrent: verificationCurrent });
+        else if (current && failure.outcome !== 'canceled' && !(error instanceof HandledMutationError))
+          notify(failure.message);
+        const outcome = current || failure.outcome === 'canceled' ? failure.outcome : 'stale';
+        finishDiagnosticTrace(variables.trace, outcome, {
+          source: actionTopic.source,
+          reason: outcome === 'stale' ? 'stale' : challenge ? 'verification_required' : failure.reason,
+          ...(failure.serverConfirmed ? { serverConfirmed: true } : {})
+        });
         return false;
       } finally {
         pendingActionReservationsRef.current.delete(reservationKey);
@@ -2384,6 +2539,7 @@ export function useTopicActionsController({
       notify,
       policyContentRef,
       queryClient,
+      writableTicketCurrentRef,
       showLinuxDoVerification
     ]
   );
@@ -2513,6 +2669,9 @@ export function useTopicActionsController({
     ) => {
       assertWritableTicket(ticket);
       const draftRequest = requestFactory('');
+      const writingReply =
+        draftRequest.method === 'POST' &&
+        (draftRequest.path === '/bbs/book_re.aspx' || draftRequest.path === YAOHUO_FILE_REPLY_PATH);
       const actionUrl = new URL(draftRequest.path, YAOHUO_BASE_URL).toString();
       const cookieRead = await readManagedCookieHeader(actionUrl);
       assertWritableTicket(ticket);
@@ -2525,11 +2684,11 @@ export function useTopicActionsController({
       }
       try {
         assertWritableTicket(ticket);
-        if (draftRequest.path === '/bbs/book_re.aspx') assertReplyNotEnded();
+        if (writingReply) assertReplyNotEnded();
         const actionFetcher = withDiagnosticFetcher(trace, authenticatedFetcher);
         const assertBeforeSend = () => {
           assertWritableTicket(ticket);
-          if (draftRequest.path === '/bbs/book_re.aspx') assertReplyNotEnded();
+          if (writingReply) assertReplyNotEnded();
           beforeSend?.();
         };
         const result = await runYaohuoAction({
@@ -2552,11 +2711,12 @@ export function useTopicActionsController({
               delivery?.dispatchState
             )(input, init);
           },
-          deleteReplyCommitFetcher: withRequestBeforeSend(
-            observeReplyDelivery(actionFetcher, replyDelivery, 'GET'),
-            assertBeforeSend,
-            replyDelivery?.dispatchState
-          ),
+          deleteReplyCommitFetcher: (input, init) =>
+            withRequestBeforeSend(
+              observeReplyDelivery(actionFetcher, replyDelivery, init?.method === 'POST' ? 'POST' : 'GET'),
+              assertBeforeSend,
+              replyDelivery?.dispatchState
+            )(input, init),
           request: requestFactory(cookieRead.header)
         });
         if (result.status === 'unknown') {
@@ -2568,7 +2728,7 @@ export function useTopicActionsController({
         assertWritableTicket(ticket, true);
         return result;
       } catch (error) {
-        if (error instanceof HandledMutationError) throw error;
+        if (error instanceof HandledMutationError || canceledRequest(error)) throw error;
         if (isRawUnauthorized(error)) throw error;
         assertWritableTicket(ticket);
         const message = errorMessage(error);
@@ -2591,16 +2751,22 @@ export function useTopicActionsController({
       trace: DiagnosticTrace,
       ticket: WritableSessionTicket,
       {
+        interactionReceipt,
         beforeSend,
         dispatchState,
         replyDelivery,
         replyChangeTopicId,
         replyTopic,
-        editedReply
+        editedReply,
+        signal,
+        onUploadProgress
       }: LinuxDoRequestOptions = {}
     ) => {
       assertWritableTicket(ticket);
       beforeSend?.();
+      const delivery: ReplyDelivery | undefined =
+        replyDelivery ?? (interactionReceipt ? { dispatchState: { mayHaveSent: false } } : undefined);
+      let missingReceipt = false;
       try {
         assertWritableTicket(ticket);
         const assertBeforeSend = () => {
@@ -2612,6 +2778,7 @@ export function useTopicActionsController({
           if (scope && (scope.identityKey !== ticket.identityKey || scope.sessionEpoch !== ticket.sessionEpoch))
             throw new HandledMutationError('私信所属登录会话已变化', 'stale', 'stale');
           const options = {
+            signal,
             fetcher: withRequestBeforeSend(authenticatedFetcher, assertBeforeSend),
             linuxDoAccess: { authenticated: true, identityKey: ticket.identityKey, userAgent: linuxDoUserAgent() },
             expectPrivateMessage: editedReply?.isPrivateMessage ?? replyTopic.isPrivateMessage
@@ -2640,13 +2807,29 @@ export function useTopicActionsController({
         const result = await runLinuxDoAction({
           fetcher: (input, init) =>
             withRequestBeforeSend(
-              observeReplyDelivery(withDiagnosticFetcher(trace, authenticatedFetcher), replyDelivery),
+              observeReplyDelivery(withDiagnosticFetcher(trace, authenticatedFetcher), delivery),
               assertBeforeSend,
-              init?.method && init.method !== 'GET' ? (dispatchState ?? replyDelivery?.dispatchState) : undefined
+              init?.method && init.method !== 'GET' ? (dispatchState ?? delivery?.dispatchState) : undefined
             )(input, init),
           request: buildDiscourseActionRequest(action),
+          signal,
+          onUploadProgress,
           userAgent: linuxDoUserAgent()
         });
+        if (
+          ['set-like', 'set-bookmark', 'vote'].includes(action.type) &&
+          isRecord(result) &&
+          (result.success === false || result.failed === true || (Array.isArray(result.errors) && result.errors.length))
+        ) {
+          assertWritableTicket(ticket);
+          const message = discourseActionResponseMessage(result, '原站拒绝了这次操作');
+          if (interactionReceipt) notify(message);
+          throw new HandledMutationError(message, 'failure', 'site_notice', false, true);
+        }
+        if (interactionReceipt && !interactionReceipt.accepts(result, delivery?.status)) {
+          missingReceipt = true;
+          throw new Error('原站未确认这次操作');
+        }
         const receipt = action.type === 'reply' ? discourseReplyReceipt(result, String(action.topicId)) : undefined;
         if (replyChangeTopicId && (action.type === 'edit-post' || action.type === 'delete-post')) {
           assertReplyChangeReceipt(
@@ -2659,16 +2842,31 @@ export function useTopicActionsController({
         }
         const serverConfirmed = receipt
           ? receipt.kind === 'confirmed' || receipt.kind === 'enqueued'
-          : !['toggle-reaction', 'set-like', 'create-boost'].includes(action.type);
+          : Boolean(interactionReceipt) ||
+            !['toggle-reaction', 'set-like', 'create-boost', 'get-post'].includes(action.type);
         markDiagnosticStage(trace, 'transport', {
           source: 'linuxdo',
           state: serverConfirmed ? 'confirmed' : 'body-ready',
           ...(serverConfirmed ? { serverConfirmed: true } : {})
         });
-        assertWritableTicket(ticket, receipt ? serverConfirmed : true);
+        assertWritableTicket(ticket, action.type !== 'get-post' && (receipt ? serverConfirmed : true));
         return result ?? true;
       } catch (error) {
-        if (error instanceof HandledMutationError) throw error;
+        if (signal?.aborted || canceledRequest(error)) throw new RequestCanceledError();
+        if (error instanceof HandledMutationError || isConfirmedUploadRejection(error)) throw error;
+        if (
+          interactionReceipt &&
+          delivery &&
+          !(isRecord(error) && error.serverRejected === true) &&
+          (missingReceipt || replyDeliveryIsUnconfirmed(delivery, error))
+        ) {
+          assertWritableTicket(ticket);
+          setUnknownAction(interactionReceipt.key, true);
+          if (isLinuxDoCloudflareError(error)) throw error;
+          const message = '操作结果待核对。再次点击可读取原站状态。';
+          notify(message);
+          throw new HandledMutationError(message, 'failure', 'unconfirmed');
+        }
         if (isRawUnauthorized(error) || errorRequiresAccountRecheck(error) || isLinuxDoCloudflareError(error))
           throw error;
         const message = errorMessage(error);
@@ -2686,7 +2884,7 @@ export function useTopicActionsController({
         );
       }
     },
-    [assertWritableTicket, authenticatedFetcher, linuxDoUserAgent, notify, showLinuxDoVerification]
+    [assertWritableTicket, authenticatedFetcher, linuxDoUserAgent, notify, setUnknownAction, showLinuxDoVerification]
   );
 
   const updateInteraction = useCallback(
@@ -3073,8 +3271,17 @@ export function useTopicActionsController({
               throw new HandledMutationError('当前内容不允许此操作', 'blocked', 'permission_denied');
           };
           try {
-            const result = await runLinuxDoRequest(request, trace, ticket, { beforeSend: checkTarget, dispatchState });
-            if (intent.kind === 'reaction') {
+            const delivery: ReplyDelivery = { dispatchState };
+            const result = await runLinuxDoRequest(request, trace, ticket, {
+              beforeSend: checkTarget,
+              dispatchState,
+              ...(request.type === 'set-like' ? { replyDelivery: delivery } : {})
+            });
+            if (request.type === 'set-like') {
+              const receipt = discourseLikeReceipt(result, postId, request.active, delivery.status);
+              if (!receipt) throw new Error('点赞返回内容不完整');
+              resultPatch = receipt;
+            } else if (intent.kind === 'reaction') {
               const fields = discoursePostFields(result);
               if (
                 !fields ||
@@ -3238,162 +3445,459 @@ export function useTopicActionsController({
     [captureConfirmation, mutateLinuxDoPost]
   );
 
-  const uploadReplyImageMarkup = useCallback(async () => {
-    const actionTopic = currentTopicActionTopic(topicDetail, selectedTopic);
-    const trace = beginDiagnosticTrace('reply', 'image-upload', actionTopic ? { source: actionTopic.source } : {});
-    if (replyComposerIntentRef.current.kind === 'closed') {
-      finishDiagnosticTrace(trace, 'blocked', { reason: 'not_ready' });
+  const replyDismissal = topicComposer.dismissal;
+  const replyUpload = useRef<ReplyMediaUpload | null>(null);
+  const [replyUploadProgress, setReplyUploadProgress] = useState<UploadProgressEvent>();
+  const [replyFilePickerPending, setReplyFilePickerPending] = useState(false);
+  const cancelReplyUpload = useCallback(() => replyUpload.current?.controller.abort(), []);
+  useLayoutEffect(
+    () => cancelReplyUpload,
+    [cancelReplyUpload, replyComposerIntent, selectedTopic?.id, selectedTopic?.source]
+  );
+  useEffect(
+    () =>
+      focusManager.subscribe((focused) => {
+        if (!focused && replyUpload.current?.phase !== 'picking') cancelReplyUpload();
+      }),
+    [cancelReplyUpload]
+  );
+  useEffect(() => {
+    const pickerOwnsFocus = replyUpload.current?.phase === 'picking' && isRouteFocused?.() !== false;
+    if (!active && !pickerOwnsFocus) cancelReplyUpload();
+  }, [active, cancelReplyUpload, isRouteFocused]);
+  const replyUploadUncertain = useUploadReceiptLock(
+    detail && isSessionSource(detail.source)
+      ? forumWriteReceiptKeys.uploadUncertain(detail.source, {
+          identityKey: siteSessionIdentityKey(siteSessionViewModels[detail.source]),
+          sessionEpoch: sessionEpochs[detail.source],
+          targetKey: topicReplyTargetKey(
+            detail,
+            replyComposerIntent.kind === 'edit' ? replyComposerIntent.target : null
+          )
+        })
+      : null
+  );
+  const replyFiles = topicSession.state.replyFiles;
+  const stagedFiles = useRef(replyFiles);
+  useEffect(() => {
+    if (selectedTopic?.source === 'yaohuo') reclaimOrphanedReplyFiles();
+  }, [selectedTopic?.source]);
+  useEffect(() => {
+    const retained = new Set(replyFiles.map((file) => file.uri));
+    const removed = stagedFiles.current.filter((file) => !retained.has(file.uri));
+    if (removed.length) removeReplyAttachmentFiles(removed);
+    stagedFiles.current = replyFiles;
+  }, [replyFiles]);
+  useEffect(
+    () => () => {
+      if (stagedFiles.current.length) removeReplyAttachmentFiles(stagedFiles.current);
+    },
+    []
+  );
+  const pickReplyFiles = useCallback(async () => {
+    const intent = replyComposerIntentRef.current;
+    if (
+      !active ||
+      actionBusy ||
+      replyUpload.current ||
+      replyDismissal.isClosing() ||
+      intent.kind !== 'new' ||
+      detail?.source !== 'yaohuo'
+    )
+      return;
+    const maxFiles = YAOHUO_REPLY_FILE_LIMIT - replyFiles.length;
+    if (maxFiles <= 0) {
+      notify('妖火文件回复最多选择 9 个附件');
       return;
     }
-    const editTarget = replyComposerIntent.kind === 'edit' ? replyComposerIntent.target : null;
-    if (!actionTopic || (!editTarget && !canSubmitReplyToTopic(actionTopic))) {
-      finishDiagnosticTrace(trace, 'blocked', { reason: 'not_ready' });
-      return;
-    }
-    if (!sourceSupportsTopicAction(actionTopic.source, 'upload')) {
-      notify('当前来源暂不支持上传图片');
-      finishDiagnosticTrace(trace, 'blocked', { source: actionTopic.source, reason: 'unsupported' });
-      return;
-    }
-    const actionTopicKey = topicKey(actionTopic);
-    let uploadedMarkup = '';
-    await executeMutation(actionTopic as TopicDetail, {
-      actionKey: `${topicReplyActionKey(actionTopicKey)}:image`,
-      busy: true,
-      decision: {
-        action: 'upload',
-        reply: editTarget ? topicReplies.find((reply) => reply.commentId === editTarget.commentId) : undefined,
-        objectAllowed: Boolean(editTarget) || canSubmitReplyToTopic(actionTopic)
-      },
-      ...(editTarget ? { editTarget } : {}),
-      trace,
-      task: async (ticket) => {
-        const editRepliesKey = editTarget ? cacheKeys(actionTopic as TopicDetail, ticket).repliesKey : null;
-        const assertCurrentEditTarget = (serverConfirmed = false) => {
-          if (
-            !editTarget ||
-            !editRepliesKey ||
-            replyEditTargetIsCurrent(
-              editTarget,
-              ticket,
-              actionTopic.source,
-              actionTopic.id,
-              queryClient.getQueryData<ReplyCache>(editRepliesKey)
-            )
-          ) {
-            return;
-          }
-          detachReplyEdit(editTarget);
-          notify(STALE_REPLY_EDIT_MESSAGE);
-          throw new HandledMutationError(STALE_REPLY_EDIT_MESSAGE, 'blocked', 'permission_denied', serverConfirmed);
-        };
+    const controller = new AbortController();
+    const operation: ReplyMediaUpload = { controller, phase: 'preparing' };
+    replyUpload.current = operation;
+    setReplyFilePickerPending(true);
+    const copies: YaohuoReplyFile[] = [];
+    let accepted = false;
+    try {
+      const ticket = await ensureWritableSession('yaohuo');
+      const assertPickerOwner = () => {
+        if (
+          controller.signal.aborted ||
+          !focusManager.isFocused() ||
+          isRouteFocused?.() === false ||
+          replyDismissal.isClosing() ||
+          replyComposerIntentRef.current !== intent
+        )
+          throw new RequestCanceledError();
         assertWritableTicket(ticket);
-        let nodeSeekApiKey: string | null = null;
-        let nodeImageGeneration: number | undefined;
-        if (isNodeSeekActionTopic(actionTopic)) {
-          nodeSeekApiKey = await ensureNodeImageApiKey();
-          assertWritableTicket(ticket);
-          assertCurrentEditTarget();
-          nodeImageGeneration = currentNodeImageApiKeyGeneration();
-          if (!nodeSeekApiKey) {
-            notify(NODEIMAGE_API_KEY_UNAVAILABLE_MESSAGE);
-            throw new HandledMutationError(NODEIMAGE_API_KEY_UNAVAILABLE_MESSAGE, 'blocked', 'missing_credential');
+      };
+      assertPickerOwner();
+      let selectionError = '';
+      operation.phase = 'picking';
+      await withPickedAttachmentCopies(
+        {
+          type: '*/*',
+          signal: controller.signal,
+          multiple: true,
+          ...yaohuoFileBytePolicy,
+          maxFiles,
+          maxFilesMessage: '妖火文件回复最多选择 9 个附件'
+        },
+        async (result) => {
+          operation.phase = 'preparing';
+          if (result.canceled) return;
+          if (result.assets.length > maxFiles) throw new Error('妖火文件回复最多选择 9 个附件');
+          for (const asset of result.assets) {
+            assertPickerOwner();
+            try {
+              copies.push(await stageReplyAttachmentFile(asset));
+            } catch (error) {
+              selectionError ||= errorMessage(error);
+            }
           }
         }
-        return withPickedAttachmentCopies(
-          { type: 'image/*', maxFiles: 1, maxBytes: MAX_REPLY_IMAGE_UPLOAD_BYTES },
-          async (picked) => {
+      );
+      assertPickerOwner();
+      if (copies.length) {
+        const next = [...stagedFiles.current, ...copies];
+        accepted = topicComposer.changeFiles(next);
+        if (accepted) stagedFiles.current = next;
+      }
+      if (selectionError) notify(selectionError);
+    } catch (error) {
+      if (!controller.signal.aborted && !(error instanceof RequestCanceledError)) notify(errorMessage(error));
+    } finally {
+      if (!accepted && copies.length) removeReplyAttachmentFiles(copies);
+      if (replyUpload.current === operation) {
+        replyUpload.current = null;
+        setReplyFilePickerPending(false);
+      }
+    }
+  }, [
+    active,
+    actionBusy,
+    detail?.source,
+    replyFiles,
+    notify,
+    ensureWritableSession,
+    isRouteFocused,
+    replyComposerIntentRef,
+    assertWritableTicket,
+    topicComposer,
+    replyDismissal
+  ]);
+
+  const uploadReplyMediaMarkup = useCallback(
+    async (kind: 'image' | 'video') => {
+      const actionTopic = currentTopicActionTopic(topicDetail, selectedTopic);
+      const trace = beginDiagnosticTrace('reply', 'image-upload', actionTopic ? { source: actionTopic.source } : {});
+      const intent = replyComposerIntentRef.current;
+      if (intent.kind === 'closed' || replyDismissal.isClosing()) {
+        finishDiagnosticTrace(trace, 'blocked', { reason: 'not_ready' });
+        return;
+      }
+      const editTarget = intent.kind === 'edit' ? intent.target : null;
+      if (!actionTopic || (!editTarget && !canSubmitReplyToTopic(actionTopic))) {
+        finishDiagnosticTrace(trace, 'blocked', { reason: 'not_ready' });
+        return;
+      }
+      if (
+        !sourceSupportsTopicAction(actionTopic.source, 'upload') ||
+        (kind === 'video' && actionTopic.source !== 'yaohuo')
+      ) {
+        notify('当前来源暂不支持所选媒体上传');
+        finishDiagnosticTrace(trace, 'blocked', { source: actionTopic.source, reason: 'unsupported' });
+        return;
+      }
+      if (replyUpload.current) {
+        finishDiagnosticTrace(trace, 'blocked', { source: actionTopic.source, reason: 'busy' });
+        return;
+      }
+      const controller = new AbortController();
+      const operation: ReplyMediaUpload = { controller, phase: 'preparing' };
+      replyUpload.current = operation;
+      const signal = controller.signal;
+      const isCurrent = () =>
+        !signal.aborted &&
+        !replyDismissal.isClosing() &&
+        replyComposerIntentRef.current === intent &&
+        isRouteFocused?.() !== false;
+      const reportProgress = (progress: UploadProgressEvent) => {
+        if (replyUpload.current === operation && !signal.aborted) setReplyUploadProgress(progress);
+      };
+      const actionTopicKey = topicKey(actionTopic);
+      let uploadedMarkup = '';
+      try {
+        await executeMutation(actionTopic as TopicDetail, {
+          actionKey: `${topicReplyActionKey(actionTopicKey)}:${kind}`,
+          busy: true,
+          decision: {
+            action: 'upload',
+            reply: editTarget ? topicReplies.find((reply) => reply.commentId === editTarget.commentId) : undefined,
+            objectAllowed: Boolean(editTarget) || canSubmitReplyToTopic(actionTopic)
+          },
+          ...(editTarget ? { editTarget } : {}),
+          trace,
+          isCurrent,
+          task: async (ticket) => {
+            const dispatchState: RequestDispatchState = { mayHaveSent: false };
+            const receiptKey = forumWriteReceiptKeys.uploadUncertain(ticket.source, {
+              identityKey: ticket.identityKey,
+              sessionEpoch: ticket.sessionEpoch,
+              targetKey: topicReplyTargetKey(actionTopic, editTarget)
+            });
+            const bed = queryClient.getQueryData(receiptKey)
+              ? await confirmUploadRetry(actionTopic.source === 'yaohuo' && kind === 'image', signal)
+              : 'auto';
+            if (!bed) throw new HandledMutationError('已取消上传', 'canceled', 'canceled');
+            if (signal.aborted) throw new RequestCanceledError();
+            const editRepliesKey = editTarget ? cacheKeys(actionTopic as TopicDetail, ticket).repliesKey : null;
+            const assertCurrentEditTarget = (serverConfirmed = false) => {
+              if (
+                !editTarget ||
+                !editRepliesKey ||
+                replyEditTargetIsCurrent(
+                  editTarget,
+                  ticket,
+                  actionTopic.source,
+                  actionTopic.id,
+                  queryClient.getQueryData<ReplyCache>(editRepliesKey)
+                )
+              ) {
+                return;
+              }
+              detachReplyEdit(editTarget);
+              notify(STALE_REPLY_EDIT_MESSAGE);
+              throw new HandledMutationError(STALE_REPLY_EDIT_MESSAGE, 'blocked', 'permission_denied', serverConfirmed);
+            };
             assertWritableTicket(ticket);
-            if (!editTarget) assertReplyNotEnded();
-            assertCurrentEditTarget();
-            if (picked.canceled || !picked.assets?.[0]) {
-              throw new HandledMutationError('已取消选择', 'canceled', 'canceled');
-            }
-            const file = normalizeReplyImageAsset(picked.assets[0]);
-            let imageUrl = '';
-            if (isDiscourseSource(actionTopic.source)) {
-              const result = await runLinuxDoRequest(
-                {
-                  type: 'upload',
-                  file,
-                  privateMessage: editTarget?.isPrivateMessage ?? actionTopic.isPrivateMessage
-                },
-                trace,
-                ticket,
-                {
-                  replyTopic: actionTopic,
-                  ...(editTarget ? { editedReply: editTarget } : {}),
-                  beforeSend: () => {
-                    if (!editTarget) assertReplyNotEnded();
-                    assertCurrentEditTarget();
-                  }
-                }
-              );
-              imageUrl = discourseImageUrlFromUploadResponse(result, LINUXDO_BASE_URL, 'linux.do');
-            } else if (isYaohuoActionTopic(actionTopic)) {
-              imageUrl = await uploadYaohuoReplyImage({
-                fetcher: withRequestBeforeSend(withDiagnosticFetcher(trace, fetcher), () => {
-                  assertWritableTicket(ticket);
-                  assertCurrentEditTarget();
-                  assertReplyNotEnded();
-                }),
-                file
-              });
-            } else if (isNodeSeekActionTopic(actionTopic)) {
-              try {
-                imageUrl = await uploadNodeSeekReplyImageWithApiKey({
-                  ensureApiKey: async () => nodeSeekApiKey,
-                  fetcher: withRequestBeforeSend(withDiagnosticFetcher(trace, authenticatedFetcher), () => {
-                    assertWritableTicket(ticket);
-                    assertCurrentEditTarget();
-                    if (nodeImageGeneration !== currentNodeImageApiKeyGeneration()) {
-                      throw new HandledMutationError('NodeImage 凭据已变化', 'stale', 'stale');
-                    }
-                  }),
-                  file
-                });
-              } catch (error) {
-                if (!isNodeImageApiKeyExpiredError(error)) {
-                  throw error;
-                }
+            let nodeSeekApiKey: string | null = null;
+            let nodeImageGeneration: number | undefined;
+            if (isNodeSeekActionTopic(actionTopic)) {
+              nodeSeekApiKey = await ensureNodeImageApiKey();
+              if (!isCurrent()) throw new RequestCanceledError();
+              assertWritableTicket(ticket);
+              assertCurrentEditTarget();
+              nodeImageGeneration = currentNodeImageApiKeyGeneration();
+              if (!nodeSeekApiKey) {
                 notify(NODEIMAGE_API_KEY_UNAVAILABLE_MESSAGE);
                 throw new HandledMutationError(NODEIMAGE_API_KEY_UNAVAILABLE_MESSAGE, 'blocked', 'missing_credential');
               }
-              if (nodeImageGeneration !== currentNodeImageApiKeyGeneration()) {
-                throw new HandledMutationError('NodeImage 凭据已变化', 'stale', 'stale', true);
-              }
             }
-            assertWritableTicket(ticket, Boolean(imageUrl));
-            assertCurrentEditTarget(Boolean(imageUrl));
-            if (!imageUrl) throw new HandledMutationError('图片上传结果不正确', 'failure', 'invalid_response');
-            return {
-              applyResult: () => {
-                uploadedMarkup = replyImageMarkupForSource(actionTopic.source, imageUrl, file.name);
+            if (!isCurrent() || !focusManager.isFocused()) throw new RequestCanceledError();
+            operation.phase = 'picking';
+            return withPickedAttachmentCopies(
+              {
+                type: kind === 'video' ? 'video/*' : 'image/*',
+                signal,
+                maxFiles: 1,
+                maxBytes: kind === 'video' ? MAX_YAOHUO_VIDEO_UPLOAD_BYTES : MAX_REPLY_IMAGE_UPLOAD_BYTES
               },
-              successMessage: '图片已插入'
-            };
+              async (picked) => {
+                operation.phase = 'uploading';
+                if (!isCurrent()) throw new RequestCanceledError();
+                assertWritableTicket(ticket);
+                if (!editTarget) assertReplyNotEnded();
+                assertCurrentEditTarget();
+                if (picked.canceled || !picked.assets?.[0]) {
+                  throw new HandledMutationError('已取消选择', 'canceled', 'canceled');
+                }
+                const file =
+                  kind === 'video'
+                    ? normalizeYaohuoVideoAsset(picked.assets[0])
+                    : normalizeReplyImageAsset(picked.assets[0]);
+                let imageUrl = '';
+                const markUncertain = (error?: unknown) => {
+                  if (uploadOutcomeIsUnknown(dispatchState, error) && isWritableSessionTicketCurrent(ticket))
+                    queryClient.setQueryData(receiptKey, true);
+                };
+                signal.addEventListener('abort', markUncertain, { once: true });
+                const assertUploadOwner = () => {
+                  if (!isCurrent() || !focusManager.isFocused()) throw new RequestCanceledError();
+                  assertWritableTicket(ticket);
+                  assertCurrentEditTarget();
+                  if (!editTarget) assertReplyNotEnded();
+                };
+                try {
+                  if (kind === 'video' && !(await confirmVideoCompatibility(file.name, signal)))
+                    throw new HandledMutationError('已取消上传', 'canceled', 'canceled');
+                  assertUploadOwner();
+                  if (isDiscourseSource(actionTopic.source)) {
+                    reportProgress({ phase: 'preparing', indeterminate: true });
+                    const rules = await loadLinuxDoUploadRules({
+                      fetcher: withRequestBeforeSend(
+                        withDiagnosticFetcher(trace, authenticatedFetcher),
+                        assertUploadOwner
+                      ),
+                      userAgent: linuxDoUserAgent(),
+                      expectedIdentityKey: ticket.identityKey,
+                      sessionEpoch: ticket.sessionEpoch,
+                      signal
+                    });
+                    assertUploadOwner();
+                    const prepared = await prepareLinuxDoUploadImage(file, rules, signal);
+                    try {
+                      validateUploadArtifact(prepared.file, rules.maxImageBytes, rules);
+                      const result = await runLinuxDoRequest(
+                        {
+                          type: 'upload',
+                          file: prepared.file,
+                          privateMessage: editTarget?.isPrivateMessage ?? actionTopic.isPrivateMessage
+                        },
+                        trace,
+                        ticket,
+                        {
+                          replyTopic: actionTopic,
+                          ...(editTarget ? { editedReply: editTarget } : {}),
+                          beforeSend: assertUploadOwner,
+                          signal,
+                          dispatchState,
+                          onUploadProgress: reportProgress
+                        }
+                      );
+                      imageUrl = discourseImageUrlFromUploadResponse(result, LINUXDO_BASE_URL, 'linux.do');
+                    } finally {
+                      prepared.cleanup();
+                    }
+                  } else if (isYaohuoActionTopic(actionTopic)) {
+                    const upload = kind === 'video' ? uploadYaohuoVideo : uploadYaohuoReplyImage;
+                    imageUrl = await upload({
+                      fetcher: (input, init) =>
+                        withRequestBeforeSend(
+                          withDiagnosticFetcher(trace, fetcher),
+                          assertUploadOwner,
+                          init?.method === 'POST' ? dispatchState : undefined
+                        )(input, init),
+                      file,
+                      bed,
+                      signal,
+                      onProgress: reportProgress
+                    });
+                  } else if (isNodeSeekActionTopic(actionTopic)) {
+                    imageUrl = await uploadNodeSeekReplyImageWithApiKey({
+                      ensureApiKey: async () => nodeSeekApiKey,
+                      fetcher: withRequestBeforeSend(
+                        withDiagnosticFetcher(trace, authenticatedFetcher),
+                        () => {
+                          assertUploadOwner();
+                          if (nodeImageGeneration !== currentNodeImageApiKeyGeneration()) {
+                            throw new HandledMutationError('NodeImage 凭据已变化', 'stale', 'stale');
+                          }
+                        },
+                        dispatchState
+                      ),
+                      file,
+                      signal,
+                      onProgress: reportProgress
+                    });
+                    if (nodeImageGeneration !== currentNodeImageApiKeyGeneration()) {
+                      throw new HandledMutationError('NodeImage 凭据已变化', 'stale', 'stale', true);
+                    }
+                  }
+                  if (!isCurrent()) {
+                    if (!signal.aborted && imageUrl) markUncertain();
+                    throw new RequestCanceledError();
+                  }
+                  assertWritableTicket(ticket, Boolean(imageUrl));
+                  assertCurrentEditTarget(Boolean(imageUrl));
+                  if (!imageUrl) throw Object.assign(new Error('图片上传结果不正确'), { reason: 'invalid_response' });
+                  return {
+                    applyResult: () => {
+                      uploadedMarkup =
+                        kind === 'video'
+                          ? `[movie]${imageUrl}[/movie]`
+                          : replyImageMarkupForSource(actionTopic.source, imageUrl, file.name);
+                      if (queryClient.getQueryData(receiptKey)) queryClient.setQueryData(receiptKey, false);
+                    },
+                    successMessage: kind === 'video' ? '视频已上传' : '图片已插入'
+                  };
+                } catch (error) {
+                  if (!signal.aborted && !imageUrl) markUncertain(error);
+                  if (signal.aborted) throw new RequestCanceledError();
+                  if (isNodeImageApiKeyExpiredError(error)) {
+                    const message = errorMessage(error);
+                    notify(message);
+                    throw new HandledMutationError(message, 'blocked', 'missing_credential');
+                  }
+                  throw error;
+                } finally {
+                  signal.removeEventListener('abort', markUncertain);
+                }
+              }
+            );
           }
-        );
+        });
+        return isCurrent() ? uploadedMarkup || undefined : undefined;
+      } finally {
+        if (!isCurrent()) controller.abort();
+        if (replyUpload.current === operation) {
+          replyUpload.current = null;
+          setReplyUploadProgress(undefined);
+        }
       }
-    });
-    return uploadedMarkup || undefined;
-  }, [
-    assertReplyNotEnded,
-    cacheKeys,
-    detachReplyEdit,
-    ensureNodeImageApiKey,
-    executeMutation,
-    authenticatedFetcher,
-    fetcher,
-    notify,
-    queryClient,
-    replyComposerIntent,
-    replyComposerIntentRef,
-    runLinuxDoRequest,
-    selectedTopic,
-    topicDetail,
-    topicReplies
-  ]);
+    },
+    [
+      assertReplyNotEnded,
+      cacheKeys,
+      detachReplyEdit,
+      ensureNodeImageApiKey,
+      executeMutation,
+      authenticatedFetcher,
+      fetcher,
+      linuxDoUserAgent,
+      isWritableSessionTicketCurrent,
+      isRouteFocused,
+      notify,
+      queryClient,
+      replyComposerIntentRef,
+      replyDismissal,
+      runLinuxDoRequest,
+      selectedTopic,
+      topicDetail,
+      topicReplies
+    ]
+  );
+
+  const uploadReplyImageMarkup = useCallback(() => uploadReplyMediaMarkup('image'), [uploadReplyMediaMarkup]);
+  const uploadReplyVideoMarkup = useCallback(() => uploadReplyMediaMarkup('video'), [uploadReplyMediaMarkup]);
+  const loadReplyEmoji = useCallback(
+    (category: string, signal?: AbortSignal) => loadYaohuoEmoji(category, fetcher, signal),
+    [fetcher]
+  );
+  const searchReplyMentions = useCallback(
+    async (query: string, signal?: AbortSignal) => {
+      const ticket = await ensureWritableSession('yaohuo');
+      const mentionFetcher =
+        actionSource === 'yaohuo' ? authenticatedFetcher : rejectUnauthorizedResponse('yaohuo', fetcher);
+      try {
+        const result = await loadYaohuoMentions(
+          query,
+          withRequestBeforeSend(mentionFetcher, () => assertWritableTicket(ticket)),
+          signal
+        );
+        assertWritableTicket(ticket);
+        return result;
+      } catch (error) {
+        if (
+          !signal?.aborted &&
+          isRawUnauthorized(error) &&
+          activeRef.current &&
+          writableTicketCurrentRef.current(ticket)
+        ) {
+          onSessionExpired('yaohuo', ticket.sessionEpoch);
+        }
+        throw error;
+      }
+    },
+    [
+      actionSource,
+      activeRef,
+      assertWritableTicket,
+      authenticatedFetcher,
+      ensureWritableSession,
+      fetcher,
+      onSessionExpired,
+      writableTicketCurrentRef
+    ]
+  );
 
   const uploadReplyImage = useCallback(async () => {
     const revision = topicComposer.getDraftRevision();
@@ -3416,13 +3920,14 @@ export function useTopicActionsController({
       }
       const target = [topicDetail, ...topicReplies].find((item) => item?.commentId === commentId);
       if (isDiscourseSource(actionTopic.source)) {
-        if (type !== 'like' || !canToggleDiscourseLike(target)) {
+        const actionKey = topicActionStateKey({ topicKey: topicKey(actionTopic), targetId: commentId, action: 'like' });
+        const checking = needsActionCheck(actionKey);
+        if (type !== 'like' || (!checking && !canToggleDiscourseLike(target))) {
           notify(type === 'like' ? '当前帖子不能点赞' : '当前来源暂不支持此操作');
           finishDiagnosticTrace(trace, 'blocked', { source: actionTopic.source, reason: 'unsupported' });
           return;
         }
         const desired = !Boolean(target?.liked);
-        const actionKey = topicActionStateKey({ topicKey: topicKey(actionTopic), targetId: commentId, action: 'like' });
         const patch = {
           commentId,
           type: 'like' as const,
@@ -3436,26 +3941,64 @@ export function useTopicActionsController({
             action: 'like',
             actionKey,
             interaction: 'like',
-            objectAllowed: canToggleDiscourseLike(target),
+            objectAllowed: checking || canToggleDiscourseLike(target),
             target: target || undefined,
             targetPresent: Boolean(commentId)
           },
           trace,
-          applyOptimistic: () => updateInteraction(actionTopic as TopicDetail, patch),
+          applyOptimistic: checking ? undefined : () => updateInteraction(actionTopic as TopicDetail, patch),
 
           task: async (ticket) => {
-            await runLinuxDoRequest(
+            if (checking) {
+              const result = await runLinuxDoRequest({ type: 'get-post', postId: commentId }, trace, ticket);
+              const post = discoursePostFields(result);
+              if (
+                !isRecord(result) ||
+                String(result.topic_id) !== actionTopic.id ||
+                post?.commentId !== commentId ||
+                post.liked === undefined
+              )
+                throw new Error('原站仍未确认该帖子的点赞状态');
+              return {
+                applyResult: () => {
+                  setUnknownAction(actionKey, false);
+                  updateInteraction(actionTopic as TopicDetail, {
+                    ...patch,
+                    confirmed: { active: post.liked, count: post.likeCount }
+                  });
+                },
+                successMessage: '已核对原站点赞状态'
+              };
+            }
+            const result = await runLinuxDoRequest(
               {
                 type: 'set-like',
                 postId: commentId,
                 active: desired
               },
               trace,
-              ticket
+              ticket,
+              {
+                interactionReceipt: {
+                  key: actionKey,
+                  accepts: (body, status) => {
+                    return Boolean(discourseLikeReceipt(body, commentId, desired, status));
+                  }
+                }
+              }
             );
+            const count = discoursePostFields(result)?.likeCount;
             return {
               applyResult: () => {
-                void updateInteraction(actionTopic as TopicDetail, patch);
+                void updateInteraction(
+                  actionTopic as TopicDetail,
+                  count === undefined
+                    ? patch
+                    : {
+                        ...patch,
+                        confirmed: { active: desired, count }
+                      }
+                );
               },
               successMessage: desired ? '点赞已提交' : '已取消点赞'
             };
@@ -3549,6 +4092,7 @@ export function useTopicActionsController({
       topicDetail,
       topicReplies,
       needsActionCheck,
+      setUnknownAction,
       updateInteraction
     ]
   );
@@ -3562,7 +4106,7 @@ export function useTopicActionsController({
     }
     const actionDetail = actionTopic as TopicDetail;
     const actionKey = yaohuoFavoriteActionKey(topicKey(actionTopic));
-    const checking = actionDetail.bookmarked === undefined || Boolean(unknownActions?.[actionKey]);
+    const checking = actionDetail.bookmarked === undefined || needsActionCheck(actionKey);
     const bookmarked = Boolean(actionDetail.bookmarked);
     if (bookmarked && !actionDetail.bookmarkId) {
       notify('当前收藏记录不完整，请刷新主题后再试。');
@@ -3638,7 +4182,7 @@ export function useTopicActionsController({
     selectedTopic,
     setUnknownAction,
     topicDetail,
-    unknownActions
+    needsActionCheck
   ]);
 
   const collectOnNodeSeekSite = useCallback(async () => {
@@ -3717,9 +4261,15 @@ export function useTopicActionsController({
     }
     const actionDetail = actionTopic as TopicDetail;
     const bookmarked = Boolean(actionDetail.bookmarked);
-    const checking = bookmarked && !actionDetail.bookmarkId;
+    const actionKey = topicActionStateKey({
+      topicKey: topicKey(actionTopic),
+      targetId: actionTopic.id,
+      action: 'bookmark'
+    });
+    const checking =
+      needsActionCheck(actionKey) || actionDetail.bookmarked === undefined || (bookmarked && !actionDetail.bookmarkId);
     await executeMutation(actionDetail, {
-      actionKey: topicActionStateKey({ topicKey: topicKey(actionTopic), targetId: actionTopic.id, action: 'bookmark' }),
+      actionKey,
       busy: false,
       decision: { action: 'bookmark', targetPresent: checking || !bookmarked || Boolean(actionDetail.bookmarkId) },
       trace,
@@ -3728,12 +4278,16 @@ export function useTopicActionsController({
         : ({ detailKey }) => toggleBookmarkOptimistically(queryClient, detailKey, bookmarked, actionDetail),
       task: async (ticket) => {
         if (checking) {
+          const plan = readGateway.getReadPlan(actionTopic.source, 'topic');
+          if (plan.state !== 'ready' || plan.lane !== 'authenticated')
+            throw new Error('登录状态暂时无法确认，请稍后核对');
           const current = await readGateway.getTopic({
             source: actionTopic.source,
             id: actionTopic.id,
             topic: actionTopic
           });
           if (
+            current.source !== actionTopic.source ||
             current.id !== actionTopic.id ||
             current.bookmarked === undefined ||
             (current.bookmarked && current.bookmarkId === undefined)
@@ -3741,8 +4295,10 @@ export function useTopicActionsController({
             throw new Error('当前收藏记录不完整，请稍后刷新主题后再试。');
           }
           return {
-            applyResult: ({ detailKey }) =>
-              updateBookmarkCache(queryClient, detailKey, current.bookmarked === true, current.bookmarkId),
+            applyResult: ({ detailKey }) => {
+              updateBookmarkCache(queryClient, detailKey, current.bookmarked === true, current.bookmarkId);
+              setUnknownAction(actionKey, false);
+            },
             successMessage: '已核对原站收藏状态'
           };
         }
@@ -3755,7 +4311,16 @@ export function useTopicActionsController({
             bookmarkId: actionDetail.bookmarkId
           },
           trace,
-          ticket
+          ticket,
+          {
+            interactionReceipt: {
+              key: actionKey,
+              accepts: (body) =>
+                bookmarked
+                  ? isRecord(body) && (body.success === 'OK' || body.success === true)
+                  : discourseBookmarkIdFromActionResult(body) !== undefined
+            }
+          }
         );
         return {
           applyResult: ({ detailKey }) =>
@@ -3769,7 +4334,16 @@ export function useTopicActionsController({
         };
       }
     });
-  }, [executeMutation, queryClient, readGateway, runLinuxDoRequest, selectedTopic, topicDetail]);
+  }, [
+    executeMutation,
+    needsActionCheck,
+    queryClient,
+    readGateway,
+    runLinuxDoRequest,
+    selectedTopic,
+    setUnknownAction,
+    topicDetail
+  ]);
 
   const runStardustRead = useCallback(
     async <Result>(
@@ -4225,6 +4799,7 @@ export function useTopicActionsController({
 
   const { editReply, submitReply, deleteReply } = useTopicReplyActions({
     active,
+    openOriginalPage,
     authenticatedFetcher,
     linuxDoUserAgent,
     requestAccountRecheck,
@@ -4258,6 +4833,7 @@ export function useTopicActionsController({
     executeMutation,
     captureConfirmation,
     decisionFor,
+    setUnknownAction,
     assertWritableTicket,
     authenticatedFetcher,
     applyPollResult,
@@ -4266,7 +4842,8 @@ export function useTopicActionsController({
     runYaohuoRequest
   });
   return {
-    actionBusy,
+    actionBusy: actionBusy || replyFilePickerPending,
+    ...(replyFilePickerPending ? { replyFilePickerPending: true } : {}),
     boostComposer,
     openBoostComposer,
     closeBoostComposer,
@@ -4300,6 +4877,13 @@ export function useTopicActionsController({
     submitReply,
     uploadReplyImage,
     uploadReplyImageMarkup,
+    uploadReplyVideoMarkup,
+    pickReplyFiles,
+    replyUploadProgress,
+    replyUploadUncertain,
+    loadReplyEmoji,
+    searchReplyMentions,
+    cancelReplyUpload,
     useLinuxDoTemplate,
     votePoll
   };

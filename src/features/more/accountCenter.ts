@@ -19,7 +19,10 @@ export type SiteAccountView = {
   credential: SiteAccountCredentialView;
   isLoggedIn: boolean;
   identityTrust: IdentityTrust;
-  primaryCommand: Extract<AccountCenterCommand, { type: 'open-user' | 'open-login' | 'open-login-with-fill' }> | null;
+  primaryCommand: Extract<
+    AccountCenterCommand,
+    { type: 'open-user' | 'open-login' | 'check-site' | 'open-linuxdo-verification' }
+  > | null;
   primaryLabel: string;
   needsAttention: boolean;
   user?: UserIdentity;
@@ -27,14 +30,17 @@ export type SiteAccountView = {
 
 function primaryActionFor(
   site: SessionSite,
-  view: SiteSessionViewModels[SessionSite],
-  hasCredential: boolean
+  view: SiteSessionViewModels[SessionSite]
 ): Pick<SiteAccountView, 'primaryCommand' | 'primaryLabel'> {
+  if (view.logoutPending) return { primaryCommand: { type: 'check-site', site }, primaryLabel: '核对退出结果' };
   if (view.status === 'verifying') {
     return { primaryCommand: null, primaryLabel: '验证中' };
   }
   if (view.status === 'verification-required') {
-    return { primaryCommand: { type: 'open-login', site }, primaryLabel: '去验证' };
+    return {
+      primaryCommand: site === 'linuxdo' ? { type: 'open-linuxdo-verification' } : { type: 'open-login', site },
+      primaryLabel: '去验证'
+    };
   }
   if (view.isLoggedIn) {
     return view.currentUser
@@ -42,10 +48,7 @@ function primaryActionFor(
       : { primaryCommand: null, primaryLabel: '已登录' };
   }
   const loginLabel = view.status === 'expired' ? '重新登录' : view.status === 'verified' ? '继续登录' : '登录';
-  return {
-    primaryCommand: { type: hasCredential ? 'open-login-with-fill' : 'open-login', site },
-    primaryLabel: hasCredential ? `${loginLabel}并填入` : loginLabel
-  };
+  return { primaryCommand: { type: 'open-login', site }, primaryLabel: loginLabel };
 }
 
 export function createSiteAccountViews(
@@ -71,7 +74,7 @@ export function createSiteAccountViews(
       credential,
       isLoggedIn: session.isLoggedIn,
       identityTrust: session.identityTrust,
-      ...primaryActionFor(site, session, credential.hasCredential),
+      ...primaryActionFor(site, session),
       needsAttention:
         needsReconcile ||
         credential.state === 'invalidated' ||

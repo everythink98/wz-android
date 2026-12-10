@@ -32,6 +32,7 @@ vi.mock('expo-secure-store', () => ({
 import { loadLinuxDoReplyEditSource, runLinuxDoAction } from './actionClient';
 import { buildDiscourseActionRequest } from '@/sources/discourse/actionRequest';
 import { browserFetchIntentFromInit } from '@/platform/network/browserFetchIntent';
+import { isConfirmedUploadRejection } from '@/platform/network/uploadOutcome';
 
 describe('linux.do action client', () => {
   it.each([{}, { id: 99 }, { topic_id: 99 }, { post_number: 4 }, { can_edit: false }])(
@@ -209,5 +210,101 @@ describe('linux.do action client', () => {
           })
       })
     ).rejects.toMatchObject({ reason: 'cloudflare' });
+  });
+
+  describe('POST /uploads.json HTTP 422 classification', () => {
+    const uploadRequest = {
+      method: 'POST' as const,
+      path: '/uploads.json',
+      headers: {},
+      body: new FormData()
+    };
+
+    function uploadResponse(body: BodyInit | null, init: ResponseInit, url = 'https://linux.do/uploads.json') {
+      const response = new Response(body, init);
+      Object.defineProperty(response, 'url', { value: url, configurable: true });
+      return response;
+    }
+
+    it('marks same-origin 422 with a non-empty errors string array as uploadOutcome rejected', async () => {
+      const error = await runLinuxDoAction({
+        request: uploadRequest,
+        csrfToken: 'fixture',
+        fetcher: async () =>
+          uploadResponse(JSON.stringify({ errors: ['该文件类型不允许上传'] }), {
+            status: 422,
+            headers: { 'content-type': 'application/json' }
+          })
+      }).catch((caught) => caught);
+
+      expect(error).toBeInstanceOf(Error);
+      expect(error).toMatchObject({
+        status: 422,
+        message: '该文件类型不允许上传',
+        uploadOutcome: 'rejected'
+      });
+      expect(isConfirmedUploadRejection(error)).toBe(true);
+    });
+
+    it.each([
+      ['empty errors array', { errors: [] }],
+      ['whitespace-only errors array', { errors: ['  '] }],
+      ['top-level string array', ['err']],
+      ['error field without errors array', { error: '文件过大' }],
+      ['message field without errors array', { message: '文件过大' }]
+    ])('keeps 422 with %s unknown without setting uploadOutcome rejected', async (_label, payload) => {
+      const error = await runLinuxDoAction({
+        request: uploadRequest,
+        csrfToken: 'fixture',
+        fetcher: async () =>
+          uploadResponse(JSON.stringify(payload), {
+            status: 422,
+            headers: { 'content-type': 'application/json' }
+          })
+      }).catch((caught) => caught);
+
+      expect(error).toBeInstanceOf(Error);
+      expect(error).toMatchObject({ status: 422 });
+      expect(error).not.toHaveProperty('uploadOutcome');
+      expect(isConfirmedUploadRejection(error)).toBe(false);
+    });
+
+    it('keeps a Cloudflare-mitigated 422 with a JSON errors body unknown', async () => {
+      const error = await runLinuxDoAction({
+        request: uploadRequest,
+        csrfToken: 'fixture',
+        fetcher: async () =>
+          uploadResponse(JSON.stringify({ errors: ['该文件类型不允许上传'] }), {
+            status: 422,
+            headers: { 'content-type': 'application/json', 'cf-mitigated': 'challenge' }
+          })
+      }).catch((caught) => caught);
+
+      expect(error).toBeInstanceOf(Error);
+      expect(error).toMatchObject({ reason: 'cloudflare' });
+      expect(error).not.toHaveProperty('uploadOutcome');
+      expect(isConfirmedUploadRejection(error)).toBe(false);
+    });
+
+    it('keeps a cross-origin 422 with a JSON errors body unknown', async () => {
+      const error = await runLinuxDoAction({
+        request: uploadRequest,
+        csrfToken: 'fixture',
+        fetcher: async () =>
+          uploadResponse(
+            JSON.stringify({ errors: ['该文件类型不允许上传'] }),
+            {
+              status: 422,
+              headers: { 'content-type': 'application/json' }
+            },
+            'https://evil.example/uploads.json'
+          )
+      }).catch((caught) => caught);
+
+      expect(error).toBeInstanceOf(Error);
+      expect(error.message).toBe('无法确认上传回执来自目标站点');
+      expect(error).not.toHaveProperty('uploadOutcome');
+      expect(isConfirmedUploadRejection(error)).toBe(false);
+    });
   });
 });

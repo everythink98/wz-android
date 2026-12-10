@@ -20,6 +20,7 @@ export function useComposerDismissal({
   visible,
   routeActive,
   closeRequestRef,
+  onCloseStart,
   onClose,
   onBackAfterClose
 }: {
@@ -29,6 +30,7 @@ export function useComposerDismissal({
   visible: boolean;
   routeActive: boolean;
   closeRequestRef?: Ref<ComposerCloseRequest>;
+  onCloseStart?: () => void;
   onClose: () => void;
   onBackAfterClose?: () => void;
 }) {
@@ -55,7 +57,7 @@ export function useComposerDismissal({
       if (afterClose && !dismissal.back(afterClose)) afterClose();
       return;
     }
-    dismissal.close(editor.current?.requestCloseSnapshot, onClose);
+    dismissal.close(editor.current?.requestCloseSnapshot, onClose, false, onCloseStart);
     if (afterClose) dismissal.back(afterClose);
   });
   const backDuringClose = useLatestCallback(() =>
@@ -71,7 +73,7 @@ export function useComposerDismissal({
   const closeWithConfirmedDraft =
     phase.kind === 'failed' && visible && routeActive
       ? () => {
-          if (dismissal.snapshot() === phase) dismissal.close(undefined, onClose, true);
+          if (dismissal.snapshot() === phase) dismissal.close(undefined, onClose, true, onCloseStart);
         }
       : undefined;
   const onPendingBodyChange = useLatestCallback((pending: boolean) => {

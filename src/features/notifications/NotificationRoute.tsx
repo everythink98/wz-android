@@ -68,11 +68,20 @@ import { parseForumTopicLink } from '@/domain/forum/links';
 import type { MainTabParamList, RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 import { errorMessage } from '@/platform/network/errors';
-import { isDefinitiveHttpRejection, RequestCanceledError } from '@/platform/network/request';
+import { isDefinitiveHttpRejection, RequestCanceledError, withAbortableTimeout } from '@/platform/network/request';
 import { beginDiagnosticTrace, finishDiagnosticTrace, markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
 import { normalizeDiagnosticReason, type DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 import { openHttpUrl } from '@/ui/navigation/openHttpUrl';
-import { forumQueryKeys, linuxDoPollCapabilitiesQuery } from '@/platform/query/serverState';
+import {
+  forumQueryKeys,
+  forumWriteReceiptKeys,
+  useUploadReceiptLock,
+  linuxDoPollCapabilitiesQuery,
+  linuxDoPrivateConversationTarget
+} from '@/platform/query/serverState';
+import { prepareForumReplySubmission } from '@/platform/query/forumReplySubmission';
+import { UNKNOWN_UPLOAD_MESSAGE, uploadOutcomeIsUnknown } from '@/platform/network/uploadOutcome';
+import { confirmUploadRetry } from '@/ui/composer/UploadFeedback';
 import {
   captureDiscoursePolicyRead,
   readDiscoursePolicyWriteBlock,
@@ -88,7 +97,7 @@ import type { DiscourseEmojiUrlMap } from '@/sources/discourse/reactions';
 import { retryEmojiCatalog } from '@/sources/discourse/retryEmojiCatalog';
 import { MAX_REPLY_IMAGE_UPLOAD_BYTES, normalizeReplyImageAsset } from '@/sources/imageUpload';
 import { currentNodeImageApiKeyGeneration } from '@/sources/nodeimage/credentials';
-import { isNodeImageApiKeyExpiredError } from '@/sources/nodeimage/upload';
+import { NODEIMAGE_API_KEY_UNAVAILABLE_MESSAGE } from '@/sources/nodeimage/upload';
 import { ContentSourceDisabledState } from '@/ui/controls/FeedbackStates';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import type { ComposerCloseRequest } from '@/ui/sheets/useComposerDismissal';
@@ -1469,6 +1478,21 @@ function MessageReplyRemovalGuard({ onRemove }: { onRemove: (action: NavigationA
   return null;
 }
 
+function notificationReplyTarget(item: ForumNotification, memberId: string | undefined) {
+  switch (item.target.type) {
+    case 'private-conversation':
+      return item.source === 'linuxdo'
+        ? linuxDoPrivateConversationTarget(item.target.conversationId)
+        : `pm:member:${item.target.conversationId}`;
+    case 'chat-channel':
+      return `chat:channel:${item.target.channelId}`;
+    case 'message-detail':
+      return memberId ? `pm:member:${memberId}` : undefined;
+    default:
+      return undefined;
+  }
+}
+
 export function NotificationDetailRoute({ navigation, route }: NotificationDetailRouteProps) {
   const runtime = useNotificationRouteRuntime();
   const source = route.params.notification.source;
@@ -1561,16 +1585,14 @@ function EnabledNotificationDetailRoute({
   const {
     busy: replyBusy,
     uploading: replyUploading,
+    uploadProgress: replyUploadProgress,
     hasOperation: hasReplyOperation,
-    isSending: isReplySending,
     owns: ownsReply,
     beginSend: beginReplySend,
     beginUpload: beginReplyUpload,
+    reportUploadProgress: reportReplyUploadProgress,
     confirmed: confirmReply,
     finish: finishReply,
-    markUncertain: markReplyUncertain,
-    isUncertain: isReplyUncertain,
-    forgetUncertain: forgetUncertainReplies,
     beginConfirmation: beginReplyConfirmation,
     cancelChangedDraft,
     consumeConfirmation: consumeReplyConfirmation,
@@ -1627,11 +1649,9 @@ function EnabledNotificationDetailRoute({
       focusManager.subscribe((focused) => {
         if (focused) return;
         cancelReplyConfirmation();
-        if (isReplySending()) {
-          cancelReply();
-        }
+        cancelReply('sending');
       }),
-    [cancelReply, cancelReplyConfirmation, isReplySending]
+    [cancelReply, cancelReplyConfirmation]
   );
   const detailQueryKey = useMemo(
     () =>
@@ -1688,6 +1708,19 @@ function EnabledNotificationDetailRoute({
       nodeSeekConversation && routeFocused && canAccessSource && !runtime.getReadBlock(item.source) ? 60_000 : false,
     refetchIntervalInBackground: false
   });
+  const replyTargetKey = notificationReplyTarget(item, detailQuery.data?.notification.actor.id ?? item.actor.id);
+  const uploadReceiptKey = useMemo(
+    () =>
+      replyTargetKey
+        ? forumWriteReceiptKeys.uploadUncertain(item.source, {
+            identityKey,
+            sessionEpoch: replySessionEpoch,
+            targetKey: replyTargetKey
+          })
+        : null,
+    [identityKey, item.source, replyTargetKey, replySessionEpoch]
+  );
+  const replyUploadUncertain = useUploadReceiptLock(uploadReceiptKey);
   const [detailRecoveries] = useState(createNotificationRecoveryOwner);
   const detailRecoveryScopeRef = useCommittedRef({ runtime, routeFocused, itemId: item.id, source: item.source });
   useEffect(
@@ -2122,7 +2155,6 @@ function EnabledNotificationDetailRoute({
     composerControllersRef.current.forEach((controller) => controller.abort());
     composerControllersRef.current.clear();
     if (currentIdentityKey !== identityKey && !linuxDoPrivateTopic) {
-      forgetUncertainReplies();
       replyContentRef.current = '';
       setReplyContent('');
       setReplyPendingNodeSeekPolls([]);
@@ -2131,7 +2163,7 @@ function EnabledNotificationDetailRoute({
     setReplyError('');
     setReplyStatus('');
     setOpenReplyFormat(null);
-  }, [cancelReply, canAccessSource, currentIdentityKey, identityKey, forgetUncertainReplies, linuxDoPrivateTopic]);
+  }, [cancelReply, canAccessSource, currentIdentityKey, identityKey, linuxDoPrivateTopic]);
   useEffect(() => {
     readReceipt.beginVisit();
     publishMark();
@@ -2154,7 +2186,8 @@ function EnabledNotificationDetailRoute({
       !focusManager.isFocused() ||
       !canAccessSource ||
       readReceipt.phase === 'pending' ||
-      (!nodeSeekConversation && (!item.unread || readReceipt.phase === 'confirmed'))
+      (!nodeSeekConversation && !privateTopicReceipt && (!item.unread || readReceipt.phase === 'confirmed')) ||
+      (privateTopicReceipt && !item.unread && detailQuery.data?.privateLastReadPostNumber === undefined)
     )
       return;
     const privateTimings = privateTopicReceipt
@@ -2164,7 +2197,7 @@ function EnabledNotificationDetailRoute({
       if (refreshDetail) setMarkMessage('请先阅读需要标记的私信');
       return;
     }
-    const attempt = readReceipt.begin();
+    const attempt = readReceipt.begin(privateTimings);
     if (!attempt) return;
     const controller = attempt.controller;
     publishMark();
@@ -2203,7 +2236,7 @@ function EnabledNotificationDetailRoute({
         publishMark();
         setMarkMessage(
           result.confirmed
-            ? remainingUnread
+            ? remainingUnread && !privateTopicReceipt
               ? '部分消息的已读状态未确认'
               : ''
             : result.message || '原站未确认已读状态'
@@ -2450,11 +2483,21 @@ function EnabledNotificationDetailRoute({
       ) {
         return;
       }
-      const contentKey = submittedContent.trim();
+      if (!replyTargetKey) {
+        setReplyError('无法核对当前私信会话，请刷新后重试。');
+        return;
+      }
+      const submission = prepareForumReplySubmission(
+        queryClient,
+        item.source,
+        { identityKey, sessionEpoch: replySessionEpoch, targetKey: replyTargetKey },
+        submittedContent.trim()
+      );
+      if (submission.phase === 'sending') return;
       const send = () => {
-        const run = beginReplySend(contentKey, { identityKey, itemId: item.id, replySessionEpoch });
+        const run = beginReplySend({ identityKey, itemId: item.id, replySessionEpoch }, submission);
         if (!run) return Promise.resolve();
-        const { controller, dispatchState } = run;
+        const { controller, dispatchState, settle } = run;
         setReplyError('');
         setReplyStatus('');
         return gateway
@@ -2467,13 +2510,13 @@ function EnabledNotificationDetailRoute({
             ...((linuxDoPrivateTopic ? [replySessionEpoch] : []) as [number?])
           )
           .then(async (result) => {
+            settle(result.confirmed ? 'confirmed' : 'uncertain');
             if (!ownsReply(controller)) return;
             if (!result.confirmed) {
-              markReplyUncertain(contentKey);
               setReplyError(result.message || '原站未确认发送成功，请刷新会话后确认。');
               return;
             }
-            confirmReply(controller, contentKey);
+            confirmReply(controller);
             const isCurrent = () =>
               !controller.signal.aborted &&
               ownsReply(controller) &&
@@ -2506,15 +2549,15 @@ function EnabledNotificationDetailRoute({
             ]);
           })
           .catch((error) => {
-            if (!ownsReply(controller)) return;
-            if (linuxDoPrivateTopic && isRecord(error) && error.reason === 'private-topic-now-public')
-              void detailQuery.refetch();
             const rejected =
               isRecord(error) &&
               (error.serverRejected === true ||
                 error.reason === 'http-401' ||
                 (error.serverRejected !== false && isDefinitiveHttpRejection(error.status)));
-            if (dispatchState.mayHaveSent && !rejected) markReplyUncertain(contentKey);
+            settle(dispatchState.mayHaveSent && !rejected ? 'uncertain' : 'failed');
+            if (!ownsReply(controller)) return;
+            if (linuxDoPrivateTopic && isRecord(error) && error.reason === 'private-topic-now-public')
+              void detailQuery.refetch();
             setReplyError(
               dispatchState.mayHaveSent && !rejected
                 ? `发送结果未确认，可能已发送，请先核对会话。${errorMessage(error)}`
@@ -2526,7 +2569,7 @@ function EnabledNotificationDetailRoute({
             finishReply(controller);
           });
       };
-      if (!isReplyUncertain(contentKey)) {
+      if (submission.phase !== 'uncertain') {
         return send();
       }
       const confirmation = beginReplyConfirmation(submittedContent);
@@ -2576,6 +2619,7 @@ function EnabledNotificationDetailRoute({
       replyContent,
       replyScopeRef,
       replySessionEpoch,
+      replyTargetKey,
       routeFocused,
       detailQuery,
       runtime,
@@ -2585,8 +2629,6 @@ function EnabledNotificationDetailRoute({
       confirmReply,
       finishReply,
       showDetailVerification,
-      markReplyUncertain,
-      isReplyUncertain,
       beginReplyConfirmation,
       consumeReplyConfirmation,
       runAfterReplyClose
@@ -2635,15 +2677,29 @@ function EnabledNotificationDetailRoute({
         !ownsFocus() ||
         !canAccessSource ||
         hasReplyOperation() ||
+        Boolean(pendingUploadedImage) ||
         !supportsImageUpload ||
         detailQuery.data?.reply?.disabledReason
       ) {
         return undefined;
       }
+      if (!uploadReceiptKey) {
+        setReplyError('无法核对当前私信会话，请刷新后重试。');
+        return undefined;
+      }
       const startedRevision = replyDraftRevisionRef.current;
       const run = beginReplyUpload({ identityKey, itemId: item.id, replySessionEpoch });
       if (!run) return undefined;
-      const { controller } = run;
+      const { controller, dispatchState } = run;
+      const markUncertain = (error: unknown) => {
+        const scope = replyScopeRef.current;
+        if (
+          scope.identityKey === identityKey &&
+          scope.replySessionEpoch === replySessionEpoch &&
+          uploadOutcomeIsUnknown(dispatchState, error)
+        )
+          queryClient.setQueryData(uploadReceiptKey, true);
+      };
       const stopRoute = navigation.addListener?.('blur', () => controller.abort());
       const stopPreparing = focusManager.subscribe((focused) => {
         if (!focused) controller.abort();
@@ -2651,7 +2707,14 @@ function EnabledNotificationDetailRoute({
       setReplyError('');
       setReplyStatus('');
       try {
-        const ticket = await runtime.composer.ensureWritableSession(item.source);
+        const bed = queryClient.getQueryData(uploadReceiptKey)
+          ? await confirmUploadRetry(item.source === 'yaohuo', controller.signal)
+          : 'auto';
+        if (!bed) return undefined;
+        if (controller.signal.aborted || !ownsFocus()) return undefined;
+        const ticket = await withAbortableTimeout(() => runtime.composer.ensureWritableSession(item.source), {
+          signal: controller.signal
+        });
         let nodeImageGeneration: number | undefined;
         const assertCurrent = () => {
           if (
@@ -2671,54 +2734,74 @@ function EnabledNotificationDetailRoute({
         if (!ownsFocus()) return undefined;
         let nodeImageApiKey: string | undefined;
         if (item.source === 'nodeseek') {
-          nodeImageApiKey = (await runtime.composer.ensureNodeImageApiKey()) || undefined;
+          nodeImageApiKey =
+            (await withAbortableTimeout(() => runtime.composer.ensureNodeImageApiKey(), {
+              signal: controller.signal
+            })) || undefined;
           assertCurrent();
           nodeImageGeneration = currentNodeImageApiKeyGeneration();
           if (!nodeImageApiKey) {
-            throw new Error('NodeImage API Key 不可用，请到账号中心重新获取授权或手动粘贴');
+            throw new Error(NODEIMAGE_API_KEY_UNAVAILABLE_MESSAGE);
           }
         }
         if (!ownsFocus()) return undefined;
         stopPreparing();
         return await withPickedAttachmentCopies(
-          { type: 'image/*', maxFiles: 1, maxBytes: MAX_REPLY_IMAGE_UPLOAD_BYTES },
+          { type: 'image/*', signal: controller.signal, maxFiles: 1, maxBytes: MAX_REPLY_IMAGE_UPLOAD_BYTES },
           async (picked) => {
             assertCurrent();
             if (!ownsFocus() || picked.canceled || !picked.assets?.[0]) return undefined;
             const file = normalizeReplyImageAsset(picked.assets[0]);
-            const result = await gateway.uploadReplyImage(item.source, {
-              expectedIdentityKey: identityKey,
-              ...(item.source === 'linuxdo' && item.target.type === 'private-conversation'
-                ? { privateConversationId: item.target.conversationId, expectedSessionEpoch: ticket.sessionEpoch }
-                : {}),
-              file,
-              nodeImageApiKey,
-              beforeSend: assertCurrent,
-              signal: controller.signal
+            const stopSending = focusManager.subscribe((focused) => {
+              if (!focused) controller.abort();
             });
-            assertCurrent();
-            if (item.source === 'yaohuo') {
-              if (replyDraftRevisionRef.current !== startedRevision) {
-                setPendingUploadedImage(result.markup);
-                setReplyStatus('图片已上传，正文已变化暂未插入');
-                return undefined;
+            controller.signal.addEventListener('abort', markUncertain, { once: true });
+            try {
+              const result = await gateway.uploadReplyImage(item.source, {
+                expectedIdentityKey: identityKey,
+                ...(item.source === 'linuxdo' && item.target.type === 'private-conversation'
+                  ? { privateConversationId: item.target.conversationId, expectedSessionEpoch: ticket.sessionEpoch }
+                  : {}),
+                file,
+                nodeImageApiKey,
+                ...(item.source === 'yaohuo' ? { yaohuoBed: bed } : {}),
+                beforeSend: assertCurrent,
+                dispatchState,
+                onProgress: (progress) => reportReplyUploadProgress(controller, progress),
+                signal: controller.signal
+              });
+              assertCurrent();
+              if (queryClient.getQueryData(uploadReceiptKey)) queryClient.setQueryData(uploadReceiptKey, false);
+              if (item.source === 'yaohuo') {
+                if (replyDraftRevisionRef.current !== startedRevision) {
+                  setPendingUploadedImage(result.markup);
+                  setReplyStatus('图片已上传，正文已变化暂未插入');
+                  return undefined;
+                }
+                return applyYaohuoUploadedImage(result.markup, selection);
               }
-              return applyYaohuoUploadedImage(result.markup, selection);
+              setReplyStatus('图片已插入草稿');
+              return result.markup;
+            } catch (error) {
+              if (!controller.signal.aborted) markUncertain(error);
+              throw error;
+            } finally {
+              controller.signal.removeEventListener('abort', markUncertain);
+              stopSending();
             }
-            setReplyStatus('图片已插入草稿');
-            return result.markup;
           }
         );
       } catch (error) {
-        if (controller.signal.aborted || (error instanceof Error && error.name === 'AbortError')) return undefined;
+        if (
+          controller.signal.aborted ||
+          error instanceof RequestCanceledError ||
+          (error instanceof Error && error.name === 'AbortError')
+        )
+          return undefined;
         if (linuxDoPrivateTopic && isRecord(error) && error.reason === 'private-topic-now-public')
           void detailQuery.refetch();
         showDetailVerification(error);
-        setReplyError(
-          isNodeImageApiKeyExpiredError(error)
-            ? 'NodeImage API Key 不可用，请到账号中心重新获取授权或手动粘贴'
-            : errorMessage(error)
-        );
+        setReplyError(errorMessage(error));
         return undefined;
       } finally {
         stopPreparing();
@@ -2739,6 +2822,11 @@ function EnabledNotificationDetailRoute({
       hasReplyOperation,
       beginReplyUpload,
       finishReply,
+      queryClient,
+      replyScopeRef,
+      reportReplyUploadProgress,
+      pendingUploadedImage,
+      uploadReceiptKey,
       navigation,
       routeFocused,
       showDetailVerification,
@@ -2789,6 +2877,8 @@ function EnabledNotificationDetailRoute({
       }
       replyBusy={replyBusy}
       replyUploading={replyUploading}
+      replyUploadProgress={replyUploadProgress}
+      onCancelReplyUpload={() => cancelReply('uploading')}
       replyCloseRequestRef={replyCloseRequest}
       pendingReplyTarget={
         canAccessSource && openReplyFormat
@@ -2799,7 +2889,7 @@ function EnabledNotificationDetailRoute({
       replyContent={replyContent}
       replyPendingNodeSeekPolls={replyPendingNodeSeekPolls}
       discourseEmojiUrls={discourseEmojiUrls}
-      replyError={replyError}
+      replyError={[replyUploadUncertain && UNKNOWN_UPLOAD_MESSAGE, replyError].filter(Boolean).join('\n') || undefined}
       replyStatus={replyStatus}
       pendingReplyImageMarkup={pendingUploadedImage}
       replyVisible={replyVisible}

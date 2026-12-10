@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo } from 'react';
 import { useInfiniteQuery, useQuery, useQueryClient, type InfiniteData } from '@tanstack/react-query';
 import { LinuxDoCreditError, type LinuxDoCreditPage } from '@/domain/forum/linuxDoCredit';
 import type { ReadGateway } from '@/sources/readGateway';
+import { cookieNamesFromHeader } from '@/platform/network/cookieHeaderNames';
+import { readManagedCookieHeader } from '@/platform/network/managedCookies';
 import { LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
 import { forumQueryKeys, keepFirstQueryPage } from '@/platform/query/serverState';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
@@ -57,8 +59,15 @@ export function useLinuxDoCredit({
   const account = useQuery({
     queryKey: keys.account,
     enabled,
-    queryFn: ({ signal }) => gateway.getLinuxDoCreditAccount({ userId, username, signal }, { plan }),
+    queryFn: async ({ signal }) => {
+      const cookies = await readManagedCookieHeader('https://credit.linux.do/');
+      if (signal.aborted) throw new Error('已取消读取 LDC');
+      if (cookies.status === 'ok' && !cookieNamesFromHeader(cookies.header).includes('linux_do_credit_session_id'))
+        throw new LinuxDoCreditError('disconnected', '尚未连接 LDC');
+      return gateway.getLinuxDoCreditAccount({ userId, username, signal }, { plan });
+    },
     gcTime: Infinity,
+    refetchOnMount: true,
     retry: false
   });
   const ledger = useInfiniteQuery({
@@ -69,6 +78,7 @@ export function useLinuxDoCredit({
     initialPageParam: 1,
     getNextPageParam: (page) => page.nextPage ?? undefined,
     gcTime: Infinity,
+    refetchOnMount: true,
     retry: false
   });
   const ownedKeys = useMemo(
@@ -110,16 +120,14 @@ export function useLinuxDoCredit({
   }, [enabled, transactions, account.error, ledger]);
   const error = account.error || (transactions ? ledger.error : null);
   const fetching = account.isFetching || (transactions && ledger.isFetching);
-  const needsCreditSession =
-    error instanceof LinuxDoCreditError &&
-    (error.kind === 'authorization-required' || error.kind === 'verification-required');
+  const needsCreditSession = error instanceof LinuxDoCreditError && error.kind === 'authorization-required';
   useEffect(() => {
     if (enabled && !fetching && needsCreditSession) void connectSilently();
   }, [connectSilently, enabled, fetching, needsCreditSession]);
   const blocked =
     plan.state !== 'ready' ||
     (error instanceof LinuxDoCreditError &&
-      (error.kind === 'authorization-required' || error.kind === 'identity-mismatch'));
+      (error.kind === 'disconnected' || error.kind === 'authorization-required' || error.kind === 'identity-mismatch'));
   const entries = useMemo(() => {
     if (blocked || !transactions) return [];
     const unique = new Map(

@@ -57,8 +57,11 @@ export function unresolvedLinuxDoAuthorReferences(
 }
 
 export function topicListReadingFloor(item: TopicListItem, acceptedFloor?: number): number | undefined {
-  if (item.type === 'topicContent' && item.content.type === 'content') return 1;
-  if (item.type === 'topicQuoteContent' && item.content.type === 'content') return 1;
+  if (
+    (item.type === 'topicContent' || item.type === 'topicQuoteContent') &&
+    (item.content.type === 'content' || item.content.type === 'poll')
+  )
+    return 1;
   if (
     item.type === 'topicAcceptedAnswer' &&
     !item.preview &&
@@ -78,7 +81,9 @@ function rowNeedsDisplayedMedia(row: CompiledForumContentRow) {
   let mediaOnly = mediaOnlyRows.get(row);
   if (mediaOnly === undefined) {
     mediaOnly =
-      row.type === 'video' || row.type === 'imageGallery' || (row.type === 'richText' && !stripHtml(row.html).trim());
+      row.type === 'video' ||
+      row.type === 'imageGallery' ||
+      (row.type === 'richText' && !stripHtml(row.html, { imageLabels: false }).trim());
     mediaOnlyRows.set(row, mediaOnly);
   }
   return mediaOnly;

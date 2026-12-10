@@ -447,6 +447,25 @@ export function createTopicStyles(theme: ReaderTheme, settings: ReaderStyleSetti
       alignItems: 'flex-start',
       gap: 8
     },
+    editHistory: {
+      alignItems: 'baseline',
+      flexDirection: 'row',
+      flexWrap: 'wrap',
+      columnGap: 12,
+      rowGap: 4,
+      marginVertical: 6,
+      paddingVertical: 10,
+      borderTopWidth: StyleSheet.hairlineWidth,
+      borderTopColor: theme.line
+    },
+    editHistoryEntries: { flexShrink: 1, gap: 3 },
+    editHistoryAuthor: { color: theme.ink, fontWeight: '500' },
+    editHistoryEntry: {
+      color: theme.muted,
+      fontFamily: uiFontFamily,
+      fontVariant: ['tabular-nums'],
+      ...textSizeStyle(uiFontSize(13), uiFontSize(20))
+    },
     pollTitle: {
       color: theme.ink,
       fontFamily: readingFontFamily,
@@ -540,6 +559,18 @@ export function createTopicStyles(theme: ReaderTheme, settings: ReaderStyleSetti
       left: 0,
       backgroundColor: alphaColor(theme.primary, theme.dark ? 0.16 : 0.08)
     },
+    pollResultHeader: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between' },
+    pollResultHeading: { width: 'auto', flexShrink: 1 },
+    pollResultContent: { alignItems: 'center' },
+    pollResultValues: {
+      flexDirection: 'row',
+      flexWrap: 'wrap',
+      alignItems: 'baseline',
+      justifyContent: 'space-between',
+      columnGap: 12
+    },
+    pollResultLabel: { flexShrink: 1 },
+    pollResultProgress: { position: 'absolute', bottom: 0, left: 0, height: 3, backgroundColor: theme.primary },
     pollOptionContent: {
       alignItems: 'flex-start',
       flexDirection: 'row',
