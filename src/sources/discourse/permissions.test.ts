@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { canToggleDiscourseLike } from './permissions';
+import { canToggleDiscourseLike } from '@/domain/forum/discourseReactions';
 
 it('respects a custom reaction undo restriction even when likes are synchronized', () => {
   expect(

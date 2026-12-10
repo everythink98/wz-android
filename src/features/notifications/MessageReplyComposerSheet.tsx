@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ComponentRef, type Ref } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 import type { Source } from '@/domain/forum/models';
-import type { DiscourseEmojiUrlMap } from '@/sources/discourse/reactions';
+import type { DiscourseEmojiUrlMap } from '@/domain/forum/discourseReactions';
 import { YaohuoReplyComposer } from '@/ui/composer/YaohuoReplyComposer';
 import { AppButton } from '@/ui/controls/ButtonControls';
 import { AppTextInput } from '@/ui/controls/InputControls';
@@ -18,7 +18,7 @@ import type {
   ComposerSubmissionSettlement,
   PendingNodeSeekPoll
 } from '@/domain/forum/structuredComposer';
-import type { LinuxDoTemplate } from '@/sources/linuxdo/templates';
+import type { LinuxDoTemplate } from '@/domain/forum/topicComposer';
 import type { LinuxDoPollCapabilities } from '@/domain/forum/linuxDoPoll';
 import type { UploadProgressEvent } from '@/platform/network/request';
 

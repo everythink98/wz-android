@@ -5,7 +5,7 @@ import {
   summarizeNodeSeekStardustPaymentPages,
   type NodeSeekStardustPaymentPage,
   type NodeSeekStardustStatus
-} from '@/sources/nodeseek/stardust';
+} from '@/domain/forum/nodeSeekStardust';
 import { withAbortableTimeout } from '@/platform/network/request';
 import { AppButton } from '@/ui/controls/ButtonControls';
 import { EmptyText, LoadingState } from '@/ui/controls/FeedbackStates';

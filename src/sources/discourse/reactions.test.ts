@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
-import { discourseEmojiUrlMapFromData, discourseReactionStats } from './reactions';
+import { discourseEmojiUrlMapFromData } from './reactions';
+import { discourseReactionStats } from '@/domain/forum/discourseReactions';
 
 describe('portable Discourse reaction presentation', () => {
   it('renders reactions with the current site emoji catalog', () => {

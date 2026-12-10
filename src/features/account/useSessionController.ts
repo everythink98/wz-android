@@ -1,3 +1,4 @@
+import { NODESEEK_ACCOUNT_DOCUMENT_TIMEOUT_MS, NODESEEK_BROWSER_FETCH_TIMEOUT_MS } from '@/sources/browserFetchTiming';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { WebViewHttpError } from 'react-native-webview/lib/WebViewTypes';
 import * as SecureStore from 'expo-secure-store';
@@ -10,17 +11,15 @@ import {
   type Fetcher
 } from '@/platform/network/request';
 import {
-  createNodeSeekWebViewFallbackFetcher,
-  isNodeSeekRequestUrl,
-  isNodeSeekBrowserRequestPair
-} from '@/sources/nodeseek/browserFallback';
-import {
   createLinuxDoWebViewFallbackFetcher,
+  createNodeSeekWebViewFallbackFetcher,
+  isBrowserReadPair,
+  isNodeSeekRequestUrl,
   isLinuxDoRequestUrl,
-  isLinuxDoBrowserRequestPair,
   LinuxDoHiddenBrowserFailureError,
   type LinuxDoHiddenBrowserFailureReason
-} from '@/sources/linuxdo/browserFallback';
+} from '@/sources/browserReadGateway';
+
 import { LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
 import { browserFetchIntentFromInit, type BrowserFetchIntent } from '@/platform/network/browserFetchIntent';
 import { clearManagedLoginCookies } from '@/platform/network/managedCookies';
@@ -45,8 +44,6 @@ import type { ScopedSiteSessionEvent, SessionSite, SiteSessionEvent } from '@/do
 import {
   createBrowserFetchQueue,
   forumBrowserResponse,
-  NODESEEK_ACCOUNT_DOCUMENT_TIMEOUT_MS,
-  NODESEEK_BROWSER_FETCH_TIMEOUT_MS,
   requestHeaderValue,
   type BrowserFetchQueueRequest
 } from './browserFetchQueue';
@@ -297,13 +294,6 @@ export function useSessionController({
     [dispatchSiteSessionEvent]
   );
 
-  const updateYaohuoSession = useCallback(
-    (event: SiteSessionEvent) => {
-      dispatchSiteSessionEvent({ ...event, site: 'yaohuo' });
-    },
-    [dispatchSiteSessionEvent]
-  );
-
   const nodeSeekFetchWithWebView: Fetcher = useCallback(
     async (input, init) => {
       const url = String(input);
@@ -357,7 +347,7 @@ export function useSessionController({
       httpErrorStatus?: number;
     }) => {
       browserQueuesRef.current.nodeSeek.complete(data.id, (current) => {
-        if (!data.url || !isNodeSeekBrowserRequestPair(data.url, current.url))
+        if (!data.url || !isBrowserReadPair('nodeseek', data.url, current.url))
           throw new Error('NodeSeek 页面跳转到外部地址，已停止读取');
         if (current.credentialGeneration !== nodeSeekCredentialGateRef.current.generation)
           throw new Error('请求已取消');
@@ -483,7 +473,7 @@ export function useSessionController({
       failureReason?: LinuxDoHiddenBrowserFailureReason;
     }) => {
       browserQueuesRef.current.linuxDo.complete(data.id, (current) => {
-        if (!data.url || !isLinuxDoBrowserRequestPair(data.url, current.url))
+        if (!data.url || !isBrowserReadPair('linuxdo', data.url, current.url))
           throw new Error('linux.do 页面跳转到外部地址，已停止读取');
         if (current.credentialGeneration !== linuxDoCredentialGateRef.current.generation) throw new Error('请求已取消');
         if (data.error)
@@ -526,7 +516,7 @@ export function useSessionController({
         status: error.statusCode,
         hasCfMitigatedChallenge: error.hasCfMitigatedChallenge
       });
-      if (error.hasCfMitigatedChallenge && isLinuxDoBrowserRequestPair(error.url, current.url)) {
+      if (error.hasCfMitigatedChallenge && isBrowserReadPair('linuxdo', error.url, current.url)) {
         void completeLinuxDoBrowserFetch({ id: requestId, url: error.url, challenge: true });
       } else if (
         error.statusCode === 404 &&
@@ -643,7 +633,6 @@ export function useSessionController({
     markNodeSeekBrowserFetchHttpError,
     markNodeSeekAccountHomeLoaded,
     updateLinuxDoSession,
-    updateNodeSeekSession,
-    updateYaohuoSession
+    updateNodeSeekSession
   };
 }

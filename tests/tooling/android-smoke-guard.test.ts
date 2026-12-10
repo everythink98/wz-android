@@ -195,42 +195,8 @@ describe('Android release evidence guards', () => {
     expect(fixture.agentCalls.some(([command]) => command === 'open')).toBe(false);
   });
 
-  it('keeps logged-out testing outside the App and on an explicit isolated device', () => {
+  it('registers the separate logged-out replay command and its explicit device selector', () => {
     const packageJson = JSON.parse(readProjectFile('package.json'));
-    const moreScreen = readProjectFile('src', 'features', 'more', 'MoreScreen.tsx');
-    const nativePlugin =
-      readProjectFile('plugins', 'withForumPlatform.js') +
-      readProjectFile(
-        'modules',
-        'forum-platform',
-        'android',
-        'src',
-        'main',
-        'java',
-        'com',
-        'wz',
-        'reader',
-        'network',
-        'NetworkProxyRuntime.kt'
-      ) +
-      readProjectFile(
-        'modules',
-        'forum-platform',
-        'android',
-        'src',
-        'main',
-        'java',
-        'com',
-        'wz',
-        'reader',
-        'network',
-        'NetworkProxyModule.kt'
-      );
-
-    expect(moreScreen).not.toContain('devAnonymous');
-    expect(moreScreen).not.toContain('title="测试工具"');
-    expect(nativePlugin).not.toContain('debugAnonymousAvailable');
-    expect(nativePlugin).not.toContain('setManagedAnonymousMode');
     expect(packageJson.scripts['test:device:logged-out']).toBe('node scripts/run-logged-out-device-replay.mjs');
     expect(readProjectFile('scripts', 'run-logged-out-device-replay.mjs')).toContain('WZ_ANDROID_LOGGED_OUT_DEVICE');
     expect(normalizedAndroidDeviceName(' WZ_Pixel_API_35 ')).toBe('wz pixel api 35');

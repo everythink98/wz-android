@@ -170,7 +170,7 @@ export type TopicLocationTarget = { kind: 'opening' } | { kind: 'reply'; target:
 
 export type ReplyOrder = 'oldest' | 'newest';
 
-export type ReplyCompleteness = 'complete' | 'partial';
+type ReplyCompleteness = 'complete' | 'partial';
 
 export type PreparedForumContent<ContentPlan = unknown> = {
   contentHtml: string;

@@ -10,7 +10,7 @@ import { runInNewContext } from 'node:vm';
 import { resolveNewScratchOutput } from './scratch-output.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const entry = 'src/features/account/useHiddenBrowserFetchController.ts';
+const entry = 'src/sources/nodeseek/browserDocument.ts';
 const { values } = parseArgs({ options: { output: { type: 'string' } } });
 if (!values.output) throw new Error('Use --output <new directory under .codex-tmp>');
 const output = resolveNewScratchOutput(path.join(root, '.codex-tmp'), path.resolve(root, values.output));

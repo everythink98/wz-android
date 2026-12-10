@@ -1,3 +1,4 @@
+import { accountStatusUrl } from '@/domain/forum/sourceUrls';
 import { getCurrentUserIdentity } from '@/sources/sourceRead';
 import type { UserIdentity } from '@/domain/forum/models';
 import { LinuxDoLoggedOutError } from './account';
@@ -13,9 +14,6 @@ import {
   withDiagnosticFetcher
 } from '@/platform/diagnostics/diagnostics';
 import { normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
-import { LINUXDO_BASE_URL } from './protocol';
-
-export const LINUXDO_ACCOUNT_STATUS_URL = `${LINUXDO_BASE_URL}/session/current.json`;
 
 function loginCookies(header: string) {
   return header
@@ -40,7 +38,7 @@ export async function readLinuxDoAccountStatus({
 }): Promise<AccountStatusObservation> {
   const trace = beginDiagnosticTrace('session', 'refresh', { source: 'linuxdo' });
   const readHeader = async () => {
-    const header = managedCookieHeaderOrThrow(await readManagedCookieHeader(LINUXDO_ACCOUNT_STATUS_URL));
+    const header = managedCookieHeaderOrThrow(await readManagedCookieHeader(accountStatusUrl.linuxdo));
     if (signal.aborted) throw new Error(REQUEST_CANCELED_MESSAGE);
     return header;
   };

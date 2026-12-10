@@ -1,3 +1,4 @@
+import { claimReadError } from '@/platform/query/claimReadError';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { hashKey, useQuery, useQueryClient, type InfiniteData, type Query, type QueryKey } from '@tanstack/react-query';
 import type { LinuxDoReadResumeOutcome } from '@/domain/session/sessionContracts';
@@ -5,18 +6,15 @@ import type { ReadRecovery } from '@/platform/query/readRecovery';
 import type { ReadGateway } from '@/sources/readGateway';
 import { useDiscourseVisited } from '@/platform/query/useDiscourseVisited';
 import {
-  defaultFeedFilterFor,
-  defaultFeedFilters,
   shouldAllowFeedRemotePagination,
   shouldLoadCategoriesForSource,
-  shouldUseFeedFilter,
   shouldUseReadingFilter
 } from '@/domain/forum/feedOptions';
-import { applyFeedFilter, mergeCategories, mergeTopics, type ReadingFilter } from '@/domain/forum/feed';
+import { applyFeedFilter, mergeCategories, mergeTopics } from '@/domain/forum/feed';
 import { topicKey } from '@/domain/reader/readerData';
 import type { ReaderView } from '@/domain/reader/readerRecordState';
-import { applyFeedTopicUpdate } from '@/sources/linuxdo/reader';
-import { YAOHUO_CATEGORIES } from '@/sources/yaohuo/protocol';
+import { applyFeedTopicUpdate } from '@/sources/feedRead';
+import { YAOHUO_CATEGORIES } from '@/domain/forum/yaohuoCategories';
 import {
   aggregateForumReadPlan,
   forumReadSites,
@@ -27,7 +25,7 @@ import { nextPagePosition, type PagePosition } from '@/domain/forum/pagination';
 import { beginDiagnosticTrace, finishDiagnosticTrace, markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
 import { normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
 import { sourceLabel } from '@/domain/forum/presentation';
-import { isFeedFilterSource, type Source } from '@/domain/forum/sourceCatalog';
+import type { Source } from '@/domain/forum/sourceCatalog';
 import { sourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import {
   formatSourceErrorMessages,
@@ -40,12 +38,9 @@ import {
 import type {
   Category,
   CategoriesResponse,
-  FeedFilterState,
   FeedResponse,
   FeedSource,
-  NodeSeekFeedFilter,
   SourceErrorInfo,
-  SourceFeedFilter,
   SourceErrors,
   SourceLoadOutcomeKind,
   Topic
@@ -59,19 +54,14 @@ import {
   type FirstPageInfiniteQueryOptions
 } from '@/platform/query/useFirstPageInfiniteQuery';
 import { createFeedRefreshIntent } from './feedRefreshIntent';
+import { createFeedVerification, type FeedVerificationReceipt } from './feedVerification';
+import { useFeedSelection } from './useFeedSelection';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 
 type FeedPageParam = PagePosition;
 type FeedPage = FeedResponse & FeedPageParam;
 type FeedRead = { queryKey: ReturnType<typeof forumQueryKeys.feed>; plan: ForumReadPlan | AggregateForumReadPlan };
 type FeedSnapshot = { read: FeedRead; data: InfiniteData<FeedPage> };
-type LinuxDoSettlement = {
-  scope: string;
-  at: number;
-  error?: SourceErrorInfo;
-  nextParam?: FeedPageParam;
-  promptAt?: number;
-};
 
 const emptyFeedPages: FeedPage[] = [];
 const emptyMembership: ReaderView['history'] = {};
@@ -99,25 +89,6 @@ class FeedQueryError extends Error {
   }
 }
 
-function feedFilterForRequest(
-  source: FeedSource,
-  category: string,
-  filters: FeedFilterState,
-  nodeSeekCategoryFilter?: NodeSeekFeedFilter
-): SourceFeedFilter | undefined {
-  if (!shouldUseFeedFilter(source, category)) {
-    return undefined;
-  }
-  if (source === 'nodeseek' && category) {
-    return nodeSeekCategoryFilter ?? defaultFeedFilterFor('nodeseek', category);
-  }
-  return source !== 'all' && isFeedFilterSource(source) ? filters[source] : undefined;
-}
-
-export function shouldWaitForReaderDataBeforeFeed(source: FeedSource, readingFilter: ReadingFilter) {
-  return shouldUseReadingFilter(source) && readingFilter !== 'all';
-}
-
 function nextFeedPage(lastPage: FeedPage): FeedPageParam | undefined {
   return nextPagePosition(lastPage, lastPage);
 }
@@ -142,7 +113,7 @@ function deriveCachedLinuxDo(
   scope: string,
   pages: readonly FeedPage[],
   q?: { status: string; error: unknown; dataUpdatedAt: number; errorUpdatedAt: number }
-): LinuxDoSettlement | undefined {
+): FeedVerificationReceipt | undefined {
   const qErr = q?.status === 'error' ? sourceErrorsFromFeedError('all', q.error).linuxdo : undefined;
   if (isLinuxDoVerify(qErr)) {
     const nextParam = hasLinuxDoVerifyPage(pages) ? undefined : loadMoreVerifyParam(q!.error);
@@ -307,54 +278,36 @@ export function useFeedController({
   const queryClient = useQueryClient();
   const getLinuxDoFeedScope = useLatestCallback(() => readGateway.getReadPlan('linuxdo', 'feed').cacheScope);
   const feedActive = active;
-  const [previousLayoutKey, setPreviousLayoutKey] = useState(feedLayoutKey);
-  const [feedSource, setFeedSource] = useState<FeedSource>('all');
-  const [readingFilter, setReadingFilter] = useState<ReadingFilter>('all');
+  const {
+    feedSource,
+    readingFilter,
+    categoryFilter,
+    feedFilter,
+    feedFilters,
+    selectSource,
+    selectCategory,
+    setFeedFilter,
+    setReadingFilter
+  } = useFeedSelection(feedLayoutKey);
   const appliedReadingFilter = shouldUseReadingFilter(feedSource) ? readingFilter : 'all';
   const serverReading = useDiscourseVisited(
     appliedReadingFilter === 'read' || appliedReadingFilter === 'unread' ? readGateway.reading?.scope() : null
   );
-  const [categoryFilter, setCategoryFilterState] = useState('');
-  const [feedFilters, setFeedFilters] = useState<FeedFilterState>(defaultFeedFilters);
-  const [nodeSeekCategoryFilter, setNodeSeekCategoryFilter] = useState<NodeSeekFeedFilter | undefined>(undefined);
-  if (previousLayoutKey !== feedLayoutKey) {
-    // Start the new Pager with the default controls while preserving the read snapshot.
-    setPreviousLayoutKey(feedLayoutKey);
-    setFeedSource('all');
-    setReadingFilter('all');
-    setCategoryFilterState('');
-    setFeedFilters(defaultFeedFilters);
-    setNodeSeekCategoryFilter(undefined);
-  }
   const feedSourceIncluded = feedSource === 'all' || enabledFeedSources.includes(feedSource);
   const feedSourceRequestEnabled =
     feedSource === 'all' ? enabledFeedSources.length > 0 : enabledFeedSources.includes(feedSource);
   useLayoutEffect(() => {
-    if (feedSourceIncluded) return;
-    setFeedSource('all');
-    setCategoryFilterState('');
-    setNodeSeekCategoryFilter(undefined);
-  }, [feedSourceIncluded]);
+    if (!feedSourceIncluded) selectSource('all');
+  }, [feedSourceIncluded, selectSource]);
   const [handledReadErrors] = useState(() => new WeakMap<Query, number>());
-  const claimReadError = useCallback(
-    (queryKey: QueryKey, error: unknown) => {
-      const query = queryClient.getQueryCache().find({ queryKey, exact: true });
-      if (!query || query.state.fetchStatus !== 'idle' || !error || query.state.error !== error) return false;
-      if (handledReadErrors.get(query) === query.state.errorUpdateCount) return false;
-      handledReadErrors.set(query, query.state.errorUpdateCount);
-      return true;
-    },
+  const claimFeedError = useCallback(
+    (queryKey: QueryKey, error: unknown) => claimReadError(queryClient, handledReadErrors, queryKey, error),
     [handledReadErrors, queryClient]
   );
   const handledPartialErrorsRef = useRef<unknown>(undefined);
-  const handledLinuxDoPromptAtRef = useRef(0);
-  const promptedLinuxDoGroupRef = useRef<object | null>(null);
-  const activeLinuxDoResumesRef = useRef(0);
-  const linuxDoRefreshRoundRef = useRef(0);
-  const linuxDoBlock = useRef({ group: {}, at: 0 });
-  useLayoutEffect(() => {
-    linuxDoBlock.current = { group: {}, at: 0 };
-  }, [enabledSourcesKey, sessionEpochs.linuxdo]);
+  const [linuxDoSettlement, publishReceipt] = useState<FeedVerificationReceipt>();
+  const [verification] = useState(() => createFeedVerification(publishReceipt));
+  useLayoutEffect(() => verification.resetGroup(), [enabledSourcesKey, sessionEpochs.linuxdo, verification]);
   const yaohuoLoginPromptedRef = useRef(false);
   const feedReadPlan =
     feedSource === 'all'
@@ -364,7 +317,6 @@ export function useFeedController({
         )
       : readGateway.getReadPlan(feedSource, 'feed');
   const feedReadPlanScope = feedReadPlan.cacheScope;
-  const feedFilter = feedFilterForRequest(feedSource, categoryFilter, feedFilters, nodeSeekCategoryFilter);
   const feedRead = useMemo<FeedRead>(
     () => ({
       plan: feedReadPlan,
@@ -380,7 +332,7 @@ export function useFeedController({
     [categoryFilter, enabledSourcesKey, feedFilter, feedReadPlanScope, sessionEpochs, feedSource]
   );
   const feedQueryKey = feedRead.queryKey;
-  const waitingForReaderData = !readerDataLoaded && shouldWaitForReaderDataBeforeFeed(feedSource, readingFilter);
+  const waitingForReaderData = !readerDataLoaded && appliedReadingFilter !== 'all';
   const feedEnabled = feedSourceRequestEnabled && !waitingForReaderData;
 
   const needsSourceCategories =
@@ -474,43 +426,24 @@ export function useFeedController({
     return current?.hash === feedQueryHash && current.layout === feedLayoutKey ? current : null;
   }, [feedLayoutKey, feedQueryHash]);
   const feedScope = hashKey([feedQueryHash, feedLayoutKey]);
-  const [linuxDoSettlement, setLinuxDoSettlement] = useState<LinuxDoSettlement>();
-  const linuxDoSettlementRef = useRef<LinuxDoSettlement | undefined>(undefined);
-  const commitLinuxDo = (next?: LinuxDoSettlement) => {
-    linuxDoSettlementRef.current = next;
-    setLinuxDoSettlement(next);
-  };
-  useLayoutEffect(() => {
-    if (linuxDoSettlementRef.current && linuxDoSettlementRef.current.scope !== feedScope) commitLinuxDo();
-  }, [feedScope]);
+  useLayoutEffect(() => verification.selectRead(feedScope), [feedScope, verification]);
   const settleAggregateLinuxDo = (p: FeedPageParam, response: FeedResponse, rejected?: unknown) => {
     if (feedSource !== 'all' || !currentFeedRead()) return;
-    const scoped = linuxDoSettlementRef.current?.scope === feedScope ? linuxDoSettlementRef.current : undefined;
+    const scoped = verification.receiptFor(feedScope);
     const qs = queryClient.getQueryState<InfiniteData<FeedPage>>(feedQueryKey);
     const cached = qs?.data?.pages ?? emptyFeedPages;
     const prior = scoped ?? deriveCachedLinuxDo(feedScope, cached, qs);
-    const at = Math.max(
-      Date.now(),
-      (prior?.at ?? 0) + 1,
-      linuxDoBlock.current.at + 1,
-      handledLinuxDoPromptAtRef.current + 1
-    );
+    const at = verification.nextReceiptAt(prior);
     const error = response.errors?.linuxdo;
     if (isLinuxDoVerify(error)) {
       const keep = rejected && p.page > 1 && !hasLinuxDoVerifyPage(cached) && !(prior?.error && !prior.nextParam);
-      const promptAt = activeLinuxDoResumesRef.current === 0 ? at : undefined;
-      return commitLinuxDo({ scope: feedScope, at, error, nextParam: keep ? p : undefined, promptAt });
+      return verification.recordBlocked({ scope: feedScope, at, error, nextParam: keep ? p : undefined });
     }
     if (!rejected && hasValidLinuxDoRead(response, p.page)) {
-      Object.assign(linuxDoBlock.current, { group: {}, at: 0 });
-      return commitLinuxDo({ scope: feedScope, at });
+      return verification.recordVerified(feedScope, at);
     }
     if (prior?.error && (!scoped || prior.promptAt || (p.page === 1 && !rejected && prior.nextParam)))
-      commitLinuxDo({
-        ...prior,
-        nextParam: p.page === 1 && !rejected ? undefined : prior.nextParam,
-        promptAt: undefined
-      });
+      verification.retainBlocked(prior, p.page === 1 && !rejected);
   };
   const nodeSeekReadScope = hashKey([feedLayoutKey, categoryFilter, feedFilter, sessionEpochs.nodeseek]);
   const nodeSeekReadOwner = useRef<object | null>(null);
@@ -767,42 +700,37 @@ export function useFeedController({
         ? activeLinuxDo.at
         : 0;
   useEffect(() => {
-    if (linuxDoBlock.current.at && feedActive && linuxDoClearedAt > linuxDoBlock.current.at)
-      Object.assign(linuxDoBlock.current, { group: {}, at: 0 });
-  }, [feedActive, linuxDoBlock, linuxDoClearedAt]);
+    if (feedActive) verification.clearGroupAfter(linuxDoClearedAt);
+  }, [feedActive, verification, linuxDoClearedAt]);
   const requestLinuxDoFeedRecovery = useLatestCallback(
     (message: string, pageParam: FeedPageParam | undefined, at: number, explicit?: true) => {
       const owner = currentFeedRead();
       const mountedOwner = mountedFeedRead.current;
       if (!owner || !mountedOwner) return;
       const expectedScope = getLinuxDoFeedScope();
-      const expectedRound = linuxDoRefreshRoundRef.current;
+      const prompt = verification.openPrompt(feedScope, at);
       const key = feedOptions.queryKey;
       let completed = false;
       const isCurrent = () =>
         Boolean(
           activeFeedRead.current &&
           mountedFeedRead.current === mountedOwner &&
-          linuxDoRefreshRoundRef.current === expectedRound &&
+          prompt.isCurrentRound() &&
           getLinuxDoFeedScope() === expectedScope
         );
       const ownsRead = () => !completed && isCurrent();
-      linuxDoBlock.current.at = Math.max(linuxDoBlock.current.at, at);
-      promptedLinuxDoGroupRef.current = linuxDoBlock.current.group;
       const hasValidReceipt = () => {
-        const cur = linuxDoSettlementRef.current;
-        return cur?.scope === feedScope && !cur.error && cur.at > at;
+        const cur = verification.receiptFor(feedScope);
+        return !!cur && !cur.error && cur.at > at;
       };
       void showLinuxDoVerification(message, {
         queryKey: key,
         ...(explicit && { explicit }),
-        dismissalGroup: linuxDoBlock.current.group,
+        dismissalGroup: prompt.dismissalGroup,
         isCurrent,
         resume: async (signal): Promise<LinuxDoReadResumeOutcome> => {
-          activeLinuxDoResumesRef.current += 1;
-          let res: Awaited<ReturnType<typeof resumeInfiniteQueryPage<FeedPage, FeedPageParam>>>;
-          try {
-            res = await resumeInfiniteQueryPage(
+          const res = await prompt.resume(() =>
+            resumeInfiniteQueryPage(
               queryClient,
               feedOptions,
               (state) => {
@@ -811,19 +739,17 @@ export function useFeedController({
                   return { kind: 'settled' };
                 const n = state.data?.pages.length ? nextFeedPage(state.data.pages.at(-1)!) : undefined;
                 if (!n || hasLinuxDoVerifyPage(state.data!.pages)) return { kind: 'first' };
-                const cur = linuxDoSettlementRef.current;
-                const c = cur?.scope === feedScope ? cur.nextParam : (loadMoreVerifyParam(state.error) ?? pageParam);
+                const cur = verification.receiptFor(feedScope);
+                const c = cur ? cur.nextParam : (loadMoreVerifyParam(state.error) ?? pageParam);
                 return c && hashKey([n]) === hashKey([c]) ? { kind: 'next', pageParam: c } : { kind: 'first' };
               },
               ownsRead,
               signal
-            );
-          } finally {
-            activeLinuxDoResumesRef.current -= 1;
-          }
+            )
+          );
           if (res.kind === 'stale') return 'stale';
           if (res.kind === 'failed') {
-            claimReadError(key, res.error);
+            claimFeedError(key, res.error);
             const e = res.error instanceof FeedQueryError ? (res.error.sourceErrors.linuxdo ?? res.error) : res.error;
             return sourceReadRecoveryOutcome('linuxdo', e);
           }
@@ -838,7 +764,7 @@ export function useFeedController({
     }
   );
   const verifyLinuxDo = canDeferLinuxDo && feedSourceRequestEnabled && hasFeedData ? activeLinuxDo : undefined;
-  const promptAggregateLinuxDo = useLatestCallback((s: LinuxDoSettlement, explicit?: true) => {
+  const promptAggregateLinuxDo = useLatestCallback((s: FeedVerificationReceipt, explicit?: true) => {
     if (!s.error) return;
     const p = isLinuxDoVerify(mergedFeed.errors.linuxdo) ? undefined : s.nextParam;
     const msg = `${p ? '加载下一页失败：' : ''}${s.error.message || 'linux.do 需要完成 Cloudflare 验证'}`;
@@ -855,13 +781,19 @@ export function useFeedController({
       feedQuery.isFetching ||
       !activeLinuxDo?.error ||
       !activeLinuxDo.promptAt ||
-      activeLinuxDo.promptAt <= handledLinuxDoPromptAtRef.current
+      !verification.claimAutomaticPrompt(activeLinuxDo.promptAt)
     )
       return;
-    handledLinuxDoPromptAtRef.current = activeLinuxDo.promptAt;
-    if (promptedLinuxDoGroupRef.current === linuxDoBlock.current.group) return;
     promptAggregateLinuxDo(activeLinuxDo);
-  }, [activeLinuxDo, feedActive, feedQuery.isFetching, feedSource, feedSourceRequestEnabled, promptAggregateLinuxDo]);
+  }, [
+    activeLinuxDo,
+    feedActive,
+    feedQuery.isFetching,
+    feedSource,
+    feedSourceRequestEnabled,
+    promptAggregateLinuxDo,
+    verification
+  ]);
 
   const requestNodeSeekReadRecovery = useCallback(
     (
@@ -892,7 +824,7 @@ export function useFeedController({
       feedSource === 'all' ||
       !feedSourceRequestEnabled ||
       !sourceCategoriesQuery.isError ||
-      !claimReadError(sourceCategoriesOptions.queryKey, sourceCategoriesQuery.error)
+      !claimFeedError(sourceCategoriesOptions.queryKey, sourceCategoriesQuery.error)
     ) {
       return;
     }
@@ -902,7 +834,7 @@ export function useFeedController({
       requestNodeSeekReadRecovery(error.message, queryKey, sourceCategoriesReadPlan, async (ownsRead, signal) => {
         const result = await resumeExactQuery(queryClient, sourceCategoriesOptions, ownsRead, signal);
         if (result.kind === 'failed') {
-          claimReadError(queryKey, result.error);
+          claimFeedError(queryKey, result.error);
           return sourceReadRecoveryOutcome('nodeseek', result.error);
         }
         return result.kind === 'success' ? 'completed' : 'stale';
@@ -911,7 +843,7 @@ export function useFeedController({
       notify(error.message);
     }
   }, [
-    claimReadError,
+    claimFeedError,
     feedActive,
     feedSource,
     feedSourceRequestEnabled,
@@ -931,7 +863,7 @@ export function useFeedController({
       !feedActive ||
       !feedSourceRequestEnabled ||
       !feedQuery.isError ||
-      !claimReadError(feedQueryKey, feedQuery.error)
+      !claimFeedError(feedQueryKey, feedQuery.error)
     ) {
       return;
     }
@@ -947,7 +879,7 @@ export function useFeedController({
         const result = await resumeInfiniteQueryPage(queryClient, feedOptions, page, ownsRead, signal);
         if (result.kind === 'stale') return 'stale';
         if (result.kind === 'success') return 'completed';
-        claimReadError(feedQueryKey, result.error);
+        claimFeedError(feedQueryKey, result.error);
         const failure =
           result.error instanceof FeedQueryError ? (result.error.sourceErrors.nodeseek ?? result.error) : result.error;
         return sourceReadRecoveryOutcome('nodeseek', failure);
@@ -977,7 +909,7 @@ export function useFeedController({
     }
     if (!loadMoreError) notify(message);
   }, [
-    claimReadError,
+    claimFeedError,
     feedQuery.error,
     feedQuery.errorUpdatedAt,
     feedQuery.isFetching,
@@ -1048,13 +980,7 @@ export function useFeedController({
     if (!owner) return;
     if (feedSource === 'yaohuo') yaohuoLoginPromptedRef.current = false;
     if (feedSource === 'all' || feedSource === 'linuxdo') {
-      linuxDoRefreshRoundRef.current += 1;
-      linuxDoBlock.current.group = {};
-      linuxDoBlock.current.at = 0;
-      handledLinuxDoPromptAtRef.current = Math.max(
-        handledLinuxDoPromptAtRef.current,
-        linuxDoSettlementRef.current?.promptAt ?? 0
-      );
+      verification.refresh();
     }
     const refresh = refreshIntent.begin();
     publishRefresh();
@@ -1085,7 +1011,7 @@ export function useFeedController({
     refreshFeedFirstPage,
     feedQueryKey,
     feedSource,
-    linuxDoBlock,
+    verification,
     queryClient,
     readGateway,
     refreshIntent,
@@ -1102,36 +1028,18 @@ export function useFeedController({
         predicate: ({ queryKey }) => queryKey[0] === 'forum' && queryKey[1] === source && queryKey[2] === 'feed'
       });
       if (source === 'yaohuo') yaohuoLoginPromptedRef.current = false;
-      setFeedSource(source);
-      setCategoryFilterState('');
-      setNodeSeekCategoryFilter(undefined);
+      selectSource(source);
     },
-    [enabledFeedSources, feedSource, queryClient]
-  );
-
-  const setFeedFilter = useCallback(
-    (filter: SourceFeedFilter) => {
-      if (feedSource === 'nodeseek' && categoryFilter) {
-        setNodeSeekCategoryFilter(filter as NodeSeekFeedFilter);
-        return;
-      }
-      setFeedFilters((current) =>
-        feedSource !== 'all' && isFeedFilterSource(feedSource)
-          ? ({ ...current, [feedSource]: filter } as FeedFilterState)
-          : current
-      );
-    },
-    [categoryFilter, feedSource]
+    [enabledFeedSources, feedSource, queryClient, selectSource]
   );
 
   const setCategoryFilter = useCallback(
     (category: string) => {
       if (category === categoryFilter) return;
       if (feedSource === 'yaohuo') yaohuoLoginPromptedRef.current = false;
-      setCategoryFilterState(category);
-      setNodeSeekCategoryFilter(undefined);
+      selectCategory(category);
     },
-    [categoryFilter, feedSource]
+    [categoryFilter, feedSource, selectCategory]
   );
 
   const abortFeedRequests = useCallback(() => {

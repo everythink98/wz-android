@@ -108,7 +108,39 @@ export function useWriteReceiptData<Value>(key: QueryKey | null) {
 }
 
 export function useUploadReceiptLock(key: QueryKey | null) {
-  return useWriteReceiptData<boolean>(key) === true;
+  const receipt = useWriteReceiptData<UploadReceipt>(key);
+  return receipt === true || Boolean(receipt && receipt.length);
+}
+
+type UploadReceipt = boolean | readonly (symbol | object)[];
+
+export function createUploadReceiptAttempt(client: QueryClient, key: QueryKey) {
+  const pendingUploads = () => {
+    const state = client.getQueryState<UploadReceipt>(key);
+    // A boolean receipt written by an older client owns this exact cache state.
+    return state?.data === true ? [state] : state?.data || [];
+  };
+  const reviewed = new Set(pendingUploads());
+  const upload = Symbol('upload');
+  let phase: 'active' | 'uncertain' | 'confirmed' = 'active';
+  return {
+    needsReview: reviewed.size > 0,
+    markUncertain() {
+      if (phase !== 'active') return;
+      phase = 'uncertain';
+      const concurrent = pendingUploads().filter((token) => !reviewed.has(token));
+      client.setQueryData<UploadReceipt>(key, [...concurrent, upload]);
+    },
+    confirm() {
+      if (phase === 'confirmed') return;
+      phase = 'confirmed';
+      if (!client.getQueryState(key)) return;
+      const pending = pendingUploads();
+      const concurrent = pending.filter((token) => token !== upload && !reviewed.has(token));
+      if (concurrent.length === 0) client.removeQueries({ queryKey: key, exact: true });
+      else if (concurrent.length < pending.length) client.setQueryData<UploadReceipt>(key, concurrent);
+    }
+  };
 }
 
 export function linuxDoPrivateConversationTarget(conversationId: string) {

@@ -2,6 +2,7 @@ import type { PrivateTopicTimings } from '@/domain/notifications/models';
 
 type Attempt = Readonly<{ controller: AbortController }>;
 type ViewportReading = { topicTime: number; timings: Record<number, number> };
+const privateReadDwellMs = 1000;
 type Mark =
   | { phase: 'idle' | 'confirmed' | 'retryable' }
   | {
@@ -21,8 +22,27 @@ export function createNotificationReadReceipt() {
   let timings: Record<number, number> = {};
   let confirmedPrivateFloor = 0;
   let reportedReading: ViewportReading | undefined;
-  const clearViewport = () => {
+  let privateWake: ReturnType<typeof setTimeout> | undefined;
+  let privateObservation: { lastRead: number | undefined; onReady: () => void } | undefined;
+  const cancelPrivateWake = () => {
+    if (privateWake !== undefined) clearTimeout(privateWake);
+    privateWake = undefined;
+  };
+  const advanceViewport = (at: number) => {
+    if (!viewport || at < viewport.at) return;
+    const elapsed = Math.floor(at) - Math.floor(viewport.at);
+    if (viewport.floors.length) topicTime += elapsed;
+    for (const floor of viewport.floors) timings[floor] = (timings[floor] || 0) + elapsed;
+    viewport.at = at;
+  };
+  const stopPrivateReading = () => {
+    cancelPrivateWake();
+    privateObservation = undefined;
+    if (viewport) advanceViewport(performance.now());
     viewport = undefined;
+  };
+  const clearViewport = () => {
+    stopPrivateReading();
     topicTime = 0;
     timings = {};
     reportedReading = undefined;
@@ -30,8 +50,39 @@ export function createNotificationReadReceipt() {
   const owns = (attempt: Attempt) =>
     state.phase === 'pending' && state.attempt === attempt && !attempt.controller.signal.aborted;
   const unconfirmed = (ids: readonly string[] | undefined) => Boolean(ids?.some((id) => !confirmedIds.has(id)));
+  const privateTopicTimings = (lastRead: number | undefined): PrivateTopicTimings | undefined => {
+    const readThrough = Math.max(lastRead ?? 0, confirmedPrivateFloor);
+    const duration = topicTime - (reportedReading?.topicTime ?? 0);
+    const visited = Object.entries(timings).flatMap(([floor, dwell]) => {
+      const elapsed = dwell - (reportedReading?.timings[Number(floor)] ?? 0);
+      return Number(floor) > readThrough && dwell >= privateReadDwellMs && elapsed > 0 ? [[floor, elapsed]] : [];
+    });
+    return visited.length ? { topicTime: duration, timings: Object.fromEntries(visited) } : undefined;
+  };
+  const recheckPrivateRead = () => {
+    cancelPrivateWake();
+    if (!viewport?.floors.length || !privateObservation || visit === 'attempted') return;
+    const { lastRead, onReady } = privateObservation;
+    advanceViewport(performance.now());
+    if (privateTopicTimings(lastRead)) {
+      onReady();
+      return;
+    }
+    const readThrough = Math.max(lastRead ?? 0, confirmedPrivateFloor);
+    let delay = Infinity;
+    for (const floor of viewport.floors) {
+      if (floor > readThrough) delay = Math.min(delay, privateReadDwellMs - (timings[floor] || 0));
+    }
+    if (Number.isFinite(delay)) privateWake = setTimeout(recheckPrivateRead, delay);
+  };
   return {
     owns,
+    stopPrivateReading,
+    schedulePrivateRead(lastRead: number | undefined, onReady: () => void) {
+      privateObservation = { lastRead, onReady };
+      recheckPrivateRead();
+    },
+    privateTopicTimings,
     get phase() {
       return state.phase;
     },
@@ -43,27 +94,16 @@ export function createNotificationReadReceipt() {
       clearViewport();
     },
     observePrivatePosts(floors: readonly number[], at: number) {
-      if (viewport && viewport.floors.length && at >= viewport.at) {
-        const elapsed = Math.floor(at) - Math.floor(viewport.at);
-        topicTime += elapsed;
-        for (const floor of viewport.floors) timings[floor] = (timings[floor] || 0) + elapsed;
-      }
+      advanceViewport(at);
       viewport = { floors, at };
-    },
-    privateTopicTimings(lastRead: number | undefined): PrivateTopicTimings | undefined {
-      const readThrough = Math.max(lastRead ?? 0, confirmedPrivateFloor);
-      const duration = topicTime - (reportedReading?.topicTime ?? 0);
-      const visited = Object.entries(timings).flatMap(([floor, dwell]) => {
-        const elapsed = dwell - (reportedReading?.timings[Number(floor)] ?? 0);
-        return Number(floor) > readThrough && dwell >= 1000 && elapsed > 0 ? [[floor, elapsed]] : [];
-      });
-      return visited.length ? { topicTime: duration, timings: Object.fromEntries(visited) } : undefined;
+      if (!floors.length) cancelPrivateWake();
     },
     hasNewMessages(ids: readonly string[] | undefined) {
       return Boolean(ids?.some((id) => !attemptedIds.has(id) && !confirmedIds.has(id)));
     },
     begin(privateTimings?: PrivateTopicTimings) {
       if (state.phase === 'pending') return null;
+      cancelPrivateWake();
       const attempt = { controller: new AbortController() };
       visit = 'attempted';
       const privateReading = privateTimings && {
@@ -91,12 +131,14 @@ export function createNotificationReadReceipt() {
       if (state.phase !== 'pending' || !owns(attempt)) return false;
       if (confirmed) state.messageIds.forEach((id) => confirmedIds.add(id));
       const remaining = serverUnread || unconfirmed(remainingIds);
-      if (confirmed && state.privateReading) {
-        confirmedPrivateFloor = Math.max(confirmedPrivateFloor, state.privateReading.through);
-        reportedReading = state.privateReading;
+      const acceptedReading = confirmed && state.privateReading;
+      if (acceptedReading) {
+        confirmedPrivateFloor = Math.max(confirmedPrivateFloor, acceptedReading.through);
+        reportedReading = acceptedReading;
         visit = 'unattempted';
       }
       state = { phase: confirmed && !remaining ? 'confirmed' : 'retryable' };
+      if (acceptedReading) recheckPrivateRead();
       return remaining;
     },
     failed(attempt: Attempt) {

@@ -38,8 +38,8 @@ import {
   discourseReactionStats,
   type DiscourseEmojiUrlMap,
   type DiscourseReactionStat
-} from '@/sources/discourse/reactions';
-import { linuxDoReactionStats } from '@/sources/linuxdo/reactions';
+} from '@/domain/forum/discourseReactions';
+import { linuxDoReactionStats } from '@/domain/forum/discourseReactions';
 import { isDiscourseSource } from '@/domain/forum/sourceCatalog';
 import {
   quotedPostsForSource,
@@ -99,7 +99,7 @@ function visibleNodeSeekStat(label: string, value: number | undefined): NodeSeek
   return typeof value === 'number' ? { label, value } : null;
 }
 
-export function nodeSeekReactionStats(item: Pick<Reply | TopicDetail, 'upvoteCount' | 'likeCount' | 'dislikeCount'>) {
+function nodeSeekReactionStats(item: Pick<Reply | TopicDetail, 'upvoteCount' | 'likeCount' | 'dislikeCount'>) {
   return [
     visibleNodeSeekStat('点赞', item.upvoteCount),
     visibleNodeSeekStat('鸡腿', item.likeCount),

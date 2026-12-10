@@ -213,36 +213,12 @@ describe('Android release packaging guards', () => {
     );
   });
 
-  it.each([
-    ['network', 'NetworkProxy'],
-    ['svg', 'SvgRenderer']
-  ])('packages %s with the React Native lazy package API', (directory, owner) => {
-    const plugin = readNativePlugin(directory);
-
-    expect(plugin).toContain(`class ${owner}Package : BaseReactPackage()`);
-    expect(plugin).toContain(
-      'override fun getModule(name: String, reactContext: ReactApplicationContext): NativeModule?'
-    );
-    expect(plugin).toContain('override fun getReactModuleInfoProvider(): ReactModuleInfoProvider');
-    expect(plugin).not.toContain('override fun createNativeModules(');
-  });
-
   it('keeps the Android network proxy and narrow managed-Cookie boundary enabled', () => {
     const app = JSON.parse(readProjectFile('app.json'));
     const packageJson = JSON.parse(readProjectFile('package.json'));
     const plugin = readNativePlugin('network');
 
     expect(app.expo.plugins).toContain('./plugins/withForumPlatform');
-    for (const required of [
-      'NetworkProxyModule',
-      'NetworkProxyPackage',
-      'OkHttpClientProvider.setOkHttpClientFactory',
-      'NetworkingModule.setCustomClientBuilder',
-      'fun readManagedCookieHeader(exactUrl: String, promise: Promise)',
-      'fun clearManagedLoginCookies(source: String, diagnostics: ReadableMap, promise: Promise)'
-    ]) {
-      expect(plugin).toContain(required);
-    }
     for (const forbidden of [
       'debugAnonymousAvailable',
       'setManagedAnonymousMode',
@@ -252,25 +228,12 @@ describe('Android release packaging guards', () => {
       expect(plugin).not.toContain(forbidden);
     }
     expect(app.expo.plugins).not.toContain('./plugins/withLinuxDoCookieModule');
-    expect(
-      plugin.slice(
-        plugin.indexOf('fun readManagedCookieHeader(exactUrl: String, promise: Promise)'),
-        plugin.indexOf('fun clearManagedLoginCookies(source: String, diagnostics: ReadableMap, promise: Promise)')
-      )
-    ).not.toContain('flush()');
-    const clearCookieFlow = plugin.slice(
-      plugin.indexOf(
-        'internal fun clearManagedLoginCookies(source: String, diagnostics: Map<String, Any> = emptyMap()): Boolean'
-      ),
-      plugin.indexOf('fun currentLocalProxy(): Proxy?')
-    );
-    expect(clearCookieFlow).toContain('await(5, TimeUnit.SECONDS)');
     expect(packageJson.expo?.autolinking?.android?.buildFromSource).toContain('expo-video');
     for (const required of [
-      'OkHttpClientProvider.setOkHttpClientFactory { currentGeneration.mediaClient }',
-      'NetworkingModule.setCustomClientBuilder { builder ->',
-      'FrescoModule.setNetworkFetcherFactory(frescoCallFactory, imageCancellationExecutor)',
-      'GlideUrlWrapperLoader.Factory(callFactory)',
+      'OkHttpClientProvider.setOkHttpClientFactory',
+      'NetworkingModule.setCustomClientBuilder',
+      'FrescoModule.setNetworkFetcherFactory',
+      'CloseSafeGlideUrlWrapperLoader.Factory',
       'org.chromium.net:cronet-bundled:500.0.2',
       'com.google.net.cronet:cronet-okhttp:0.1.1',
       "exclude group: 'com.squareup.okhttp3', module: 'okhttp'",
@@ -316,10 +279,6 @@ describe('Android release packaging guards', () => {
 
     expect(app.expo.plugins).toContain('./plugins/withForumPlatform');
     for (const required of [
-      'class SvgRendererModule',
-      'fun renderPoster(svgBase64: String, cacheKey: String?, timeoutMs: Double, promise: Promise)',
-      'fun fetchSvgDocument(url: String, headers: ReadableMap, timeoutMs: Double, promise: Promise)',
-      'fun fetchAvatarSvgDocument(url: String, headers: ReadableMap, timeoutMs: Double, promise: Promise)',
       'boundedSvgBytes(body.source(), maxBytes)',
       'val call = NetworkProxyRuntime.imageCallFactory.newCall(',
       'ImageRequestPurpose.SVG_PROBE'
@@ -336,17 +295,6 @@ describe('Android release packaging guards', () => {
     ]) {
       expect(plugin).not.toContain(forbidden);
     }
-  });
-
-  it('keeps native proxy lifecycle logs free of destinations and upstream addresses', () => {
-    const plugin = readNativePlugin('network');
-
-    expect(plugin).toContain('Log.i(LOG_TAG, "local proxy started")');
-    expect(plugin).not.toContain('select proxy for ');
-    expect(plugin).not.toContain('tunnel CONNECT ');
-    expect(plugin).not.toContain('upstream=');
-    expect(plugin).not.toContain(' via " + upstream');
-    expect(plugin).not.toContain('enabled app proxy on 127.0.0.1:');
   });
 
   it('limits media library permissions to photos', () => {

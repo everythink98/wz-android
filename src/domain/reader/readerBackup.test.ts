@@ -6,7 +6,7 @@ import {
   sanitizeReaderData,
   topicKey,
   userSummary,
-  validateStoredReaderData
+  readStoredReaderSnapshot
 } from './readerData';
 import {
   MAX_BACKUP_JSON_BYTES,
@@ -40,7 +40,7 @@ describe('reader JSON backup', () => {
     for (const clean of [
       JSON.parse(exportReaderBackupJson(data)) as typeof data,
       parseReaderBackupJson(JSON.stringify(data)),
-      validateStoredReaderData(data)
+      readStoredReaderSnapshot(data).data
     ]) {
       expect(clean.favorites).toEqual({});
       expect(clean.deletedRecords.history).toEqual({});
@@ -77,7 +77,7 @@ describe('reader JSON backup', () => {
       parseReaderBackupJson(JSON.stringify(data)),
       readReaderBackupContent(data),
       sanitizeReaderData(data),
-      validateStoredReaderData(data)
+      readStoredReaderSnapshot(data).data
     ]) {
       expect(result.favorites).toEqual({});
       expect(Object.keys(result.history)).toEqual(['linuxdo:8']);
@@ -92,7 +92,7 @@ describe('reader JSON backup', () => {
 
   it('rejects a valid-date __proto__ tombstone during legacy migration', () => {
     const raw: unknown = JSON.parse('{"version":2,"deletedRecords":{"history":{"__proto__":"2026-05-20T00:00:00Z"}}}');
-    expect(() => validateStoredReaderData(raw)).toThrow('删除标记');
+    expect(() => readStoredReaderSnapshot(raw).data).toThrow('删除标记');
   });
 
   it('rejects a reserved private favorite key with a matching dated tombstone on import', () => {
@@ -116,7 +116,7 @@ describe('reader JSON backup', () => {
     };
 
     expect(() => parseReaderBackupJson(JSON.stringify(data))).toThrow('备份格式不兼容');
-    expect(() => validateStoredReaderData(data)).toThrow('本机主题记录');
+    expect(() => readStoredReaderSnapshot(data).data).toThrow('本机主题记录');
     const exported = JSON.parse(exportReaderBackupJson(data));
     expect(Object.keys(exported.favorites)).toEqual([]);
     expect(Object.keys(exported.deletedRecords.history)).toEqual([]);

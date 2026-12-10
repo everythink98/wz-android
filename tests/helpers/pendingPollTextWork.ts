@@ -1,4 +1,4 @@
-import { preparePendingPollText } from '@/sources/nodeseek/pendingPolls';
+import { preparePendingPollText } from '@/sources/pendingNodeSeekPolls';
 
 export function observePendingPollText(
   metrics: { splitInputChars: number; sliceOutputChars: number; descriptorsRestored: boolean },

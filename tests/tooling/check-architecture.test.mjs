@@ -628,3 +628,22 @@ test('enforces features-no-source-internals while allowing root source gateways 
   assert.match(issues[0].message, /features\/topic\/forbidden\.ts/);
   assert.match(issues[0].message, /sources\/nodeseek\/stardustMarkup\.ts/);
 });
+
+test('rejects app and feature imports into site adapters for every supported import form', () => {
+  const srcDir = architectureFixture({
+    'sources/example/internal.ts': 'export type Receipt = number; export const status = 1;',
+    'sources/accountStatus.ts': "export { status } from '@/sources/example/internal';",
+    'app/session.ts': "export type Receipt = import('@/sources/example/internal').Receipt;",
+    'app/load.ts': "export const status = () => require('@/sources/example/internal').status;",
+    'features/topic/detail.ts': "export const load = () => import('@/sources/example/internal');",
+    'features/topic/receipt.ts': "import type { Receipt } from '@/sources/example/internal'; export type R = Receipt;",
+    'features/topic/public.ts': "export { status } from '@/sources/accountStatus';"
+  });
+  const issues = analyzeArchitecture(srcDir).issues;
+  assert.deepEqual(issues.map((issue) => [issue.message.split(' ')[0], issue.code]).sort(), [
+    ['app/load.ts', 'app-no-source-internals'],
+    ['app/session.ts', 'app-no-source-internals'],
+    ['features/topic/detail.ts', 'features-no-source-internals'],
+    ['features/topic/receipt.ts', 'features-no-source-internals']
+  ]);
+});

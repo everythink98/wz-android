@@ -1,6 +1,10 @@
-import type { ComposerHostMessage } from './structuredComposerBridge';
+import type { PendingNodeSeekPoll } from '@/domain/forum/structuredComposer';
+import {
+  nextComposerRequestId,
+  type ComposerHostActionRequest,
+  ComposerInitPayload as Config
+} from './structuredComposerBridge';
 
-type Config = Extract<ComposerHostMessage, { type: 'INIT' }>['payload'];
 type Site = Config['site'];
 export type EditorRuntimeDocumentState =
   | { kind: 'empty'; site?: Site }
@@ -15,10 +19,18 @@ export function editorRuntimeDocumentSite(document: EditorRuntimeDocumentState):
   return document.config.site;
 }
 
-export function createEditorRuntimeDocument(initialSite?: Site) {
+export function createEditorRuntimeDocument(initialSite?: Site, send?: (request: ComposerHostActionRequest) => void) {
   let document: EditorRuntimeDocumentState = { kind: 'empty', site: initialSite };
   let generation = 0;
+  const pendingPolls = new Map<string, PendingNodeSeekPoll>();
+  const requests = new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
+  function retireRequests() {
+    generation += 1;
+    for (const request of requests.values()) request.reject(new Error('编辑文档已关闭'));
+    requests.clear();
+  }
   return {
+    pendingPolls,
     get config() {
       return document.kind === 'empty' ? null : document.config;
     },
@@ -34,17 +46,44 @@ export function createEditorRuntimeDocument(initialSite?: Site) {
     get generation() {
       return generation;
     },
-    retireRequests() {
-      // Source-view effect reconstruction retires requests without discarding the installed document.
-      generation += 1;
+    retireRequests,
+    requestHostAction(config: Config | null, action: ComposerHostActionRequest['action'], data?: unknown) {
+      if (
+        !send ||
+        !config ||
+        (document.kind !== 'installing' && document.kind !== 'ready') ||
+        (document.config.documentEpoch ?? 0) !== (config.documentEpoch ?? 0)
+      )
+        return Promise.reject(new Error('编辑文档已关闭'));
+      const documentEpoch = document.config.documentEpoch ?? 0;
+      const requestId = nextComposerRequestId('host');
+      return new Promise<unknown>((resolve, reject) => {
+        requests.set(requestId, { resolve, reject });
+        try {
+          send({ documentEpoch, requestId, action, ...(data === undefined ? {} : { data }) });
+        } catch (error) {
+          requests.delete(requestId);
+          reject(error);
+        }
+      });
+    },
+    settleHostAction(requestId: string, result: unknown, error?: string) {
+      const request = requests.get(requestId);
+      if (!request) return;
+      requests.delete(requestId);
+      if (error) request.reject(new Error(error));
+      else request.resolve(result);
     },
     queue(next: Config) {
       if (document.kind === 'destroyed') return false;
+      retireRequests();
       document = { kind: 'queued', config: document.kind === 'empty' ? null : document.config, next };
       return true;
     },
     installing(config: Config) {
       document = { kind: 'installing', config };
+      pendingPolls.clear();
+      for (const poll of config.pendingNodeSeekPolls) pendingPolls.set(poll.localId, poll);
     },
     installed() {
       if (document.kind === 'installing') document = { kind: 'ready', config: document.config };
@@ -77,6 +116,8 @@ export function createEditorRuntimeDocument(initialSite?: Site) {
       return true;
     },
     destroyed() {
+      retireRequests();
+      pendingPolls.clear();
       document = {
         kind: 'destroyed',
         config: document.kind === 'empty' ? null : document.config,

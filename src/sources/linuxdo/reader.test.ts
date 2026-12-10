@@ -19,11 +19,13 @@ import {
   getLinuxDoFeed,
   getLinuxDoReplies,
   getLinuxDoReply,
-  getLinuxDoTopic,
+  getLinuxDoTopic
+} from './reader';
+import {
   hasTrustedLinuxDoFeedReading,
   isExplicitlyUnseenLinuxDoTopic,
   linuxDoTopicRequiresReadingConfirmation
-} from './reader';
+} from './feedReadingEvidence';
 
 function topic(index: number) {
   return {

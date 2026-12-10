@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createSearchRecoveryOwner } from './searchRecoveryOwner';
-import { createKeyedSerialRunner } from '@/platform/concurrency/keyedSerialRunner';
 import {
   hashKey,
   useQueries,
@@ -22,13 +21,7 @@ import {
   type SearchFilterState,
   type SourceSearchFilter
 } from '@/domain/forum/searchFilters';
-import { normalizeSearchHistory, normalizeSearchHistoryEntry, sameSearchHistory } from './history';
-import {
-  consumeSearchHistoryPreload,
-  peekPreloadedSearchHistory,
-  readStoredSearchHistory,
-  writeStoredSearchHistory
-} from './searchHistoryStorage';
+import { useRecentSearchHistory } from './useRecentSearchHistory';
 import type { ReadGateway } from '@/sources/readGateway';
 import type { ForumReadPlan } from '@/domain/forum/readPlan';
 import { beginDiagnosticTrace, finishDiagnosticTrace, markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
@@ -63,13 +56,6 @@ import {
 import { RequestCanceledError } from '@/platform/network/request';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 
-type RecentSearchHistoryOwner = {
-  read: 'waiting' | 'retryable' | 'hydrated';
-  pending?: string[];
-  stored: string[];
-  removedKeys: Set<string>;
-  writer: ReturnType<typeof createKeyedSerialRunner<null>>;
-};
 type SubmittedSearch = {
   filters: SearchFilterState;
   query: string;
@@ -255,13 +241,7 @@ export function useSearchController({
   const queryClient = useQueryClient();
   const searchActive = active;
   const aggregateSources = enabledSearchSources;
-  const [initialHistory] = useState(peekPreloadedSearchHistory);
-  const recentSearchHistoryRef = useRef<RecentSearchHistoryOwner>({
-    read: initialHistory ? 'hydrated' : 'waiting',
-    stored: initialHistory ?? [],
-    writer: createKeyedSerialRunner<null>('after-reaction'),
-    removedKeys: new Set<string>()
-  });
+  const { recentSearches, addRecentSearch, removeRecentSearch } = useRecentSearchHistory(searchActive, notify);
   const [searchRecovery] = useState(createSearchRecoveryOwner);
   const yaohuoLoginHandledRef = useRef(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -270,19 +250,6 @@ export function useSearchController({
   const [submittedSearch, setSubmittedSearch] = useState<SubmittedSearch | null>(null);
   const [linuxDoAiRun, setLinuxDoAiRun] = useState<LinuxDoAiRun>({ scope: null, revision: 0, choice: 'default' });
   const linuxDoAiOwner = useId();
-  const [{ entries: recentSearches, writeFailed }, setRecentSearchHistory] = useState<{
-    entries: string[];
-    writeFailed: boolean;
-  }>({ entries: initialHistory ?? [], writeFailed: false });
-  const [recentSearchWritePermission, setRecentSearchWritePermission] = useState<'protected' | 'writable'>(
-    initialHistory ? 'writable' : 'protected'
-  );
-  const [recentSearchHistoryReadAttempt, setRecentSearchHistoryReadAttempt] = useState(0);
-  useEffect(() => {
-    if (!searchActive || !writeFailed) return;
-    notify('最近搜索保存失败，已恢复上次保存的记录。');
-    setRecentSearchHistory((current) => ({ ...current, writeFailed: false }));
-  }, [notify, searchActive, writeFailed]);
   const enabledSearchSourcesRef = useCommittedRef(enabledSearchSources);
   const searchSourceIncluded = searchSource === 'all' || enabledSearchSources.includes(searchSource);
   const submittedSearchSourceIncluded =
@@ -294,94 +261,6 @@ export function useSearchController({
       setSubmittedSearch((current) => (current && current.source !== 'all' ? { ...current, source: 'all' } : current));
     }
   }, [searchSourceIncluded, submittedSearchSourceIncluded]);
-  useEffect(() => {
-    if (initialHistory) {
-      consumeSearchHistoryPreload();
-      return;
-    }
-    let observation: 'live' | 'retired' = 'live';
-    if (recentSearchHistoryRef.current.read !== 'hydrated') recentSearchHistoryRef.current.read = 'waiting';
-    readStoredSearchHistory()
-      .then((storedHistory) => {
-        if (observation === 'retired') return;
-        const removedKeys = new Set(recentSearchHistoryRef.current.removedKeys);
-        recentSearchHistoryRef.current.read = 'hydrated';
-        recentSearchHistoryRef.current.removedKeys.clear();
-        recentSearchHistoryRef.current.stored = storedHistory;
-        setRecentSearchHistory((current) => {
-          const merged = normalizeSearchHistory([...current.entries, ...storedHistory], removedKeys);
-          return sameSearchHistory(current.entries, merged) ? current : { ...current, entries: merged };
-        });
-        setRecentSearchWritePermission('writable');
-      })
-      .catch(() => {
-        if (observation === 'live' && recentSearchHistoryRef.current.read !== 'hydrated') {
-          recentSearchHistoryRef.current.read = 'retryable';
-        }
-      });
-    return () => {
-      observation = 'retired';
-    };
-  }, [initialHistory, recentSearchHistoryReadAttempt]);
-
-  useEffect(() => {
-    if (recentSearchWritePermission !== 'writable') return;
-    const owner = recentSearchHistoryRef.current;
-    if (sameSearchHistory(owner.pending ?? owner.stored, recentSearches)) return;
-    const next = recentSearches;
-    owner.pending = next;
-    void owner.writer
-      .run(null, async () => {
-        await writeStoredSearchHistory(next);
-        owner.stored = next;
-        if (owner.pending === next) owner.pending = undefined;
-      })
-      .catch(() => {
-        if (owner.pending !== next) return;
-        owner.pending = undefined;
-        const stored = owner.stored;
-        setRecentSearchHistory((current) =>
-          sameSearchHistory(current.entries, next) ? { entries: stored, writeFailed: true } : current
-        );
-      });
-  }, [recentSearches, recentSearchWritePermission]);
-
-  const retryRecentSearchHistoryRead = useCallback(() => {
-    if (recentSearchHistoryRef.current.read === 'retryable') {
-      recentSearchHistoryRef.current.read = 'waiting';
-      setRecentSearchHistoryReadAttempt((current) => current + 1);
-    }
-  }, []);
-
-  const addRecentSearch = useCallback(
-    (query: string) => {
-      const { query: clean, key } = normalizeSearchHistoryEntry(query);
-      if (!clean) return;
-      recentSearchHistoryRef.current.removedKeys.delete(key);
-      retryRecentSearchHistoryRead();
-      setRecentSearchHistory((current) => ({
-        ...current,
-        entries: normalizeSearchHistory([clean, ...current.entries])
-      }));
-    },
-    [retryRecentSearchHistoryRead]
-  );
-
-  const removeRecentSearch = useCallback(
-    (query: string) => {
-      const { key } = normalizeSearchHistoryEntry(query);
-      if (recentSearchHistoryRef.current.read !== 'hydrated') {
-        recentSearchHistoryRef.current.removedKeys.add(key);
-      }
-      retryRecentSearchHistoryRead();
-      setRecentSearchHistory((current) => ({
-        ...current,
-        entries: current.entries.filter((item) => normalizeSearchHistoryEntry(item).key !== key)
-      }));
-    },
-    [retryRecentSearchHistoryRead]
-  );
-
   const runRemoteSearchSource = useCallback(
     async (
       plan: ForumReadPlan,

@@ -479,7 +479,13 @@ function wrapAncestorFrames(children: ReactNode, frames: readonly ForumContentAn
   );
 }
 
-function ContentLeaf({ html, query = '', row, selectable, trimTrailingBlockSpacing = false }: TopicContentBlockProps) {
+function ContentLeaf({
+  html,
+  query = '',
+  row,
+  selectable,
+  trimTrailingBlockSpacing = false
+}: Omit<TopicContentBlockProps, 'contentWidth'>) {
   const contentWidth = useForumContentWidth();
   const topicSelectionActive = useTopicSelectionRowActive();
   const textSelectable = selectable ?? !topicSelectionActive;
@@ -511,9 +517,9 @@ function ContentLeaf({ html, query = '', row, selectable, trimTrailingBlockSpaci
   return <>{content}</>;
 }
 
-export function TopicContentBlock(props: TopicContentBlockProps) {
+export function TopicContentBlock({ contentWidth, ...props }: TopicContentBlockProps) {
   return (
-    <ForumContentWidthBoundary width={props.contentWidth}>
+    <ForumContentWidthBoundary width={contentWidth}>
       {wrapAncestorFrames(<ContentLeaf {...props} />, props.row.ancestorFrames)}
     </ForumContentWidthBoundary>
   );

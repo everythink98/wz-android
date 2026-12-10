@@ -1,3 +1,4 @@
+import { verticalPopupPosition } from '@/ui/controls/popupPlacement';
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import type { ViewInstance, ViewStyle } from 'react-native';
 import type { FlashListRef } from '@shopify/flash-list';
@@ -63,13 +64,13 @@ export function useTopicReplyOrder({
     trigger.current?.measureInWindow((x, y, width, height) => {
       if (current.current !== request) return;
       const margin = 8;
-      const opensAbove = y + height / 2 > windowHeight / 2;
+      const verticalPosition = verticalPopupPosition(y, height, windowHeight);
       const next: MenuState = {
         phase: 'open',
         placement: {
           position: 'absolute',
           right: Math.max(margin, windowWidth - x - width),
-          ...(opensAbove ? { bottom: Math.max(margin, windowHeight - y + 4) } : { top: y + height + 4 }),
+          ...verticalPosition,
           minWidth: 104
         }
       };

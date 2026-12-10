@@ -12,7 +12,7 @@ import {
 
 const NODEIMAGE_AUTH_NONCE = '00112233445566778899aabbccddeeff';
 const NODEIMAGE_AUTH_PAYLOAD = {
-  data: 'auth-data',
+  data: 'auth-<&>\u2028\u2029</script>-data',
   wtf: 'auth-wtf',
   sign: 'auth-sign'
 };
@@ -1132,7 +1132,7 @@ describe('NodeImage API key WebView probe script', () => {
           credentials: 'include'
         });
         expect(JSON.parse(String(init?.body || '{}'))).toEqual({
-          data: 'auth-data',
+          data: NODEIMAGE_AUTH_PAYLOAD.data,
           wtf: 'auth-wtf',
           sign: 'auth-sign'
         });

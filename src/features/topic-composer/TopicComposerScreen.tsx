@@ -3,21 +3,11 @@ import {
   type KeyboardSource,
   type PublishKeyboardSource
 } from '@/ui/hooks/useComposerKeyboardSource';
-import { AppSwitch as Switch, AppTextInput } from '@/ui/controls/InputControls';
+import { AppSwitch as Switch } from '@/ui/controls/InputControls';
 import { ActivityIndicator } from 'react-native-paper';
-import {
-  Fragment,
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  useSyncExternalStore
-} from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { focusManager } from '@tanstack/react-query';
 import {
-  Image,
   Keyboard,
   Pressable,
   ScrollView,
@@ -44,24 +34,14 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
-  CornerDownLeft,
   Eye,
-  FileText,
   ImagePlus,
   Paperclip,
   Pencil,
-  RotateCw,
-  Trash2,
-  Upload,
-  X
+  Trash2
 } from 'lucide-react-native';
 import { sourceCatalog } from '@/domain/forum/sourceCatalog';
-import type {
-  TopicCreationSource,
-  TopicDraft,
-  TopicDraftAttachment,
-  YaohuoTopicKind
-} from '@/domain/forum/topicComposer';
+import type { TopicCreationSource } from '@/domain/forum/topicComposer';
 import { validateTopicDraft, validateTopicEdit } from '@/domain/forum/topicComposer';
 import { createTopicComposerPanels, type TopicComposerPanel, type TopicPanelRequest } from './topicComposerPanels';
 import type { SiteSessionViewModels } from '@/domain/session/siteSessionState';
@@ -72,338 +52,18 @@ import { ModalSheetFrame, ModalSheetHeader } from '@/ui/controls/ModalSheetFrame
 import { TOUCH_HIT_SLOP } from '@/ui/controls/touchTarget';
 import { NavigationBackdropProvider, NavigationGlass } from '@/ui/navigation/NavigationGlass';
 import { StructuredReplyComposer } from '@/ui/composer/StructuredReplyComposer';
-import { UploadFeedback } from '@/ui/composer/UploadFeedback';
-import { UNKNOWN_UPLOAD_FILE_MISSING } from '@/platform/media/topicDraftAttachments';
 import { ComposerKeyboardHost, type ComposerKeyboardHostHandle } from '@/ui/composer/ComposerKeyboardHost';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import {
-  readerRadii,
-  type ReaderStyleSettings,
-  fontFamilyValue,
-  type ReaderTheme,
-  textSizeStyle
-} from '@/ui/theme/tokens';
+import { createTopicComposerStyles } from './topicComposerStyles';
 import { useStartupPageLayout } from '@/ui/navigation/startupPageLayout';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { useKeyboardHandoff } from '@/ui/hooks/useKeyboardHandoff';
 import { useComposerKeyboardAdmission, visibleComposerKeyboardHeight } from '@/ui/hooks/useComposerKeyboardAdmission';
 import type { useTopicComposerController } from './useTopicComposerController';
+import { Field, kindLabels, TopicAttachmentPanel, YaohuoTopicOptions } from './TopicComposerSheets';
 import { TopicSelectionPanel } from './TopicSelectionPanel';
 import { useTopicTagSearch } from './useTopicTagSearch';
 
-function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const font = fontFamilyValue(settings.fontFamily);
-  const uiFontFamily = fontFamilyValue(settings.uiFontFamily);
-  return StyleSheet.create({
-    root: { flex: 1, backgroundColor: theme.surface },
-    header: {
-      zIndex: 1,
-      minHeight: 56,
-      paddingHorizontal: 8,
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 8,
-      borderBottomWidth: StyleSheet.hairlineWidth,
-      borderBottomColor: theme.line
-    },
-    siteButton: {
-      flex: 1,
-      minWidth: 0,
-      minHeight: 48,
-      flexDirection: 'row',
-      alignItems: 'center',
-      justifyContent: 'center',
-      gap: 6
-    },
-    siteIdentity: {
-      flexDirection: 'column',
-      alignItems: 'center',
-      minWidth: 0,
-      flexShrink: 1,
-      paddingVertical: 4,
-      gap: 0
-    },
-    siteName: { flexDirection: 'row', alignItems: 'center', gap: 5, flexShrink: 0 },
-    heading: {
-      color: theme.ink,
-      fontFamily: uiFontFamily,
-      fontSize: Math.round(16 * settings.uiFontScale),
-      lineHeight: Math.round(22 * settings.uiFontScale),
-      includeFontPadding: false,
-      fontWeight: '600',
-      flexShrink: 1
-    },
-    text: {
-      color: theme.ink,
-      fontFamily: uiFontFamily,
-      fontSize: Math.round(14 * settings.uiFontScale),
-      lineHeight: Math.round(20 * settings.uiFontScale),
-      includeFontPadding: false,
-      flexShrink: 1
-    },
-    muted: {
-      color: theme.muted,
-      fontFamily: uiFontFamily,
-      fontSize: Math.round(12 * settings.uiFontScale),
-      lineHeight: Math.round(18 * settings.uiFontScale),
-      includeFontPadding: false,
-      flexShrink: 1
-    },
-    error: { color: theme.danger, fontFamily: uiFontFamily, ...textSizeStyle(Math.round(13 * settings.uiFontScale)) },
-    meta: { paddingHorizontal: 16, paddingTop: 8, paddingBottom: 4, gap: 4 },
-    yaohuoMeta: { paddingTop: 12, paddingBottom: 8, gap: 8 },
-    metaViewport: { maxHeight: '42%', flexGrow: 0, flexShrink: 1 },
-    metadataRow: { flexDirection: 'row', alignItems: 'center', gap: 4 },
-    metadataBar: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      paddingHorizontal: 12,
-      paddingVertical: 6,
-      gap: 8,
-      borderBottomWidth: StyleSheet.hairlineWidth,
-      borderBottomColor: theme.line
-    },
-    settingsControl: {
-      flex: 1,
-      minWidth: 0,
-      minHeight: 44,
-      paddingHorizontal: 10,
-      paddingVertical: 4,
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 6,
-      borderRadius: readerRadii.control,
-      backgroundColor: theme.surface2,
-      borderColor: theme.line,
-      borderWidth: StyleSheet.hairlineWidth
-    },
-    settingsControlCompact: {
-      flex: 0,
-      flexShrink: 1
-    },
-    settingsLabel: { flexShrink: 1, fontWeight: '500', fontSize: Math.round(13 * settings.uiFontScale) },
-    attachmentLabelRow: { flexDirection: 'row', flexShrink: 1, alignItems: 'center', gap: 6 },
-    attachmentCount: {
-      color: theme.primary,
-      fontFamily: uiFontFamily,
-      ...textSizeStyle(Math.round(12 * settings.uiFontScale)),
-      fontWeight: '600'
-    },
-    row: { flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap' },
-    spread: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' },
-    title: {
-      color: theme.ink,
-      fontFamily: font,
-      ...textSizeStyle(Math.round(22 * settings.fontScale)),
-      fontWeight: '600',
-      paddingVertical: 6,
-      paddingHorizontal: 0,
-      minHeight: 48,
-      maxHeight: 104,
-      textAlignVertical: 'top'
-    },
-    yaohuoTitle: {
-      fontSize: Math.round(20 * settings.fontScale),
-      lineHeight: Math.round(28 * settings.fontScale),
-      paddingVertical: 10,
-      borderBottomWidth: StyleSheet.hairlineWidth,
-      borderBottomColor: theme.line
-    },
-    input: {
-      minHeight: 48
-    },
-    label: {
-      color: theme.ink,
-      fontFamily: uiFontFamily,
-      ...textSizeStyle(Math.round(13 * settings.uiFontScale)),
-      fontWeight: '500'
-    },
-    field: { gap: 6, marginBottom: 12 },
-    editor: { flex: 1, minHeight: 120 },
-    metadataSummary: {
-      flex: 1,
-      minWidth: 80,
-      minHeight: 44,
-      paddingHorizontal: 8,
-      flexDirection: 'row',
-      alignItems: 'center',
-      justifyContent: 'flex-start',
-      borderRadius: readerRadii.control,
-      gap: 4
-    },
-    banner: {
-      paddingHorizontal: 16,
-      paddingVertical: 8,
-      gap: 6,
-      borderBottomWidth: StyleSheet.hairlineWidth,
-      borderBottomColor: theme.line
-    },
-    center: { flex: 1, padding: 24, justifyContent: 'center', alignItems: 'center', gap: 16 },
-    metadataControl: {
-      minHeight: 38,
-      paddingHorizontal: 10,
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 4,
-      maxWidth: 240,
-      backgroundColor: theme.surface2,
-      borderColor: theme.line,
-      borderRadius: readerRadii.control,
-      borderWidth: StyleSheet.hairlineWidth
-    },
-    tools: { flexDirection: 'row', alignItems: 'center', gap: 4 },
-    saveLine: { minHeight: 24, flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' },
-    thumbnail: { width: 56, height: 56, borderRadius: readerRadii.content, backgroundColor: theme.surface2 },
-    fileIcon: {
-      width: 56,
-      height: 56,
-      borderRadius: readerRadii.content,
-      backgroundColor: theme.surface2,
-      alignItems: 'center',
-      justifyContent: 'center'
-    },
-    attachmentIdentity: { flexDirection: 'row', alignItems: 'center', gap: 12 },
-    attachmentInfo: { flex: 1, minWidth: 0, gap: 4 },
-    attachmentActions: { flexDirection: 'row', alignItems: 'center', gap: 0 },
-    attachmentAction: { width: 48, minHeight: 48, alignItems: 'center', justifyContent: 'center' },
-    mediaPickers: { flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap', paddingBottom: 8 },
-    mediaPicker: {
-      minHeight: 48,
-      flexGrow: 1,
-      flexBasis: 120,
-      justifyContent: 'center'
-    },
-    attachmentDescription: { paddingLeft: 68, gap: 4 },
-    emptyMedia: { paddingVertical: 20, alignItems: 'center', gap: 6 },
-    option: {
-      minHeight: 48,
-      paddingVertical: 12,
-      paddingHorizontal: 12,
-      borderRadius: readerRadii.control,
-      marginVertical: 2,
-      justifyContent: 'center',
-      gap: 4
-    },
-    optionRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-start', gap: 12 },
-    optionText: { flex: 1, gap: 4 },
-    selected: { backgroundColor: theme.primarySoft },
-    selectedText: { color: theme.primary, fontWeight: '600' },
-    sectionLabel: { marginTop: 8, marginBottom: 6 },
-    choiceIndicator: { width: 24, alignItems: 'center', justifyContent: 'center' },
-    switchRow: { minHeight: 56, flexDirection: 'row', alignItems: 'center', gap: 12 },
-    section: {
-      gap: 8,
-      paddingVertical: 12,
-      borderBottomColor: theme.line,
-      borderBottomWidth: StyleSheet.hairlineWidth
-    },
-    sheetBody: { gap: 4 },
-    chip: {
-      minHeight: 48,
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 8,
-      paddingHorizontal: 10,
-      paddingVertical: 8,
-      borderRadius: readerRadii.control,
-      borderWidth: StyleSheet.hairlineWidth,
-      borderColor: theme.line
-    },
-    selectedChip: { borderColor: theme.primary, backgroundColor: theme.primarySoft },
-    disabled: { opacity: 0.5 },
-    flex: { flex: 1 }
-  });
-}
-
-function AttachmentThumbnail({ file }: { file: TopicDraftAttachment }) {
-  const { styles, theme } = useReaderThemeStyles(createStyles);
-  const [failed, setFailed] = useState(false);
-  const localImage =
-    /^(file|content):\/\//.test(file.uri) && /^image\/(jpeg|jpg|png|gif|webp|bmp|avif)$/.test(file.mimeType);
-  return localImage && !failed ? (
-    <Image
-      source={{ uri: file.uri }}
-      style={styles.thumbnail}
-      resizeMode="cover"
-      accessibilityLabel={`${file.name} 缩略图`}
-      onError={() => setFailed(true)}
-    />
-  ) : (
-    <View style={styles.fileIcon} accessible={false}>
-      <FileText size={26} color={theme.muted} />
-    </View>
-  );
-}
-
-function fileSize(size: number) {
-  return size >= 1024 * 1024
-    ? `${(size / 1024 / 1024).toFixed(1)} MiB`
-    : `${Math.max(0.1, size / 1024).toFixed(1)} KiB`;
-}
-
-function Field({
-  label,
-  value,
-  onChange,
-  numeric,
-  multiline,
-  error,
-  disabled = false
-}: {
-  label: string;
-  value: string;
-  onChange: (text: string) => void;
-  numeric?: boolean;
-  multiline?: boolean;
-  error?: string;
-  disabled?: boolean;
-}) {
-  const { styles } = useReaderThemeStyles(createStyles);
-  return (
-    <View style={styles.field}>
-      <AppTextInput
-        accessibilityLabel={label}
-        accessibilityHint={error}
-        accessibilityState={{ disabled }}
-        editable={!disabled}
-        value={value}
-        onChangeText={onChange}
-        style={styles.input}
-        error={Boolean(error)}
-        keyboardType={numeric ? 'number-pad' : 'default'}
-        multiline={multiline}
-        autoCapitalize="none"
-      />
-      {error ? (
-        <Text accessibilityLiveRegion="polite" style={styles.error}>
-          {error}
-        </Text>
-      ) : null}
-    </View>
-  );
-}
-
-const kindLabels: Record<YaohuoTopicKind, string> = {
-  normal: '普通／悬赏',
-  gift: '派币',
-  poll: '投票',
-  files: '本地文件',
-  resources: '外站资源'
-};
-const IMAGE_EXTENSIONS = new Set([
-  'jpg',
-  'jpeg',
-  'png',
-  'gif',
-  'webp',
-  'avif',
-  'svg',
-  'bmp',
-  'heic',
-  'heif',
-  'tiff',
-  'ico'
-]);
 type Controller = ReturnType<typeof useTopicComposerController>;
 
 function TopicComposerKeyboardObserver({
@@ -461,7 +121,7 @@ export function TopicComposerScreen({
   onOpenAccount: (source: TopicCreationSource) => void;
   onManageSources: () => void;
 }) {
-  const { styles, theme } = useReaderThemeStyles(createStyles);
+  const { styles, theme } = useReaderThemeStyles(createTopicComposerStyles);
   const onLayout = useStartupPageLayout();
   const insets = useSafeAreaInsets();
   const [titleEditing, setTitleEditing] = useState(false);
@@ -615,7 +275,6 @@ export function TopicComposerScreen({
         ? file.kind === 'attachment'
         : draft.source === 'yaohuo' && draft.kind === 'files' && file.kind === 'yaohuo-file'
     ) || [];
-  const visibleAttachments = panel === 'images' ? imageAttachments : fileAttachments;
   const hasFilePanel = draft?.source === 'linuxdo' || (draft?.source === 'yaohuo' && draft.kind === 'files');
   const mediaLabel = `${mediaTitle}${fileAttachments.length ? ` ${fileAttachments.length}` : ''}`;
   const imageRuleError =
@@ -630,10 +289,6 @@ export function TopicComposerScreen({
       ? 'images'
       : 'attachments'
   );
-  const canPickFiles =
-    context?.source === 'linuxdo' &&
-    context.canUploadAttachments &&
-    context.allowedExtensions.some((extension) => !IMAGE_EXTENSIONS.has(extension));
   const settingsSummary =
     draft?.source === 'nodeseek'
       ? draft.rank === 255
@@ -704,9 +359,6 @@ export function TopicComposerScreen({
     }
   };
 
-  const updateYaohuo = (update: (value: Extract<TopicDraft, { source: 'yaohuo' }>) => TopicDraft) =>
-    changePanelDraft((value) => (value.source === 'yaohuo' ? update(value) : value));
-  const giftKind = draft?.source === 'yaohuo' && draft.kind === 'gift' ? 'gift' : 'poll';
   useEffect(() => {
     setPreview(false);
     presentPanel(null);
@@ -1504,381 +1156,34 @@ export function TopicComposerScreen({
                     </>
                   ) : null}
                   {!c.editing && panel === 'options' && draft?.source === 'yaohuo' && context?.source === 'yaohuo' ? (
-                    <>
-                      <Text style={[styles.label, styles.sectionLabel]}>帖子类型</Text>
-                      <View style={styles.row}>
-                        {context.kinds.map((kind) => (
-                          <Pressable
-                            key={kind}
-                            accessibilityRole="radio"
-                            accessibilityLabel={kindLabels[kind]}
-                            accessibilityState={{ checked: draft.kind === kind, disabled: c.busy }}
-                            disabled={c.busy}
-                            style={[styles.chip, draft.kind === kind && styles.selectedChip]}
-                            onPress={() => updateYaohuo((value) => ({ ...value, kind }))}
-                          >
-                            <Check size={16} color={draft.kind === kind ? theme.primary : 'transparent'} />
-                            <Text style={[styles.text, draft.kind === kind && styles.selectedText]}>
-                              {kindLabels[kind]}
-                            </Text>
-                          </Pressable>
-                        ))}
-                      </View>
-                      <View style={styles.section}>
-                        {draft.kind === 'normal' ? (
-                          <Field
-                            disabled={c.busy}
-                            label="悬赏妖晶（选填，至少 1000）"
-                            numeric
-                            value={draft.reward}
-                            error={c.errors.reward}
-                            onChange={(reward) => updateYaohuo((value) => ({ ...value, reward }))}
-                          />
-                        ) : null}
-                        {draft.kind === 'poll' ? (
-                          <>
-                            {c.errors.poll ? <Text style={styles.error}>{c.errors.poll}</Text> : null}
-                            {draft.poll.options.map((option, index) => (
-                              <View key={index} style={styles.row}>
-                                <View style={styles.flex}>
-                                  <Field
-                                    disabled={c.busy}
-                                    label={`投票选项 ${index + 1}（最多 15 字）`}
-                                    value={option}
-                                    onChange={(text) =>
-                                      updateYaohuo((value) => ({
-                                        ...value,
-                                        poll: {
-                                          ...value.poll,
-                                          options: value.poll.options.map((old, at) => (at === index ? text : old))
-                                        }
-                                      }))
-                                    }
-                                  />
-                                </View>
-                                <IconButton
-                                  icon={X}
-                                  iconOnly
-                                  label={`删除投票选项 ${index + 1}`}
-                                  disabled={c.busy || draft.poll.options.length <= 2}
-                                  onPress={() =>
-                                    updateYaohuo((value) => ({
-                                      ...value,
-                                      poll: {
-                                        ...value.poll,
-                                        options: value.poll.options.filter((_, at) => at !== index)
-                                      }
-                                    }))
-                                  }
-                                />
-                              </View>
-                            ))}
-                            <AppButton
-                              label="添加投票选项"
-                              disabled={c.busy || draft.poll.options.length >= 9}
-                              onPress={() =>
-                                updateYaohuo((value) => ({
-                                  ...value,
-                                  poll: { ...value.poll, options: [...value.poll.options, ''] }
-                                }))
-                              }
-                            />
-                            <View style={styles.spread}>
-                              <Text style={styles.text}>投票派币</Text>
-                              <Switch
-                                accessibilityLabel="投票派币"
-                                disabled={c.busy}
-                                value={draft.poll.giftEnabled}
-                                onValueChange={(giftEnabled) =>
-                                  updateYaohuo((value) => ({ ...value, poll: { ...value.poll, giftEnabled } }))
-                                }
-                              />
-                            </View>
-                          </>
-                        ) : null}
-                        {draft.kind === 'gift' || (draft.kind === 'poll' && draft.poll.giftEnabled) ? (
-                          <Fragment key={giftKind}>
-                            <Field
-                              disabled={c.busy}
-                              label={`${giftKind === 'poll' ? '投票' : ''}派币总额（至少 2000）`}
-                              numeric
-                              value={draft[giftKind].total}
-                              error={c.errors.gift}
-                              onChange={(total) =>
-                                updateYaohuo((value) => ({ ...value, [giftKind]: { ...value[giftKind], total } }))
-                              }
-                            />
-                            <Field
-                              disabled={c.busy}
-                              label={`${giftKind === 'poll' ? '投票' : ''}每人妖晶（200–10000）`}
-                              numeric
-                              value={draft[giftKind].perPerson}
-                              onChange={(perPerson) =>
-                                updateYaohuo((value) => ({ ...value, [giftKind]: { ...value[giftKind], perPerson } }))
-                              }
-                            />
-                          </Fragment>
-                        ) : null}
-                        {draft.kind === 'files' ? (
-                          <>
-                            <Text style={styles.muted}>选择 1–9 个文件，发布时一起上传。</Text>
-                            <AppButton
-                              label="管理文件"
-                              disabled={c.busy || attachmentBusy}
-                              onPress={panelAction(() => presentPanel('attachments'))}
-                            />
-                          </>
-                        ) : null}
-                        {draft.kind === 'resources' ? (
-                          <>
-                            {c.errors.resources ? <Text style={styles.error}>{c.errors.resources}</Text> : null}
-                            {draft.resources.map((resource, index) => (
-                              <View key={index} style={styles.section}>
-                                <View style={styles.spread}>
-                                  <Text style={styles.heading}>资源 {index + 1}</Text>
-                                  <IconButton
-                                    icon={X}
-                                    iconOnly
-                                    label={`删除资源 ${index + 1}`}
-                                    disabled={c.busy || draft.resources.length <= 1}
-                                    onPress={() =>
-                                      updateYaohuo((value) => ({
-                                        ...value,
-                                        resources: value.resources.filter((_, at) => at !== index)
-                                      }))
-                                    }
-                                  />
-                                </View>
-                                {(['title', 'url', 'size', 'extension', 'description'] as const).map((key) => (
-                                  <Field
-                                    disabled={c.busy}
-                                    key={key}
-                                    label={`资源 ${index + 1} ${{ title: '名称', url: '链接', size: '大小（选填）', extension: '后缀（选填）', description: '说明（选填）' }[key]}`}
-                                    value={resource[key]}
-                                    multiline={key === 'description'}
-                                    onChange={(text) =>
-                                      updateYaohuo((value) => ({
-                                        ...value,
-                                        resources: value.resources.map((row, at) =>
-                                          at === index ? { ...row, [key]: text } : row
-                                        )
-                                      }))
-                                    }
-                                  />
-                                ))}
-                              </View>
-                            ))}
-                            <AppButton
-                              label="添加资源"
-                              disabled={c.busy || draft.resources.length >= 9}
-                              onPress={() =>
-                                updateYaohuo((value) => ({
-                                  ...value,
-                                  resources: [
-                                    ...value.resources,
-                                    { title: '', url: '', size: '', extension: '', description: '' }
-                                  ]
-                                }))
-                              }
-                            />
-                          </>
-                        ) : null}
-                      </View>
-                    </>
+                    <YaohuoTopicOptions
+                      draft={draft}
+                      kinds={context.kinds}
+                      busy={c.busy}
+                      errors={c.errors}
+                      attachmentBusy={attachmentBusy}
+                      changeDraft={changePanelDraft}
+                      openAttachments={panelAction(() => presentPanel('attachments'))}
+                    />
                   ) : null}
                   {(panel === 'attachments' || panel === 'images') && draft ? (
-                    <>
-                      {c.errors.attachments ? <Text style={styles.error}>{c.errors.attachments}</Text> : null}
-                      {c.errors.attachments && imageAttachments.length && fileAttachments.length ? (
-                        <AppButton
-                          variant="ghost"
-                          label={panel === 'images' ? `查看${mediaTitle}` : `查看${imageHistoryLabel}`}
-                          onPress={() => openPanel(panel === 'images' ? 'attachments' : 'images')}
-                        />
-                      ) : null}
-                      {panel === 'attachments' ? (
-                        <View style={styles.mediaPickers}>
-                          {canPickFiles ? (
-                            <AppButton
-                              icon={Paperclip}
-                              label="添加附件"
-                              accessibilityLabel="选择附件"
-                              style={styles.mediaPicker}
-                              disabled={c.busy || attachmentBusy || preview || !allowed('body')}
-                              onPress={() => void pickPanelAttachment('attachment')}
-                            />
-                          ) : null}
-                          {draft.source === 'yaohuo' && draft.kind === 'files' ? (
-                            <AppButton
-                              icon={Paperclip}
-                              label="添加文件"
-                              accessibilityLabel="选择本地文件"
-                              style={styles.mediaPicker}
-                              disabled={c.busy || attachmentBusy || !context}
-                              onPress={() => void pickPanelAttachment('yaohuo-file')}
-                            />
-                          ) : null}
-                        </View>
-                      ) : null}
-                      {!context && panel === 'attachments' ? (
-                        <Text style={styles.muted}>读取原站规则后即可选择文件。已保存的内容会继续保留。</Text>
-                      ) : null}
-                      {preview ? <Text style={styles.muted}>继续编辑后可添加文件或插入正文。</Text> : null}
-                      <UploadFeedback progress={c.attachmentProgress?.event} onCancel={c.cancelAttachmentUpload} />
-                      {panel === 'attachments' && context?.source === 'linuxdo' && !canPickFiles ? (
-                        <Text style={styles.muted}>当前账号和站点规则不支持普通附件。</Text>
-                      ) : null}
-                      {panel === 'attachments' && context?.source === 'linuxdo' && canPickFiles ? (
-                        <Text style={styles.muted}>附件最多 {fileSize(context.maxAttachmentBytes)}</Text>
-                      ) : null}
-                      {!visibleAttachments.length ? (
-                        <View style={styles.emptyMedia}>
-                          {panel === 'images' ? (
-                            <ImagePlus size={32} color={theme.muted} />
-                          ) : (
-                            <Paperclip size={32} color={theme.muted} />
-                          )}
-                          <Text style={styles.text}>
-                            {panel === 'images' ? '还没有' + imageHistoryLabel : '还没有添加文件'}
-                          </Text>
-                        </View>
-                      ) : null}
-                      {visibleAttachments.map((file) => (
-                        <View key={file.uri} style={styles.section}>
-                          <View style={styles.attachmentIdentity}>
-                            <AttachmentThumbnail file={file} />
-                            <View style={styles.attachmentInfo}>
-                              <Text numberOfLines={2} style={styles.text}>
-                                {file.name}
-                              </Text>
-                              <View style={styles.saveLine}>
-                                {file.status === 'uploading' ? (
-                                  <ActivityIndicator size="small" color={theme.primary} />
-                                ) : null}
-                                <Text
-                                  accessibilityLiveRegion="polite"
-                                  style={
-                                    file.status === 'failed' || file.status === 'unknown' ? styles.error : styles.muted
-                                  }
-                                >
-                                  {file.kind === 'yaohuo-file'
-                                    ? '随帖文件'
-                                    : file.kind === 'image'
-                                      ? '图片'
-                                      : file.kind === 'video'
-                                        ? '视频'
-                                        : '附件'}{' '}
-                                  · {fileSize(file.size)} ·{' '}
-                                  {file.kind === 'yaohuo-file' && file.status === 'queued'
-                                    ? '发布时上传'
-                                    : {
-                                        queued: '待上传',
-                                        uploading: '上传中',
-                                        uploaded: '已上传',
-                                        failed: '上传失败',
-                                        unknown: '上传结果待核对'
-                                      }[file.status]}
-                                </Text>
-                              </View>
-                              {file.description && descriptionFileUri !== file.uri ? (
-                                <Text numberOfLines={2} style={styles.muted}>
-                                  {file.description}
-                                </Text>
-                              ) : null}
-                            </View>
-                            <View style={styles.attachmentActions}>
-                              {file.kind === 'yaohuo-file' ? (
-                                <Pressable
-                                  accessibilityRole="button"
-                                  accessibilityLabel={`${descriptionFileUri === file.uri ? '收起说明' : file.description ? '编辑说明' : '添加说明'} ${file.name}`}
-                                  accessibilityState={{ disabled: c.busy, expanded: descriptionFileUri === file.uri }}
-                                  style={[styles.attachmentAction, c.busy && styles.disabled]}
-                                  disabled={c.busy}
-                                  onPress={panelAction(() =>
-                                    setDescriptionFileUri((current) => (current === file.uri ? null : file.uri))
-                                  )}
-                                >
-                                  <Pencil size={20} color={theme.muted} />
-                                </Pressable>
-                              ) : null}
-                              {file.kind !== 'yaohuo-file' &&
-                              file.error !== UNKNOWN_UPLOAD_FILE_MISSING &&
-                              !['uploaded', 'uploading'].includes(file.status) ? (
-                                <Pressable
-                                  accessibilityRole="button"
-                                  accessibilityLabel={`${file.status === 'failed' ? '重试上传' : file.status === 'unknown' ? '核对后重传' : '上传并插入'} ${file.name}`}
-                                  accessibilityState={{
-                                    disabled: c.busy || attachmentBusy || preview || !allowed('body')
-                                  }}
-                                  style={[
-                                    styles.attachmentAction,
-                                    (c.busy || attachmentBusy || preview || !allowed('body')) && styles.disabled
-                                  ]}
-                                  disabled={c.busy || attachmentBusy || preview || !allowed('body')}
-                                  onPress={panelAction(() => c.uploadFiles([file]))}
-                                >
-                                  {file.status === 'queued' ? (
-                                    <Upload size={20} color={theme.primary} />
-                                  ) : (
-                                    <RotateCw size={20} color={theme.primary} />
-                                  )}
-                                </Pressable>
-                              ) : null}
-                              {file.markup ? (
-                                <Pressable
-                                  accessibilityRole="button"
-                                  accessibilityLabel={`插入正文 ${file.name}`}
-                                  accessibilityState={{ disabled: c.busy || preview || !allowed('body') }}
-                                  style={[
-                                    styles.attachmentAction,
-                                    (c.busy || preview || !allowed('body')) && styles.disabled
-                                  ]}
-                                  disabled={c.busy || preview || !allowed('body')}
-                                  onPress={() => void insertAndClose(file.markup!)}
-                                >
-                                  <CornerDownLeft size={20} color={theme.primary} />
-                                </Pressable>
-                              ) : null}
-                              <Pressable
-                                accessibilityRole="button"
-                                accessibilityLabel={`移出草稿 ${file.name}`}
-                                accessibilityState={{ disabled: c.busy || attachmentBusy }}
-                                style={[styles.attachmentAction, (c.busy || attachmentBusy) && styles.disabled]}
-                                disabled={c.busy || attachmentBusy}
-                                onPress={panelAction(() => c.removeAttachment(file))}
-                              >
-                                <X size={20} color={theme.muted} />
-                              </Pressable>
-                            </View>
-                          </View>
-                          {file.error ? <Text style={styles.error}>{file.error}</Text> : null}
-                          {file.kind === 'yaohuo-file' && descriptionFileUri === file.uri ? (
-                            <View style={styles.attachmentDescription}>
-                              <AppTextInput
-                                accessibilityLabel={`${file.name} 文件说明`}
-                                label="文件说明"
-                                editable={!c.busy}
-                                placeholder="文件说明（选填）"
-                                placeholderTextColor={theme.muted}
-                                multiline
-                                value={file.description}
-                                onChangeText={(description) =>
-                                  changePanelDraft((value) => ({
-                                    ...value,
-                                    attachments: value.attachments.map((item) =>
-                                      item.uri === file.uri ? { ...item, description } : item
-                                    )
-                                  }))
-                                }
-                              />
-                            </View>
-                          ) : null}
-                        </View>
-                      ))}
-                      {visibleAttachments.length ? (
-                        <Text style={styles.muted}>移出草稿不会删除已插入的正文链接，也不会删除网站上的文件。</Text>
-                      ) : null}
-                    </>
+                    <TopicAttachmentPanel
+                      controller={c}
+                      draft={draft}
+                      panel={panel}
+                      preview={preview}
+                      bodyEditable={allowed('body')}
+                      imageAttachments={imageAttachments}
+                      fileAttachments={fileAttachments}
+                      imageHistoryLabel={imageHistoryLabel}
+                      mediaTitle={mediaTitle}
+                      openPanel={openPanel}
+                      pickAttachment={pickPanelAttachment}
+                      insertMarkup={insertAndClose}
+                      panelAction={panelAction}
+                      descriptionFileUri={descriptionFileUri}
+                      setDescriptionFileUri={setDescriptionFileUri}
+                    />
                   ) : null}
                 </ScrollView>
               )}

@@ -59,12 +59,7 @@ export function createMoreAccountStyles(theme: ReaderTheme, settings: ReaderStyl
       alignItems: 'center',
       justifyContent: 'center'
     },
-    levelEyebrow: {
-      color: theme.muted,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(fontSize(12), fontSize(16)),
-      fontWeight: '500'
-    },
+
     levelTitle: {
       color: theme.ink,
       fontFamily: appFontFamily,

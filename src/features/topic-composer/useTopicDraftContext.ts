@@ -6,7 +6,7 @@ import type {
   TopicEditContext
 } from '@/domain/forum/topicComposer';
 import { sourceErrorFromUnknown } from '@/sources/sourceErrors';
-import { retryEmojiCatalog } from '@/sources/discourse/retryEmojiCatalog';
+import { retryEmojiCatalog } from '@/sources/emojiCatalog';
 import { errorMessage } from '@/platform/network/errors';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 

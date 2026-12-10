@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createNotificationListReads, type NotificationListReadFilter } from './notificationListReads';
+import { mergeRefreshedNotificationPages, refreshPage } from './notificationRefreshMerge';
 
 describe('notification list read manager', () => {
   const aggregateFilter: NotificationListReadFilter = {
@@ -82,6 +83,23 @@ describe('notification list read manager', () => {
     expect(reads.ownsSourceRead(olderAggregate, 'nodeseek', accessFor('nodeseek:1'))).toBe(true);
     expect(reads.ownsSourceRead(olderAggregate, 'linuxdo', accessFor('linuxdo:2'))).toBe(false);
     expect(reads.ownsSourceRead(newerRetry, 'linuxdo', accessFor('linuxdo:2'))).toBe(true);
+
+    const page = (nodeseek: string, linuxdo: string) => ({
+      items: [],
+      errors: {},
+      hasMore: true,
+      nextPage: { allCursors: { nodeseek, linuxdo } }
+    });
+    const committed = { pages: [page('old-ns', 'retried-ld')], pageParams: [{}] };
+    const refresh = {
+      pages: [
+        { ...page('fresh-ns', 'old-ld'), [refreshPage]: { ticket: olderAggregate, retaining: new Set(), failures: {} } }
+      ],
+      pageParams: [{}]
+    };
+    expect(mergeRefreshedNotificationPages(committed, refresh, 'all', reads.newerSourceRetry)).toMatchObject({
+      pages: [{ nextPage: { allCursors: { nodeseek: 'fresh-ns', linuxdo: 'retried-ld' } } }]
+    });
 
     const newerRefresh = reads.beginQueryRead({
       mode: 'full-chain',

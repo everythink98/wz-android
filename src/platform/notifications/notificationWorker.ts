@@ -263,7 +263,7 @@ async function scanNotificationChats<Access extends NotificationWorkerAccess>({
   return observations;
 }
 
-export function notificationIdentifierForIdentity(source: NotificationSource, identityKey: string) {
+function notificationIdentifierForIdentity(source: NotificationSource, identityKey: string) {
   return `wz-message-${source}-${encodeURIComponent(identityKey)}`;
 }
 

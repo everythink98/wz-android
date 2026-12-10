@@ -29,9 +29,9 @@ import {
   queryValue,
   yaohuoBoardFromListLink,
   yaohuoNextPageLinks,
-  YAOHUO_CATEGORIES,
   yaohuoReplyForm
 } from './protocol';
+import { YAOHUO_CATEGORIES } from '@/domain/forum/yaohuoCategories';
 import {
   annotateSourceDiagnosticSummary,
   mergeSourceDiagnosticSummaries,
@@ -332,7 +332,6 @@ export async function getYaohuoTopicDirect({
   timeoutMs
 }: {
   topic: Topic;
-  replyLimit?: number;
   yaohuoFetcher?: Fetcher;
   signal?: AbortSignal;
   timeoutMs?: number;

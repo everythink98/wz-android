@@ -1,157 +1,128 @@
-import {
-  Extension,
-  Node as TiptapNode,
-  findParentNodeClosestToPos,
-  getChangedRanges,
-  mergeAttributes,
-  type JSONContent,
-  type MarkdownTokenizer,
-  type Editor as TiptapEditor
-} from '@tiptap/core';
-import { Markdown } from '@tiptap/markdown';
-import { NodeSelection, Plugin, PluginKey, Selection, TextSelection } from '@tiptap/pm/state';
-import { Decoration, DecorationSet } from '@tiptap/pm/view';
-import { createParagraphNear } from '@tiptap/pm/commands';
-import { GapCursor } from '@tiptap/pm/gapcursor';
-import { selectedRect } from '@tiptap/pm/tables';
-import { Mapping } from '@tiptap/pm/transform';
-import { EditorContent, useEditor, useEditorState } from '@tiptap/react';
-import { BubbleMenu } from '@tiptap/react/menus';
-import { StarterKit } from '@tiptap/starter-kit';
-import { Table, TableKit, renderTableToMarkdown } from '@tiptap/extension-table';
-import { TaskItem, TaskList } from '@tiptap/extension-list';
-import { Image } from '@tiptap/extension-image';
-import { Link } from '@tiptap/extension-link';
-import { Paragraph } from '@tiptap/extension-paragraph';
-import { EditorState, StateEffect, StateField, Transaction as CodeMirrorTransaction } from '@codemirror/state';
-import { Decoration as SourceDecoration, EditorView, WidgetType, keymap, placeholder } from '@codemirror/view';
-import { markdown as markdownLanguage } from '@codemirror/lang-markdown';
-import { parser as markdownParser } from '@lezer/markdown';
-import { defaultKeymap, history, historyKeymap, indentWithTab, redo, undo } from '@codemirror/commands';
-import DOMPurify from 'dompurify';
-import {
-  Bold,
-  ChartColumnIncreasing,
-  ChevronDown,
-  CodeXml,
-  Eye,
-  FileText,
-  Italic,
-  Link as LinkIcon,
-  List,
-  Minus,
-  Pilcrow,
-  Plus,
-  Quote,
-  Redo2,
-  Search,
-  SquareCode,
-  Strikethrough,
-  Table2,
-  Trash2,
-  Type,
-  Underline,
-  Undo2,
-  Wallet,
-  Wrench,
-  X
-} from 'lucide-react';
-import { flushSync } from 'react-dom';
-import { createRoot } from 'react-dom/client';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import './editorRuntime.css';
 import {
+  type ComposerInitPayload as RuntimeConfig,
+  type ComposerToolbarState as HostToolbarState,
+  type ComposerToolbarAction,
+  type ComposerHostMessage,
+  EDIT_RECOVERY_CHUNK_LENGTH,
+  composerHostMessageSchema,
+  linuxDoPollCapabilitiesSchema
+} from './structuredComposerBridge';
+import { useState, useCallback, useEffect, useRef, useMemo } from 'react';
+import {
   createEditorRuntimeDocument,
-  editorRuntimeDocumentSite,
+  type EditorRuntimeDocumentState,
   type EditorRuntimeDocument,
-  type EditorRuntimeDocumentState
+  editorRuntimeDocumentSite
 } from './editorRuntimeDocument';
-import { createEditorRuntimePanels } from './editorRuntimePanels';
-import { createEditorPollCapabilities, createEditorTemplateCatalog } from './editorRuntimeCatalogs';
+import { EditorState } from '@codemirror/state';
 import {
-  insertYaohuoRich,
-  replaceYaohuoRich,
-  serializeYaohuoRich,
-  serializeYaohuoSource,
-  yaohuoLineBreaksField,
-  yaohuoRichExtensions,
-  yaohuoSourceChange,
-  yaohuoSourceRange,
-  yaohuoSourceExtensions
-} from './yaohuoUbbEditors';
-import {
+  type YaohuoLineBreak,
+  type YaohuoEmoji,
   normalizeYaohuoEmoji,
   yaohuoUbbAtoms,
-  type YaohuoEmoji,
-  type YaohuoLineBreak,
   type YaohuoMention
 } from '@/domain/forum/yaohuoUbbDocument';
+import { type Editor as TiptapEditor, Extension } from '@tiptap/core';
 import {
-  YaohuoEmojiPanel,
-  YaohuoFacePanel,
-  YaohuoMediaPanel,
-  YaohuoMentionPanel,
-  YaohuoToolsPanel,
-  type YaohuoPanelRequest
-} from './yaohuoUbbPanels';
-import {
-  MAX_COMPOSER_MARKDOWN_LENGTH,
-  composerMarkdownIsEmpty,
-  MAX_COMPOSER_POLL_COUNT,
-  MAX_COMPOSER_VALIDATION_ISSUES,
-  generateNodeSeekPendingPollId,
-  generateNodeSeekStardustRefId,
-  isTopicReplyIntent,
-  nodeSeekPendingPollIdFromToken,
-  nodeSeekPendingPollToken,
-  nodeSeekPendingPollTokenRanges,
-  nodeSeekRemotePollMarkerRanges,
-  nodeSeekStardustMarkerRanges,
-  normalizeNodeSeekStardustRefId,
-  normalizePendingNodeSeekPoll,
-  parseNodeSeekStardustReceive,
-  replyEditRecoveryText,
-  serializeNodeSeekStardustReceive,
   type ComposerMode,
   type ComposerSnapshot,
-  type ComposerValidationIssue,
-  type PendingNodeSeekPoll
+  type PendingNodeSeekPoll,
+  MAX_COMPOSER_MARKDOWN_LENGTH,
+  MAX_COMPOSER_POLL_COUNT,
+  composerMarkdownIsEmpty,
+  isTopicReplyIntent,
+  replyEditRecoveryText,
+  nodeSeekPendingPollTokenRanges,
+  generateNodeSeekPendingPollId,
+  normalizePendingNodeSeekPoll,
+  nodeSeekPendingPollToken,
+  generateNodeSeekStardustRefId,
+  serializeNodeSeekStardustReceive
 } from '@/domain/forum/structuredComposer';
+import { flushSync } from 'react-dom';
+import { EditorView, placeholder, keymap } from '@codemirror/view';
+import { createEditorRuntimePanels } from './editorRuntimePanels';
 import {
+  type LinuxDoPollDraft,
   emptyLinuxDoPoll,
   parseLinuxDoPoll,
-  serializeLinuxDoPoll,
-  type LinuxDoPollCapabilities,
-  type LinuxDoPollDraft
+  serializeLinuxDoPoll
 } from '@/domain/forum/linuxDoPoll';
-import { NODESEEK_STICKER_CATEGORIES, nodeSeekStickerForCode } from '@/domain/forum/nodeSeekStickers';
-import { maskMarkdownCode } from '@/domain/forum/markdownCode';
-import { htmlTagAttribute, transformHtmlSegments } from '@/domain/forum/htmlSegments';
+import { createEditorPollCapabilities, createEditorTemplateCatalog } from './editorRuntimeCatalogs';
+import { NODESEEK_STICKER_CATEGORIES } from '@/domain/forum/nodeSeekStickers';
+import {
+  yaohuoRichExtensions,
+  serializeYaohuoRich,
+  yaohuoLineBreaksField,
+  serializeYaohuoSource,
+  yaohuoSourceExtensions,
+  insertYaohuoRich,
+  yaohuoSourceChange,
+  yaohuoSourceRange
+} from './yaohuoUbbEditors';
+import { Plugin } from '@tiptap/pm/state';
+import { useEditor, useEditorState, EditorContent } from '@tiptap/react';
 import { useCommittedRef, useCommitRefValue } from '@/ui/hooks/useCommittedRef';
+import { pollsForSource, readPollsFromEditor, pendingPollPrefix } from './editorPendingPolls';
+import { markdown as markdownLanguage } from '@codemirror/lang-markdown';
+import { history, defaultKeymap, historyKeymap, indentWithTab, undo, redo } from '@codemirror/commands';
 import {
-  composerHostMessageSchema,
-  nextComposerRequestId,
-  EDIT_RECOVERY_CHUNK_LENGTH,
-  linuxDoPollCapabilitiesSchema,
-  type ComposerHostMessage,
-  type ComposerToolbarAction,
-  type ComposerToolbarState as HostToolbarState
-} from './structuredComposerBridge';
+  type YaohuoPanelRequest,
+  YaohuoMediaPanel,
+  YaohuoEmojiPanel,
+  YaohuoFacePanel,
+  YaohuoMentionPanel,
+  YaohuoToolsPanel
+} from './yaohuoUbbPanels';
 import {
+  EditorToolbar,
   EditorButton,
-  EditorCard,
-  EditorCardBody,
-  EditorCardHeader,
   EditorDropdown,
-  EditorDropdownCheckboxItem,
-  EditorDropdownItem,
   EditorDropdownRadioGroup,
   EditorDropdownRadioItem,
-  EditorInput,
   EditorLinkForm,
-  EditorSeparator,
-  EditorToolbar
+  EditorInput
 } from './tiptapUi';
+import { createRoot } from 'react-dom/client';
+import {
+  analyzeMarkdown,
+  ComposerImageUpload,
+  composerEditorExtensions,
+  sanitizePastedHtml,
+  htmlHasMergedTableCells,
+  validateMarkdown,
+  flushInputForClose,
+  createSourcePollProtectionField,
+  sourceUploadField,
+  sourceKeyboardPolicyField,
+  replaceCodeMirrorDocument,
+  sourceKeyboardPolicyEffect,
+  imageUploadKey,
+  createUploadPlaceholder,
+  insertionRange,
+  sourceUploadEffect,
+  ensureTextSelectionAfterBlock,
+  setExpressionConfig,
+  replaceRichMarkdownDocument,
+  insertMarkdown,
+  currentAtom,
+  insertBlockContent,
+  discourseDateMarkup
+} from './markdownComposerEditors';
+import {
+  type ToolbarState,
+  EMPTY_TOOLBAR_STATE,
+  ComposerToolbarState,
+  EditorIcon,
+  TableContextMenu,
+  BuilderPanel,
+  PollOptionFields,
+  LinuxDoGroupChooser,
+  linuxDoPollCloseParts,
+  linuxDoPollCloseIso,
+  ExpressionButton
+} from './markdownComposerPanels';
 
 declare global {
   interface Window {
@@ -159,1631 +130,14 @@ declare global {
   }
 }
 
-type RuntimeConfig = Extract<ComposerHostMessage, { type: 'INIT' }>['payload'];
 type RuntimeTheme = RuntimeConfig['theme'];
+
 type TemplateSummary = { id: string; title: string; content: string };
+
 type ComposerBuilder = HostToolbarState['builder'];
-
-type ExpressionStorage = {
-  config: RuntimeConfig | null;
-  refreshers: Set<() => void>;
-};
-
-function renderExpressionNode(dom: HTMLSpanElement, raw: string, config: RuntimeConfig | null) {
-  const preview = expressionPreview(config, raw);
-  dom.replaceChildren();
-  dom.dataset.composerNode = 'forum-expression';
-  dom.contentEditable = 'false';
-  if (!preview) {
-    dom.className = 'expression-token';
-    dom.removeAttribute('role');
-    dom.removeAttribute('aria-label');
-    dom.textContent = raw;
-    return;
-  }
-  dom.className = `expression-media expression-${preview.presentation}`;
-  dom.setAttribute('role', 'img');
-  dom.setAttribute('aria-label', preview.label || raw);
-  const image = document.createElement('img');
-  image.alt = '';
-  image.decoding = 'async';
-  image.draggable = false;
-  image.loading = 'lazy';
-  image.src = preview.imageUrl;
-  dom.append(image);
-}
-
-function rawMarkdownAttributes() {
-  return { raw: { default: '' } };
-}
-
-function discourseDateMarkup() {
-  const timeZone = 'Asia/Shanghai';
-  const parts = new Intl.DateTimeFormat('en-US', {
-    timeZone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit'
-  }).formatToParts(new Date());
-  const { year, month, day } = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
-  return `[date=${year}-${month}-${day} time=12:00:00 timezone="${timeZone}"]`;
-}
-
-function footnoteMarkdownAttributes() {
-  return { raw: { default: '' }, label: { default: '' } };
-}
-
-function renderRawMarkdown(node: JSONContent) {
-  return String(node.attrs?.raw || '');
-}
-
-const ForumExpressionNode = TiptapNode.create<Record<string, never>, ExpressionStorage>({
-  name: 'forumExpression',
-  inline: true,
-  group: 'inline',
-  atom: true,
-  priority: 1_000,
-  addStorage() {
-    return { config: null, refreshers: new Set() };
-  },
-  addAttributes: rawMarkdownAttributes,
-  parseHTML() {
-    return [{ tag: 'span[data-composer-node="forum-expression"]' }];
-  },
-  renderHTML({ node, HTMLAttributes }) {
-    const raw = String(node.attrs.raw || '');
-    return [
-      'span',
-      mergeAttributes(HTMLAttributes, {
-        class: 'expression-token',
-        'data-composer-node': 'forum-expression',
-        contenteditable: 'false'
-      }),
-      raw
-    ];
-  },
-  addNodeView() {
-    return ({ node }) => {
-      let currentNode = node;
-      const dom = document.createElement('span');
-      const refresh = () => renderExpressionNode(dom, String(currentNode.attrs.raw || ''), this.storage.config);
-      this.storage.refreshers.add(refresh);
-      refresh();
-      return {
-        dom,
-        update: (nextNode) => {
-          if (nextNode.type.name !== this.name) return false;
-          currentNode = nextNode;
-          refresh();
-          return true;
-        },
-        destroy: () => this.storage.refreshers.delete(refresh)
-      };
-    };
-  },
-  markdownTokenName: 'forumExpression',
-  markdownTokenizer: {
-    name: 'forumExpression',
-    level: 'inline',
-    start: (source) => source.search(/:[A-Za-z0-9][A-Za-z0-9_+-]{0,99}:/),
-    tokenize(source) {
-      const match = source.match(/^:[A-Za-z0-9][A-Za-z0-9_+-]{0,99}:/);
-      return match ? { type: 'forumExpression', raw: match[0] } : undefined;
-    }
-  },
-  parseMarkdown(token, helpers) {
-    return helpers.createNode('forumExpression', { raw: token.raw });
-  },
-  renderMarkdown: renderRawMarkdown
-});
-
-type ExpressionPreview = { imageUrl: string; label: string; presentation: 'emoji' | 'sticker' };
-const emojiUrlsByCatalog = new WeakMap<RuntimeConfig['discourseEmoji'], Map<string, string>>();
-
-function expressionPreview(config: RuntimeConfig | null, raw: string): ExpressionPreview | null {
-  if (config?.site === 'nodeseek') {
-    const sticker = nodeSeekStickerForCode(raw);
-    return sticker ? { imageUrl: sticker.imageUrl, label: sticker.label, presentation: 'sticker' } : null;
-  }
-  if (config?.site === 'linuxdo') {
-    const catalog = config.discourseEmoji;
-    let urls = emojiUrlsByCatalog.get(catalog);
-    if (!urls) {
-      urls = new Map();
-      for (const { name, url } of catalog) {
-        if (!urls.has(name)) urls.set(name, url);
-      }
-      emojiUrlsByCatalog.set(catalog, urls);
-    }
-    const name = raw.slice(1, -1);
-    const imageUrl = urls.get(name);
-    return imageUrl ? { imageUrl, label: name.replace(/_/g, ' '), presentation: 'emoji' } : null;
-  }
-  return null;
-}
-
-function setExpressionConfig(editor: TiptapEditor | null, config: RuntimeConfig | null) {
-  if (!editor || editor.schema.nodes.yaohuoVideo) return;
-  ((editor.storage as unknown as Record<string, unknown>).image as { config: RuntimeConfig | null }).config = config;
-  const storage = (editor.storage as unknown as Record<string, unknown>).forumExpression as ExpressionStorage;
-  const previous = storage.config;
-  storage.config = config;
-  if (
-    previous?.site !== config?.site ||
-    (config?.site === 'linuxdo' && previous?.discourseEmoji !== config.discourseEmoji)
-  ) {
-    storage.refreshers.forEach((refresh) => refresh());
-  }
-}
-
-function replaceRichMarkdownDocument(editor: TiptapEditor | null, markdown: string) {
-  if (!editor) return;
-  if (editor.schema.nodes.yaohuoVideo) {
-    replaceYaohuoRich(editor, markdown);
-    return;
-  }
-  editor
-    .chain()
-    .setMeta('addToHistory', false)
-    .setContent(markdown, { contentType: 'markdown', emitUpdate: false })
-    .run();
-}
-
-// Neither editor exposes a public synchronous DOM flush. Keep the pinned input-observer contract at this boundary.
-function flushInputForClose(view: EditorView | TiptapEditor['view']) {
-  const source = view instanceof EditorView;
-  const observer:
-    | {
-        flush(): void;
-        flushSoon(): void;
-        pendingRecords(): unknown;
-        delayedAndroidKey?: unknown;
-        delayedFlush?: number;
-        flushingSoon?: number;
-      }
-    | undefined = Reflect.get(view, source ? 'observer' : 'domObserver');
-  if (
-    !observer ||
-    typeof observer.flush !== 'function' ||
-    typeof observer.flushSoon !== 'function' ||
-    typeof observer.pendingRecords !== 'function'
-  )
-    return false;
-  const inputSettled = () =>
-    source
-      ? !view.compositionStarted && observer.delayedAndroidKey === null && observer.delayedFlush === -1
-      : !view.composing && observer.flushingSoon === -1;
-  if (!inputSettled()) return false;
-  const queued = observer.pendingRecords();
-  if (!Array.isArray(queued)) return false;
-  if (queued.length) {
-    observer.flush();
-    const remaining = observer.pendingRecords();
-    if (!Array.isArray(remaining) || remaining.length) {
-      // pendingRecords takes native records into the editor's queue. Let its own observer finish processing them.
-      observer.flushSoon();
-      return false;
-    }
-  }
-  return inputSettled();
-}
-
-const pendingPolls = new Map<string, PendingNodeSeekPoll>();
-const hostActionResolvers = new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
 
 function postMessage(type: string, payload: unknown) {
   window.ReactNativeWebView?.postMessage(JSON.stringify({ type, payload }));
-}
-
-async function requestHostAction(
-  config: RuntimeConfig | null,
-  action:
-    | 'upload-image'
-    | 'preview-topic'
-    | 'prepare-panel'
-    | 'upload-video'
-    | 'cancel-upload'
-    | 'load-yaohuo-emoji'
-    | 'remember-yaohuo-emoji'
-    | 'load-yaohuo-mentions'
-    | 'select-yaohuo-face'
-    | 'load-linuxdo-templates'
-    | 'use-linuxdo-template'
-    | 'load-linuxdo-poll-capabilities'
-    | 'resolve-linuxdo-upload',
-  data?: unknown
-) {
-  const requestId = nextComposerRequestId('host');
-  postMessage('REQUEST_HOST_ACTION', {
-    documentEpoch: config?.documentEpoch ?? 0,
-    requestId,
-    action,
-    ...(data === undefined ? {} : { data })
-  });
-  return new Promise<unknown>((resolve, reject) => hostActionResolvers.set(requestId, { resolve, reject }));
-}
-
-function replaceCodeMirrorDocument(view: EditorView, value: string) {
-  const { state } = view;
-  const insert = state.toText(value);
-  view.dispatch({
-    ...(state.field(yaohuoLineBreaksField, false)
-      ? yaohuoSourceChange(state, 0, state.doc.length, value)
-      : { changes: { from: 0, to: state.doc.length, insert } }),
-    selection: { anchor: Math.min(insert.length, state.selection.main.head) },
-    annotations: CodeMirrorTransaction.addToHistory.of(false)
-  });
-}
-
-function markdownTokenFromStart(source: string, prefix: string) {
-  if (!source.startsWith(prefix)) return null;
-  let end = prefix.length;
-  while (end < source.length && !/[\s<>"']/u.test(source[end]!)) end += 1;
-  return source.slice(0, end);
-}
-
-const pendingPollPrefix = '<!-- wz:nodeseek-poll:';
-
-const PendingNodeSeekPollNode = TiptapNode.create({
-  name: 'pendingNodeSeekPoll',
-  group: 'block',
-  atom: true,
-  isolating: true,
-  addAttributes() {
-    return {
-      localId: { default: '' },
-      title: { default: '' },
-      multiple: { default: false },
-      isPublic: { default: false },
-      options: { default: '[]' },
-      fingerprint: { default: '' },
-      remoteId: { default: '' }
-    };
-  },
-  parseHTML() {
-    return [{ tag: 'div[data-composer-node="pending-nodeseek-poll"]' }];
-  },
-  renderHTML({ node, HTMLAttributes }) {
-    let options: string[];
-    try {
-      options = JSON.parse(String(node.attrs.options || '[]'));
-    } catch {
-      options = [];
-    }
-    return [
-      'div',
-      mergeAttributes(HTMLAttributes, {
-        class: 'tiptap-card private-card poll-card',
-        'data-composer-node': 'pending-nodeseek-poll',
-        contenteditable: 'false'
-      }),
-      ['strong', {}, String(node.attrs.title || 'NodeSeek 投票')],
-      [
-        'span',
-        { class: 'card-meta' },
-        `${node.attrs.multiple ? '多选' : '单选'} · ${node.attrs.isPublic ? '公开' : '匿名'}`
-      ],
-      ['span', { class: 'card-body' }, options.map((option) => `○ ${option}`).join('\n')]
-    ];
-  },
-  markdownTokenName: 'pendingNodeSeekPoll',
-  markdownTokenizer: {
-    name: 'pendingNodeSeekPoll',
-    level: 'block',
-    start: (source) => source.indexOf(pendingPollPrefix),
-    tokenize(source) {
-      const suffix = ' -->';
-      if (!source.startsWith(pendingPollPrefix)) return undefined;
-      const end = source.indexOf(suffix);
-      if (end < 0) return undefined;
-      const raw = source.slice(0, end + suffix.length);
-      const localId = nodeSeekPendingPollIdFromToken(raw);
-      return localId ? { type: 'pendingNodeSeekPoll', raw, localId } : undefined;
-    }
-  },
-  parseMarkdown(token, helpers) {
-    const localId = String(token.localId || '');
-    const poll = pendingPolls.get(localId);
-    return helpers.createNode('pendingNodeSeekPoll', {
-      localId,
-      title: poll?.title || '待发布投票',
-      multiple: poll?.multiple || false,
-      isPublic: poll?.isPublic || false,
-      options: JSON.stringify(poll?.options || []),
-      fingerprint: poll?.fingerprint || '',
-      remoteId: poll?.remoteId || ''
-    });
-  },
-  renderMarkdown(node) {
-    return nodeSeekPendingPollToken(String(node.attrs?.localId || ''));
-  }
-});
-
-const NodeSeekRemotePollNode = TiptapNode.create({
-  name: 'nodeSeekRemotePoll',
-  group: 'block',
-  atom: true,
-  isolating: true,
-  addAttributes() {
-    return { pollId: { default: '' }, raw: { default: '' } };
-  },
-  parseHTML() {
-    return [{ tag: 'div[data-composer-node="nodeseek-remote-poll"]' }];
-  },
-  renderHTML({ node, HTMLAttributes }) {
-    return [
-      'div',
-      mergeAttributes(HTMLAttributes, {
-        class: 'tiptap-card private-card poll-card readonly-card',
-        'data-composer-node': 'nodeseek-remote-poll',
-        contenteditable: 'false'
-      }),
-      ['strong', {}, '已发布的 NodeSeek 投票'],
-      ['span', { class: 'card-meta' }, `投票 #${String(node.attrs.pollId || '')} · 只读，可删除`]
-    ];
-  },
-  markdownTokenName: 'nodeSeekRemotePoll',
-  markdownTokenizer: {
-    name: 'nodeSeekRemotePoll',
-    level: 'block',
-    start: (source) => source.indexOf('nsapp://vote?id='),
-    tokenize(source) {
-      const match = source.match(/^nsapp:\/\/vote\?id=(\d+)/);
-      return match ? { type: 'nodeSeekRemotePoll', raw: match[0], pollId: match[1] } : undefined;
-    }
-  },
-  parseMarkdown(token, helpers) {
-    return helpers.createNode('nodeSeekRemotePoll', { pollId: token.pollId, raw: token.raw });
-  },
-  renderMarkdown(node) {
-    return String(node.attrs?.raw || `nsapp://vote?id=${node.attrs?.pollId || ''}`);
-  }
-});
-
-const stardustPrefix = 'nsapp://stardust-receive?';
-const NodeSeekStardustNode = TiptapNode.create({
-  name: 'nodeSeekStardust',
-  group: 'block',
-  atom: true,
-  isolating: true,
-  addAttributes() {
-    return {
-      receiverMemberId: { default: '' },
-      amount: { default: 0 },
-      refId: { default: 0 },
-      description: { default: '' },
-      oneTime: { default: false },
-      rawMarker: { default: '' },
-      modified: { default: false }
-    };
-  },
-  parseHTML() {
-    return [{ tag: 'div[data-composer-node="nodeseek-stardust"]' }];
-  },
-  renderHTML({ node, HTMLAttributes }) {
-    return [
-      'div',
-      mergeAttributes(HTMLAttributes, {
-        class: 'tiptap-card private-card stardust-card',
-        'data-composer-node': 'nodeseek-stardust',
-        contenteditable: 'false'
-      }),
-      ['strong', {}, `${node.attrs.amount} Stardust 收款卡片`],
-      ['span', { class: 'card-meta' }, `收款人 #${node.attrs.receiverMemberId} · Ref ${node.attrs.refId}`],
-      ['span', { class: 'card-body' }, String(node.attrs.description || '')],
-      ['span', { class: 'card-meta' }, node.attrs.oneTime ? '一次性付款' : '允许多次付款']
-    ];
-  },
-  markdownTokenName: 'nodeSeekStardust',
-  markdownTokenizer: {
-    name: 'nodeSeekStardust',
-    level: 'block',
-    start: (source) => source.indexOf(stardustPrefix),
-    tokenize(source) {
-      const raw = markdownTokenFromStart(source, stardustPrefix);
-      if (!raw) return undefined;
-      const receive = parseNodeSeekStardustReceive(raw);
-      return receive ? { type: 'nodeSeekStardust', raw, receive } : undefined;
-    }
-  },
-  parseMarkdown(token, helpers) {
-    const receive = token.receive as ReturnType<typeof parseNodeSeekStardustReceive>;
-    return helpers.createNode('nodeSeekStardust', { ...receive, modified: false });
-  },
-  renderMarkdown(node) {
-    if (!node.attrs?.modified && node.attrs?.rawMarker) return String(node.attrs.rawMarker);
-    return serializeNodeSeekStardustReceive({
-      receiverMemberId: String(node.attrs?.receiverMemberId || ''),
-      amount: Number(node.attrs?.amount),
-      refId: Number(node.attrs?.refId),
-      description: String(node.attrs?.description || ''),
-      oneTime: Boolean(node.attrs?.oneTime)
-    });
-  }
-});
-
-type PrivateBlock = { kind: string; raw: string };
-
-const pairedPrivateBlocks = [
-  [/^\[poll(?=[\s=\]])[^\]\n]*\](?![(\[])[\s\S]*?\[\/poll\]/i, 'linuxdo-poll'],
-  [/^\[details(?=[\s=\]])[^\]\n]*\](?![(\[])[\s\S]*?\[\/details\]/i, 'details'],
-  [/^\[spoiler(?=[\s=\]])[^\]\n]*\](?![(\[])[\s\S]*?\[\/spoiler\]/i, 'spoiler'],
-  [/^\[math[\s\S]*?\[\/math\]/i, 'formula'],
-  [/^\[wrap=[\s\S]*?\[\/wrap\]/i, 'scrolling']
-] as const;
-
-function asciiLowerCase(text: string) {
-  return text.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
-}
-
-function privateBlockFromStart(source: string): PrivateBlock | null {
-  // Marked passes the entire remaining draft to each block tokenizer.
-  if (!/^[[$:<`]/.test(source)) return null;
-  for (const [pattern, kind] of pairedPrivateBlocks) {
-    const match = pattern.exec(source);
-    if (match) return { kind, raw: match[0] };
-  }
-  if (source.startsWith('$$')) {
-    const closeAt = source.indexOf('$$', 2);
-    if (closeAt >= 0) return { kind: 'formula', raw: source.slice(0, closeAt + 2) };
-  }
-  if (source.startsWith(':::')) {
-    const lineEnd = source.indexOf('\n');
-    const closeAt = source.indexOf('\n:::', lineEnd < 0 ? 3 : lineEnd);
-    if (closeAt >= 0) return { kind: 'private-block', raw: source.slice(0, closeAt + 4) };
-  }
-  const fenced = source.match(/^```(mermaid|chart|graphviz)\b[^\n]*\n[\s\S]*?\n```(?=\n|$)/i);
-  if (fenced) return { kind: fenced[1]!.toLowerCase(), raw: fenced[0] };
-  const toc = source.match(/^(?:\[toc\]|<!-- toc -->)/i);
-  if (toc) return { kind: 'toc', raw: toc[0] };
-  const unknownPair = source.match(/^\[([a-z][\w-]*)(?:[^\]\n]*)\][\s\S]*?\[\/\1\](?=\n|$)/i);
-  if (unknownPair) return { kind: 'private-block', raw: unknownPair[0] };
-  const unknownSingle = source.match(/^\[(?!date=)[a-z][^\]\n]*\](?=\n|$)/i);
-  if (unknownSingle) return { kind: 'private-block', raw: unknownSingle[0] };
-  return null;
-}
-
-function privateBlockStart(source: string) {
-  // Known markers may interrupt a paragraph. Unknown tags must occupy their own line.
-  return source.search(
-    /\[(?:poll|details|spoiler|math|wrap=|toc\])|\$\$|:::|```(?:mermaid|chart|graphviz)|<!-- toc -->|^\[(?!date=)[a-z][^\]\n]*\](?:\n|$)/im
-  );
-}
-
-function privateBlockPresentation(kind: string, raw: string) {
-  if (kind === 'linuxdo-poll') {
-    const poll = parseLinuxDoPoll(raw);
-    if (!poll) return { title: 'LinuxDo 投票', body: raw };
-    const typeLabel = {
-      regular: '单选',
-      multiple: '多选',
-      number: '数字',
-      ranked_choice: '排序选择'
-    }[poll.type];
-    const resultsLabel = {
-      always: '结果始终可见',
-      on_vote: '投票后显示结果',
-      on_close: '关闭后显示结果',
-      staff_only: '结果仅 Staff 可见'
-    }[poll.results];
-    const body =
-      poll.type === 'number'
-        ? `范围 ${poll.min}–${poll.max} · 步长 ${poll.step}`
-        : poll.options
-            .map((option, index) =>
-              poll.type === 'ranked_choice'
-                ? `${index + 1}. ${option}`
-                : `${poll.type === 'multiple' ? '□' : '○'} ${option}`
-            )
-            .join('\n');
-    return {
-      title: poll.title || 'LinuxDo 投票',
-      meta: [
-        typeLabel,
-        poll.publicPoll ? '显示投票人' : '不显示投票人',
-        resultsLabel,
-        poll.groups.length ? `用户组：${poll.groups.join('、')}` : '',
-        poll.close ? `关闭：${poll.close}` : ''
-      ]
-        .filter(Boolean)
-        .join(' · '),
-      body
-    };
-  }
-  if (kind === 'details') {
-    const summary = raw.slice(0, raw.indexOf(']') + 1).match(/=["']?([^\]"']+)/)?.[1] || '详情';
-    return {
-      title: `详情 · ${summary}`,
-      body: raw.slice(raw.indexOf(']') + 1, asciiLowerCase(raw).lastIndexOf('[/details]')).trim()
-    };
-  }
-  if (kind === 'spoiler') return { title: '剧透内容', body: '点击源码模式查看或编辑隐藏内容' };
-  if (kind === 'formula')
-    return {
-      title: '公式',
-      body: raw
-        .replace(/^\$\$|\$\$$/g, '')
-        .replace(/^\[math[^\]]*\]|\[\/math\]$/gi, '')
-        .trim()
-    };
-  const labels: Record<string, string> = {
-    scrolling: '滚动内容',
-    toc: '目录',
-    mermaid: 'Mermaid',
-    chart: 'Build Chart',
-    graphviz: 'Graphviz',
-    'private-block': '站点私有块'
-  };
-  return { title: labels[kind] || '站点私有块', body: raw };
-}
-
-const ForumPrivateBlockNode = TiptapNode.create({
-  name: 'forumPrivateBlock',
-  group: 'block',
-  atom: true,
-  isolating: true,
-  addAttributes() {
-    return { kind: { default: 'private-block' }, raw: { default: '' } };
-  },
-  parseHTML() {
-    return [{ tag: 'div[data-composer-node="forum-private-block"]' }];
-  },
-  renderHTML({ node, HTMLAttributes }) {
-    const presentation = privateBlockPresentation(String(node.attrs.kind), String(node.attrs.raw));
-    return [
-      'div',
-      mergeAttributes(HTMLAttributes, {
-        class: `tiptap-card private-card private-${String(node.attrs.kind)}`,
-        'data-composer-node': 'forum-private-block',
-        contenteditable: 'false'
-      }),
-      ['strong', {}, presentation.title],
-      ...(presentation.meta ? ([['span', { class: 'card-meta' }, presentation.meta]] as const) : []),
-      ['span', { class: 'card-body' }, presentation.body]
-    ];
-  },
-  markdownTokenName: 'forumPrivateBlock',
-  markdownTokenizer: {
-    name: 'forumPrivateBlock',
-    level: 'block',
-    start: privateBlockStart,
-    tokenize(source) {
-      const block = privateBlockFromStart(source);
-      return block ? { type: 'forumPrivateBlock', raw: block.raw, kind: block.kind } : undefined;
-    }
-  },
-  parseMarkdown(token, helpers) {
-    return helpers.createNode('forumPrivateBlock', { kind: token.kind, raw: token.raw });
-  },
-  renderMarkdown: renderRawMarkdown
-});
-
-const LinuxDoDateNode = TiptapNode.create({
-  name: 'linuxdoDate',
-  inline: true,
-  group: 'inline',
-  atom: true,
-  priority: 1_000,
-  addAttributes: rawMarkdownAttributes,
-  parseHTML() {
-    return [{ tag: 'span[data-composer-node="linuxdo-date"]' }];
-  },
-  renderHTML({ node, HTMLAttributes }) {
-    const raw = String(node.attrs.raw || '');
-    const date = raw.match(/\bdate=([^\s\]]+)/i)?.[1] || '';
-    const time = raw.match(/\btime=([^\s\]]+)/i)?.[1] || '';
-    const value = [date, time].filter(Boolean).join(' ');
-    return [
-      'span',
-      mergeAttributes(HTMLAttributes, {
-        class: 'private-inline',
-        'data-composer-node': 'linuxdo-date',
-        contenteditable: 'false',
-        title: raw
-      }),
-      `日期${value ? ` · ${value}` : ''}`
-    ];
-  },
-  markdownTokenName: 'linuxdoDate',
-  markdownTokenizer: {
-    name: 'linuxdoDate',
-    level: 'inline',
-    start: (source) => source.indexOf('[date='),
-    tokenize(source) {
-      const match = source.match(/^\[date=[^\]\n]+\]/i);
-      return match ? { type: 'linuxdoDate', raw: match[0] } : undefined;
-    }
-  },
-  parseMarkdown(token, helpers) {
-    return helpers.createNode('linuxdoDate', { raw: token.raw });
-  },
-  renderMarkdown: renderRawMarkdown
-});
-
-const LinuxDoFootnoteReferenceNode = TiptapNode.create({
-  name: 'linuxdoFootnoteReference',
-  inline: true,
-  group: 'inline',
-  atom: true,
-  priority: 1_000,
-  addAttributes: footnoteMarkdownAttributes,
-  parseHTML() {
-    return [{ tag: 'span[data-composer-node="linuxdo-footnote-reference"]' }];
-  },
-  renderHTML({ node, HTMLAttributes }) {
-    return [
-      'span',
-      mergeAttributes(HTMLAttributes, {
-        class: 'private-inline',
-        'data-composer-node': 'linuxdo-footnote-reference',
-        contenteditable: 'false'
-      }),
-      `脚注 ${String(node.attrs.label || '')}`
-    ];
-  },
-  markdownTokenName: 'linuxdoFootnoteReference',
-  markdownTokenizer: {
-    name: 'linuxdoFootnoteReference',
-    level: 'inline',
-    start: (source) => source.indexOf('[^'),
-    tokenize(source) {
-      const match = source.match(/^\[\^([^\]\n]+)\]/);
-      return match ? { type: 'linuxdoFootnoteReference', raw: match[0], label: match[1] } : undefined;
-    }
-  },
-  parseMarkdown(token, helpers) {
-    return helpers.createNode('linuxdoFootnoteReference', { raw: token.raw, label: token.label });
-  },
-  renderMarkdown: renderRawMarkdown
-});
-
-const LinuxDoFootnoteDefinitionNode = TiptapNode.create({
-  name: 'linuxdoFootnoteDefinition',
-  group: 'block',
-  atom: true,
-  isolating: true,
-  priority: 1_000,
-  addAttributes: footnoteMarkdownAttributes,
-  parseHTML() {
-    return [{ tag: 'div[data-composer-node="linuxdo-footnote-definition"]' }];
-  },
-  renderHTML({ node, HTMLAttributes }) {
-    return [
-      'div',
-      mergeAttributes(HTMLAttributes, {
-        class: 'tiptap-card private-card',
-        'data-composer-node': 'linuxdo-footnote-definition',
-        contenteditable: 'false'
-      }),
-      ['strong', {}, `脚注定义 ${String(node.attrs.label || '')}`],
-      ['span', { class: 'card-body' }, String(node.attrs.raw || '')]
-    ];
-  },
-  markdownTokenName: 'linuxdoFootnoteDefinition',
-  markdownTokenizer: {
-    name: 'linuxdoFootnoteDefinition',
-    level: 'block',
-    start: (source) => source.search(/^\[\^[^\]\n]+\]:/m),
-    tokenize(source) {
-      const first = source.match(/^\[\^([^\]\n]+)\]:[^\n]*(?:\n|$)/);
-      if (!first) return undefined;
-      let end = first[0].length;
-      while (end < source.length) {
-        const lineEnd = source.indexOf('\n', end);
-        const line = source.slice(end, lineEnd < 0 ? source.length : lineEnd + 1);
-        if (!/^\s{2,}\S/.test(line)) break;
-        end += line.length;
-      }
-      const raw = source.slice(0, end).replace(/\n$/, '');
-      return { type: 'linuxdoFootnoteDefinition', raw, label: first[1] };
-    }
-  },
-  parseMarkdown(token, helpers) {
-    return helpers.createNode('linuxdoFootnoteDefinition', { raw: token.raw, label: token.label });
-  },
-  renderMarkdown: renderRawMarkdown
-});
-
-function escapeGfmTableCell(value: string) {
-  let output = '';
-  let precedingBackslashes = 0;
-  for (const character of value) {
-    if (character === '|' && precedingBackslashes % 2 === 0) output += '\\';
-    output += character;
-    precedingBackslashes = character === '\\' ? precedingBackslashes + 1 : 0;
-  }
-  return output;
-}
-
-export function setGfmColumnAlignment(editor: TiptapEditor, alignment: 'left' | 'center' | 'right') {
-  return editor
-    .chain()
-    .focus()
-    .command(({ state, tr }) => {
-      const rectangle = selectedRect(state);
-      const positions = new Set<number>();
-      for (let row = 0; row < rectangle.map.height; row += 1) {
-        for (let column = rectangle.left; column < rectangle.right; column += 1) {
-          positions.add(rectangle.tableStart + rectangle.map.positionAt(row, column, rectangle.table));
-        }
-      }
-      positions.forEach((position) => {
-        const cell = tr.doc.nodeAt(position);
-        if (cell) tr.setNodeMarkup(position, undefined, { ...cell.attrs, align: alignment });
-      });
-      return true;
-    })
-    .run();
-}
-
-// Tiptap's list tokenizers split the whole remaining draft before checking their first item.
-// Only reject impossible prefixes here. The original tokenizer owns list grammar and nesting.
-function listTokenizer(tokenizer: MarkdownTokenizer | undefined, prefix: RegExp): MarkdownTokenizer | undefined {
-  if (!tokenizer) return undefined;
-  return {
-    ...tokenizer,
-    tokenize(source, tokens, lexer) {
-      if (prefix.test(source)) return tokenizer.tokenize(source, tokens, lexer);
-    }
-  };
-}
-
-const ComposerStarterKit = StarterKit.extend({
-  addExtensions() {
-    return (this.parent?.() ?? []).map((extension) =>
-      extension.name === 'orderedList' && extension instanceof TiptapNode
-        ? extension.extend({
-            markdownTokenizer: listTokenizer(extension.config.markdownTokenizer, /^\s*[a-zA-Z0-9]+[.)]\s/)
-          })
-        : extension
-    );
-  }
-});
-
-const ComposerTaskList = TaskList.extend({
-  markdownTokenizer: listTokenizer(TaskList.config.markdownTokenizer, /^\s*[-+*]\s+\[[ xX]\]\s/)
-});
-
-function tableTokenizer(tokenizer: MarkdownTokenizer | undefined): MarkdownTokenizer | undefined {
-  if (!tokenizer || typeof tokenizer.start !== 'function') return tokenizer;
-  const start = tokenizer.start;
-  return {
-    ...tokenizer,
-    start(source) {
-      // GFM's table-start check reads exactly the header and delimiter rows.
-      const firstBreak = source.indexOf('\n');
-      if (firstBreak < 0) return -1;
-      const nextBreak = source.indexOf('\n', firstBreak + 1);
-      return start(nextBreak < 0 ? source : source.slice(0, nextBreak));
-    }
-  };
-}
-
-const StrictGfmTable = Table.extend({
-  markdownTokenizer: tableTokenizer(Table.config.markdownTokenizer),
-  renderMarkdown(node, helpers) {
-    return renderTableToMarkdown(node, {
-      ...helpers,
-      renderChildren: (children, separator) => escapeGfmTableCell(helpers.renderChildren(children, separator))
-    });
-  }
-});
-
-const StrictGfmTableHeaders = Extension.create({
-  name: 'strictGfmTableHeaders',
-  addProseMirrorPlugins() {
-    const headerType = this.editor.schema.nodes.tableHeader;
-    const cellType = this.editor.schema.nodes.tableCell;
-    return [
-      new Plugin({
-        appendTransaction(transactions, _oldState, newState) {
-          if (!headerType || !cellType || !transactions.some((transaction) => transaction.docChanged)) return null;
-          const transaction = newState.tr;
-          const mapping = new Mapping();
-          for (const change of transactions) mapping.appendMapping(change.mapping);
-          const checked = new Set<number>();
-          let mapOffset = 0;
-          for (const change of transactions) {
-            mapOffset += change.mapping.maps.length;
-            const remaining = mapping.slice(mapOffset);
-            for (const { newRange } of getChangedRanges(change)) {
-              const from = remaining.map(newRange.from, -1);
-              const to = remaining.map(newRange.to, 1);
-              // Include both sides of a deletion or a replaced row boundary.
-              newState.doc.nodesBetween(
-                Math.max(0, from - 1),
-                Math.min(newState.doc.content.size, to + 1),
-                (node, position) => {
-                  if (node.type.name !== 'table') return;
-                  if (checked.has(position)) return false;
-                  checked.add(position);
-                  node.forEach((row, rowOffset, index) => {
-                    const expected = index === 0 ? headerType : cellType;
-                    row.forEach((cell, offset) => {
-                      if (cell.type !== expected)
-                        transaction.setNodeMarkup(position + 2 + rowOffset + offset, expected, cell.attrs);
-                    });
-                  });
-                  return false;
-                }
-              );
-            }
-          }
-          return transaction.steps.length ? transaction : null;
-        }
-      })
-    ];
-  }
-});
-
-const ComposerTextCaret = Extension.create({
-  name: 'composerTextCaret',
-  addProseMirrorPlugins() {
-    return [
-      new Plugin({
-        view(view) {
-          let followCaret = false;
-          const pause = () => {
-            followCaret = false;
-          };
-          const resize = new ResizeObserver(() => {
-            if (followCaret && view.hasFocus() && view.state.selection instanceof TextSelection) {
-              view.dispatch(view.state.tr.scrollIntoView());
-            }
-          });
-          resize.observe(view.dom);
-          resize.observe(document.documentElement);
-          document.addEventListener('pointerdown', pause, true);
-          document.addEventListener('wheel', pause, true);
-          return {
-            update(current, previous) {
-              if (current.state.doc !== previous.doc || !current.state.selection.eq(previous.selection))
-                followCaret = true;
-            },
-            destroy() {
-              resize.disconnect();
-              document.removeEventListener('pointerdown', pause, true);
-              document.removeEventListener('wheel', pause, true);
-            }
-          };
-        },
-        appendTransaction(_transactions, _oldState, state) {
-          if (!(state.selection instanceof GapCursor)) return null;
-          let paragraph = null;
-          createParagraphNear(state, (transaction) => {
-            paragraph = transaction.setMeta('addToHistory', false);
-          });
-          return paragraph;
-        }
-      })
-    ];
-  }
-});
-
-const ComposerImage = Image.extend({
-  draggable: false,
-  addStorage() {
-    return { config: null as RuntimeConfig | null };
-  },
-  addProseMirrorPlugins() {
-    return [
-      new Plugin({
-        props: {
-          handleDOMEvents: {
-            beforeinput(view, event) {
-              const { selection } = view.state;
-              if (
-                !view.editable ||
-                !event.cancelable ||
-                !['deleteContentBackward', 'deleteContentForward'].includes(event.inputType)
-              )
-                return false;
-              let { from, to } = selection;
-              if (selection instanceof NodeSelection) {
-                if (selection.node.type.name !== 'image') return false;
-              } else {
-                const cursor = selection instanceof TextSelection ? selection.$cursor : null;
-                const backward = event.inputType === 'deleteContentBackward';
-                if (!cursor || cursor.parentOffset !== (backward ? 0 : cursor.parent.content.size)) return false;
-                const edge = backward ? cursor.before() : cursor.after();
-                const boundary = view.state.doc.resolve(edge);
-                const image = backward ? boundary.nodeBefore : boundary.nodeAfter;
-                if (image?.type.name !== 'image') return false;
-                from = backward ? edge - image.nodeSize : edge;
-                to = from + image.nodeSize;
-              }
-              // Finish the IME event before removing its DOM node, or Android closes the input connection.
-              event.preventDefault();
-              const transaction = view.state.tr.delete(from, to).scrollIntoView();
-              requestAnimationFrame(() => {
-                if (!view.isDestroyed && view.editable && view.state.doc === transaction.before)
-                  view.dispatch(transaction);
-              });
-              return true;
-            }
-          }
-        }
-      })
-    ];
-  },
-  addNodeView() {
-    return ({ HTMLAttributes }) => {
-      const dom = document.createElement('div');
-      dom.className = 'composer-image';
-      dom.contentEditable = 'false';
-      // ProseMirror enables dragging again on mouse down over a selected node.
-      Object.defineProperty(dom, 'draggable', {
-        get: () => false,
-        set: () => undefined
-      });
-      const preventDrag = (event: Event) => event.preventDefault();
-      dom.addEventListener('dragstart', preventDrag, true);
-      const feedback = document.createElement('button');
-      feedback.type = 'button';
-      feedback.className = 'tiptap-button composer-image-feedback';
-      feedback.setAttribute('aria-live', 'polite');
-      dom.append(feedback);
-      type ImageAttempt =
-        { kind: 'empty' } | { kind: 'disposed' } | { kind: 'loading' | 'loaded' | 'failed'; image: HTMLImageElement };
-      let attempt: ImageAttempt = { kind: 'empty' };
-      let resolvedSrc: string | undefined;
-      const owns = (image: HTMLImageElement) =>
-        attempt.kind !== 'empty' && attempt.kind !== 'disposed' && attempt.image === image;
-      const releaseImage = () => {
-        if (attempt.kind === 'empty' || attempt.kind === 'disposed') return;
-        const { image } = attempt;
-        image.onload = null;
-        image.onerror = null;
-        image.remove();
-        attempt = { kind: 'empty' };
-      };
-      const settle = (image: HTMLImageElement, kind: 'loading' | 'loaded' | 'failed') => {
-        if (!owns(image)) return;
-        attempt = { kind, image };
-        dom.setAttribute('aria-busy', String(kind === 'loading'));
-        feedback.hidden = kind === 'loaded';
-        feedback.disabled = kind !== 'failed';
-        feedback.textContent = kind === 'failed' ? '图片加载失败，点击重试' : '图片加载中…';
-        image.hidden = kind !== 'loaded';
-      };
-      const load = () => {
-        if (attempt.kind === 'disposed') return;
-        releaseImage();
-        const image = document.createElement('img');
-        attempt = { kind: 'loading', image };
-        Object.entries(HTMLAttributes).forEach(([key, value]) => {
-          if (key !== 'src' && value != null) image.setAttribute(key, String(value));
-        });
-        image.draggable = false;
-        image.onload = () => settle(image, 'loaded');
-        image.onerror = () => settle(image, 'failed');
-        settle(image, 'loading');
-        dom.prepend(image);
-        const src = String(HTMLAttributes.src || '');
-        if (/^upload:/i.test(src)) {
-          const short = /^upload:\/\/([a-zA-Z0-9]{1,64}\.[a-zA-Z0-9_-]{1,16})$/.exec(src);
-          if (this.storage.config?.site !== 'linuxdo' || !short) {
-            settle(image, 'failed');
-            return;
-          }
-          if (resolvedSrc) {
-            image.src = resolvedSrc;
-            return;
-          }
-          void requestHostAction(this.storage.config, 'resolve-linuxdo-upload', { shortUrl: src }).then(
-            (result) => {
-              if (!owns(image)) return;
-              const url = (result as { url?: unknown } | undefined)?.url;
-              if (typeof url !== 'string' || !url.startsWith('https://')) {
-                settle(image, 'failed');
-                return;
-              }
-              resolvedSrc = url;
-              image.src = url;
-            },
-            () => settle(image, 'failed')
-          );
-        } else {
-          image.src = src;
-        }
-      };
-      feedback.onclick = load;
-      load();
-      return {
-        dom,
-        selectNode: () => dom.classList.add('ProseMirror-selectednode'),
-        deselectNode: () => dom.classList.remove('ProseMirror-selectednode'),
-        stopEvent: (event) => event.target === feedback,
-        ignoreMutation: () => true,
-        destroy: () => {
-          dom.removeEventListener('dragstart', preventDrag, true);
-          feedback.onclick = null;
-          releaseImage();
-          attempt = { kind: 'disposed' };
-        }
-      };
-    };
-  }
-});
-
-type UploadFeedback = { label: string; fraction?: number; cancel?: () => Promise<unknown> };
-type UploadRange = {
-  id: string;
-  from: number;
-  to: number;
-  placeholder?: ReturnType<typeof createUploadPlaceholder>;
-};
-
-function createUploadPlaceholder(inline: boolean) {
-  const element = document.createElement('span');
-  element.className = `composer-image-upload ${inline ? 'composer-inline-upload' : 'composer-image-feedback'}`;
-  element.contentEditable = 'false';
-  const label = document.createElement('span');
-  label.setAttribute('role', 'status');
-  label.textContent = inline ? '准备上传…' : '上传中…';
-  const progress = document.createElement('progress');
-  progress.max = 1;
-  progress.hidden = !inline;
-  progress.setAttribute('aria-label', '上传进度');
-  const cancelButton = document.createElement('button');
-  cancelButton.type = 'button';
-  cancelButton.textContent = '取消上传';
-  cancelButton.hidden = true;
-  if (inline) {
-    const content = document.createElement('span');
-    content.className = 'composer-upload-content';
-    content.append(label, progress);
-    element.append(content, cancelButton);
-  } else element.append(label, progress, cancelButton);
-  return {
-    element,
-    update({ label: text, fraction, cancel }: UploadFeedback) {
-      if (label.textContent !== text) label.textContent = text;
-      progress.hidden = false;
-      if (fraction === undefined) progress.removeAttribute('value');
-      else progress.value = fraction;
-      cancelButton.hidden = !cancel;
-      cancelButton.onclick = cancel
-        ? () => {
-            if (cancelButton.disabled) return;
-            cancelButton.disabled = true;
-            cancelButton.textContent = '取消中…';
-            void cancel().catch(() => {
-              cancelButton.disabled = false;
-              cancelButton.textContent = '取消上传';
-            });
-          }
-        : null;
-    }
-  };
-}
-
-// Decorations are deliberately outside the document: a pending upload must never
-// become Markdown in a saved draft or a real post.
-const imageUploadKey = new PluginKey<UploadRange | null>('imageUpload');
-const ComposerImageUpload = Extension.create({
-  name: 'composerImageUpload',
-  addProseMirrorPlugins() {
-    return [
-      new Plugin<UploadRange | null>({
-        key: imageUploadKey,
-        state: {
-          init: () => null,
-          apply(transaction, current) {
-            const next = transaction.getMeta(imageUploadKey) as UploadRange | null | undefined;
-            if (next !== undefined) return next;
-            if (!current) return null;
-            return {
-              ...current,
-              from: transaction.mapping.map(current.from, current.from === current.to ? 1 : -1),
-              to: transaction.mapping.map(current.to, 1)
-            };
-          }
-        },
-        props: {
-          decorations(state) {
-            const pending = imageUploadKey.getState(state);
-            const placeholder = pending?.placeholder;
-            return pending && placeholder
-              ? DecorationSet.create(state.doc, [
-                  Decoration.widget(pending.from, () => placeholder.element, {
-                    key: pending.id,
-                    stopEvent: () => true,
-                    side: 1
-                  })
-                ])
-              : null;
-          }
-        }
-      })
-    ];
-  }
-});
-
-class SourceUploadWidget extends WidgetType {
-  constructor(private readonly placeholder: NonNullable<UploadRange['placeholder']>) {
-    super();
-  }
-  eq(other: SourceUploadWidget) {
-    return this.placeholder === other.placeholder;
-  }
-  toDOM() {
-    return this.placeholder.element;
-  }
-}
-const sourceUploadEffect = StateEffect.define<UploadRange | null>();
-const sourceKeyboardPolicyEffect = StateEffect.define<string | null>();
-type SourcePollRange = { from: number; to: number };
-type SourcePollProtection = { ranges: readonly SourcePollRange[]; requiresFullScan: boolean };
-const SOURCE_POLL_PREFIXES = [pendingPollPrefix, 'nsapp://vote?id='] as const;
-const SOURCE_POLL_PREFIX_LOOKAROUND = Math.max(...SOURCE_POLL_PREFIXES.map((prefix) => prefix.length)) - 1;
-
-function sourcePollProtection(source: string): SourcePollProtection {
-  const local = nodeSeekPendingPollTokenRanges(source);
-  const ranges = [...local, ...nodeSeekRemotePollMarkerRanges(source)];
-  let from = source.indexOf(SOURCE_POLL_PREFIXES[0]);
-  let index = 0;
-  while (from >= 0) {
-    const range = local[index++];
-    // An unfinished prefix can consume a later token, and trimmed IDs may span lines.
-    if (!range || range.from !== from || /[\r\n]/.test(source.slice(range.from, range.to))) {
-      return { ranges, requiresFullScan: true };
-    }
-    from = source.indexOf(SOURCE_POLL_PREFIXES[0], range.to);
-  }
-  return { ranges, requiresFullScan: false };
-}
-
-function createSourcePollProtectionField(getMarkdown: (document: EditorState['doc']) => string) {
-  return StateField.define<SourcePollProtection>({
-    create: (state) => sourcePollProtection(getMarkdown(state.doc)),
-    update(current, transaction) {
-      if (!transaction.docChanged) return current;
-      const document = transaction.newDoc;
-      if (current.requiresFullScan) return sourcePollProtection(getMarkdown(document));
-      const changedLines: SourcePollRange[] = [];
-      transaction.changes.iterChangedRanges((fromA, toA, fromB, toB) => {
-        const nearby = document.sliceString(
-          Math.max(0, fromB - SOURCE_POLL_PREFIX_LOOKAROUND),
-          Math.min(document.length, toB + SOURCE_POLL_PREFIX_LOOKAROUND)
-        );
-        if (
-          !current.ranges.some((range) => fromA <= range.to && toA >= range.from) &&
-          !SOURCE_POLL_PREFIXES.some((prefix) => nearby.includes(prefix))
-        )
-          return;
-        const from = document.lineAt(fromB).from;
-        const to = document.lineAt(toB).to;
-        const previous = changedLines.at(-1);
-        if (previous && from <= previous.to + 1) previous.to = Math.max(previous.to, to);
-        else changedLines.push({ from, to });
-      });
-      const ranges: SourcePollRange[] = [];
-      for (const range of current.ranges) {
-        const from = transaction.changes.mapPos(range.from, 1);
-        const to = transaction.changes.mapPos(range.to, -1);
-        if (from < to && !changedLines.some((line) => from <= line.to && to >= line.from)) ranges.push({ from, to });
-      }
-      for (const line of changedLines) {
-        const next = sourcePollProtection(document.sliceString(line.from, line.to));
-        if (next.requiresFullScan) return sourcePollProtection(getMarkdown(document));
-        for (const range of next.ranges) ranges.push({ from: line.from + range.from, to: line.from + range.to });
-      }
-      return { ranges, requiresFullScan: false };
-    }
-  });
-}
-
-const sourceKeyboardPolicyField = StateField.define<string | null>({
-  create: () => null,
-  update(current, transaction) {
-    for (const effect of transaction.effects) if (effect.is(sourceKeyboardPolicyEffect)) return effect.value;
-    return current;
-  },
-  provide: (field) =>
-    EditorView.contentAttributes.from(field, (policy): Record<string, string> =>
-      policy === null ? {} : { virtualkeyboardpolicy: policy }
-    )
-});
-const sourceUploadField = StateField.define<UploadRange | null>({
-  create: () => null,
-  update(current, transaction) {
-    for (const effect of transaction.effects) if (effect.is(sourceUploadEffect)) return effect.value;
-    return current
-      ? {
-          ...current,
-          from: transaction.changes.mapPos(current.from, current.from === current.to ? 1 : -1),
-          to: transaction.changes.mapPos(current.to, 1)
-        }
-      : null;
-  },
-  provide: (field) =>
-    EditorView.decorations.from(field, (pending) =>
-      pending?.placeholder
-        ? SourceDecoration.set([
-            SourceDecoration.widget({ widget: new SourceUploadWidget(pending.placeholder), side: 1 }).range(
-              pending.from
-            )
-          ])
-        : SourceDecoration.none
-    )
-});
-
-export function composerEditorExtensions(getSite: () => RuntimeConfig['site'] | undefined = () => undefined) {
-  const paragraph = Paragraph.extend({
-    parseMarkdown(token, helpers) {
-      const parsed = Paragraph.config.parseMarkdown!(token, helpers);
-      if (
-        !parsed ||
-        Array.isArray(parsed) ||
-        !('type' in parsed) ||
-        parsed.type !== 'paragraph' ||
-        !parsed.content?.some((node) => node.type === 'image')
-      )
-        return parsed;
-      // Tiptap only unwraps a lone Markdown image; mixed image paragraphs otherwise violate inline*.
-      const blocks: JSONContent[] = [];
-      let content: JSONContent[] = [];
-      const flush = () => {
-        if (content.length) blocks.push(helpers.createNode('paragraph', parsed.attrs, content));
-        content = [];
-      };
-      for (const node of parsed.content) {
-        if (node.type === 'image') {
-          flush();
-          blocks.push(node);
-        } else content.push(node);
-      }
-      flush();
-      return blocks;
-    }
-  });
-  const attachmentLink = Link.extend({
-    addAttributes() {
-      return {
-        ...this.parent?.(),
-        attachment: {
-          default: false,
-          parseHTML: (element) => getSite() === 'linuxdo' && element.classList.contains('composer-attachment'),
-          renderHTML: (attributes) => (attributes.attachment ? { class: 'composer-attachment' } : {})
-        }
-      };
-    },
-    parseMarkdown(token, helpers) {
-      // Discourse renders the label while keeping its attachment suffix in the link mark.
-      const tokens = token.tokens || [];
-      const last = tokens.at(-1);
-      const attachment = getSite() === 'linuxdo' && last?.type === 'text' && last.text?.endsWith('|attachment');
-      const parsed = Link.config.parseMarkdown!(
-        attachment
-          ? { ...token, tokens: [...tokens.slice(0, -1), { ...last, text: last.text!.slice(0, -11) }] }
-          : token,
-        helpers
-      );
-      return attachment && parsed && 'mark' in parsed
-        ? { ...parsed, attrs: { ...parsed.attrs, attachment: true } }
-        : parsed;
-    },
-    renderMarkdown(node, helpers, context) {
-      return Link.config.renderMarkdown!(
-        node,
-        {
-          ...helpers,
-          renderChildren: (children, separator) =>
-            helpers.renderChildren(children, separator) + (node.attrs?.attachment ? '|attachment' : '')
-        },
-        context
-      );
-    }
-  }).configure({ openOnClick: false, autolink: true });
-  return [
-    ComposerStarterKit.configure({
-      link: false,
-      paragraph: false,
-      heading: { levels: [1, 2, 3, 4, 5, 6] },
-      hardBreak: { keepMarks: true }
-    }),
-    Markdown.configure({ markedOptions: { gfm: true, breaks: true } }),
-    paragraph,
-    attachmentLink,
-    TableKit.configure({ table: false }),
-    StrictGfmTable.configure({ resizable: false }),
-    StrictGfmTableHeaders,
-    ComposerTextCaret,
-    ComposerImageUpload,
-    ComposerTaskList,
-    TaskItem.configure({ nested: true }),
-    ComposerImage.configure({ allowBase64: false, resize: false }),
-    ForumExpressionNode,
-    PendingNodeSeekPollNode,
-    NodeSeekRemotePollNode,
-    NodeSeekStardustNode,
-    ForumPrivateBlockNode,
-    LinuxDoDateNode,
-    LinuxDoFootnoteDefinitionNode,
-    LinuxDoFootnoteReferenceNode
-  ];
-}
-
-function currentAtom(editor: TiptapEditor | null, type: string) {
-  const selection = editor?.state.selection as { node?: { type: { name: string }; attrs: Record<string, unknown> } };
-  return selection?.node?.type.name === type ? selection.node : null;
-}
-
-function insertionRange(selection: Selection) {
-  return selection instanceof NodeSelection && selection.node.isAtom
-    ? { from: selection.to, to: selection.to }
-    : selection;
-}
-
-function insertMarkdown(editor: TiptapEditor, markdown: string) {
-  const selection = editor.state.selection;
-  const range = insertionRange(selection);
-  if (editor.schema.nodes.yaohuoVideo) {
-    insertYaohuoRich(editor, markdown, range);
-    editor.commands.focus(undefined, { scrollIntoView: false });
-    return;
-  }
-  const chain = editor.chain().focus(undefined, { scrollIntoView: false });
-  if (range === selection) chain.insertContent(markdown, { contentType: 'markdown' }).run();
-  else chain.insertContentAt(range.to, markdown, { contentType: 'markdown', updateSelection: true }).run();
-  ensureTextSelectionAfterBlock(editor);
-}
-
-function ensureTextSelectionAfterBlock(editor: TiptapEditor) {
-  if (editor.state.selection instanceof TextSelection) {
-    return;
-  }
-  const next = Selection.findFrom(editor.state.doc.resolve(editor.state.selection.to), 1, true);
-  if (next instanceof TextSelection && next.from <= editor.state.selection.to + 1) {
-    editor.view.dispatch(editor.state.tr.setSelection(next));
-  } else {
-    const position = editor.state.selection.to;
-    const transaction = editor.state.tr.insert(position, editor.schema.nodes.paragraph!.create());
-    editor.view.dispatch(transaction.setSelection(TextSelection.create(transaction.doc, position + 1)));
-  }
-}
-
-function insertBlockContent(editor: TiptapEditor, type: string, attrs: Record<string, unknown>) {
-  const selection = editor.state.selection;
-  const selected = selection instanceof NodeSelection ? selection.node : null;
-  const sameNode =
-    selected?.type.name === type &&
-    (type !== 'forumPrivateBlock' || String(selected.attrs.kind || '') === String(attrs.kind || ''));
-  const chain = editor.chain();
-  if (sameNode) chain.updateAttributes(type, attrs).run();
-  else if (selected?.isAtom) chain.insertContentAt(selection.to, { type, attrs }, { updateSelection: true }).run();
-  else chain.insertContent({ type, attrs }).run();
-  ensureTextSelectionAfterBlock(editor);
-}
-
-function htmlHasMergedTableCells(html: string) {
-  let merged = false;
-  transformHtmlSegments(
-    html,
-    () => '',
-    (tag) => {
-      if (!merged && /^<t[dh](?=[\s/>])/i.test(tag)) {
-        merged = ['colspan', 'rowspan'].some((name) => Number(htmlTagAttribute(tag, name) || '1') !== 1);
-      }
-      return '';
-    }
-  );
-  return merged;
-}
-
-export function sanitizePastedHtml(html: string) {
-  if (htmlHasMergedTableCells(html)) {
-    window.alert('合并单元格无法无损发布为 GFM，已拒绝粘贴该表格。');
-    return '';
-  }
-  return DOMPurify.sanitize(html, {
-    ALLOWED_TAGS: [
-      'p',
-      'br',
-      'strong',
-      'b',
-      'em',
-      'i',
-      's',
-      'del',
-      'u',
-      'code',
-      'pre',
-      'blockquote',
-      'a',
-      'img',
-      'h1',
-      'h2',
-      'h3',
-      'h4',
-      'h5',
-      'h6',
-      'ul',
-      'ol',
-      'li',
-      'hr',
-      'table',
-      'thead',
-      'tbody',
-      'tr',
-      'th',
-      'td'
-    ],
-    ALLOWED_ATTR: ['href', 'src', 'alt', 'title', 'data-type', 'data-checked']
-  });
-}
-
-function analyzeMarkdown(markdown: string, site: RuntimeConfig['site'] | undefined) {
-  if (site === 'yaohuo') {
-    const issues: ComposerValidationIssue[] =
-      markdown.length > MAX_COMPOSER_MARKDOWN_LENGTH ? [{ code: 'too-long', message: '正文超过允许长度' }] : [];
-    return {
-      markdown,
-      site,
-      issues,
-      activePolls: [],
-      stardust: [],
-      sourcePolls: [],
-      hasPollMarker: false,
-      isEmpty: !markdown.trim()
-    };
-  }
-  const hasPollMarker = markdown.includes(pendingPollPrefix);
-  const hasStardust = site === 'nodeseek' && markdown.includes(stardustPrefix);
-  const hasPrivateTags = /\[(?:poll|details|spoiler)/i.test(markdown);
-  const hasTableCells = /<t[dh]/i.test(markdown);
-  // Code masking preserves offsets. A draft without any candidate validation markup needs no syntax tree.
-  const activeMarkdown =
-    hasPollMarker || hasStardust || hasPrivateTags || hasTableCells
-      ? maskMarkdownCode(markdown, hasPrivateTags, markdownParser)
-      : markdown;
-  const issues: ComposerValidationIssue[] = [];
-  const lowerMarkdown = hasPrivateTags ? asciiLowerCase(activeMarkdown) : '';
-  if (markdown.length > MAX_COMPOSER_MARKDOWN_LENGTH) {
-    issues.push({ code: 'too-long', message: '正文超过允许长度' });
-  }
-  for (const [opening, closing, code] of [
-    ['[poll', '[/poll]', 'linuxdo-poll'],
-    ['[details', '[/details]', 'linuxdo-details'],
-    ['[spoiler', '[/spoiler]', 'linuxdo-spoiler']
-  ] as const) {
-    let cursor = 0;
-    while ((cursor = lowerMarkdown.indexOf(opening, cursor)) >= 0) {
-      const next = lowerMarkdown[cursor + opening.length];
-      if (next && !/[\s=\]]/.test(next)) {
-        cursor += opening.length;
-        continue;
-      }
-      const closeAt = lowerMarkdown.indexOf(closing, cursor + opening.length);
-      if (closeAt < 0) {
-        issues.push({ code, message: `${opening} 缺少 ${closing}`, from: cursor, to: cursor + opening.length });
-        break;
-      }
-      cursor = closeAt + closing.length;
-    }
-  }
-  if (hasTableCells && htmlHasMergedTableCells(activeMarkdown)) {
-    issues.push({ code: 'merged-table', message: '合并单元格无法无损发布为 GFM' });
-  }
-  const activePolls = hasPollMarker ? nodeSeekPendingPollTokenRanges(activeMarkdown) : [];
-  return {
-    markdown,
-    site,
-    issues,
-    isEmpty: composerMarkdownIsEmpty(markdown),
-    hasPollMarker,
-    activePolls,
-    sourcePolls:
-      hasPollMarker && site === 'nodeseek' && activeMarkdown !== markdown
-        ? nodeSeekPendingPollTokenRanges(markdown)
-        : activePolls,
-    stardust: hasStardust ? nodeSeekStardustMarkerRanges(activeMarkdown) : []
-  };
-}
-
-function validateMarkdown(
-  analysis: ReturnType<typeof analyzeMarkdown>,
-  config: RuntimeConfig | null,
-  pollsById: Map<string, PendingNodeSeekPoll>
-) {
-  const issues = [...analysis.issues];
-  for (const token of analysis.activePolls) {
-    if (!pollsById.has(token.localId)) {
-      issues.push({
-        code: 'missing-poll-sidecar',
-        message: '本地投票数据缺失，请移除后重新插入',
-        from: token.from,
-        to: token.to
-      });
-    }
-  }
-  if (config?.site === 'nodeseek') {
-    analysis.stardust.forEach((range) => {
-      if (range.receive && !normalizeNodeSeekStardustRefId(range.receive.refId)) {
-        issues.push({
-          code: 'stardust-ref-invalid',
-          message: 'Ref ID 必须为大于等于 100 的安全整数',
-          from: range.from,
-          to: range.to
-        });
-      }
-      if (range.receive && config.nodeSeekMemberId && range.receive.receiverMemberId !== config.nodeSeekMemberId) {
-        issues.push({
-          code: 'stardust-receiver-mismatch',
-          message: '收款卡片属于其他账号，请替换为当前账号或移除',
-          from: range.from,
-          to: range.to
-        });
-      }
-    });
-  }
-  return issues.slice(0, MAX_COMPOSER_VALIDATION_ISSUES);
-}
-
-function readPollsFromEditor(editor: TiptapEditor | null, hasPollMarker: boolean) {
-  if (!hasPollMarker) return [];
-  const result = new Map<string, PendingNodeSeekPoll>();
-  editor?.state.doc.descendants((node) => {
-    if (node.type.name !== 'pendingNodeSeekPoll') return;
-    try {
-      const poll = normalizePendingNodeSeekPoll({
-        localId: String(node.attrs.localId),
-        title: String(node.attrs.title),
-        multiple: Boolean(node.attrs.multiple),
-        isPublic: Boolean(node.attrs.isPublic),
-        options: JSON.parse(String(node.attrs.options || '[]')),
-        fingerprint: String(node.attrs.fingerprint || ''),
-        ...(node.attrs.remoteId ? { remoteId: String(node.attrs.remoteId) } : {})
-      });
-      pendingPolls.set(poll.localId, poll);
-      result.set(poll.localId, poll);
-    } catch {
-      // The snapshot validation below reports the missing sidecar/node.
-    }
-  });
-  return [...result.values()];
-}
-
-function pollsForSource(tokens: ReturnType<typeof nodeSeekPendingPollTokenRanges>) {
-  return [...new Set(tokens.map((token) => token.localId))]
-    .map((id) => pendingPolls.get(id))
-    .filter((poll): poll is PendingNodeSeekPoll => Boolean(poll));
-}
-
-const editorIcons = {
-  bold: Bold,
-  italic: Italic,
-  strike: Strikethrough,
-  underline: Underline,
-  link: LinkIcon,
-  quote: Quote,
-  code: CodeXml,
-  list: List,
-  codeBlock: SquareCode,
-  divider: Minus,
-  table: Table2,
-  poll: ChartColumnIncreasing,
-  wallet: Wallet,
-  tools: Wrench,
-  template: FileText,
-  trash: Trash2,
-  plus: Plus,
-  search: Search,
-  chevronDown: ChevronDown,
-  type: Type,
-  paragraph: Pilcrow,
-  eye: Eye,
-  undo: Undo2,
-  redo: Redo2,
-  close: X
-};
-
-type EditorIconName = keyof typeof editorIcons;
-
-function EditorIcon({ name }: { name: EditorIconName }) {
-  const Icon = editorIcons[name];
-  return <Icon aria-hidden="true" className="tool-icon" />;
 }
 
 function applyTheme(theme: RuntimeTheme) {
@@ -1801,529 +155,15 @@ function applyTheme(theme: RuntimeTheme) {
   root.style.setProperty('--ui-font-scale', String(theme.uiFontScale));
 }
 
-type TableAlignment = 'left' | 'center' | 'right';
-type ToolbarState = Omit<HostToolbarState, 'imageBusy' | 'builder' | 'mode'>;
-const EMPTY_TOOLBAR_STATE: ToolbarState = {
-  blockquote: false,
-  bold: false,
-  bulletList: false,
-  code: false,
-  codeBlock: false,
-  heading: 0,
-  italic: false,
-  orderedList: false,
-  strike: false,
-  table: false,
-  taskList: false,
-  underline: false,
-  link: false
-};
-
-const toolbarStateByEditor = new WeakMap<
-  TiptapEditor,
-  { editorState: TiptapEditor['state']; toolbarState: ToolbarState }
->();
-
-function selectToolbarState({ editor }: { editor: TiptapEditor | null }): ToolbarState {
-  if (!editor) return EMPTY_TOOLBAR_STATE;
-  const editorState = editor.state;
-  const cached = toolbarStateByEditor.get(editor);
-  if (cached?.editorState === editorState) return cached.toolbarState;
-  const toolbarState: ToolbarState = {
-    blockquote: editor.isActive('blockquote'),
-    bold: editor.isActive('bold'),
-    bulletList: editor.isActive('bulletList'),
-    code: editor.isActive('code'),
-    codeBlock: editor.isActive('codeBlock'),
-    heading: editor.isActive('heading') ? Number(editor.getAttributes('heading').level || 2) : 0,
-    italic: editor.isActive('italic'),
-    orderedList: editor.isActive('orderedList'),
-    strike: editor.isActive('strike'),
-    table: editor.isActive('table'),
-    taskList: editor.isActive('taskList'),
-    underline: editor.isActive('underline'),
-    link: editor.isActive('link')
-  };
-  toolbarStateByEditor.set(editor, { editorState, toolbarState });
-  return toolbarState;
-}
-
-function ComposerToolbarState({
-  children,
-  editor,
-  onChange
-}: {
-  children?: (state: ToolbarState) => React.ReactNode;
-  editor: TiptapEditor;
-  onChange?: (state: ToolbarState) => void;
-}) {
-  const state = useEditorState({ editor, selector: selectToolbarState });
-  useEffect(() => {
-    if (state) onChange?.(state);
-  }, [onChange, state]);
-  return state ? children?.(state) : null;
-}
-
-/*
- * Whole-table anchoring follows mui-tiptap's MIT TableBubbleMenu pattern at
- * https://github.com/sjdemartini/mui-tiptap/blob/d8258685e23fdb150a61168553c52ef15420fd74/src/TableBubbleMenu.tsx
- * See ./mui-tiptap.LICENSE.
- */
-function TableContextMenu({ editor }: { editor: TiptapEditor }) {
-  const tableState = useEditorState({
-    editor,
-    selector: ({ editor: currentEditor }) => {
-      if (!currentEditor || !selectToolbarState({ editor: currentEditor }).table) return null;
-      return {
-        alignment: (currentEditor.getAttributes('tableCell').align ||
-          currentEditor.getAttributes('tableHeader').align ||
-          'left') as TableAlignment,
-        canAddColumnAfter: currentEditor.can().addColumnAfter(),
-        canAddColumnBefore: currentEditor.can().addColumnBefore(),
-        canAddRowAfter: currentEditor.can().addRowAfter(),
-        canAddRowBefore: currentEditor.can().addRowBefore(),
-        canDeleteColumn: currentEditor.can().deleteColumn(),
-        canDeleteRow: currentEditor.can().deleteRow(),
-        canDeleteTable: currentEditor.can().deleteTable()
-      };
-    }
-  });
-  const focusEditor = () => {
-    if (!editor.isFocused) editor.commands.focus();
-  };
-  const getTableReference = useCallback(() => {
-    const parent = findParentNodeClosestToPos(editor.state.selection.$anchor, (node) => node.type.name === 'table');
-    if (!parent) return null;
-    const node = editor.view.nodeDOM(parent.pos);
-    if (!(node instanceof HTMLElement)) return null;
-    const table = node.matches('table') ? node : node.querySelector('table');
-    if (!table) return null;
-    return {
-      contextElement: table,
-      getBoundingClientRect: () => table.getBoundingClientRect(),
-      getClientRects: () => [table.getBoundingClientRect()]
-    };
-  }, [editor]);
-
-  return (
-    <BubbleMenu
-      appendTo={() => document.body}
-      aria-label="表格操作"
-      className="tiptap-card table-context-toolbar"
-      editor={editor}
-      getReferencedVirtualElement={getTableReference}
-      options={{
-        strategy: 'fixed',
-        placement: 'top-start',
-        offset: 6,
-        flip: { fallbackPlacements: ['bottom-start'], padding: 8 },
-        shift: { padding: 8 }
-      }}
-      pluginKey="composerTableMenu"
-      resizeDelay={60}
-      role="toolbar"
-      shouldShow={({ editor: currentEditor }) => currentEditor.isEditable && currentEditor.isActive('table')}
-      updateDelay={250}
-    >
-      <EditorDropdown
-        label="行操作"
-        onCloseAutoFocus={focusEditor}
-        portal={false}
-        trigger={
-          <EditorButton aria-label="行操作" aria-haspopup="menu" className="table-menu-trigger" type="button">
-            行
-            <EditorIcon name="chevronDown" />
-          </EditorButton>
-        }
-      >
-        <EditorDropdownItem
-          disabled={!tableState?.canAddRowBefore}
-          label="在上方插入"
-          onSelect={() => editor.chain().focus().addRowBefore().run()}
-        >
-          在上方插入
-        </EditorDropdownItem>
-        <EditorDropdownItem
-          disabled={!tableState?.canAddRowAfter}
-          label="在下方插入"
-          onSelect={() => editor.chain().focus().addRowAfter().run()}
-        >
-          在下方插入
-        </EditorDropdownItem>
-        <EditorDropdownItem
-          danger
-          disabled={!tableState?.canDeleteRow}
-          label="删除当前行"
-          onSelect={() => editor.chain().focus().deleteRow().run()}
-        >
-          删除当前行
-        </EditorDropdownItem>
-      </EditorDropdown>
-      <EditorSeparator />
-      <EditorDropdown
-        label="列操作"
-        onCloseAutoFocus={focusEditor}
-        portal={false}
-        trigger={
-          <EditorButton aria-label="列操作" aria-haspopup="menu" className="table-menu-trigger" type="button">
-            列
-            <EditorIcon name="chevronDown" />
-          </EditorButton>
-        }
-      >
-        <EditorDropdownItem
-          disabled={!tableState?.canAddColumnBefore}
-          label="在左侧插入"
-          onSelect={() => editor.chain().focus().addColumnBefore().run()}
-        >
-          在左侧插入
-        </EditorDropdownItem>
-        <EditorDropdownItem
-          disabled={!tableState?.canAddColumnAfter}
-          label="在右侧插入"
-          onSelect={() => editor.chain().focus().addColumnAfter().run()}
-        >
-          在右侧插入
-        </EditorDropdownItem>
-        <EditorDropdownItem
-          danger
-          disabled={!tableState?.canDeleteColumn}
-          label="删除当前列"
-          onSelect={() => editor.chain().focus().deleteColumn().run()}
-        >
-          删除当前列
-        </EditorDropdownItem>
-      </EditorDropdown>
-      <EditorSeparator />
-      <EditorDropdown
-        label="列对齐"
-        onCloseAutoFocus={focusEditor}
-        portal={false}
-        trigger={
-          <EditorButton aria-label="列对齐" aria-haspopup="menu" className="table-menu-trigger" type="button">
-            对齐
-            <EditorIcon name="chevronDown" />
-          </EditorButton>
-        }
-      >
-        <EditorDropdownRadioGroup>
-          {(
-            [
-              ['left', '左对齐'],
-              ['center', '居中'],
-              ['right', '右对齐']
-            ] as const
-          ).map(([value, label]) => (
-            <EditorDropdownRadioItem
-              checked={tableState?.alignment === value}
-              key={value}
-              label={label}
-              onSelect={() => setGfmColumnAlignment(editor, value)}
-            >
-              {label}
-            </EditorDropdownRadioItem>
-          ))}
-        </EditorDropdownRadioGroup>
-      </EditorDropdown>
-      <EditorSeparator />
-      <EditorButton
-        aria-label="删除整个表格"
-        className="table-delete"
-        danger
-        disabled={!tableState?.canDeleteTable}
-        type="button"
-        onClick={() => editor.chain().focus().deleteTable().run()}
-      >
-        <EditorIcon name="trash" />
-        删除表格
-      </EditorButton>
-    </BubbleMenu>
-  );
-}
-
-function ExpressionButton({
-  label,
-  src,
-  visible,
-  onInsert
-}: {
-  label: string;
-  src: string;
-  visible: boolean;
-  onInsert: () => void;
-}) {
-  const [requested, setRequested] = useState(visible);
-  const [attempt, setAttempt] = useState(0);
-  const [status, setStatus] = useState<'loading' | 'loaded' | 'failed'>('loading');
-  const current = useRef({ attempt: 0, failed: false });
-  const retry = useCallback(() => {
-    if (!current.current.failed) return;
-    current.current = { attempt: current.current.attempt + 1, failed: false };
-    setAttempt(current.current.attempt);
-    setStatus('loading');
-  }, []);
-  useEffect(() => {
-    if (visible) setRequested(true);
-    if (visible && current.current.failed) retry();
-  }, [retry, visible]);
-  useEffect(() => {
-    if (!visible || status !== 'failed') return;
-    const delay = Math.min(1000 * 2 ** Math.min(attempt, 5), 30000);
-    const timer = window.setTimeout(retry, delay);
-    return () => window.clearTimeout(timer);
-  }, [attempt, retry, status, visible]);
-  const settle = (next: 'loaded' | 'failed') => {
-    if (current.current.attempt !== attempt) return;
-    current.current.failed = next === 'failed';
-    setStatus(next);
-  };
-  return (
-    <EditorButton
-      aria-label={status === 'failed' ? `${label}，加载失败，点击重试` : label}
-      aria-busy={status === 'loading'}
-      data-image-status={status}
-      type="button"
-      onPointerDown={(event) => event.preventDefault()}
-      onClick={() => {
-        if (status === 'failed') retry();
-        else if (attempt === 0 || status === 'loaded') onInsert();
-      }}
-    >
-      <img
-        key={attempt}
-        alt=""
-        decoding="async"
-        loading="lazy"
-        src={requested ? src : undefined}
-        onLoad={() => settle('loaded')}
-        onError={() => settle('failed')}
-      />
-      {status === 'failed' ? <span className="expression-retry">重试</span> : null}
-    </EditorButton>
-  );
-}
-
-function BuilderPanel({
-  actions,
-  children,
-  expanded = false,
-  expression = false,
-  floatingExpressions = false,
-  navigation,
-  onClose,
-  title
-}: {
-  actions?: React.ReactNode;
-  children: React.ReactNode;
-  expanded?: boolean;
-  expression?: boolean;
-  floatingExpressions?: boolean;
-  navigation?: React.ReactNode;
-  onClose: () => void;
-  title: string;
-}) {
-  return (
-    <div
-      className="builder-backdrop"
-      data-expanded={expanded || undefined}
-      data-expression={Boolean(navigation) || expression || undefined}
-      data-floating-expressions={floatingExpressions || undefined}
-      role="presentation"
-    >
-      <EditorCard aria-label={title} aria-modal={expanded || undefined} className="builder-panel" role="dialog">
-        <EditorCardHeader className="builder-header">
-          {navigation ? <div className="expression-navigation">{navigation}</div> : <strong>{title}</strong>}
-          <EditorButton aria-label="关闭" iconOnly type="button" onClick={onClose}>
-            <EditorIcon name="close" />
-          </EditorButton>
-        </EditorCardHeader>
-        <EditorCardBody className="builder-body">{children}</EditorCardBody>
-        {actions ? <div className="builder-actions">{actions}</div> : null}
-      </EditorCard>
-    </div>
-  );
-}
-
-function PollOptionFields({
-  options,
-  maxOptions,
-  onChange
-}: {
-  options: string[];
-  maxOptions?: number;
-  onChange: (options: string[]) => void;
-}) {
-  return (
-    <fieldset className="poll-options">
-      <legend>选项</legend>
-      <div className="poll-option-list">
-        {options.map((option, index) => (
-          <div className="poll-option-row" key={index}>
-            <span aria-hidden="true" className="poll-option-number">
-              {index + 1}
-            </span>
-            <EditorInput
-              aria-label={`投票选项 ${index + 1}`}
-              autoComplete="off"
-              placeholder={`选项 ${index + 1}`}
-              value={option}
-              onChange={(event) =>
-                onChange(options.map((value, optionIndex) => (optionIndex === index ? event.target.value : value)))
-              }
-            />
-            <EditorButton
-              aria-label={`删除投票选项 ${index + 1}`}
-              disabled={options.length <= 1}
-              iconOnly
-              type="button"
-              onClick={() => onChange(options.filter((_, optionIndex) => optionIndex !== index))}
-            >
-              <EditorIcon name="trash" />
-            </EditorButton>
-          </div>
-        ))}
-      </div>
-      <EditorButton
-        aria-label="添加投票选项"
-        disabled={maxOptions !== undefined && options.length >= maxOptions}
-        className="poll-option-add"
-        type="button"
-        onClick={() => onChange([...options, ''])}
-      >
-        <EditorIcon name="plus" />
-        添加选项
-      </EditorButton>
-    </fieldset>
-  );
-}
-
-function LinuxDoGroupChooser({
-  capabilities,
-  error,
-  loading,
-  onChange,
-  onRetry,
-  selected
-}: {
-  capabilities: LinuxDoPollCapabilities | null;
-  error: string;
-  loading: boolean;
-  onChange: (groups: string[]) => void;
-  onRetry: () => void;
-  selected: string[];
-}) {
-  const [query, setQuery] = useState('');
-  const available = capabilities?.groups || [];
-  const availableByName = new Map(available.map((group) => [group.name, group]));
-  const normalizedQuery = query.trim().toLowerCase();
-  const filtered = available.filter((group) =>
-    `${group.displayName}\n${group.name}`.toLowerCase().includes(normalizedQuery)
-  );
-  const displayNameFor = (name: string) => availableByName.get(name)?.displayName || name;
-  const triggerLabel = selected.length
-    ? selected.length === 1
-      ? displayNameFor(selected[0]!)
-      : `已选 ${selected.length} 个用户组`
-    : '选择用户组';
-  return (
-    <div className="tiptap-field group-chooser-field">
-      <span>允许用户组</span>
-      <EditorDropdown
-        label="允许用户组"
-        trigger={
-          <EditorButton
-            aria-label="允许用户组"
-            aria-haspopup="menu"
-            className="group-chooser-trigger"
-            disabled={loading || !capabilities}
-            type="button"
-          >
-            <span>{loading ? '正在加载用户组…' : triggerLabel}</span>
-            <EditorIcon name="chevronDown" />
-          </EditorButton>
-        }
-      >
-        <div className="group-chooser-menu">
-          <div className="expression-search">
-            <EditorIcon name="search" />
-            <EditorInput
-              aria-label="搜索允许用户组"
-              autoComplete="off"
-              placeholder="搜索用户组"
-              type="search"
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-            />
-          </div>
-          <div className="group-option-list">
-            {filtered.map((group) => {
-              const checked = selected.includes(group.name);
-              return (
-                <EditorDropdownCheckboxItem
-                  checked={checked}
-                  key={group.id}
-                  label={`${checked ? '取消选择' : '选择'}用户组 ${group.displayName}`}
-                  onSelect={() =>
-                    onChange(checked ? selected.filter((name) => name !== group.name) : [...selected, group.name])
-                  }
-                >
-                  {group.displayName}
-                </EditorDropdownCheckboxItem>
-              );
-            })}
-            {!filtered.length ? <p className="hint">没有匹配的用户组</p> : null}
-          </div>
-        </div>
-      </EditorDropdown>
-      {selected.length ? (
-        <div aria-label="已选用户组" className="group-chip-list">
-          {selected.map((name) => (
-            <EditorButton
-              aria-label={`移除用户组 ${displayNameFor(name)}`}
-              className={`group-chip${availableByName.has(name) ? '' : ' unavailable'}`}
-              key={name}
-              type="button"
-              onClick={() => onChange(selected.filter((group) => group !== name))}
-            >
-              <span>{displayNameFor(name)}</span>
-              {!availableByName.has(name) ? <small>不可用，已保留</small> : null}
-              <EditorIcon name="close" />
-            </EditorButton>
-          ))}
-        </div>
-      ) : null}
-      {error ? (
-        <div className="inline-retry" role="alert">
-          <span>{error}</span>
-          <EditorButton type="button" onClick={onRetry}>
-            重试
-          </EditorButton>
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-function linuxDoPollCloseParts(close: string) {
-  const date = new Date(close);
-  if (!close || Number.isNaN(date.getTime())) return { date: '', time: '' };
-  const local = new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString();
-  return { date: local.slice(0, 10), time: local.slice(11, 16) };
-}
-
-function linuxDoPollCloseIso(date: string, time: string) {
-  if (!date) return '';
-  const value = new Date(`${date}T${time || '12:00'}:00`);
-  return Number.isNaN(value.getTime()) ? '' : value.toISOString();
-}
-
 function initialRuntimeSite(): RuntimeConfig['site'] | undefined {
   const site = document.getElementById('root')?.dataset.site;
   return site === 'yaohuo' || site === 'linuxdo' || site === 'nodeseek' ? site : undefined;
 }
 
 export function ComposerEditorRuntime() {
-  const [runtimeDocument] = useState(() => createEditorRuntimeDocument(initialRuntimeSite()));
+  const [runtimeDocument] = useState(() =>
+    createEditorRuntimeDocument(initialRuntimeSite(), (request) => postMessage('REQUEST_HOST_ACTION', request))
+  );
   const [documentState, setDocumentState] = useState(runtimeDocument.state);
   const publishDocument = useCallback(() => setDocumentState(runtimeDocument.state), [runtimeDocument]);
   if (documentState.kind === 'destroyed') return null;
@@ -2499,7 +339,7 @@ function ActiveComposerEditorRuntime({
     const read = async (category: string) => {
       const known = categories.get(category);
       if (known) return known;
-      const result = await requestHostAction(runtimeDocument.config, 'load-yaohuo-emoji', category);
+      const result = await runtimeDocument.requestHostAction(runtimeDocument.config, 'load-yaohuo-emoji', category);
       const items: YaohuoEmoji[] = Array.isArray(result)
         ? result.flatMap((entry) => normalizeYaohuoEmoji(entry) ?? [])
         : [];
@@ -2524,7 +364,7 @@ function ActiveComposerEditorRuntime({
     () => [
       ...(yaohuoSchema
         ? [...yaohuoRichExtensions(emojiPreviews.matches), ComposerImageUpload]
-        : composerEditorExtensions(() => runtimeDocument.config?.site)),
+        : composerEditorExtensions(runtimeDocument)),
       Extension.create({
         name: 'submissionLock',
         addProseMirrorPlugins: () => [
@@ -2642,15 +482,15 @@ function ActiveComposerEditorRuntime({
       if (runtimeDocument.config?.site === 'nodeseek') {
         polls =
           snapshotMode === 'source'
-            ? pollsForSource(analysis.sourcePolls)
-            : readPollsFromEditor(editorRef.current, analysis.hasPollMarker);
+            ? pollsForSource(analysis.sourcePolls, runtimeDocument.pendingPolls)
+            : readPollsFromEditor(editorRef.current, analysis.hasPollMarker, runtimeDocument.pendingPolls);
       }
       return {
         revision: revisionRef.current,
         markdown,
         mode: snapshotMode,
         isEmpty: analysis.isEmpty,
-        validationIssues: validateMarkdown(analysis, runtimeDocument.config, pendingPolls),
+        validationIssues: validateMarkdown(analysis, runtimeDocument.config, runtimeDocument.pendingPolls),
         pendingNodeSeekPolls: polls
       };
     },
@@ -2993,7 +833,7 @@ function ActiveComposerEditorRuntime({
       }
       if (nextMode === 'source') {
         const markdown = getRichMarkdown();
-        readPollsFromEditor(editorRef.current, markdown.includes(pendingPollPrefix));
+        readPollsFromEditor(editorRef.current, markdown.includes(pendingPollPrefix), runtimeDocument.pendingPolls);
         setSource(markdown);
         commitMode('source', true);
         sourceViewRef.current?.focus();
@@ -3002,7 +842,11 @@ function ActiveComposerEditorRuntime({
         return;
       }
       const markdown = getSourceMarkdown();
-      const issues = validateMarkdown(getMarkdownAnalysis(markdown), runtimeDocument.config, pendingPolls);
+      const issues = validateMarkdown(
+        getMarkdownAnalysis(markdown),
+        runtimeDocument.config,
+        runtimeDocument.pendingPolls
+      );
       if (issues.length) {
         const issue = issues[0]!;
         const view = sourceViewRef.current;
@@ -3047,12 +891,11 @@ function ActiveComposerEditorRuntime({
     ]
   );
 
-  const cancelHostActions = useCallback(() => {
+  const clearEditorOperations = useCallback(() => {
     if (autosaveTimerRef.current !== null) window.clearTimeout(autosaveTimerRef.current);
     if (stateTimerRef.current !== null) window.clearTimeout(stateTimerRef.current);
     autosaveTimerRef.current = null;
     stateTimerRef.current = null;
-    runtimeDocument.retireRequests();
     runtimePanels.cancelPending();
     publishPanel();
     restoreImageKeyboardPolicy();
@@ -3066,17 +909,7 @@ function ActiveComposerEditorRuntime({
     setImageBusy(false);
     pollCapabilities.retire();
     templateCatalog.retire();
-    hostActionResolvers.forEach((resolver) => resolver.reject(new Error('编辑文档已关闭')));
-    hostActionResolvers.clear();
-  }, [
-    editorRef,
-    restoreImageKeyboardPolicy,
-    runtimeDocument,
-    runtimePanels,
-    publishPanel,
-    pollCapabilities,
-    templateCatalog
-  ]);
+  }, [editorRef, restoreImageKeyboardPolicy, runtimePanels, publishPanel, pollCapabilities, templateCatalog]);
 
   const applyInit = useCallback(
     (next: RuntimeConfig) => {
@@ -3097,8 +930,6 @@ function ActiveComposerEditorRuntime({
       pollCapabilities.reset();
       publishPollCapabilities();
       applyTheme(next.theme);
-      pendingPolls.clear();
-      next.pendingNodeSeekPolls.forEach((poll) => pendingPolls.set(poll.localId, poll));
       suppressChangesRef.current = true;
       try {
         // Identical content can reuse NodeViews with requests from the previous document.
@@ -3149,7 +980,7 @@ function ActiveComposerEditorRuntime({
     (message: ComposerHostMessage) => {
       if (message.type === 'INIT') {
         if (!runtimeDocument.queue(message.payload)) return;
-        cancelHostActions();
+        clearEditorOperations();
         publishDocument();
         const current = editorRef.current;
         if (
@@ -3170,7 +1001,7 @@ function ActiveComposerEditorRuntime({
         runtimeDocument.destroyed();
         publishDocument();
         sourceStateHandoffRef.current = null;
-        cancelHostActions();
+        clearEditorOperations();
         if (panelWasOpen) postMessage('PANEL_CHANGED', { documentEpoch: epoch, open: false });
         markdownAnalysisRef.current = null;
         sourceMarkdownRef.current = null;
@@ -3242,8 +1073,8 @@ function ActiveComposerEditorRuntime({
         const text = replyEditRecoveryText(
           markdown,
           source
-            ? pollsForSource(nodeSeekPendingPollTokenRanges(markdown))
-            : readPollsFromEditor(editorRef.current, markdown.includes(pendingPollPrefix))
+            ? pollsForSource(nodeSeekPendingPollTokenRanges(markdown), runtimeDocument.pendingPolls)
+            : readPollsFromEditor(editorRef.current, markdown.includes(pendingPollPrefix), runtimeDocument.pendingPolls)
         );
         const count = Math.max(1, Math.ceil(text.length / EDIT_RECOVERY_CHUNK_LENGTH));
         for (let index = 0; index < count; index++) {
@@ -3314,7 +1145,7 @@ function ActiveComposerEditorRuntime({
           label: command.label,
           fraction: command.fraction,
           cancel: command.cancelable
-            ? () => requestHostAction(current, 'cancel-upload', { uploadId: pending.id })
+            ? () => runtimeDocument.requestHostAction(current, 'cancel-upload', { uploadId: pending.id })
             : undefined
         });
       } else if (command.name === 'begin-image-upload' || command.name === 'finish-image-upload') {
@@ -3344,16 +1175,13 @@ function ActiveComposerEditorRuntime({
         if (modeRef.current === 'rich') editorRef.current?.commands.redo();
         else if (sourceViewRef.current) redo(sourceViewRef.current);
       } else if (command.name === 'host-action-result') {
-        const resolver = hostActionResolvers.get(command.requestId);
-        hostActionResolvers.delete(command.requestId);
-        if (command.error) resolver?.reject(new Error(command.error));
-        else resolver?.resolve(command.result);
+        runtimeDocument.settleHostAction(command.requestId, command.result, command.error);
       }
     },
     [
       applyInit,
       beginImageUpload,
-      cancelHostActions,
+      clearEditorOperations,
       changeMode,
       closeBuilder,
       editorRef,
@@ -3395,14 +1223,15 @@ function ActiveComposerEditorRuntime({
   useEffect(() => {
     if (sourceStateHandoffRef.current) ensureSourceView();
     return () => {
-      cancelHostActions();
+      runtimeDocument.retireRequests();
+      clearEditorOperations();
       const view = sourceViewRef.current;
       if (!view) return;
       sourceViewRef.current = null;
       if (runtimeDocument.initialized) sourceStateHandoffRef.current = view.state;
       view.destroy();
     };
-  }, [cancelHostActions, ensureSourceView, runtimeDocument]);
+  }, [clearEditorOperations, ensureSourceView, runtimeDocument]);
 
   useEffect(() => {
     const initialDocument = document.getElementById('composer-initial-document');
@@ -3449,19 +1278,21 @@ function ActiveComposerEditorRuntime({
       open: true,
       ...(expandedPanel ? { layout: 'form' } : expressionPanel ? { layout: 'expression' } : {})
     });
-    void requestHostAction(runtimeDocument.config, 'prepare-panel', { documentEpoch: current.documentEpoch ?? 0 }).then(
-      () => {
-        if (!runtimePanels.settle(request, runtimeDocument.generation)) return;
-        publishPanel();
-        if (runtimeDocument.initialized && !runtimeDocument.config?.readOnly && !submissionLockedRef.current)
-          open(request.target);
-      },
-      (error: unknown) => {
-        if (!runtimePanels.settle(request, runtimeDocument.generation)) return;
-        publishPanel();
-        runtimeError('panel-open-failed', error instanceof Error ? error.message : '无法打开编辑工具');
-      }
-    );
+    void runtimeDocument
+      .requestHostAction(runtimeDocument.config, 'prepare-panel', { documentEpoch: current.documentEpoch ?? 0 })
+      .then(
+        () => {
+          if (!runtimePanels.settle(request, runtimeDocument.generation)) return;
+          publishPanel();
+          if (runtimeDocument.initialized && !runtimeDocument.config?.readOnly && !submissionLockedRef.current)
+            open(request.target);
+        },
+        (error: unknown) => {
+          if (!runtimePanels.settle(request, runtimeDocument.generation)) return;
+          publishPanel();
+          runtimeError('panel-open-failed', error instanceof Error ? error.message : '无法打开编辑工具');
+        }
+      );
   };
 
   const returnToEditor = () => {
@@ -3473,7 +1304,7 @@ function ActiveComposerEditorRuntime({
   const previewTopic = () => {
     closeBuilder();
     const generation = runtimeDocument.generation;
-    void requestHostAction(runtimeDocument.config, 'preview-topic').catch((error) => {
+    void runtimeDocument.requestHostAction(runtimeDocument.config, 'preview-topic').catch((error) => {
       if (runtimeDocument.generation !== generation) return;
       runtimeError('topic-action-failed', error instanceof Error ? error.message : '无法打开编辑选项');
     });
@@ -3597,7 +1428,7 @@ function ActiveComposerEditorRuntime({
     const uploadId = `reply-upload-${documentGeneration}-${++uploadSequenceRef.current}`;
     if (!beginImageUpload(uploadId, false)) return;
     try {
-      const result = await requestHostAction(
+      const result = await runtimeDocument.requestHostAction(
         runtimeDocument.config,
         kind === 'video' ? 'upload-video' : 'upload-image',
         {
@@ -3691,7 +1522,7 @@ function ActiveComposerEditorRuntime({
         fingerprint: '',
         ...(previousRemoteId ? { remoteId: previousRemoteId } : {})
       });
-      pendingPolls.set(poll.localId, poll);
+      runtimeDocument.pendingPolls.set(poll.localId, poll);
       const attrs = { ...poll, options: JSON.stringify(poll.options) };
       if (modeRef.current === 'source') insertSourceBlock(nodeSeekPendingPollToken(poll.localId));
       else if (editor) insertBlockContent(editor, 'pendingNodeSeekPoll', attrs);
@@ -3733,7 +1564,7 @@ function ActiveComposerEditorRuntime({
 
   const loadLinuxDoPollCapabilities = () => {
     if (pollCapabilities.pending) return;
-    const request = requestHostAction(runtimeDocument.config, 'load-linuxdo-poll-capabilities');
+    const request = runtimeDocument.requestHostAction(runtimeDocument.config, 'load-linuxdo-poll-capabilities');
     pollCapabilities.begin(request);
     publishPollCapabilities();
     void request
@@ -3816,7 +1647,7 @@ function ActiveComposerEditorRuntime({
   };
 
   const loadTemplates = async () => {
-    const request = requestHostAction(runtimeDocument.config, 'load-linuxdo-templates');
+    const request = runtimeDocument.requestHostAction(runtimeDocument.config, 'load-linuxdo-templates');
     templateCatalog.begin(request);
     publishTemplates();
     setBuilderError('');
@@ -3846,10 +1677,12 @@ function ActiveComposerEditorRuntime({
     insertAtSelection(template.content);
     closeBuilder();
     const documentGeneration = runtimeDocument.generation;
-    void requestHostAction(runtimeDocument.config, 'use-linuxdo-template', { id: template.id }).catch(() => {
-      if (runtimeDocument.generation !== documentGeneration) return;
-      runtimeError('template-usage-failed', '模板已插入，但使用次数记录失败');
-    });
+    void runtimeDocument
+      .requestHostAction(runtimeDocument.config, 'use-linuxdo-template', { id: template.id })
+      .catch(() => {
+        if (runtimeDocument.generation !== documentGeneration) return;
+        runtimeError('template-usage-failed', '模板已插入，但使用次数记录失败');
+      });
   };
 
   const insertTable = () => {
@@ -3869,7 +1702,7 @@ function ActiveComposerEditorRuntime({
       const generation = runtimeDocument.generation;
       const panel = runtimePanels.snapshot;
       if (action === 'load-yaohuo-emoji' && typeof data === 'string') return emojiPreviews.read(data);
-      const result = await requestHostAction(runtimeDocument.config, action, data);
+      const result = await runtimeDocument.requestHostAction(runtimeDocument.config, action, data);
       if (
         action === 'select-yaohuo-face' &&
         typeof data === 'string' &&
@@ -4861,4 +2694,5 @@ function ActiveComposerEditorRuntime({
 }
 
 const mount = document.getElementById('root');
+
 if (mount) createRoot(mount).render(<ComposerEditorRuntime />);

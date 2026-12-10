@@ -8,7 +8,7 @@ import {
 import { isCanceledRequest } from '@/platform/network/errors';
 import { isLinuxDoCloudflareError } from '@/sources/errors';
 import { parseForumTopicLink, parseInternalTopicOpenLink, parseForumUserLink } from '@/domain/forum/links';
-import { YAOHUO_CATEGORIES } from '@/sources/yaohuo/protocol';
+import { YAOHUO_CATEGORIES } from '@/domain/forum/yaohuoCategories';
 import { REQUEST_CANCELED_MESSAGE } from '@/platform/network/request';
 
 describe('Android app utils', () => {

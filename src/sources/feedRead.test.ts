@@ -19,7 +19,7 @@ import { registerForumReadResponseEvidence } from './forumSourceReadAttempt';
 import { beginDiagnosticTrace, setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import { sourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import { getDefaultAndroidWebViewUserAgent } from '@/platform/android/androidWebViewUserAgent';
-import { isExplicitlyUnseenLinuxDoTopic } from '@/sources/linuxdo/reader';
+import { isExplicitlyUnseenLinuxDoTopic } from '@/sources/linuxdo/feedReadingEvidence';
 import * as v2exReader from '@/sources/v2ex/reader';
 
 function publicFeedCursor(sourceList: readonly Source[], wire: object) {

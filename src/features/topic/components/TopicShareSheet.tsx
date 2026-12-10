@@ -368,7 +368,6 @@ export function TopicShareSheet({
       ...createForumStickerRenderers({
         fontScale: settings.fontScale,
         mediaContext,
-        mediaSessionIdentity: mediaContext.sessionIdentity,
         nodeSeekMediaUserAgent: nodeSeekUserAgent
       }),
       td: ShareTableCell,

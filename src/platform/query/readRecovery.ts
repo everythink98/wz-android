@@ -15,5 +15,5 @@ export type ReadRecovery = {
 
 export type LinuxDoVerificationRecovery = ReadRecovery | LinuxDoReadingRecovery;
 
-export type LinuxDoWebsiteVerification = { kind: 'website'; isCurrent: () => boolean };
+type LinuxDoWebsiteVerification = { kind: 'website'; isCurrent: () => boolean };
 export type LinuxDoVerificationRequest = LinuxDoVerificationRecovery | LinuxDoWebsiteVerification;

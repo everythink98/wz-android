@@ -697,7 +697,6 @@ function ProductionContentList({
         stardustPayer: 'nodeseek:fixture',
         stardustReadScope: 'nodeseek:fixture:topic',
         submitReply: unexpected,
-        uploadReplyImage: unexpected,
         uploadReplyImageMarkup: unexpected,
         useLinuxDoTemplate: unexpected,
         policySubmissions: {},
@@ -739,7 +738,7 @@ function ProductionContentList({
           failed: () => undefined
         },
         hasNewReplies: false,
-        currentTopic: topic,
+
         currentTopicKey: `${topic.source}:${topic.id}`,
         loadPreviousReplies: unexpected,
         replyPreviousCursor: undefined,

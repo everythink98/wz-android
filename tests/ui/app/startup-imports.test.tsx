@@ -5,10 +5,13 @@ describe('startup module evaluation', () => {
     const modules = [
       '@/features/library/LibraryRoute',
       '@/features/more/MoreRoute',
+      '@/features/more/ReadingSettingsRoute',
       '@/features/search/SearchRoute',
       '@/features/topic/TopicRoute',
       '@/features/user/UserRoute',
       '@/features/notifications/NotificationRoute',
+      '@/features/notifications/NotificationDetailRoute',
+      '@/features/notifications/NotificationSettingsRoute',
       '@/ui/composer/generated/editorDocument.js',
       '@/features/topic/rendering/mathJaxSvg',
       'expo-sharing'
@@ -22,6 +25,21 @@ describe('startup module evaluation', () => {
       const constants = require('expo-constants');
       expect(constants.default.executionEnvironment).toBe(constants.ExecutionEnvironment.Bare);
       expect(require('expo').isRunningInExpoGo()).toBe(false);
+      loads.forEach((load) => expect(load).not.toHaveBeenCalled());
+    });
+    modules.forEach((name) => jest.dontMock(name));
+  });
+
+  it('opens the notification list without evaluating its detail, settings, or conversation editor', () => {
+    const modules = [
+      '@/features/notifications/NotificationDetailScreen',
+      '@/features/notifications/NotificationSettingsScreen',
+      '@/features/notifications/useNotificationConversationReply'
+    ];
+    const loads = modules.map(() => jest.fn(() => ({})));
+    jest.isolateModules(() => {
+      modules.forEach((name, index) => jest.doMock(name, loads[index]));
+      require('@/features/notifications/NotificationRoute');
       loads.forEach((load) => expect(load).not.toHaveBeenCalled());
     });
     modules.forEach((name) => jest.dontMock(name));

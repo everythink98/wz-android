@@ -9,7 +9,8 @@ import { cachedImageDisplayDimensions, rememberImageDisplayDimensions } from '@/
 import {
   markOriginalImageDisplayed,
   originalImageDisplayRevision,
-  subscribeOriginalImageDisplay
+  originalImageDisplayIdentity,
+  subscribeOriginalImageIdentity
 } from '@/platform/media/originalImageLoading';
 import { previewBitmapDecodeTarget, PREVIEW_BITMAP_MAX_PIXELS } from '@/platform/media/previewBitmapBudget';
 import type { Fetcher } from '@/platform/network/request';
@@ -245,7 +246,7 @@ describe('media preparation and lifecycle under synthetic pressure', () => {
         let notifications = 0;
         const releases = sources
           .slice(0, activeCount)
-          .map((source) => subscribeOriginalImageDisplay(source, () => notifications++));
+          .map((source) => subscribeOriginalImageIdentity(originalImageDisplayIdentity(source), () => notifications++));
         try {
           let maximumPixels = 0;
           for (const [index, source] of sources.entries()) {

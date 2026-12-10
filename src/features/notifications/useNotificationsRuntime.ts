@@ -9,6 +9,7 @@ import type { Fetcher } from '@/platform/network/request';
 import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
 import type { ForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { sourceErrorFromUnknown } from '@/sources/sourceErrors';
+import { createNotificationReadBlocks } from './notificationReadBlocks';
 import { createNotificationGateway, type NotificationAccessReader } from '@/sources/notificationGateway';
 import { readForegroundNotificationAccess } from '@/sources/notificationForegroundAccess';
 import {
@@ -244,27 +245,26 @@ export function useNotificationsRuntime({
   }, [runtimeOwner]);
   const privateAccessAllowedRef = useCommittedRef(privateAccessAllowed);
   const sessionEpochsRef = useCommittedRef(sessionEpochs);
-  const readBlocksRef = useRef(
-    new Map<NotificationSource, { epoch: number; error: SourceErrorInfo; verifiedAt?: string }>()
-  );
-  const [, setReadBlockRevision] = useState(0);
+  const [readBlocks] = useState(createNotificationReadBlocks);
+  const blockedSources = useSyncExternalStore(readBlocks.subscribe, readBlocks.getSnapshot);
   const sessionsRef = useCommittedRef(sessions);
   const getReadBlock = useCallback(
     (source: NotificationSource) => {
-      const block = readBlocksRef.current.get(source);
+      const block = readBlocks.getSnapshot().get(source);
       return enabledSourcesRef.current.includes(source) && block?.epoch === sessionEpochsRef.current[source]
         ? block.error
         : undefined;
     },
-    [sessionEpochsRef]
+    [readBlocks, sessionEpochsRef]
   );
-  const clearReadBlock = useCallback((source: NotificationSource, epoch: number) => {
-    if (readBlocksRef.current.get(source)?.epoch !== epoch) return;
-    readBlocksRef.current.delete(source);
-    const trace = beginDiagnosticTrace('source', 'notification-runtime', { source });
-    finishDiagnosticTrace(trace, 'success', { source, state: 'read-resumed' });
-    setReadBlockRevision((revision) => revision + 1);
-  }, []);
+  const clearReadBlock = useCallback(
+    (source: NotificationSource, epoch: number) => {
+      if (!readBlocks.clear(source, epoch)) return;
+      const trace = beginDiagnosticTrace('source', 'notification-runtime', { source });
+      finishDiagnosticTrace(trace, 'success', { source, state: 'read-resumed' });
+    },
+    [readBlocks]
+  );
   const reportReadError = useCallback(
     (source: NotificationSource, error: SourceErrorInfo, epoch: number) => {
       if (
@@ -274,10 +274,7 @@ export function useNotificationsRuntime({
         error.reason === 'private-access-stale'
       )
         return;
-      const previous = readBlocksRef.current.get(source);
-      if (previous?.epoch === epoch && previous.error.kind === error.kind && previous.error.message === error.message)
-        return;
-      readBlocksRef.current.set(source, { epoch, error, verifiedAt: sessionsRef.current[source].lastVerifiedAt });
+      if (!readBlocks.block(source, { epoch, error, verifiedAt: sessionsRef.current[source].lastVerifiedAt })) return;
       const trace = beginDiagnosticTrace('source', 'notification-runtime', { source });
       finishDiagnosticTrace(trace, 'blocked', {
         source,
@@ -285,12 +282,11 @@ export function useNotificationsRuntime({
         kind: error.kind,
         reason: normalizeDiagnosticReason(error.reason ?? error.message)
       });
-      setReadBlockRevision((revision) => revision + 1);
     },
-    [sessionEpochsRef, sessionsRef]
+    [readBlocks, sessionEpochsRef, sessionsRef]
   );
   useEffect(() => {
-    for (const [source, block] of readBlocksRef.current) {
+    for (const [source, block] of blockedSources) {
       const session = sessions[source];
       const reconciledLogin =
         notificationErrorAction(block.error) === '去登录' &&
@@ -302,7 +298,7 @@ export function useNotificationsRuntime({
         clearReadBlock(source, block.epoch);
       }
     }
-  }, [clearReadBlock, enabledSources, sessionEpochs, sessions]);
+  }, [blockedSources, clearReadBlock, enabledSources, sessionEpochs, sessions]);
   const sourceIsOperational = useCallback(
     (source: NotificationSource) =>
       ownsRuntime() &&

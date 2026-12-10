@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
+import { useWebViewDocumentMount } from './useWebViewDocumentMount';
+import { useCallback, useEffect, useMemo, useRef } from 'react';
 import { StyleSheet, View } from 'react-native';
 import { WebView, type WebViewMessageEvent } from 'react-native-webview';
 import {
@@ -17,12 +18,12 @@ const STAGE2_SHELL_TIMEOUT_MS = 35_000;
 
 export type CleanAuthSubmitRequest = Pick<CustomLoginStage2Request, 'site' | 'attemptId' | 'submitScript'>;
 
-export type CleanAuthSubmitWebViewProps = {
+type CleanAuthSubmitWebViewProps = {
   request: CleanAuthSubmitRequest;
   testID?: string;
   onResult: (result: Stage2ResultMessage) => void;
   canSubmit?: (request: CleanAuthSubmitRequest) => boolean | 'already-sent';
-  onWebViewMountChange?: (mounted: boolean) => void;
+  onWebViewMount?: () => () => void;
 };
 
 const styles = StyleSheet.create({
@@ -55,12 +56,12 @@ export function CleanAuthSubmitWebView({
   testID,
   onResult,
   canSubmit,
-  onWebViewMountChange
+  onWebViewMount
 }: CleanAuthSubmitWebViewProps) {
   const webViewRef = useRef<WebView | null>(null);
   const injectedAttemptRef = useRef<string | null>(null);
   const settledAttemptRef = useRef<string | null>(null);
-  const callbacks = useCommittedRef({ onResult, canSubmit, onWebViewMountChange });
+  const callbacks = useCommittedRef({ onResult, canSubmit });
   const requestRef = useCommittedRef(request);
 
   const targetOrigin = getCustomLoginSiteOrigin(request.site);
@@ -68,28 +69,17 @@ export function CleanAuthSubmitWebView({
   const html = useMemo(() => buildStage2ShellHtml(request.site, request.attemptId), [request.site, request.attemptId]);
   const source = useMemo(() => ({ html, baseUrl: `${targetOrigin}/` }), [html, targetOrigin]);
 
+  const generation = `${request.site}:${request.attemptId}`;
+  const isCurrentDocument = useWebViewDocumentMount(onWebViewMount, generation);
+
   const emitOnce = useCallback(
     (result: Stage2ResultMessage) => {
-      if (settledAttemptRef.current === result.attemptId) return;
+      if (!isCurrentDocument() || settledAttemptRef.current === result.attemptId) return;
       settledAttemptRef.current = result.attemptId;
       callbacks.current.onResult(result);
     },
-    [callbacks]
+    [callbacks, isCurrentDocument]
   );
-
-  const reportMount = useCallback(
-    (mounted: boolean) => {
-      callbacks.current.onWebViewMountChange?.(mounted);
-    },
-    [callbacks]
-  );
-
-  useLayoutEffect(() => {
-    reportMount(true);
-    return () => {
-      reportMount(false);
-    };
-  }, [reportMount, request.attemptId, request.site]);
 
   useEffect(() => {
     const { attemptId, site } = request;
@@ -108,7 +98,7 @@ export function CleanAuthSubmitWebView({
   }, [emitOnce, request]);
 
   const handleMessage = (event: WebViewMessageEvent) => {
-    if (!webViewRef.current) return;
+    if (!isCurrentDocument() || !webViewRef.current) return;
     const active = requestRef.current;
     if (!isTrustedCustomLoginMessageOrigin(active.site, event.nativeEvent.url)) return;
     const message = parseStage2BridgeMessage(event.nativeEvent.data, active.site, active.attemptId);
@@ -151,9 +141,7 @@ export function CleanAuthSubmitWebView({
 
   const handleWebViewFailure = (reason: 'webview-error' | 'renderer-gone', message: string) => {
     const active = requestRef.current;
-    if (settledAttemptRef.current === active.attemptId) return;
-    settledAttemptRef.current = active.attemptId;
-    callbacks.current.onResult({
+    emitOnce({
       type: 'stage2-result',
       site: active.site,
       attemptId: active.attemptId,
@@ -173,7 +161,7 @@ export function CleanAuthSubmitWebView({
       style={styles.hiddenHost}
     >
       <WebView
-        key={`${request.site}:${request.attemptId}`}
+        key={generation}
         ref={webViewRef}
         testID={testID ?? 'stage2-clean-submit-webview'}
         source={source}

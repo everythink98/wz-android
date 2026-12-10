@@ -1,4 +1,4 @@
-export type LinuxDoLoginNavigationMode = 'default' | 'cf-recovery' | 'active-login' | 'github-oauth';
+type LinuxDoLoginNavigationMode = 'default' | 'cf-recovery' | 'active-login' | 'github-oauth';
 
 export const LOGIN_WEBVIEW_ALLOWED_HOSTS = {
   linuxdo: ['linux.do', 'challenges.cloudflare.com'],

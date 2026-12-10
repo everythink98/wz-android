@@ -40,45 +40,20 @@ describe('yaohuo action request builders', () => {
     expect(extractYaohuoSid('sidyaohuo= ; sidyaohuo=-2; GUID=guid')).toBe('');
   });
 
-  it('refuses conflicting active sidyaohuo values before reply or delete transport', () => {
-    const cookieHeader = 'sidyaohuo=first-session; SIDYAOHUO=second-session';
-    const transport = vi.fn();
-    const submitReply = () =>
-      transport(
-        buildYaohuoReplyRequest({
-          topicId: '123',
-          classId: '177',
-          content: '正文',
-          sid: extractYaohuoSid(cookieHeader)
-        })
-      );
-    const submitDelete = () =>
-      transport(
-        buildYaohuoDeleteReplyRequest({
-          expectedTopicId: '798458',
-          deletePath: '/bbs/Book_re_del.aspx?action=go&siteid=1000&classid=177&lpage=1&page=1&reid=17080475&id=798458',
-          sid: extractYaohuoSid(cookieHeader)
-        })
-      );
-
-    expect(submitReply).toThrow('妖火登录状态存在冲突，请重新检测登录状态');
-    expect(submitDelete).toThrow('妖火登录状态存在冲突，请重新检测登录状态');
-    expect(transport).not.toHaveBeenCalled();
+  it('rejects conflicting active sidyaohuo values', () => {
+    expect(() => extractYaohuoSid('sidyaohuo=first-session; SIDYAOHUO=second-session')).toThrow('妖火登录状态存在冲突');
   });
 
   it('does not leak sidyaohuo into reply bodies or reply-delete query strings', () => {
-    const sid = extractYaohuoSid('sidyaohuo=-2; SIDYAOHUO=active-session');
     const reply = buildYaohuoReplyRequest({
       topicId: '123',
       classId: '177',
-      content: '正文',
-      sid
+      content: '正文'
     });
     const deletion = buildYaohuoDeleteReplyRequest({
       expectedTopicId: '798458',
       deletePath:
-        '/bbs/Book_re_del.aspx?action=go&siteid=1000&classid=177&lpage=1&page=1&reid=17080475&id=798458&sid=old',
-      sid
+        '/bbs/Book_re_del.aspx?action=go&siteid=1000&classid=177&lpage=1&page=1&reid=17080475&id=798458&sid=old'
     });
 
     expect(bodyParams(reply.body).has('sid')).toBe(false);
@@ -89,8 +64,7 @@ describe('yaohuo action request builders', () => {
     const request = buildYaohuoReplyRequest({
       topicId: '123',
       classId: '177',
-      content: '  第一行\n$(第二行)  ',
-      sid: 'abc123'
+      content: '  第一行\n$(第二行)  '
     });
     const params = bodyParams(request.body);
 
@@ -119,8 +93,7 @@ describe('yaohuo action request builders', () => {
         classId: '177',
         content: '回复楼层',
         replyFloor: 4,
-        toUserId: '789',
-        sid: 'abc123'
+        toUserId: '789'
       }).body
     );
 
@@ -188,8 +161,7 @@ describe('yaohuo action request builders', () => {
   it('builds a yaohuo own-reply delete request from the original delete link', () => {
     const request = buildYaohuoDeleteReplyRequest({
       expectedTopicId: '798458',
-      deletePath: '/bbs/Book_re_del.aspx?action=go&siteid=1000&classid=177&lpage=1&page=1&reid=17080475&id=798458',
-      sid: 'abc123'
+      deletePath: '/bbs/Book_re_del.aspx?action=go&siteid=1000&classid=177&lpage=1&page=1&reid=17080475&id=798458'
     });
 
     expect(request.method).toBe('GET');

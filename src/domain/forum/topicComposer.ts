@@ -407,7 +407,7 @@ export function editableTopicFields(draft: TopicDraft): TopicEditableFields {
   };
 }
 
-export function sameTopicField(a: unknown, b: unknown) {
+function sameTopicField(a: unknown, b: unknown) {
   if (Array.isArray(a) && Array.isArray(b)) {
     if (a.length !== b.length) return false;
     const remaining: TopicTag[] = [...b];
@@ -560,3 +560,5 @@ export function topicEditConflict(original: TopicEditableFields, latest: TopicEd
     (key) => !sameTopicField(original[key as keyof TopicEditableFields], latest[key as keyof TopicEditableFields])
   );
 }
+
+export type LinuxDoTemplate = { id: string; title: string; content: string };

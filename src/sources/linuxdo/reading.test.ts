@@ -3,7 +3,8 @@ import { createDiscourseReadingClock } from '../../../tests/helpers/discourseRea
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { QueryClient } from '@tanstack/react-query';
 import { createDiscourseReadingRuntime } from '@/platform/query/discourseReadingRuntime';
-import { createLinuxDoReadingSender, getLinuxDoReadingBatch } from './reading';
+import { createLinuxDoReadingSender } from '@/sources/readingDelivery';
+import { getLinuxDoReadingBatch } from './reading';
 import { browserFetchIntentFromInit } from '@/platform/network/browserFetchIntent';
 import { prepareRequestToSend, type Fetcher } from '@/platform/network/request';
 import { fetchLinuxDoJson } from './reader';

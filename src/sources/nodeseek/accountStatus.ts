@@ -1,3 +1,4 @@
+import { accountStatusUrl } from '@/domain/forum/sourceUrls';
 import { accountOverviewFromUser } from './accountData';
 import { getCurrentUserIdentity } from '@/sources/sourceRead';
 import { summarizeCookieHeader } from '@/platform/network/cookieHeaderNames';
@@ -13,9 +14,6 @@ import {
   withDiagnosticFetcher
 } from '@/platform/diagnostics/diagnostics';
 import { normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
-import { NODESEEK_BASE_URL } from './protocol';
-
-export const NODESEEK_ACCOUNT_STATUS_URL = `${NODESEEK_BASE_URL}/`;
 
 export async function readNodeSeekAccountStatus({
   fetcher,
@@ -33,7 +31,7 @@ export async function readNodeSeekAccountStatus({
   const trace = beginDiagnosticTrace('session', 'refresh', { source: 'nodeseek' });
   let cookieSummary: string[] = [];
   try {
-    const cookieHeader = managedCookieHeaderOrThrow(await readManagedCookieHeader(NODESEEK_ACCOUNT_STATUS_URL));
+    const cookieHeader = managedCookieHeaderOrThrow(await readManagedCookieHeader(accountStatusUrl.nodeseek));
     if (signal.aborted) throw new Error(REQUEST_CANCELED_MESSAGE);
     const summary = summarizeCookieHeader(cookieHeader);
     cookieSummary = summary.names;

@@ -4,12 +4,12 @@ import { recordUserInteraction } from '@/platform/network/userPresence';
 import { useStartupPageLayout } from '@/ui/navigation/startupPageLayout';
 import { createSearchStyles, type SearchStyles } from './styles';
 import type { SearchFilterPlacement } from './SearchFilterSheet';
+import { useSearchPagination } from './useSearchPagination';
 import {
   Fragment,
   memo,
   useCallback,
   useContext,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -29,7 +29,7 @@ import {
   type ColorValue,
   type ViewProps
 } from 'react-native';
-import { FlashList, type FlashListRef, type ListRenderItem, type ViewToken } from '@shopify/flash-list';
+import { FlashList, type FlashListRef, type ListRenderItem } from '@shopify/flash-list';
 import { ChevronRight, ExternalLink, History, Search, Sparkles, X } from 'lucide-react-native';
 import type { FeedSource, SearchTopic, Source, Topic } from '@/domain/forum/models';
 import { sourceLabel } from '@/domain/forum/presentation';
@@ -51,19 +51,6 @@ import { TopicListCard, TopicListPlaceholder, TopicListSeparator } from '@/ui/to
 import { NativeListIcon } from '@/ui/list/NativeListIcon';
 import { TOPIC_LIST_PERFORMANCE_PROPS } from '@/ui/list/performance';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-
-type SearchPageAttempt = {
-  phase: 'awaiting' | 'settled';
-  permission: 'unarmed' | 'armed';
-  source: Source;
-  page: number;
-  previousItemCount: number;
-};
-
-type SearchPageAuthority = { phase: 'empty'; permission: 'unarmed' | 'armed' } | SearchPageAttempt;
-
-type SearchPageFeedback =
-  'none' | { phase: 'completed'; context: string; source: Source; page: number; previousItemCount: number };
 
 const SEARCH_PAGINATION_VIEWABILITY_CONFIG = {
   itemVisiblePercentThreshold: 50,
@@ -268,17 +255,6 @@ export const SearchScreen = memo(function SearchScreen({
   const internalListRef = useRef<FlashListRef<SearchListItem> | null>(null);
   const bottomBarHeight = useContext(BottomTabBarHeightContext) ?? 0;
   const listRef = scrollRef || internalListRef;
-  const pageAuthority = useRef<SearchPageAuthority>({ phase: 'empty', permission: 'unarmed' });
-  const paginationStateRef = useRef<{
-    busy: boolean;
-    groups: SearchGroup[];
-    onLoadMore: (source: Source, page: number) => void | Promise<unknown>;
-  }>({
-    busy: true,
-    groups: [],
-    onLoadMore: onLoadMoreSearchSource
-  });
-  const [completedPagination, setCompletedPagination] = useState<SearchPageFeedback>('none');
   const enabledSearchSourceItems = useMemo(
     () => [
       { value: 'all' as const, label: '全部' },
@@ -291,13 +267,32 @@ export const SearchScreen = memo(function SearchScreen({
     searchSource === 'all' || expectedSearchSources.includes(searchSource) ? searchSource : 'all';
   const filterSource =
     visibleSearchSource !== 'all' && !externalSearchSources.includes(visibleSearchSource) ? visibleSearchSource : null;
-  const resetPaginationFeedback = useCallback(() => {
-    pageAuthority.current = { phase: 'empty', permission: 'unarmed' };
-    setCompletedPagination('none');
-  }, []);
+  const visibleSearchGroups = useMemo(
+    () =>
+      visibleSearchSource === 'all'
+        ? expectedSearchSources.flatMap((source) => {
+            const group = searchGroups.find((candidate) => candidate.source === source);
+            return group ? [group] : [];
+          })
+        : searchGroups.filter((group) => group.source === visibleSearchSource),
+    [expectedSearchSources, searchGroups, visibleSearchSource]
+  );
+  const {
+    completedPagination,
+    resetPaginationFeedback,
+    handleSearchScrollBeginDrag,
+    handleSearchViewableItemsChanged
+  } = useSearchPagination({
+    query,
+    readScope,
+    groups: visibleSearchGroups,
+    busy: busy || visibleSearchGroups.some((group) => group.loading || group.loadingMore),
+    listRef,
+    onLoadMore: onLoadMoreSearchSource
+  });
   const scrollSearchToTop = useCallback(() => {
     listRef.current?.scrollToOffset({ offset: 0, animated: false });
-  }, []);
+  }, [listRef]);
   const submitSearch = useCallback(
     (queryOverride?: string) => {
       const nextQuery = (queryOverride ?? query).trim();
@@ -356,50 +351,6 @@ export const SearchScreen = memo(function SearchScreen({
     ),
     [onOpenTopic, query, styles, topicStateIndex, visibleSearchSource]
   );
-  const visibleSearchGroups = useMemo(
-    () =>
-      visibleSearchSource === 'all'
-        ? expectedSearchSources.flatMap((source) => {
-            const group = searchGroups.find((candidate) => candidate.source === source);
-            return group ? [group] : [];
-          })
-        : searchGroups.filter((group) => group.source === visibleSearchSource),
-    [expectedSearchSources, searchGroups, visibleSearchSource]
-  );
-  const paginationBusy = busy || visibleSearchGroups.some((group) => group.loading || group.loadingMore);
-  useLayoutEffect(() => {
-    pageAuthority.current = { phase: 'empty', permission: 'unarmed' };
-    setCompletedPagination('none');
-  }, [readScope]);
-  useLayoutEffect(() => {
-    const pendingAutoLoad = pageAuthority.current;
-    if (pendingAutoLoad.phase !== 'empty') {
-      const pendingGroup = visibleSearchGroups.find((group) => group.source === pendingAutoLoad.source);
-      const paginationCompleted = Boolean(
-        pendingGroup &&
-        !pendingGroup.error &&
-        !pendingGroup.loadingMore &&
-        (!pendingGroup.hasMore || pendingGroup.nextPage !== pendingAutoLoad.page)
-      );
-      if (paginationCompleted) {
-        setCompletedPagination({
-          phase: 'completed',
-          context: readScope,
-          source: pendingAutoLoad.source,
-          page: pendingAutoLoad.page,
-          previousItemCount: pendingAutoLoad.previousItemCount
-        });
-      }
-      if (!pendingGroup || pendingGroup.error || paginationCompleted) {
-        pageAuthority.current = { phase: 'empty', permission: pageAuthority.current.permission };
-      }
-    }
-    paginationStateRef.current = {
-      busy: paginationBusy,
-      groups: visibleSearchGroups,
-      onLoadMore: onLoadMoreSearchSource
-    };
-  }, [onLoadMoreSearchSource, paginationBusy, readScope, visibleSearchGroups]);
   const searchTerm = query.trim();
   const hasInputValue = query.length > 0;
   const hasSearchTerm = searchTerm.length > 0;
@@ -418,12 +369,7 @@ export const SearchScreen = memo(function SearchScreen({
     [showSearchGroups, visibleSearchGroups, visibleSearchSource]
   );
   const resultItemsWithFeedback = useMemo(() => {
-    if (
-      !showSearchGroups ||
-      completedPagination === 'none' ||
-      completedPagination.context !== readScope ||
-      visibleSearchSource === 'all'
-    ) {
+    if (!showSearchGroups || !completedPagination || visibleSearchSource === 'all') {
       return resultItems;
     }
     const completedGroup = visibleSearchGroups.find((group) => group.source === completedPagination.source);
@@ -448,7 +394,7 @@ export const SearchScreen = memo(function SearchScreen({
       page: completedPagination.page
     });
     return items;
-  }, [completedPagination, readScope, resultItems, showSearchGroups, visibleSearchGroups, visibleSearchSource]);
+  }, [completedPagination, resultItems, showSearchGroups, visibleSearchGroups, visibleSearchSource]);
   const listItems = useMemo(
     () =>
       showIdleRecentSearches
@@ -477,69 +423,6 @@ export const SearchScreen = memo(function SearchScreen({
         : visibleSearchGroups.length > 0 && visibleSearchGroups.every((group) => !group.loading)
           ? '搜索结果，已完成，结构化回退'
           : '搜索结果，已完成，缺少结构化结果';
-  const handleSearchScrollBeginDrag = useCallback(() => {
-    const state = paginationStateRef.current;
-    pageAuthority.current.permission = 'unarmed';
-    if (state.busy || pageAuthority.current.phase === 'awaiting') {
-      return;
-    }
-    pageAuthority.current.permission = 'armed';
-    listRef.current?.recordInteraction();
-    listRef.current?.recomputeViewableItems();
-  }, []);
-  const handleSearchViewableItemsChanged = useCallback(
-    ({ viewableItems }: { viewableItems: ViewToken<SearchListItem>[] }) => {
-      if (pageAuthority.current.permission !== 'armed') {
-        return;
-      }
-      const state = paginationStateRef.current;
-      if (state.busy || pageAuthority.current.phase === 'awaiting') {
-        pageAuthority.current.permission = 'unarmed';
-        return;
-      }
-      let firstIndex = Infinity;
-      let firstPage: SearchPageAttempt | undefined;
-      for (const token of viewableItems) {
-        if (!token.isViewable || token.item.type !== 'groupLoadMore') {
-          continue;
-        }
-        const index = token.index ?? Number.MAX_SAFE_INTEGER;
-        if (index >= firstIndex) continue;
-        const { group, page } = token.item;
-        const currentGroup = state.groups.find((candidate) => candidate.source === group.source);
-        if (
-          !currentGroup ||
-          currentGroup.error ||
-          currentGroup.loading ||
-          currentGroup.loadingMore ||
-          !currentGroup.hasMore ||
-          currentGroup.nextPage !== page
-        ) {
-          continue;
-        }
-        firstIndex = index;
-        firstPage = {
-          source: group.source,
-          page,
-          previousItemCount: currentGroup.items.length,
-          phase: 'awaiting',
-          permission: 'unarmed'
-        };
-      }
-      if (!firstPage) return;
-      const pendingAutoLoad = firstPage;
-      pageAuthority.current = pendingAutoLoad;
-      const settle = () => {
-        // Keep page feedback until Query commits; only settle this request's lock.
-        pendingAutoLoad.phase = 'settled';
-      };
-      void Promise.resolve(state.onLoadMore(pendingAutoLoad.source, pendingAutoLoad.page)).then(settle, settle);
-    },
-    []
-  );
-  useLayoutEffect(() => {
-    pageAuthority.current.permission = 'unarmed';
-  }, [query]);
   const linuxDoRelatedEmpty = linuxDoAiState.status === 'empty';
   const renderSearchListItem = useCallback<ListRenderItem<SearchListItem>>(
     ({ index, item }) => {

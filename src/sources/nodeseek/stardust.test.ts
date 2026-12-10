@@ -1,11 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import {
-  fetchNodeSeekStardustPaymentPage,
-  fetchNodeSeekStardustStatus,
-  nodeSeekStardustReceiverName,
-  normalizeNodeSeekStardustStatus,
-  summarizeNodeSeekStardustPaymentPages
-} from './stardust';
+import { fetchNodeSeekStardustPaymentPage, nodeSeekStardustReceiverName } from './stardust';
+import { fetchNodeSeekStardustStatus } from '@/sources/stardustPayments';
+import { summarizeNodeSeekStardustPaymentPages } from '@/domain/forum/nodeSeekStardust';
 import { normalizeNodeSeekStardustMarkers } from './stardustMarkup';
 import { prepareNodeSeekForumContent } from './topicParser';
 import { parseForumContentHtml, parseHtml } from '@/domain/forum/html';
@@ -197,30 +193,39 @@ describe('NodeSeek composer write protocols', () => {
     }
   );
 
-  it('derives status only from the real Stardust records payload', () => {
-    expect(
-      normalizeNodeSeekStardustStatus({
-        listPayload: { success: true, records: [{ diff: 3 }, { diff: -2 }, { diff: '5' }], exist_more: false },
-        peerPayload: { success: true, records: [{ diff: 5 }], exist_more: false },
-        oneTime: false
-      })
-    ).toEqual({ participantCount: null, paymentCount: 3, totalAmount: 8, paid: true, closed: false });
-    expect(
-      normalizeNodeSeekStardustStatus({
-        listPayload: { success: true, records: [{ diff: 0 }], exist_more: false },
-        peerPayload: { success: true, records: [], exist_more: false },
-        oneTime: true
-      })
-    ).toEqual({ participantCount: null, paymentCount: 1, totalAmount: 0, paid: false, closed: true });
-    expect(() => normalizeNodeSeekStardustStatus({ listPayload: { success: true, list: [] }, oneTime: false })).toThrow(
+  it('derives status and failures from the payment and payer endpoints', async () => {
+    const status = (list: unknown, peer: unknown, oneTime: boolean) =>
+      fetchNodeSeekStardustStatus({
+        receive: { ...receipt, oneTime },
+        currentMemberId: '7',
+        userAgent: 'test-agent',
+        fetcher: async (url) => Response.json(new URL(url).searchParams.has('peer_id') ? peer : list)
+      });
+    const records = (...diffs: (number | string)[]) => ({
+      success: true,
+      records: diffs.map((diff) => ({ diff })),
+      exist_more: false
+    });
+    await expect(status(records(3, -2, '5'), records(5), false)).resolves.toMatchObject({
+      participantCount: null,
+      paymentCount: 3,
+      totalAmount: 8,
+      paid: true,
+      closed: false
+    });
+    await expect(status(records(0), records(), true)).resolves.toMatchObject({
+      participantCount: null,
+      paymentCount: 1,
+      totalAmount: 0,
+      paid: false,
+      closed: true
+    });
+    await expect(status({ success: true, list: [] }, records(), false)).rejects.toThrow(
       'NodeSeek Stardust 返回内容格式不正确'
     );
-    expect(() =>
-      normalizeNodeSeekStardustStatus({
-        listPayload: { success: false, message: '每天最多进行500次星辰记录查询' },
-        oneTime: false
-      })
-    ).toThrow('每天最多进行500次星辰记录查询');
+    await expect(
+      status({ success: false, message: '每天最多进行500次星辰记录查询' }, records(), false)
+    ).rejects.toThrow('每天最多进行500次星辰记录查询');
   });
 
   it('keeps Stardust cards at their text position and leaves code or invalid markers inert', () => {

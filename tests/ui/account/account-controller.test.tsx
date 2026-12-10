@@ -1,8 +1,7 @@
-import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { act, renderHook as renderNativeHook, waitFor } from '@testing-library/react-native';
 import type { ReadGateway } from '@/sources/readGateway';
-import type { LinuxDoLevelProfile } from '@/sources/linuxdo/level';
+import type { LinuxDoLevelProfile } from '@/domain/forum/discourseLevel';
 import { resolveForumReadPlan } from '@/domain/forum/readPlan';
 import { buildDiscourseLevelProfileFromSummary } from '@/sources/discourse/level';
 import { useAccountController } from '@/features/account/useAccountController';
@@ -14,7 +13,6 @@ import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import type { AccountReconcileResult } from '@/domain/session/sessionContracts';
 import type { ReadRecovery } from '@/platform/query/readRecovery';
 import { QueryTestWrapper } from '../QueryTestWrapper';
-import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 
 const ref = <T,>(current: T) => ({ current });
 const loggedInSession: SiteSessionState = {
@@ -59,7 +57,6 @@ async function renderAccountController(overrides: ControllerOverrides = {}) {
     checkingRequestIdRef: ref(0),
     clearLinuxDoLoginState: jest.fn(async () => true),
     clearNodeSeekLoginState: jest.fn(async () => true),
-    clearYaohuoLoginState: jest.fn(async () => true),
     commitNodeSeekWebViewUserAgent: jest.fn(),
     sessionEpochs: initialForumSessionEpochs,
     linuxDoLevelPlan: confirmedLevelPlan,
@@ -80,13 +77,7 @@ async function renderAccountController(overrides: ControllerOverrides = {}) {
       getReadPlan: () => overrides.linuxDoLevelPlan ?? confirmedLevelPlan
     },
     showLoginPanel: true,
-    showYaohuoLoginPanel: true,
     webViewRef: ref({
-      reload: jest.fn(),
-      stopLoading: jest.fn()
-    }) as never,
-    yaohuoLoginPanelRequestRef: ref(9),
-    yaohuoWebViewRef: ref({
       reload: jest.fn(),
       stopLoading: jest.fn()
     }) as never
@@ -562,29 +553,6 @@ describe('account workflows with canonical identity reconciliation', () => {
     });
   });
 
-  it('routes manual Yaohuo checks through the same canonical reconciliation path', async () => {
-    const reconcileAccountStatus = jest.fn<(source: 'nodeseek' | 'yaohuo') => Promise<AccountReconcileResult>>(
-      async () => ({
-        status: 'same',
-        session: {
-          ...loggedInSession,
-          site: 'yaohuo',
-          currentUser: {
-            ...loggedInSession.currentUser!,
-            source: 'yaohuo'
-          }
-        }
-      })
-    );
-    const { hook } = await renderAccountController({ reconcileAccountStatus });
-
-    await act(async () => {
-      await expect(hook.result.current.checkYaohuoCookie()).resolves.toBe(true);
-    });
-
-    expect(reconcileAccountStatus).toHaveBeenCalledWith('yaohuo');
-  });
-
   it('keeps unknown identity retryable without invoking a logout or clear path', async () => {
     const clearNodeSeekLoginState = jest.fn(async () => true);
     const notify = jest.fn();
@@ -609,16 +577,16 @@ describe('account workflows with canonical identity reconciliation', () => {
   });
 
   it('reports confirmed anonymous without invoking a logout command during validation', async () => {
-    const clearYaohuoLoginState = jest.fn(async () => true);
+    const clearNodeSeekLoginState = jest.fn(async () => true);
     const notify = jest.fn();
     const { hook } = await renderAccountController({
-      clearYaohuoLoginState,
+      clearNodeSeekLoginState,
       notify,
       reconcileAccountStatus: jest.fn<Parameters<typeof useAccountController>[0]['reconcileAccountStatus']>(
         async () => ({
           status: 'anonymous',
           session: {
-            site: 'yaohuo',
+            site: 'nodeseek',
             status: 'anonymous',
             cookieSummary: [],
             isVerifying: false
@@ -628,11 +596,11 @@ describe('account workflows with canonical identity reconciliation', () => {
     });
 
     await act(async () => {
-      await expect(hook.result.current.checkYaohuoCookie()).resolves.toBe(false);
+      await expect(hook.result.current.checkNodeSeekAccount()).resolves.toMatchObject({ status: 'anonymous' });
     });
 
-    expect(notify).toHaveBeenCalledWith('妖火当前未登录。');
-    expect(clearYaohuoLoginState).not.toHaveBeenCalled();
+    expect(notify).toHaveBeenCalledWith('NodeSeek当前未登录。');
+    expect(clearNodeSeekLoginState).not.toHaveBeenCalled();
   });
 
   it('ignores a stale result after a newer manual check owns the request', async () => {
@@ -683,12 +651,12 @@ describe('account workflows with canonical identity reconciliation', () => {
   it('does not reload a login surface when native Cookie clear is unconfirmed', async () => {
     const reload = jest.fn();
     const { hook } = await renderAccountController({
-      clearYaohuoLoginState: jest.fn(async () => false),
-      yaohuoWebViewRef: ref({ reload }) as never
+      clearNodeSeekLoginState: jest.fn(async () => false),
+      webViewRef: ref({ reload }) as never
     });
 
     await act(async () => {
-      await hook.result.current.clearYaohuoLogin();
+      await hook.result.current.clearLogin();
     });
 
     expect(reload).not.toHaveBeenCalled();
@@ -738,33 +706,5 @@ describe('account workflows with canonical identity reconciliation', () => {
     });
     expect(onLoginWebViewFailure).toHaveBeenCalledTimes(2);
     expect(onLoginWebViewFailure).toHaveBeenLastCalledWith('nodeseek', 3, 'timeout');
-  });
-
-  it('observes a replaced Yaohuo panel while visible and a reopened panel with the same request id', async () => {
-    const overrides = { showLoginPanel: false, showYaohuoLoginPanel: false, yaohuoLoginPanelRequestRef: ref(9) };
-    const events = captureDiagnosticEvents();
-    try {
-      const { hook } = await renderAccountController(overrides);
-      overrides.showYaohuoLoginPanel = true;
-      await hook.rerender({});
-      await hook.rerender({});
-      overrides.yaohuoLoginPanelRequestRef.current += 1;
-      await hook.rerender({});
-      overrides.showYaohuoLoginPanel = false;
-      await hook.rerender({});
-      overrides.showYaohuoLoginPanel = true;
-      await hook.rerender({});
-
-      const checks = events.filter((event) => event.area === 'credential' && event.source === 'yaohuo');
-      const opened = checks.filter((event) => event.phase === 'guard' && event.state === 'open');
-      expect(opened).toHaveLength(3);
-      expect(new Set(opened.map((event) => event.traceId)).size).toBe(3);
-      expect(checks.filter((event) => event.phase === 'finish').map((event) => event.outcome)).toEqual([
-        'stale',
-        'canceled'
-      ]);
-    } finally {
-      setDiagnosticWriter(null);
-    }
   });
 });

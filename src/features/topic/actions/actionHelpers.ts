@@ -1,6 +1,4 @@
 import type { ReplyEditTarget, ReplyRefreshTarget } from '../model/types';
-import { nodeSeekMarkdownToHtml } from '@/sources/nodeseek/markdown';
-import { extractNodeSeekVoteIds, prepareNodeSeekForumContent } from '@/sources/nodeseek/topicParser';
 import { sourceSupportsTopicAction } from '@/domain/forum/sourceCatalog';
 import type { Reply, Source, Topic, TopicDetail, TopicPoll, UserIdentity } from '@/domain/forum/models';
 import { findReplyLocation } from '@/domain/forum/replyLocation';
@@ -101,39 +99,6 @@ export function yaohuoFavoriteActionKey(topicKey: string) {
 
 export function topicPollVoteActionKey(topicKey: string, poll: Pick<TopicPoll, 'id' | 'name' | 'postId'>) {
   return `vote:${topicKey}:${poll.id || poll.name || poll.postId || 'poll'}`;
-}
-
-export function applyEditedReplyContent(
-  replies: Reply[],
-  edit: Pick<ReplyEditTarget, 'commentId' | 'contentMarkdown'>,
-  source: Source
-) {
-  if (source !== 'nodeseek') {
-    return replies;
-  }
-  const { contentMarkdown } = edit;
-  if (!contentMarkdown.trim()) {
-    return replies;
-  }
-  let changed = false;
-  const contentHtml = nodeSeekMarkdownToHtml(contentMarkdown);
-  const pollIds = new Set(extractNodeSeekVoteIds(contentHtml));
-  const next = replies.map((reply) => {
-    if (reply.commentId !== edit.commentId) {
-      return reply;
-    }
-    changed = true;
-    const polls = reply.polls?.filter((poll) => poll.id && pollIds.has(poll.id));
-    const preparedContent = prepareNodeSeekForumContent(contentHtml, { polls, role: 'reply' });
-    return {
-      ...reply,
-      contentHtml: preparedContent.contentHtml,
-      contentMarkdown,
-      polls,
-      preparedContent
-    };
-  });
-  return changed ? next : replies;
 }
 
 export function shouldApplyEditedReplyFallback(

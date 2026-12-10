@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
+import { useWebViewDocumentMount } from './useWebViewDocumentMount';
+import { useEffect, useMemo, useRef } from 'react';
 import { StyleSheet, View } from 'react-native';
 import { WebView, type WebViewMessageEvent } from 'react-native-webview';
 import type { CustomLoginSite, Stage1CaptchaPayload, Stage1CaptchaProvider } from '@/domain/session/customLoginMachine';
@@ -52,7 +53,7 @@ export type CaptchaOnlyWebViewProps = {
   onExpired?: () => void;
   onClose?: (reason: 'userDismiss') => void;
   onError?: (error: CaptchaOnlyError) => void;
-  onWebViewMountChange?: (mounted: boolean) => void;
+  onWebViewMount?: () => () => void;
 };
 
 function createStyles(theme: ReaderTheme) {
@@ -97,11 +98,10 @@ export function CaptchaOnlyWebView({
   onExpired,
   onClose,
   onError,
-  onWebViewMountChange
+  onWebViewMount
 }: CaptchaOnlyWebViewProps) {
   const { styles } = useReaderThemeStyles(createStyles);
   const webViewRef = useRef<WebView | null>(null);
-  const mountedRef = useRef(false);
   const initialResetRef = useRef(resetTrigger);
   const callbacks = useCommittedRef({
     onToken,
@@ -109,8 +109,7 @@ export function CaptchaOnlyWebView({
     onChallengeChange,
     onExpired,
     onClose,
-    onError,
-    onWebViewMountChange
+    onError
   });
 
   const targetOrigin = getCustomLoginSiteOrigin(site);
@@ -132,34 +131,18 @@ export function CaptchaOnlyWebView({
   );
   const source = useMemo(() => ({ html, baseUrl: `${targetOrigin}/` }), [html, targetOrigin]);
 
-  const reportMount = useCallback(
-    (mounted: boolean) => {
-      callbacks.current.onWebViewMountChange?.(mounted);
-    },
-    [callbacks]
-  );
-
-  useLayoutEffect(() => {
-    mountedRef.current = true;
-    reportMount(true);
-    return () => {
-      // Never call injectJavaScript during unmount: on React Native Fabric the native viewState
-      // is already torn down, causing RetryableMountingLayerException. In-document SDK teardown
-      // runs via success/close/error/pagehide handlers, and RNCWebView destroys the instance natively.
-      mountedRef.current = false;
-      reportMount(false);
-    };
-  }, [nonce, provider, reportMount, site]);
+  const generation = `${site}:${provider}:${nonce}`;
+  const isCurrentDocument = useWebViewDocumentMount(onWebViewMount, generation);
 
   useEffect(() => {
-    if (!mountedRef.current || provider !== 'turnstile') return;
+    if (!isCurrentDocument() || provider !== 'turnstile') return;
     if (resetTrigger === initialResetRef.current) return;
     initialResetRef.current = resetTrigger;
     webViewRef.current?.injectJavaScript(buildStage1TurnstileResetScript());
-  }, [provider, resetTrigger]);
+  }, [isCurrentDocument, provider, resetTrigger]);
 
   const handleMessage = (event: WebViewMessageEvent) => {
-    if (!mountedRef.current) return;
+    if (!isCurrentDocument()) return;
     if (!isTrustedCustomLoginMessageOrigin(site, event.nativeEvent.url)) return;
     const message = parseStage1BridgeMessage(event.nativeEvent.data, site, nonce);
     if (!message || message.provider !== provider) return;
@@ -192,7 +175,7 @@ export function CaptchaOnlyWebView({
   };
 
   const handleWebViewError = () => {
-    if (!mountedRef.current) return;
+    if (!isCurrentDocument()) return;
     callbacks.current.onError?.({
       reason: 'webview-error',
       message: '人机验证组件加载失败，请重试。'
@@ -200,7 +183,7 @@ export function CaptchaOnlyWebView({
   };
 
   const handleRenderProcessGone = () => {
-    if (!mountedRef.current) return;
+    if (!isCurrentDocument()) return;
     callbacks.current.onError?.({
       reason: 'renderer-gone',
       message: '人机验证组件已停止，请重试。'
@@ -212,7 +195,7 @@ export function CaptchaOnlyWebView({
   return (
     <View collapsable={false} style={containerStyle} testID={testID ? `${testID}-container` : undefined}>
       <WebView
-        key={`${site}:${provider}:${nonce}`}
+        key={generation}
         ref={webViewRef}
         testID={testID ?? `stage1-captcha-webview-${provider}`}
         source={source}

@@ -1,6 +1,6 @@
 import { elementText, parseHtml } from '@/domain/forum/html';
 import { yaohuoProfileName } from '@/domain/forum/userNavigation';
-import { YAOHUO_CATEGORIES } from './protocol';
+import { YAOHUO_CATEGORIES } from '@/domain/forum/yaohuoCategories';
 
 export const categoryNames = new Map(YAOHUO_CATEGORIES.map((category) => [category.id, category.name]));
 

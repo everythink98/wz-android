@@ -1,43 +1,5 @@
+import type { DiscourseLevelProfile, DiscourseLevelRequirement } from '@/domain/forum/discourseLevel';
 import { isRecord } from '@/domain/forum/html';
-
-export type DiscourseLevelRequirement = {
-  key:
-    | 'days_visited'
-    | 'likes_given'
-    | 'likes_received'
-    | 'post_count'
-    | 'topics_entered'
-    | 'posts_read_count'
-    | 'time_read'
-    | `connect:${string}`;
-  label: string;
-  required: number;
-  met: boolean;
-  ratio: number;
-  displayCurrent: string;
-  displayRequired: string;
-  unit?: 'seconds';
-  change?: number;
-  displayChange?: string;
-} & ({ direction: 'minimum'; current: number | undefined } | { direction: 'maximum'; current: number });
-
-type DiscourseActivityStats = ReturnType<typeof activityFromSummary>;
-
-export interface DiscourseLevelProfile {
-  username: string;
-  displayName?: string;
-  currentLevel: number;
-  levelConfirmed?: boolean;
-  targetLevel: number | null;
-  source: 'summary' | 'connect';
-  estimate: boolean;
-  note: string;
-  requirements: DiscourseLevelRequirement[];
-  activity: DiscourseActivityStats;
-  achievedCount: number;
-  totalCount: number;
-  fetchedAt: string;
-}
 
 export type DiscourseSummaryInput = Record<string, unknown>;
 
@@ -147,18 +109,6 @@ function noteForLevel(level: number) {
     return '升 3 级的要求由 Connect 提供。';
   }
   return '按 Discourse 信任等级规则和本机读取到的统计估算。';
-}
-
-export function formatDiscourseLevelHeading({
-  currentLevel,
-  targetLevel,
-  levelConfirmed
-}: Pick<DiscourseLevelProfile, 'currentLevel' | 'targetLevel' | 'levelConfirmed'>) {
-  if (levelConfirmed === false) return `等级待确认 · 参考 LV ${currentLevel}`;
-  const level = `LV ${currentLevel}`;
-  if (currentLevel === 3) return `${level} · 保持 3 级`;
-  if (currentLevel >= 4) return `${level} · 人工授予`;
-  return targetLevel === null ? level : `${level} → LV ${targetLevel}`;
 }
 
 export function buildDiscourseLevelProfileFromSummary(summaryInput: DiscourseSummaryInput): DiscourseLevelProfile {

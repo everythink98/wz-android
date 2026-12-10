@@ -16,7 +16,7 @@ import {
 import { loadTopicDraft, saveTopicDraft } from '@/platform/persistence/topicDrafts';
 import { prepareRequestToSend, type Fetcher } from '@/platform/network/request';
 import { UNKNOWN_UPLOAD_MESSAGE } from '@/platform/network/uploadOutcome';
-import { currentNodeImageApiKeyGeneration } from '@/sources/nodeimage/credentials';
+import { currentNodeImageApiKeyGeneration } from '@/platform/storage/nodeImageCredentials';
 import { loadLinuxDoTopicCreationContext } from '@/sources/linuxdo/topicCreation';
 import { loadLinuxDoTopicEditContext } from '@/sources/linuxdo/topicEditing';
 import { useTopicComposerController } from '@/features/topic-composer/useTopicComposerController';
@@ -108,7 +108,7 @@ jest.mock('expo-file-system', () => {
   return { Directory, File, Paths: { document: 'file:///private', cache: 'file:///cache' } };
 });
 jest.mock('expo-document-picker', () => ({ getDocumentAsync: jest.fn() }));
-jest.mock('@/sources/nodeimage/credentials', () => ({ currentNodeImageApiKeyGeneration: jest.fn() }));
+jest.mock('@/platform/storage/nodeImageCredentials', () => ({ currentNodeImageApiKeyGeneration: jest.fn() }));
 jest.mock('@/platform/media/prepareUploadImage', () => ({
   prepareUploadImage: async (file: unknown) => ({ file, cleanup() {} })
 }));

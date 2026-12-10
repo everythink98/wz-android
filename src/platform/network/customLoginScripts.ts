@@ -1,4 +1,4 @@
-import { elementText, parseHtml, textContentFromHtml } from '@/domain/forum/html';
+import { safeInjectedJson } from '@/domain/network/scriptEncoding';
 import { LINUXDO_URL, NODESEEK_URL, YAOHUO_URL } from '@/domain/forum/sourceUrls';
 import type {
   AliyunCaptchaPayload,
@@ -13,7 +13,7 @@ import type {
 
 export type Stage1CaptchaTheme = 'light' | 'dark';
 
-export type Stage1CaptchaHtmlOptions = {
+type Stage1CaptchaHtmlOptions = {
   site: CustomLoginSite;
   provider: Stage1CaptchaProvider;
   nonce: string;
@@ -24,7 +24,7 @@ export type Stage1CaptchaHtmlOptions = {
   action?: string;
 };
 
-export type Stage1BridgeMessage =
+type Stage1BridgeMessage =
   | {
       type: 'stage1-status';
       site: CustomLoginSite;
@@ -69,7 +69,7 @@ export type Stage1BridgeMessage =
       code?: string;
     };
 
-export type Stage2LegacyRedirectReason = 'nodeseek-email-signin' | 'nodeseek-risk-403' | 'yaohuo-risk' | 'cf-challenge';
+type Stage2LegacyRedirectReason = 'nodeseek-email-signin' | 'nodeseek-risk-403' | 'yaohuo-risk' | 'cf-challenge';
 
 export type Stage2ResultMessage =
   | {
@@ -161,19 +161,13 @@ export type Stage2ResultMessage =
       status?: number;
     };
 
-export type Stage2BridgeMessage =
+type Stage2BridgeMessage =
   | {
       type: 'stage2-ready';
       site: CustomLoginSite;
       attemptId: string;
     }
   | Stage2ResultMessage;
-
-export type YaohuoHtmlClassification =
-  | { outcome: 'credential-submit'; userId?: string; username?: string }
-  | { outcome: 'rejected'; message: string }
-  | { outcome: 'redirect-legacy'; reason: 'yaohuo-risk'; message: string }
-  | { outcome: 'uncertain'; reason: string };
 
 export const STAGE1_CAPTCHA_DEFAULTS = {
   turnstile: {
@@ -228,13 +222,6 @@ const STAGE1_SUBFRAME_ORIGINS: Record<Stage1CaptchaProvider, readonly string[]> 
   aliyun: ['https://*.alicdn.com', 'https://*.aliyuncs.com', 'https://*.aliyun.com', 'about:blank', 'about:srcdoc']
 };
 
-const STAGE1_FRAME_SRC_DIRECTIVES: Record<Stage1CaptchaProvider, string> = {
-  turnstile: 'https://challenges.cloudflare.com',
-  hcaptcha: 'https://hcaptcha.com https://*.hcaptcha.com',
-  engagelab: 'https://*.engagelab.com',
-  aliyun: 'https://*.alicdn.com https://*.aliyuncs.com https://*.aliyun.com'
-};
-
 const STAGE1_CSPS: Record<Stage1CaptchaProvider, string> = {
   turnstile:
     "default-src 'none'; script-src 'unsafe-inline' https://challenges.cloudflare.com; style-src 'unsafe-inline' https://challenges.cloudflare.com; img-src https://challenges.cloudflare.com data: blob:; connect-src https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; form-action 'none'; frame-ancestors 'none'",
@@ -257,15 +244,6 @@ const YAOHUO_TIP_EXCLUDED_ANCESTORS =
   '.bbscontent, .recontent, .post-content, .list-reply, .listdata, .modern-list-item, blockquote, article, .quote';
 
 const SAFE_TOKEN_PATTERN = /^[0-9a-zA-Z_-]{6,128}$/;
-
-function safeInjectedJson(value: unknown) {
-  return JSON.stringify(value)
-    .replace(/</g, '\\u003c')
-    .replace(/>/g, '\\u003e')
-    .replace(/&/g, '\\u0026')
-    .replace(/\u2028/g, '\\u2028')
-    .replace(/\u2029/g, '\\u2029');
-}
 
 function escapeHtmlAttribute(value: string) {
   return value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -290,10 +268,6 @@ function hasCleanHttpsOrigin(parsed: URL) {
 
 export function getCustomLoginSiteOrigin(site: CustomLoginSite): string {
   return SITE_ORIGINS[site];
-}
-
-export function getStage1CspFrameSrc(provider: Stage1CaptchaProvider): string {
-  return STAGE1_FRAME_SRC_DIRECTIVES[provider];
 }
 
 export function getStage1ContentSecurityPolicy(provider: Stage1CaptchaProvider): string {
@@ -1024,10 +998,6 @@ export function buildStage1TurnstileResetScript(): string {
   return '(() => { if (typeof window.__wzTurnstileReset === "function") window.__wzTurnstileReset(); })(); true;';
 }
 
-export function buildStage1CleanupScript(): string {
-  return '(() => { if (typeof window.__wzCaptchaCleanup === "function") window.__wzCaptchaCleanup(); })(); true;';
-}
-
 export function buildStage2ShellHtml(site: CustomLoginSite, attemptId: string): string {
   const safeAttemptId = requireSafeIdentifier(attemptId, 'attemptId');
   return `<!DOCTYPE html>
@@ -1609,131 +1579,6 @@ ${nodeSeekSignInResponseHandlerJs()}
   })();
 })();
 true;`;
-}
-
-function extractYaohuoUserIdFromHref(href: string): string | undefined {
-  try {
-    const parsed = new URL(href.replace(/&amp;/gi, '&'), `${SITE_ORIGINS.yaohuo}/`);
-    const id = parsed.searchParams.get('touserid') || parsed.searchParams.get('id');
-    return id && /^[1-9]\d*$/.test(id.trim()) ? id.trim() : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function hasYaohuoContentSurfaceHtml(html: string): boolean {
-  return (
-    /class=["'][^"']*\b(?:bbscontent|listdata|line1|line2)\b/i.test(html) ||
-    /href=["'][^"']*(?:\/bbs-|book_view)/i.test(html)
-  );
-}
-
-function isYaohuoRiskVerificationHtml(html: string): boolean {
-  if (hasYaohuoContentSurfaceHtml(html)) return false;
-  return (
-    /<title\b[^>]*>[^<]*(?:访问验证|请开启JavaScript并刷新该页|Just a moment)[^<]*<\/title>/i.test(html) ||
-    /<script\b[^>]*(?:ImageCaptcha|Gocaptcha|CAPTCHA_CONFIG)[^>]*>/i.test(html) ||
-    /<(?:form|input|img|iframe|div)\b[^>]*(?:id|class|name|src)=["'][^"']*(?:Gocaptcha|ImageCaptcha|cf-challenge-running|challenge-form)[^"']*["'][^>]*>/i.test(
-      html
-    )
-  );
-}
-
-function parseYaohuoSelfNavUser(root: ReturnType<typeof parseHtml>): { userId?: string; username?: string } | null {
-  for (const container of root.querySelectorAll('div.top2')) {
-    const links = container.querySelectorAll('a[href]').map((link) => {
-      const href = link.getAttribute('href') || '';
-      try {
-        return {
-          path: new URL(href.replace(/&amp;/gi, '&'), `${SITE_ORIGINS.yaohuo}/`).pathname.toLowerCase(),
-          text: elementText(link),
-          userId: extractYaohuoUserIdFromHref(href)
-        };
-      } catch {
-        return { path: '', text: elementText(link), userId: undefined };
-      }
-    });
-    const hasNav =
-      links.some((item) => item.path === '/myfile.aspx' && item.text === '我的地盘') &&
-      links.some((item) => item.path === '/bbs/book_list_search.aspx' && item.text === '帖子') &&
-      links.some((item) => item.path === '/bbs/messagelist.aspx' && item.text === '信箱');
-    if (!hasNav) continue;
-    const profiles = links.filter((item) => item.path === '/bbs/userinfo.aspx' && Boolean(item.userId));
-    if (profiles.length === 0) continue;
-    const chosen = profiles.find((item) => /^(?:空间|我的空间)$/.test(item.text)) ?? profiles[0];
-    const cleanName = chosen.text && !/^(?:空间|我的空间)$/.test(chosen.text) ? chosen.text.trim() : undefined;
-    return {
-      userId: chosen.userId,
-      ...(cleanName ? { username: cleanName } : {})
-    };
-  }
-  return null;
-}
-
-export function classifyYaohuoLoginResponseHtml(html: string, finalUrl = ''): YaohuoHtmlClassification {
-  const trimmed = String(html || '').trim();
-  if (!trimmed) {
-    return { outcome: 'uncertain', reason: 'empty-html' };
-  }
-  const root = parseHtml(trimmed);
-  const hasLoginForm = Boolean(
-    root.querySelector('form[name="login"] #logname[name="logname"]') &&
-    root.querySelector('form[name="login"] input[name="logpass"]')
-  );
-  if (!hasLoginForm && isYaohuoRiskVerificationHtml(trimmed)) {
-    return {
-      outcome: 'redirect-legacy',
-      reason: 'yaohuo-risk',
-      message: '妖火触发访问验证，请改用原站网页登录完成验证。'
-    };
-  }
-
-  const tipTexts = root
-    .querySelectorAll('.tip')
-    .filter((node) => !node.closest(YAOHUO_TIP_EXCLUDED_ANCESTORS))
-    .map((node) => elementText(node).trim())
-    .filter(Boolean);
-  const tipText = tipTexts.find((text) => /登录成功/.test(text)) ?? tipTexts[0] ?? '';
-  if (tipText && /登录成功/.test(tipText)) {
-    return { outcome: 'credential-submit' };
-  }
-
-  const parsedUser = parseYaohuoSelfNavUser(root);
-  if (parsedUser) {
-    return {
-      outcome: 'credential-submit',
-      ...(parsedUser.userId ? { userId: parsedUser.userId } : {}),
-      ...(parsedUser.username ? { username: parsedUser.username } : {})
-    };
-  }
-
-  if (tipText) {
-    return { outcome: 'rejected', message: tipText };
-  }
-
-  let leftLoginPath = false;
-  if (finalUrl) {
-    try {
-      const parsedFinal = new URL(finalUrl, `${SITE_ORIGINS.yaohuo}/`);
-      leftLoginPath =
-        hasCleanHttpsOrigin(parsedFinal) &&
-        parsedFinal.origin === SITE_ORIGINS.yaohuo &&
-        parsedFinal.pathname.toLowerCase() !== '/waplogin.aspx';
-    } catch {
-      leftLoginPath = false;
-    }
-  }
-
-  const visibleText = textContentFromHtml(trimmed);
-  const hasLoginRequiredPrompt =
-    !hasYaohuoContentSurfaceHtml(trimmed) &&
-    (/身份失效了，请重新登录网站|请先登录网站/.test(trimmed) || /请先\s+登录/.test(visibleText));
-
-  if (!hasLoginForm && !hasLoginRequiredPrompt && (leftLoginPath || /登录成功/.test(visibleText))) {
-    return { outcome: 'credential-submit' };
-  }
-
-  return { outcome: 'uncertain', reason: hasLoginForm ? 'returned-to-login-form' : 'unclassified-html' };
 }
 
 export function buildYaohuoCredentialSubmitScript(

@@ -4,6 +4,7 @@ import { prepareReplyContent } from '@/domain/forum/topicContentSplit';
 import { buildAcceptedAnswerContentItems } from './topicOpeningPresentation';
 import {
   topicListItemType,
+  topicListContentScope,
   projectTopicListItems,
   topicListReadingFloor,
   topicListReadingNeedsDisplayedMedia,
@@ -38,6 +39,21 @@ function acceptedAnswerItem(
 }
 
 describe('topic list model', () => {
+  it('keeps a reply quote summary outside continuous body groups but inside its media region', () => {
+    const summary: TopicListItem = {
+      type: 'replyQuoteSummary',
+      key: 'reply:12:quote:2',
+      reply,
+      replyFloor: 2,
+      quote: { reference: { source: 'linuxdo', topicId: '12', postNumber: 2 } },
+      expanded: true,
+      loading: false,
+      hasContent: true
+    };
+    expect(topicListContentScope(summary)).toBe('');
+    expect(topicListContentScope(summary, 'media')).toBe('reply-quote:reply:12:quote:2');
+  });
+
   it('keeps accepted-answer renderers inside one list item and excludes them from opening selection', () => {
     const item = acceptedAnswerItem(
       '<p>first</p><img src="https://secret.example/1.jpg"><img src="https://secret.example/2.jpg"><img src="https://secret.example/3.jpg"><img src="https://secret.example/4.jpg"><img src="https://secret.example/5.jpg"><p>last</p>'

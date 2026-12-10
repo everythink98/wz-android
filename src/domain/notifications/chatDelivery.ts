@@ -117,7 +117,7 @@ export type ChatDeliveryState = z.infer<typeof chatDeliveryStateSchema>;
 export type ChatNotificationWindow =
   z.infer<typeof baselineWindowSchema> | { kind: 'truncated'; firstPageTimeMs?: undefined };
 
-export interface ChatChannel {
+interface ChatChannel {
   channelId: string;
   head?: { id: number; createdAtMs?: number };
   unreadCount?: number;

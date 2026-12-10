@@ -62,6 +62,7 @@ export const nativeTestTasks = {
     classes: [
       'DiagnosticLogStoreTest',
       'CredentialDeletionModuleTest',
+      'ManagedCookieClearTest',
       'ManagedCookieResponsesTest',
       'MediaProxyAdmissionTest',
       'NetworkProxyRuntimeTest',
@@ -109,11 +110,16 @@ export const nativeTestTasks = {
       file.startsWith('modules/forum-platform/android/src/main/java/com/wz/reader/composer/') ||
       file === 'src/ui/composer/ComposerKeyboardHost.tsx' ||
       file === 'src/ui/hooks/useKeyboardHandoff.ts' ||
+      file === 'src/ui/controls/useAndroidModalKeyboard.ts' ||
       file === 'src/ui/sheets/FixedComposerPanel.tsx' ||
       file === 'src/ui/sheets/ComposerBottomSheet.tsx' ||
       file === 'src/ui/composer/StructuredReplyComposer.tsx' ||
+      file === 'src/ui/composer/useComposerBridgeSync.ts' ||
+      file === 'src/ui/composer/useComposerHostActionBridge.ts' ||
       file === 'src/features/account/components/CaptchaOnlyWebView.tsx' ||
       file === 'src/features/account/components/CleanAuthSubmitWebView.tsx' ||
+      file === 'src/features/account/components/useWebViewDocumentMount.ts' ||
+      file === 'src/domain/network/scriptEncoding.ts' ||
       file.startsWith('src/platform/update/') ||
       file.startsWith('plugins/') ||
       file.startsWith('patches/') ||

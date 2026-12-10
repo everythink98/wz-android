@@ -6,16 +6,16 @@ export const FORUM_MATH_BLOCK_TAG = 'forum-math-block';
 export const FORUM_MATH_INLINE_TAG = 'forum-math-inline';
 export const FORUM_TERMINAL_REPORT_TAG = 'forum-terminal-report';
 export const FORUM_TERMINAL_TAB_TAG = 'forum-terminal-tab';
-export const FORUM_TERMINAL_CODE_TAG = 'forum-terminal-code';
-export const FORUM_DISCOURSE_POLL_TAG = 'forum-discourse-poll';
-export const FORUM_NODESEEK_POLL_TAG = 'forum-nodeseek-poll';
+const FORUM_TERMINAL_CODE_TAG = 'forum-terminal-code';
+const FORUM_DISCOURSE_POLL_TAG = 'forum-discourse-poll';
+const FORUM_NODESEEK_POLL_TAG = 'forum-nodeseek-poll';
 export const FORUM_NODESEEK_STARDUST_TAG = 'forum-nodeseek-stardust';
 export const FORUM_INLINE_IMAGE_TAG = 'forum-inline-image';
 export const FORUM_INLINE_MEDIA_LINE_TAG = 'forum-inline-media-line';
 export const FORUM_STICKER_TAG = 'forum-sticker';
 export const FORUM_STICKER_ROW_TAG = 'forum-sticker-row';
 export const FORUM_REPLY_REFERENCE_TAG = 'forum-reply-reference';
-export const FORUM_SHARE_EMBED_TAG = 'forum-share-embed';
+const FORUM_SHARE_EMBED_TAG = 'forum-share-embed';
 
 export const FORUM_CONTENT_PLACEHOLDER_TAGS = {
   audio: FORUM_AUDIO_TAG,
@@ -37,6 +37,3 @@ export const FORUM_CONTENT_PLACEHOLDER_TAGS = {
   replyReference: FORUM_REPLY_REFERENCE_TAG,
   shareEmbed: FORUM_SHARE_EMBED_TAG
 } as const;
-
-export type ForumContentPlaceholderTag =
-  (typeof FORUM_CONTENT_PLACEHOLDER_TAGS)[keyof typeof FORUM_CONTENT_PLACEHOLDER_TAGS];

@@ -1,4 +1,5 @@
-import { YAOHUO_BASE_URL, isYaohuoHost } from './protocol';
+import { isYaohuoContentHost } from '@/domain/forum/topicLinkIdentity.cjs';
+import { YAOHUO_BASE_URL } from './protocol';
 import { YAOHUO_FILE_REPLY_PATH, YAOHUO_REPLY_FILE_LIMIT, type YaohuoReplyFile } from './replyFiles';
 
 export interface YaohuoActionRequest {
@@ -88,7 +89,7 @@ function yaohuoDeleteUrl(deletePath: string, expected?: YaohuoDeleteTarget) {
     !['http:', 'https:'].includes(url.protocol) ||
     url.username ||
     url.password ||
-    !isYaohuoHost(url.hostname) ||
+    !isYaohuoContentHost(url.hostname) ||
     !/^\/bbs\/book_re_del\.aspx$/i.test(url.pathname)
   ) {
     throw new Error('妖火删除链接不正确');
@@ -160,7 +161,6 @@ export function buildYaohuoReplyRequest({
   toUserId?: string | number;
   notifyTopicAuthor?: boolean;
   files?: readonly YaohuoReplyFile[];
-  sid?: string;
 }): YaohuoActionRequest {
   if (files?.length) {
     if (replyFloor || toUserId || notifyTopicAuthor || files.length > YAOHUO_REPLY_FILE_LIMIT)
@@ -208,7 +208,6 @@ export function buildYaohuoDeleteReplyRequest({
   deletePath: string;
   expectedTopicId: string;
   expectedReplyId?: number;
-  sid?: string;
 }): YaohuoActionRequest {
   const { url } = yaohuoDeleteUrl(deletePath, { topicId: expectedTopicId, replyId: expectedReplyId?.toString() });
   return {

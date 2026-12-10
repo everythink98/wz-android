@@ -1,3 +1,4 @@
+import { createReadingBatchLoader } from './readingBatches';
 import { getCategories as getForumCategories, getFeed as getForumFeed, getSourceCategories } from './feedRead';
 import { READ_PREPARATION_BUDGET_MS, readWithinAggregateSourceBudget, type ReadPreparation } from './readAggregation';
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
@@ -25,18 +26,14 @@ import {
 import { getYaohuoAccountOverview as getYaohuoAccountOverviewDirect } from '@/sources/yaohuo/accountData';
 import { getLinuxDoCreditAccount, getLinuxDoCreditTransactions } from '@/sources/linuxdo/credit';
 import { LinuxDoCreditError } from '@/domain/forum/linuxDoCredit';
+import { getLinuxDoLevelProfile as getLocalLinuxDoLevelProfile } from '@/sources/linuxdo/level';
+import { type LinuxDoLevelProfile } from '@/domain/forum/discourseLevel';
+import { getLinuxDoEmojiUrls, type LinuxDoOptions, type LinuxDoReadAuth } from '@/sources/linuxdo/reader';
 import {
-  getLinuxDoLevelProfile as getLocalLinuxDoLevelProfile,
-  type LinuxDoLevelProfile
-} from '@/sources/linuxdo/level';
-import {
-  getLinuxDoEmojiUrls,
   hasTrustedLinuxDoFeedReading,
   isExplicitlyUnseenLinuxDoTopic,
-  linuxDoTopicRequiresReadingConfirmation,
-  type LinuxDoOptions,
-  type LinuxDoReadAuth
-} from '@/sources/linuxdo/reader';
+  linuxDoTopicRequiresReadingConfirmation
+} from '@/sources/linuxdo/feedReadingEvidence';
 import { loadLinuxDoInteractionConfig } from '@/sources/linuxdo/interactionConfig';
 import {
   RequestCanceledError,
@@ -47,12 +44,8 @@ import {
   withRequestBeforeSend,
   type Fetcher
 } from '@/platform/network/request';
-import {
-  browserFetchIntentFromInit,
-  FORUM_READ_COOKIE_POLICY_HEADER,
-  withBrowserFetchIntent,
-  type BrowserFetchIntent
-} from '@/platform/network/browserFetchIntent';
+import { FORUM_READ_COOKIE_POLICY_HEADER } from '@/platform/network/browserFetchIntent';
+import { withManagedReadIntent, type ReadAttempt, type ReadAttemptOutcome } from './readAttempt';
 import { recoverReadNetworkRuntime } from '@/platform/network/networkProxy';
 import {
   currentReadNetworkRuntimeGeneration,
@@ -255,78 +248,11 @@ function sameEnabledSources(left: readonly Source[], right: readonly Source[]) {
   return left.length === right.length && left.every((source, index) => source === right[index]);
 }
 
-const browserFetchOwnerByReadOperation: Record<ForumReadOperation, BrowserFetchIntent['owner']> = {
-  'account-data': 'user',
-  categories: 'feed',
-  emoji: 'topic',
-  'interaction-config': 'topic',
-  feed: 'feed',
-  level: 'user',
-  replies: 'topic',
-  reply: 'topic',
-  search: 'search',
-  'search-tags': 'search',
-  'search-users': 'search',
-  'semantic-search': 'search',
-  topic: 'topic',
-  'topic-creation-context': 'topic',
-  'topic-edit-context': 'topic',
-  'user-profile': 'user',
-  'user-resolution': 'user'
-};
-
-type ReadAttemptRequests = 'none' | 'foreground-read' | 'unsafe-only' | 'mixed';
-type ReadAttempt = { requests: ReadAttemptRequests; interruptedRequests: Set<unknown> };
-type ReadAttemptOutcome<T> =
-  | { kind: 'succeeded'; result: T }
-  | { kind: 'failed'; error: unknown; requests: ReadAttemptRequests; interrupted: boolean };
 type AccountFailureReason = 'http-401' | 'account-recheck-required';
 type AccountFailure = { phase: 'pending' | 'reported'; reason: AccountFailureReason };
 type ReadResultHandoff<T> = {
   state: { phase: 'available'; result: T; publish: (result: T) => void } | { phase: 'consumed' };
 };
-type ReadingBatchJob = {
-  keys: readonly string[];
-  result: Promise<DiscourseTopicReading[]>;
-  state: { phase: 'running'; controller: AbortController; consumers: Set<symbol> } | { phase: 'settled' };
-};
-type ReadingBatchWaiter = { phase: 'waiting'; jobs: ReadonlySet<ReadingBatchJob> } | { phase: 'released' };
-
-function observeReadRequest(requests: ReadAttemptRequests, request: 'foreground-read' | 'unsafe'): ReadAttemptRequests {
-  if (request === 'foreground-read')
-    return requests === 'unsafe-only' || requests === 'mixed' ? 'mixed' : 'foreground-read';
-  return requests === 'foreground-read' || requests === 'mixed' ? 'mixed' : 'unsafe-only';
-}
-
-function withManagedReadIntent(fetcher: Fetcher, operation: ForumReadOperation, attempt: ReadAttempt): Fetcher {
-  const defaultIntent: BrowserFetchIntent = {
-    owner: browserFetchOwnerByReadOperation[operation],
-    priority: 'foreground'
-  };
-  return (input, init) => {
-    const method = String(init?.method || 'GET').toUpperCase();
-    const existingIntent = browserFetchIntentFromInit(init);
-    const intent = existingIntent || defaultIntent;
-    const request =
-      (method !== 'GET' && method !== 'HEAD') || intent.owner === 'write' || intent.priority !== 'foreground'
-        ? 'unsafe'
-        : 'foreground-read';
-    attempt.requests = observeReadRequest(attempt.requests, request);
-    return fetcher(input, existingIntent ? init : withBrowserFetchIntent(init || {}, defaultIntent)).catch(
-      (error: unknown) => {
-        if (
-          request === 'foreground-read' &&
-          error instanceof Error &&
-          (error.name === 'AbortError' ||
-            error.message === REQUEST_CANCELED_MESSAGE ||
-            (error instanceof TypeError && error.message === 'Network request failed'))
-        )
-          attempt.interruptedRequests.add(error);
-        throw error;
-      }
-    );
-  };
-}
 
 function sourceUsesDirectTimeoutRecovery(source: FeedSource): source is Extract<Source, 'v2ex' | 'yaohuo'> {
   return source === 'v2ex' || source === 'yaohuo';
@@ -1067,93 +993,22 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
       options.signal
     );
 
-  const readingFetches = new Map<string, ReadingBatchJob>();
-  const settleReadingBatch = (job: ReadingBatchJob) => {
-    if (job.state.phase === 'settled') return;
-    job.state = { phase: 'settled' };
-    for (const key of job.keys) {
-      if (readingFetches.get(key) === job) readingFetches.delete(key);
-    }
-  };
-  const getReadingBatch = async (ids: readonly string[], signal?: AbortSignal) => {
-    const scope = dependencies.reading?.scope();
-    const plan = getReadPlan('linuxdo', 'feed');
-    if (!scope || plan.state !== 'ready' || plan.lane !== 'authenticated') return [];
-    const unique = [...new Set(ids)].filter((id) => /^\d+$/.test(id));
-    if (!unique.length) return [];
-    if (signal?.aborted) throw new RequestCanceledError();
-    const consumer = Symbol('reading-batch-waiter');
-    const jobs = new Set<ReadingBatchJob>();
-    let waiter: ReadingBatchWaiter = { phase: 'waiting', jobs };
-    const release = () => {
-      if (waiter.phase === 'released') return;
-      const waiting = waiter;
-      waiter = { phase: 'released' };
-      for (const job of waiting.jobs) {
-        const running = job.state;
-        if (running.phase !== 'running') continue;
-        running.consumers.delete(consumer);
-        if (!running.consumers.size) {
-          settleReadingBatch(job);
-          running.controller.abort();
-        }
-      }
-    };
-    try {
-      const fresh = unique.filter((id) => !readingFetches.has(`${scope}:${id}`));
-      if (fresh.length) {
-        const controller = new AbortController();
-        const result = read(
-          'linuxdo',
-          'reading-state',
-          'feed',
-          ({ fetcher, discourseAuth, signal: ownedSignal }) => {
-            if (dependencies.reading?.scope() !== scope) throw new RequestCanceledError();
-            return getLinuxDoReadingBatch(fresh, { signal: ownedSignal, fetcher, linuxDoAccess: discourseAuth });
-          },
-          { plan },
-          controller.signal
-        );
-        const job: ReadingBatchJob = {
-          keys: fresh.map((id) => `${scope}:${id}`),
-          result,
-          state: { phase: 'running', controller, consumers: new Set() }
-        };
-        for (const key of job.keys) readingFetches.set(key, job);
-        jobs.add(job);
-        void result.then(
-          () => settleReadingBatch(job),
-          () => settleReadingBatch(job)
-        );
-      }
-      for (const id of unique) {
-        const job = readingFetches.get(`${scope}:${id}`);
-        if (!job || job.state.phase !== 'running') throw new RequestCanceledError();
-        jobs.add(job);
-        job.state.consumers.add(consumer);
-      }
-      signal?.addEventListener('abort', release, { once: true });
-      if (signal?.aborted) {
-        release();
-        throw new RequestCanceledError();
-      }
-      const batches = await withAbortableTimeout(Promise.all(Array.from(jobs, (job) => job.result)), {
-        signal,
-        timeoutMs: 0
-      });
-      if (dependencies.reading?.scope() !== scope) throw new RequestCanceledError();
-      const byId = new Map<string, DiscourseTopicReading>();
-      for (const snapshots of batches) {
-        for (const snapshot of snapshots) {
-          if (!byId.has(snapshot.topicId)) byId.set(snapshot.topicId, snapshot);
-        }
-      }
-      return unique.flatMap((id) => byId.get(id) ?? []);
-    } finally {
-      signal?.removeEventListener('abort', release);
-      release();
-    }
-  };
+  const getReadingBatch = createReadingBatchLoader(
+    () => dependencies.reading?.scope(),
+    () => getReadPlan('linuxdo', 'feed'),
+    (fresh, scope, plan, signal) =>
+      read(
+        'linuxdo',
+        'reading-state',
+        'feed',
+        ({ fetcher, discourseAuth, signal: ownedSignal }) => {
+          if (dependencies.reading?.scope() !== scope) throw new RequestCanceledError();
+          return getLinuxDoReadingBatch(fresh, { signal: ownedSignal, fetcher, linuxDoAccess: discourseAuth });
+        },
+        { plan },
+        signal
+      )
+  );
 
   return {
     reading: dependencies.reading,

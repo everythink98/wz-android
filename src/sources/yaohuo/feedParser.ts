@@ -265,14 +265,6 @@ export function parseYaohuoListDocument(
   });
 }
 
-export function parseYaohuoSearchHtml(
-  html: string,
-  options: { classId?: string; page?: number; limit?: number; url?: string } = {}
-): SearchResponse {
-  ensureYaohuoHtmlLoggedIn(html, options.url);
-  return parseYaohuoSearchDocument(parseHtml(html), html, options);
-}
-
 export function parseYaohuoSearchDocument(
   root: ReturnType<typeof parseHtml>,
   html: string,

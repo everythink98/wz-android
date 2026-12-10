@@ -360,6 +360,7 @@ export function useVerificationController({
   onBeforeLinuxDoSurfaceOpened?: () => void;
   onLoginWebViewFailure: (site: 'linuxdo', attempt: number, reason: LoginWebViewFailureReason) => void;
   onLinuxDoSurfaceClosed?: (options: {
+    handoff?: { keepTicket: boolean };
     authoritativeResult: boolean;
     reason: AuthSurfaceCloseReason;
     parentTraceId?: string;
@@ -1022,7 +1023,12 @@ export function useVerificationController({
   ]);
 
   const closeLinuxDoPanel = useCallback(
-    (cancelCurrentRecovery = true, reason: AuthSurfaceCloseReason = 'close-button', authoritativeResult = false) => {
+    (
+      cancelCurrentRecovery = true,
+      reason: AuthSurfaceCloseReason = 'close-button',
+      authoritativeResult = false,
+      handoff?: { keepTicket: boolean }
+    ) => {
       const session = recoverySessionRef.current;
       if (!isLinuxDoSurfaceVisible() && !session && linuxDoCloseRef.current.closing.phase === 'idle') return;
       const userDismissed = reason === 'close-button' || reason === 'hardware-back';
@@ -1073,7 +1079,7 @@ export function useVerificationController({
           if (queuedRecovery.request && 'resume' in queuedRecovery.request)
             cancelOnClose({ recovery: queuedRecovery.request });
           queuedRecovery.resolve(false);
-        } else if (queuedRecovery.phase === 'login-pending') onQueuedLinuxDoLoginCanceledRef.current();
+        } else if (queuedRecovery.phase === 'login-pending' && !handoff) onQueuedLinuxDoLoginCanceledRef.current();
         linuxDoCloseRef.current.request = { phase: 'empty' };
       }
       const trace = linuxDoVerificationTraceRef.current;
@@ -1172,7 +1178,7 @@ export function useVerificationController({
         setMountLinuxDoWebView(false);
         setLoadingLinuxDoPageForSession(false, nextSession);
         setLinuxDoWebViewErrorForSession('', nextSession);
-        if (wasVisible) onLinuxDoSurfaceClosed({ authoritativeResult, reason });
+        if (wasVisible) onLinuxDoSurfaceClosed({ authoritativeResult, reason, ...(handoff && { handoff }) });
         if (wasVisible && !session?.routeKey) {
           linuxDoCloseRef.current.timer = setTimeout(() => {
             linuxDoCloseRef.current.timer = null;

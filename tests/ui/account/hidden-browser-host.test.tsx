@@ -3,7 +3,7 @@ import { act, render } from '@testing-library/react-native';
 import React, { createRef } from 'react';
 import type { WebView } from 'react-native-webview';
 import { HiddenBrowserHost } from '@/features/account/HiddenBrowserHost';
-import { NODESEEK_BROWSER_FETCH_SCRIPT } from '@/features/account/useHiddenBrowserFetchController';
+import { nodeSeekBrowserDocument } from '@/sources/browserDocuments';
 
 const mockInjectJavaScript = jest.fn();
 let mockWebViewProps: Record<string, any> = {};
@@ -207,10 +207,7 @@ describe('HiddenBrowserHost linux.do transport', () => {
         />
       );
 
-      const script = NODESEEK_BROWSER_FETCH_SCRIPT.replace('__NODESEEK_BROWSER_FETCH_ID__', '3').replace(
-        '__NODESEEK_BROWSER_FETCH_OWNER__',
-        JSON.stringify(owner ?? null)
-      );
+      const script = nodeSeekBrowserDocument(3, owner);
       expect(mockWebViewPropsByUrl.get(url)?.injectedJavaScriptBeforeContentLoaded).toBe(script);
       expect(mockInjectJavaScript).not.toHaveBeenCalled();
       mockWebViewPropsByUrl.get(url)?.onLoadEnd();

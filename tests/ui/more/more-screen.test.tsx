@@ -14,7 +14,7 @@ import { Alert, Linking, StyleSheet, Text } from 'react-native';
 import * as SecureStore from 'expo-secure-store';
 import * as Clipboard from 'expo-clipboard';
 import { emptyCredentialSummaries } from '@/platform/storage/credentialVault';
-import { clearNodeImageApiKey, NODEIMAGE_API_KEY_STORAGE_KEY } from '@/sources/nodeimage/credentials';
+import { clearNodeImageApiKey, NODEIMAGE_API_KEY_STORAGE_KEY } from '@/platform/storage/nodeImageCredentials';
 import { createEmptyNetworkProxyState } from '@/platform/network/networkProxy';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { MoreScreen as MoreScreenView } from '@/features/more/MoreScreen';
@@ -45,7 +45,8 @@ import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import type { MainTabParamList, RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import { navigationRef } from '@/app/appNavigation';
 import { useAppDeepLinkNavigation } from '@/app/useAppDeepLinkNavigation';
-import { MoreRoute, ReadingSettingsRoute } from '@/features/more/MoreRoute';
+import { MoreRoute } from '@/features/more/MoreRoute';
+import { ReadingSettingsRoute } from '@/features/more/ReadingSettingsRoute';
 import { MoreRouteRuntimeProvider, type MoreRouteRuntimeValue } from '@/features/more/MoreRouteRuntime';
 import type { LocalReaderFont } from '@/domain/reader/readerFonts';
 import { downloadableReaderFonts } from '@/platform/storage/readerFonts';
@@ -1244,6 +1245,7 @@ describe('More screen state and actions', () => {
     const view = await render(<MoreScreen {...moreProps()} />);
 
     expect(view.getByText('我的')).toBeTruthy();
+    expect(view.queryByText('测试工具')).toBeNull();
     expect(view.getByTestId('account-site-nodeseek')).toBeTruthy();
     expect(view.queryByLabelText('展开账号中心')).toBeNull();
     expect(view.queryByLabelText('收起账号中心')).toBeNull();

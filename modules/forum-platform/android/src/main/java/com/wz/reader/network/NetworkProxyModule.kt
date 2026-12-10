@@ -392,7 +392,7 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
   @ReactMethod
   fun readConnectLevelSessionFingerprint(promise: Promise) {
     val fingerprint = runCatching {
-      val token = NetworkProxyRuntime.managedCookieHeaderForUrl("https://connect.linux.do/").orEmpty()
+      val token = ManagedForumCookies.readHeader("https://connect.linux.do/").orEmpty()
         .split(';')
         .map(String::trim)
         .filter { it.substringBefore('=') == "auth.session-token" }
@@ -409,7 +409,7 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
   @ReactMethod
   fun readManagedCookieHeader(exactUrl: String, promise: Promise) {
     try {
-      if (!NetworkProxyRuntime.supportsManagedCookieUrl(exactUrl)) {
+      if (!ManagedForumCookies.supports(exactUrl)) {
         promise.resolve(Arguments.createMap().apply {
           putString("status", "unsupported")
         })
@@ -417,7 +417,7 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
       }
       promise.resolve(Arguments.createMap().apply {
         putString("status", "ok")
-        putString("header", NetworkProxyRuntime.managedCookieHeaderForUrl(exactUrl).orEmpty())
+        putString("header", ManagedForumCookies.readHeader(exactUrl).orEmpty())
       })
     } catch (error: Exception) {
       promise.reject("cookie_read_failed", "无法读取当前 WebView Cookie", error)
@@ -552,7 +552,7 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
   fun clearManagedLoginCookies(source: String, diagnostics: ReadableMap, promise: Promise) {
     runOnWorker(promise, "cookie_clear_failed") {
       try {
-        promise.resolve(NetworkProxyRuntime.clearManagedLoginCookies(source, diagnostics.toHashMap().filterValues { it != null }.mapValues { it.value!! }))
+        promise.resolve(ManagedForumCookies.clearLoginCookies(source, diagnostics.toHashMap().filterValues { it != null }.mapValues { it.value!! }))
       } catch (error: Exception) {
         promise.reject("cookie_clear_failed", "无法清除登录 Cookie", error)
       }

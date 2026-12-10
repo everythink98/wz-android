@@ -1,4 +1,6 @@
 import { useTopicReplyOrder } from '../useTopicReplyOrder';
+import { useTopicVisibleAuthors, type VisibleTopicRows } from '../useTopicVisibleAuthors';
+import { useTopicQuoteLayout } from '../useTopicQuoteLayout';
 import { useTopicAcceptedAnswer } from '../useTopicAcceptedAnswer';
 import { useTopicLocationCommand, useTopicFloorPositioning } from '../useTopicListPosition';
 import { useTopicReplyEdgeLoad } from '../useTopicReplyEdgeLoad';
@@ -90,8 +92,8 @@ import { topicWithAuthorFallback, userFromTopic } from '@/domain/forum/userNavig
 import type { InteractionType } from '@/domain/forum/topicActionState';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
-import { discourseReactionStats, type DiscourseEmojiUrlMap } from '@/sources/discourse/reactions';
-import { linuxDoReactionStats } from '@/sources/linuxdo/reactions';
+import { discourseReactionStats, type DiscourseEmojiUrlMap } from '@/domain/forum/discourseReactions';
+import { linuxDoReactionStats } from '@/domain/forum/discourseReactions';
 import {
   LinuxDoBoostButton,
   LinuxDoBoosts,
@@ -138,11 +140,11 @@ import {
 } from '../model/replyListModel';
 import {
   topicListCompiledRow,
+  topicListContentScope,
   topicListItemKey,
   topicListViewportFloor,
   type TopicViewportFloor,
   topicListItemType,
-  unresolvedLinuxDoAuthorReferences,
   projectTopicListItems,
   type TopicListItem
 } from '../model/topicListModel';
@@ -178,8 +180,6 @@ import {
   useTopicSelectionRowActive,
   useTopicSelectionRowRef
 } from '../selection/TopicSelectionSurface';
-
-const EMPTY_QUOTE_CONTENT_TOKENS = new Map<string, string>();
 
 const TOPIC_VISIBLE_CONTENT_POSITION = {
   shouldAnchorItem: (item: TopicListItem) =>
@@ -298,16 +298,6 @@ function TopicSelectionRenderHtmlConfig({
   );
 }
 
-function topicListContentScope(item: TopicListItem) {
-  if (item.type === 'topicQuoteSummary') return `topic-quote:${item.content.instanceKey}`;
-  if (item.type === 'topicQuoteContent') return `topic-quote:${item.instanceKey}`;
-  if (item.type === 'topicContent') return 'opening';
-  if (item.type === 'replyQuoteContent') return `reply-quote:${item.instanceKey}`;
-  if (item.type === 'replyContent') return `reply:${getReplyKey(item.reply)}:body`;
-  if (item.type === 'replySignatureContent') return `reply:${getReplyKey(item.reply)}:signature`;
-  return '';
-}
-
 function continuesSameLogicalContentGroup(leadingItem: TopicListItem, trailingItem: TopicListItem) {
   if (topicListContentScope(leadingItem) !== topicListContentScope(trailingItem)) return false;
   if (
@@ -396,9 +386,6 @@ function TopicListItemSeparator({
   const height = topicSeparatorHeight(leadingItem, trailingItem);
   return height ? <View style={{ height }} /> : null;
 }
-
-type QuoteContentLayoutProgress =
-  { contentToken: string; primed: false; frame: number | null } | { contentToken: string; primed: true };
 
 function TopicEntryProgress({
   label,
@@ -751,56 +738,8 @@ export const TopicContentList = memo(function TopicContentList({
   );
   const itemSource = topic?.source;
   const topicBaseUrl = topic?.url || item?.url;
-  const [primedReplyQuoteContent, setPrimedReplyQuoteContent] = useState<{
-    tokens: ReadonlyMap<string, string>;
-    topicKey: string;
-  }>({ tokens: EMPTY_QUOTE_CONTENT_TOKENS, topicKey: '' });
-  const primedReplyQuoteContentTokens =
-    primedReplyQuoteContent.topicKey === detailTopicStateKey
-      ? primedReplyQuoteContent.tokens
-      : EMPTY_QUOTE_CONTENT_TOKENS;
-  const quoteContentLayoutProgressRef = useRef(new Map<string, QuoteContentLayoutProgress>());
-  useEffect(() => {
-    const layoutProgress = quoteContentLayoutProgressRef.current;
-    setPrimedReplyQuoteContent((current) =>
-      current.topicKey === detailTopicStateKey && current.tokens.size === 0
-        ? current
-        : { tokens: EMPTY_QUOTE_CONTENT_TOKENS, topicKey: detailTopicStateKey }
-    );
-    return () => {
-      layoutProgress.forEach((progress) => {
-        if (!progress.primed && progress.frame !== null) cancelAnimationFrame(progress.frame);
-      });
-      layoutProgress.clear();
-    };
-  }, [detailTopicStateKey]);
-  const markReplyQuoteContentLayout = useCallback(
-    ({ contentToken, instanceKey }: { contentToken: string; instanceKey: string }) => {
-      if (!detailTopicStateKey) return;
-      const progressKey = `${detailTopicStateKey}:${instanceKey}`;
-      let progress = quoteContentLayoutProgressRef.current.get(progressKey);
-      if (!progress || progress.contentToken !== contentToken) {
-        if (progress && !progress.primed && progress.frame !== null) cancelAnimationFrame(progress.frame);
-        progress = { contentToken, frame: null, primed: false };
-        quoteContentLayoutProgressRef.current.set(progressKey, progress);
-      }
-      if (progress.primed) return;
-      if (progress.frame !== null) return;
-      const pending = progress;
-      pending.frame = requestAnimationFrame(() => {
-        if (quoteContentLayoutProgressRef.current.get(progressKey) !== pending) return;
-        quoteContentLayoutProgressRef.current.set(progressKey, { contentToken, primed: true });
-        setPrimedReplyQuoteContent((current) => {
-          const currentTokens = current.topicKey === detailTopicStateKey ? current.tokens : EMPTY_QUOTE_CONTENT_TOKENS;
-          if (currentTokens.get(instanceKey) === contentToken) return current;
-          const tokens = new Map(currentTokens);
-          tokens.set(instanceKey, contentToken);
-          return { tokens, topicKey: detailTopicStateKey };
-        });
-      });
-    },
-    [detailTopicStateKey]
-  );
+  const { tokens: primedReplyQuoteContentTokens, markLayout: markReplyQuoteContentLayout } =
+    useTopicQuoteLayout(detailTopicStateKey);
   const recordScrollCommand = useCallback(
     (
       scrollReason: NonNullable<DiagnosticFields['scrollReason']>,
@@ -1508,7 +1447,8 @@ export const TopicContentList = memo(function TopicContentList({
     return findReplyLocation(sourceReplies, target) ? target : undefined;
   }, [acceptedAnswer, acceptedAnswerReply, sourceReplies]);
   const readingSessionRef = useRef<ReadingSession | null>(null);
-  const readingVisibleRef = useRef<{ index?: number | null; item: TopicListItem }[]>([]);
+  const readingVisibleRef = useRef<VisibleTopicRows>({ topicKey: '', rows: [] });
+  const currentTopicKey = useCommittedRef(detailTopicStateKey);
   const readingDisplayedRows = useRef<ReadonlySet<string>>(new Set());
   const currentRows = useCommittedRef(topicListItems);
   const rowContentInViewport = useCallback(
@@ -1527,8 +1467,8 @@ export const TopicContentList = memo(function TopicContentList({
     [currentRows, topicScrollRef]
   );
   const reportReadingVisible = useCallback(() => {
-    if (!readingSessionRef.current) return;
-    const visible = readingVisibleRef.current.flatMap(({ item, index }) => {
+    if (!readingSessionRef.current || readingVisibleRef.current.topicKey !== detailTopicStateKey) return;
+    const visible = readingVisibleRef.current.rows.flatMap(({ item, index }) => {
       if (!rowContentInViewport(item, index)) return [];
       if (topicListReadingNeedsDisplayedMedia(item) && !readingDisplayedRows.current.has(item.key)) return [];
       const floor = topicListReadingFloor(item, topic?.acceptedAnswerFloor);
@@ -1553,7 +1493,7 @@ export const TopicContentList = memo(function TopicContentList({
           }
         : undefined
     );
-  }, [rowContentInViewport, topic?.acceptedAnswerFloor, topicScrollRef]);
+  }, [detailTopicStateKey, rowContentInViewport, topic?.acceptedAnswerFloor, topicScrollRef]);
   const reportDisplayedRows = useCallback(
     (rows: ReadonlySet<string>) => {
       readingDisplayedRows.current = rows;
@@ -1578,7 +1518,8 @@ export const TopicContentList = memo(function TopicContentList({
   const reportedFloor = useRef<{ key: string; floor: TopicViewportFloor } | null>(null);
   const reportViewportFloor = useCallback(() => {
     if (!active || !listVisible || !canShowReplies || topicShowsAccessNotice || !onViewportFloorChange) return;
-    const visible = readingVisibleRef.current;
+    if (readingVisibleRef.current.topicKey !== detailTopicStateKey) return;
+    const visible = readingVisibleRef.current.rows;
     // Viewability is sorted by list position. The jump button follows the bottom of the viewport.
     for (let position = visible.length - 1; position >= 0; position -= 1) {
       const { item, index } = visible[position];
@@ -1602,14 +1543,19 @@ export const TopicContentList = memo(function TopicContentList({
   useLayoutEffect(() => {
     if (!read.readingRuntime && !onViewportFloorChange) return;
     // FlashList reports index changes, so a new item at the same index needs a fresh observation.
-    readingVisibleRef.current = readingVisibleRef.current.flatMap(({ item, index }) => {
-      const current = typeof index === 'number' ? topicListItems[index] : undefined;
-      return current?.key === item.key ? [{ item: current, index }] : [];
-    });
+    const rows = readingVisibleRef.current.topicKey === detailTopicStateKey ? readingVisibleRef.current.rows : [];
+    readingVisibleRef.current = {
+      topicKey: detailTopicStateKey,
+      rows: rows.flatMap(({ item, index }) => {
+        const current = typeof index === 'number' ? topicListItems[index] : undefined;
+        return current?.key === item.key ? [{ item: current, index }] : [];
+      })
+    };
     reportReadingVisible();
     reportViewportFloor();
     topicScrollRef.current?.recomputeViewableItems?.();
   }, [
+    detailTopicStateKey,
     onViewportFloorChange,
     read.readingRuntime,
     reportReadingVisible,
@@ -1644,61 +1590,31 @@ export const TopicContentList = memo(function TopicContentList({
     detailTopicStateKey,
     readingScope
   ]);
-  const authorReadScope = `${detailTopicStateKey}:${mediaSessionIdentity}`;
-  const authorReads = useRef({ topicKey: '', scope: '', seen: new Set<string>() });
-  const readVisibleAuthors = useCallback(() => {
-    if (
-      !active ||
-      topic?.source !== 'linuxdo' ||
-      topicShowsAccessNotice ||
-      authorReads.current.topicKey !== detailTopicStateKey
-    )
-      return;
-    if (authorReads.current.scope !== authorReadScope)
-      authorReads.current = { topicKey: detailTopicStateKey, scope: authorReadScope, seen: new Set() };
-    for (const { item: row } of readingVisibleRef.current) {
-      for (const reference of unresolvedLinuxDoAuthorReferences(
-        row,
-        topic.id,
-        acceptedAnswerExpanded ? acceptedAnswerReply : undefined
-      )) {
-        const key = quotedPostReferenceKey(reference);
-        if (
-          authorReads.current.seen.has(key) ||
-          replyForQuotedPost(reference, topic.source, topic.id, repliesByFloor, loadedQuotedReplies)
-        )
-          continue;
-        authorReads.current.seen.add(key);
-        void onToggleTopicBodyQuote({ instanceKey: `author:${key}`, reference, prefetch: 'author' });
-      }
-    }
-  }, [
-    active,
+  const readVisibleAuthors = useTopicVisibleAuthors({
+    enabled: active && !topicShowsAccessNotice,
     topic,
-    topicShowsAccessNotice,
-    authorReadScope,
-    detailTopicStateKey,
-    acceptedAnswerExpanded,
-    acceptedAnswerReply,
+    topicKey: detailTopicStateKey,
+    sessionIdentity: mediaSessionIdentity,
+    viewport: readingVisibleRef,
+    expandedAnswer: acceptedAnswerExpanded ? acceptedAnswerReply : undefined,
     repliesByFloor,
     loadedQuotedReplies,
-    onToggleTopicBodyQuote
-  ]);
-  useEffect(readVisibleAuthors, [readVisibleAuthors]);
+    prefetch: onToggleTopicBodyQuote
+  });
   const handleViewableItemsChanged = useCallback(
     ({ viewableItems }: { viewableItems: { index?: number | null; isViewable?: boolean; item: TopicListItem }[] }) => {
-      readingVisibleRef.current = viewableItems
-        .filter((item) => item.isViewable !== false)
-        .sort((a, b) => (a.index || 0) - (b.index || 0));
+      if (currentTopicKey.current !== detailTopicStateKey) return;
+      readingVisibleRef.current = {
+        topicKey: detailTopicStateKey,
+        rows: viewableItems.filter((item) => item.isViewable !== false).sort((a, b) => (a.index || 0) - (b.index || 0))
+      };
       reportViewportFloor();
-      if (authorReads.current.topicKey !== detailTopicStateKey)
-        authorReads.current = { topicKey: detailTopicStateKey, scope: authorReadScope, seen: new Set() };
       readVisibleAuthors();
       reportReadingVisible();
       confirmTargetPosition();
     },
     [
-      authorReadScope,
+      currentTopicKey,
       detailTopicStateKey,
       confirmTargetPosition,
       readVisibleAuthors,

@@ -7,18 +7,13 @@ import {
 } from '@/domain/forum/topicComposer';
 import type { Fetcher, UploadProgressEvent } from '@/platform/network/request';
 import { validateUploadArtifact } from '@/platform/media/boundedUploadImage';
-import { buildDiscourseActionRequest, discourseImageUrlFromUploadResponse } from '@/sources/discourse/actionRequest';
-import { runLinuxDoAction } from '@/sources/linuxdo/actionClient';
-import { uploadNodeSeekReplyImageWithApiKey } from '@/sources/nodeimage/upload';
+import { uploadHostedForumMedia, uploadLinuxDoDraftAttachment } from '@/sources/composerMedia';
 import {
   normalizeYaohuoVideoAsset,
   MAX_YAOHUO_VIDEO_UPLOAD_BYTES,
-  uploadYaohuoReplyImage,
-  uploadYaohuoVideo,
   type YaohuoImageBed
 } from '@/sources/composerGateway';
 import { normalizeReplyImageAsset, replyImageMarkupForSource } from '@/sources/imageUpload';
-import { LINUXDO_BASE_URL } from '@/sources/linuxdo/protocol';
 
 export function validateTopicAttachment(
   file: Pick<TopicDraftAttachment, 'kind' | 'uri' | 'name' | 'mimeType' | 'size'>,
@@ -55,7 +50,7 @@ export async function uploadTopicAttachment({
   context,
   fetcher,
   userAgent,
-  ensureNodeImageApiKey,
+  nodeImageApiKey,
   onProgress,
   yaohuoBed,
   signal
@@ -65,16 +60,17 @@ export async function uploadTopicAttachment({
   context: TopicCreationContext;
   fetcher: Fetcher;
   userAgent: string;
-  ensureNodeImageApiKey: () => Promise<string | null>;
+  nodeImageApiKey?: string | null;
   onProgress?: (event: UploadProgressEvent) => void;
   yaohuoBed?: YaohuoImageBed;
   signal: AbortSignal;
 }) {
   validateTopicAttachment(file, context);
+  const transport = { fetcher, signal, onProgress, userAgent };
   if (file.kind === 'yaohuo-file') throw new Error('文件帖在最终发布时上传');
   if (file.kind === 'video') {
     const size = validateUploadArtifact(file, MAX_YAOHUO_VIDEO_UPLOAD_BYTES);
-    const url = await uploadYaohuoVideo({ file: { ...file, size }, fetcher, signal, onProgress });
+    const url = await uploadHostedForumMedia({ ...file, size }, { source: 'yaohuo', kind: 'video' }, transport);
     return `[movie]${url}[/movie]`;
   }
   if (source === 'linuxdo') {
@@ -84,29 +80,18 @@ export async function uploadTopicAttachment({
       file.kind === 'image' ? context.maxImageBytes : context.maxAttachmentBytes,
       file.kind === 'image' ? context : undefined
     );
-    const response = await runLinuxDoAction({
-      fetcher,
-      userAgent,
-      signal,
-      onUploadProgress: onProgress,
-      request: buildDiscourseActionRequest({ type: 'upload', file })
-    });
-    const url = discourseImageUrlFromUploadResponse(response, LINUXDO_BASE_URL, 'linux.do');
+    const url = await uploadLinuxDoDraftAttachment(file, transport);
     if (file.kind === 'image') return replyImageMarkupForSource(source, url, file.name);
     const name = file.name.replace(/[\[\]<>|\r\n]/g, ' ');
     return `[${name}|attachment](${url})`;
   }
   const image = normalizeReplyImageAsset(file);
-  const url =
-    source === 'nodeseek'
-      ? await uploadNodeSeekReplyImageWithApiKey({
-          file: image,
-          fetcher,
-          signal,
-          onProgress,
-          ensureApiKey: ensureNodeImageApiKey
-        })
-      : await uploadYaohuoReplyImage({ file: image, fetcher, signal, onProgress, bed: yaohuoBed });
-  if (!url) throw new Error('请到账号中心获取 NodeImage 授权');
+  let url: string;
+  if (source === 'nodeseek') {
+    if (!nodeImageApiKey) throw new Error('请到账号中心获取 NodeImage 授权');
+    url = await uploadHostedForumMedia(image, { source, apiKey: nodeImageApiKey }, transport);
+  } else {
+    url = await uploadHostedForumMedia(image, { source, kind: 'image', bed: yaohuoBed }, transport);
+  }
   return replyImageMarkupForSource(source, url, file.name);
 }

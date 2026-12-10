@@ -9,18 +9,15 @@ import {
   buildNodeSeekTwoFactorSubmitScript,
   buildSiteLogoutScript,
   buildStage1CaptchaHtml,
-  buildStage1CleanupScript,
   buildStage1TurnstileResetScript,
   buildStage2ShellHtml,
   buildYaohuoCredentialSubmitScript,
-  classifyYaohuoLoginResponseHtml,
   computeAliyunCaptchaRem,
   computeHCaptchaSize,
   computeTurnstileScale,
   getCustomLoginSiteOrigin,
   getStage1AllowedSubframeOrigins,
   getStage1ContentSecurityPolicy,
-  getStage1CspFrameSrc,
   isStage1CaptchaPayloadExpired,
   isTrustedCustomLoginMessageOrigin,
   parseStage1BridgeMessage,
@@ -59,11 +56,12 @@ function createBrowserSandbox(origin: string, extraWindow: Record<string, unknow
     })
   };
   const location = { href: `${origin}/`, origin };
+  const windowEvents = new EventTarget();
   const browserWindow: Record<string, unknown> = {
     ReactNativeWebView: { postMessage },
     localStorage: localStorageMock,
-    addEventListener: vi.fn(),
-    removeEventListener: vi.fn(),
+    addEventListener: windowEvents.addEventListener.bind(windowEvents),
+    removeEventListener: windowEvents.removeEventListener.bind(windowEvents),
     ...extraWindow
   };
   browserWindow.top = browserWindow;
@@ -82,7 +80,7 @@ function createBrowserSandbox(origin: string, extraWindow: Record<string, unknow
     fetch: fetchMock,
     localStorage: localStorageMock
   };
-  return { browserWindow, context, postMessage, fetchMock, storageMap, localStorageMock };
+  return { windowEvents, browserWindow, context, postMessage, fetchMock, storageMap, localStorageMock };
 }
 
 afterEach(() => {
@@ -268,7 +266,6 @@ describe('Stage 1 & Stage 2 CSP and subframe security contracts (Section 8.2 #3)
       expect(csp).toContain(`frame-src ${expectedFrameSrc};`);
       expect(csp).toContain("form-action 'none'");
       expect(csp).toContain("frame-ancestors 'none'");
-      expect(getStage1CspFrameSrc(provider)).toBe(expectedFrameSrc);
       expect(getStage1AllowedSubframeOrigins(provider)).toEqual(expectedOrigins);
       expect(html).not.toMatch(/<form\b/i);
       expect(html).not.toMatch(/<iframe\b/i);
@@ -324,6 +321,20 @@ describe('Stage 1 & Stage 2 CSP and subframe security contracts (Section 8.2 #3)
 });
 
 describe('Stage 1 captcha HTML execution (Section 8.2 #4)', () => {
+  it('round-trips punctuation and line separators through a generated Stage 1 document', () => {
+    const siteKey = 'site-<&>\u2028\u2029</script>-key';
+    const html = buildStage1CaptchaHtml({ site: 'yaohuo', provider: 'turnstile', nonce: 'roundtrip', siteKey });
+    const output = new DOMParser().parseFromString(html, 'text/html');
+    const scripts = output.querySelectorAll('script:not([src])');
+    expect(scripts).toHaveLength(1);
+    document.body.innerHTML = '<div id="turnstile-wrap"><div id="turnstile-slot"></div></div>';
+    const render = vi.fn(() => 'widget');
+    const sandbox = createBrowserSandbox(getCustomLoginSiteOrigin('yaohuo'), { turnstile: { render } });
+    runInNewContext(scripts[0].textContent || '', sandbox.context);
+    expect(render).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ sitekey: siteKey }));
+    sandbox.windowEvents.dispatchEvent(new Event('pagehide'));
+  });
+
   it('keeps a rendered Turnstile widget ready while the user waits, including after reset', () => {
     vi.useFakeTimers();
     expect(computeTurnstileScale(360)).toBe(1);
@@ -378,13 +389,13 @@ describe('Stage 1 captcha HTML execution (Section 8.2 #4)', () => {
       payload: { provider: 'turnstile', token: 'cf-turnstile-tok' }
     });
 
-    // Reset & cleanup scripts
+    // The page releases the widget on pagehide.
     runInNewContext(buildStage1TurnstileResetScript(), sandbox.context);
     expect(reset).toHaveBeenCalledWith('widget-1');
     sandbox.postMessage.mockClear();
     vi.advanceTimersByTime(31_000);
     expect(sandbox.postMessage).not.toHaveBeenCalled();
-    runInNewContext(buildStage1CleanupScript(), sandbox.context);
+    sandbox.windowEvents.dispatchEvent(new Event('pagehide'));
     expect(remove).toHaveBeenCalledWith('widget-1');
   });
 
@@ -843,23 +854,43 @@ describe('Stage 2 clean submission scripts execution', () => {
       status: 200,
       userId: '42'
     });
+  });
 
-    // Pure HTML receipt classifier edge cases (mirrors yaohuoReceiptTip exclusions)
-    expect(
-      classifyYaohuoLoginResponseHtml('<div class="tip">密码错误，请重试</div>', 'https://www.yaohuo.me/waplogin.aspx')
-    ).toEqual({ outcome: 'rejected', message: '密码错误，请重试' });
-    expect(
-      classifyYaohuoLoginResponseHtml(
-        '<div class="bbscontent"><div class="tip">帖子里的引用提示</div></div>',
-        'https://www.yaohuo.me/wapindex.aspx?siteid=1000'
-      )
-    ).toEqual({ outcome: 'credential-submit' });
-    expect(
-      classifyYaohuoLoginResponseHtml(
-        '<title>访问验证 - 妖火网</title><script src="/ImageCaptcha.js"></script>',
-        'https://www.yaohuo.me/waplogin.aspx'
-      )
-    ).toMatchObject({ outcome: 'redirect-legacy', reason: 'yaohuo-risk' });
+  it.each([
+    ['<div class="tip">密码错误，请重试</div>', '/waplogin.aspx', { outcome: 'rejected', message: '密码错误，请重试' }],
+    [
+      '<div class="bbscontent"><div class="tip">帖子里的引用提示</div></div>',
+      '/wapindex.aspx?siteid=1000',
+      { outcome: 'credential-submit' }
+    ],
+    [
+      '<title>访问验证 - 妖火网</title><script src="/ImageCaptcha.js"></script>',
+      '/waplogin.aspx',
+      { outcome: 'redirect-legacy', reason: 'yaohuo-risk' }
+    ]
+  ] as const)('classifies the Yaohuo response from the submitted document %s', async (body, path, outcome) => {
+    const origin = getCustomLoginSiteOrigin('yaohuo');
+    const sandbox = createBrowserSandbox(origin);
+    const form =
+      '<form name="login" action="/waplogin.aspx" method="post"><input name="logname"><input name="logpass"></form>';
+    const response = new Response(body);
+    Object.defineProperty(response, 'url', { value: origin + path });
+    sandbox.fetchMock.mockResolvedValueOnce(new Response(form)).mockResolvedValueOnce(response);
+    runInNewContext(
+      buildYaohuoCredentialSubmitScript('fixture-submit', 'reader', 'fixture', 'cloudflare', {
+        provider: 'turnstile',
+        token: 'fixture',
+        obtainedAt: 0
+      }),
+      sandbox.context
+    );
+    await vi.waitFor(() => expect(sandbox.postMessage).toHaveBeenCalledTimes(1));
+    expect(parseStage2BridgeMessage(sandbox.postMessage.mock.calls[0][0], 'yaohuo', 'fixture-submit')).toMatchObject({
+      ...outcome,
+      writeSent: true,
+      status: 200
+    });
+    expect(sandbox.fetchMock.mock.calls.map(([, init]) => init.method)).toEqual(['GET', 'POST']);
   });
 
   it('reports when Yaohuo blocks the login page before credentials can be submitted', async () => {
@@ -1095,10 +1126,6 @@ describe('Stage 2 clean submission scripts execution', () => {
   it('handles verifier edge cases: empty Yaohuo .tip before error .tip, EngageLab truthy non-payload onSuccess arg, and Aliyun null param', async () => {
     // 1. Empty <div id="engagelab-tip" class="tip"></div> preceding a real error <div class="tip">
     const htmlWithEmptyTip = '<div id="engagelab-tip" class="tip">   </div><div class="tip">密码错误，请重新输入</div>';
-    expect(classifyYaohuoLoginResponseHtml(htmlWithEmptyTip, 'https://www.yaohuo.me/waplogin.aspx')).toEqual({
-      outcome: 'rejected',
-      message: '密码错误，请重新输入'
-    });
 
     const loginFormHtml =
       '<form action="/waplogin.aspx" method="post" name="login"><input name="logname" id="logname" /><input name="logpass" id="password" /><input type="hidden" name="captchaProvider" value="cloudflare" /></form>';

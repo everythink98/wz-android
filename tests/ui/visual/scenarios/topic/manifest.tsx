@@ -383,7 +383,6 @@ function TopicScenarioScreen({
         stardustPayer: 'nodeseek:fixture',
         stardustReadScope: null,
         submitReply: async () => undefined,
-        uploadReplyImage: async () => undefined,
         uploadReplyImageMarkup: async () => undefined,
         useLinuxDoTemplate: async () => undefined,
         policySubmissions: {},

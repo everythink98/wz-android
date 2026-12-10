@@ -28,8 +28,8 @@ export const HTML_ALLOWED_INLINE_STYLES: HtmlAllowedStyles = [
   'textAlign',
   'textDecorationLine'
 ];
-export const HTML_REPLY_CONTENT_CLASS = 'forum-reply-content';
-export const FORUM_HTML_FONTS = {
+const HTML_REPLY_CONTENT_CLASS = 'forum-reply-content';
+const FORUM_HTML_FONTS = {
   systemFonts: [READER_APP_FONT_FAMILY, 'sans-serif', 'serif', 'monospace'],
   fallbackFonts: { 'sans-serif': 'sans-serif', serif: 'serif', monospace: 'monospace' }
 } satisfies Pick<HtmlProps, 'systemFonts' | 'fallbackFonts'>;

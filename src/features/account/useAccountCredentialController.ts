@@ -35,22 +35,18 @@ type CredentialWrite = { owner: AbortSignal };
 export function useAccountCredentialController({
   changeLinuxDoPanel,
   changeNodeSeekLoginPanel,
-  changeYaohuoLoginPanel,
   canPrepareCredentialFill,
   notify,
   openCustomLogin,
   refreshAccountStatus,
-  setYaohuoLoginPrompt,
   webViewBlockMessage
 }: {
   changeLinuxDoPanel: (visible: boolean, startAtChallenge?: boolean) => boolean;
   changeNodeSeekLoginPanel: (visible: boolean) => void;
-  changeYaohuoLoginPanel: (visible: boolean) => void;
   canPrepareCredentialFill?: (site: CredentialSite) => boolean;
   notify: (message: string) => void;
-  openCustomLogin?: (site: SessionSite, fill: boolean) => boolean;
+  openCustomLogin: (site: SessionSite, fill: boolean) => boolean;
   refreshAccountStatus: (onSiteChecked?: (site: SessionSite) => void | Promise<unknown>) => Promise<unknown>;
-  setYaohuoLoginPrompt: (message: string) => void;
   webViewBlockMessage: string;
 }) {
   const [credentialSummaries, setCredentialSummaries] = useState<CredentialSummaries>(emptyCredentialSummaries);
@@ -284,7 +280,7 @@ export function useAccountCredentialController({
   );
 
   const openAccountLogin = useCallback(
-    (site: SessionSite, fill: boolean, startAtChallenge = false) => {
+    (site: 'nodeseek' | 'linuxdo', fill: boolean, startAtChallenge = false) => {
       if (lifetimeRef.current.signal.aborted) return;
       const previousSite = fillSession.site;
       if (previousSite && previousSite !== site) {
@@ -296,9 +292,6 @@ export function useAccountCredentialController({
       let opened = true;
       if (site === 'nodeseek') {
         changeNodeSeekLoginPanel(true);
-      } else if (site === 'yaohuo') {
-        setYaohuoLoginPrompt('');
-        changeYaohuoLoginPanel(true);
       } else {
         opened = changeLinuxDoPanel(true, startAtChallenge);
       }
@@ -311,11 +304,9 @@ export function useAccountCredentialController({
     [
       changeLinuxDoPanel,
       changeNodeSeekLoginPanel,
-      changeYaohuoLoginPanel,
       clearCredentialLoginIntent,
       fillSession,
-      requestWebViewCredentialFill,
-      setYaohuoLoginPrompt
+      requestWebViewCredentialFill
     ]
   );
 
@@ -452,31 +443,27 @@ export function useAccountCredentialController({
       }
       if (command.type === 'open-login' || command.type === 'open-login-with-fill') {
         const fill = command.type === 'open-login-with-fill';
-        if (openCustomLoginRef.current) {
-          if (fill) {
-            if (canPrepareCredentialFillRef.current?.(command.site) === false) {
-              openCustomLoginRef.current(command.site, false);
-              return;
-            }
-            const armedGeneration = ++nativeFillGenerationRef.current;
-            nativeFillSiteRef.current = command.site;
-            setNativeFillPendingSite(command.site);
-            const opened = openCustomLoginRef.current(command.site, true);
-            if (
-              !opened &&
-              nativeFillGenerationRef.current === armedGeneration &&
-              nativeFillSiteRef.current === command.site
-            ) {
-              nativeFillSiteRef.current = null;
-              setNativeFillPendingSite(null);
-            }
+        if (fill) {
+          if (canPrepareCredentialFillRef.current?.(command.site) === false) {
+            openCustomLoginRef.current(command.site, false);
             return;
           }
-          clearCredentialLoginIntent(command.site);
-          openCustomLoginRef.current(command.site, false);
+          const armedGeneration = ++nativeFillGenerationRef.current;
+          nativeFillSiteRef.current = command.site;
+          setNativeFillPendingSite(command.site);
+          const opened = openCustomLoginRef.current(command.site, true);
+          if (
+            !opened &&
+            nativeFillGenerationRef.current === armedGeneration &&
+            nativeFillSiteRef.current === command.site
+          ) {
+            nativeFillSiteRef.current = null;
+            setNativeFillPendingSite(null);
+          }
           return;
         }
-        openAccountLogin(command.site, fill);
+        clearCredentialLoginIntent(command.site);
+        openCustomLoginRef.current(command.site, false);
         return;
       }
 

@@ -3,7 +3,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import type { SessionRuntimeSnapshot } from '@/domain/session/writableSessionGate';
 import type { LinuxDoReadingRecovery, RequestAccountRecheck } from '@/domain/session/sessionContracts';
 import { createDiscourseReadingRuntime } from '@/platform/query/discourseReadingRuntime';
-import { createLinuxDoReadingSender } from '@/sources/linuxdo/reading';
+import { createLinuxDoReadingSender } from '@/sources/readingDelivery';
 import type { Fetcher } from '@/platform/network/request';
 import { beginDiagnosticTrace, finishDiagnosticTrace } from '@/platform/diagnostics/diagnostics';
 import { normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';

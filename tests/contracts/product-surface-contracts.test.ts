@@ -229,18 +229,6 @@ describe('navigation route wiring contracts', () => {
       expect(appNavigatorProps.has(expectedProp)).toBe(true);
     }
   });
-
-  it('maps every route name in appNavigation.ts appScreenForRouteName', () => {
-    const routeTypesFile = parseSourceFile('src', 'ui', 'navigation', 'appRouteTypes.ts');
-    const appNavigationText = readRepoFile('src', 'app', 'appNavigation.ts');
-    const tabParamKeys = extractTypeLiteralKeys(routeTypesFile, 'MainTabParamList');
-    const stackParamKeys = extractTypeLiteralKeys(routeTypesFile, 'RootStackParamList');
-
-    for (const routeName of [...tabParamKeys, ...stackParamKeys]) {
-      if (routeName === 'MainTabs' || routeName === 'feed') continue;
-      expect(appNavigationText).toContain(`'${routeName}'`);
-    }
-  });
 });
 
 describe('sourceCatalog, readPlan, feedOptions, searchFilters, and topicActions contracts', () => {

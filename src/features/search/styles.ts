@@ -110,12 +110,7 @@ export function createSearchStyles(theme: ReaderTheme, settings: ReaderStyleSett
       justifyContent: 'space-between',
       gap: 10
     },
-    sectionTitle: {
-      color: theme.ink,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(Math.round(20 * settings.uiFontScale)),
-      fontWeight: '600'
-    },
+
     stack: {
       gap: 10,
       width: '100%'

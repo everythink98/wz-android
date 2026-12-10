@@ -1,0 +1,112 @@
+import {
+  mockDetailNavigationProps,
+  notification,
+  type FocusTestStackParamList,
+  linuxDoDetailTree,
+  routeRuntime
+} from './notificationRouteFixture';
+import { describe, expect, it, jest } from '@jest/globals';
+import { createNavigationContainerRef } from '@react-navigation/native';
+import { Alert } from 'react-native';
+import type { ForumNotification } from '@/domain/notifications/models';
+import { type NotificationRouteRuntimeValue } from '@/features/notifications/NotificationRouteRuntime';
+import { appQueryClient } from '@/platform/query/serverState';
+import { QueryTestWrapper } from '../QueryTestWrapper';
+import { act, fireEvent, render, waitFor } from '../render';
+import { composerHostMessages } from '../composerHostMessages';
+
+describe('confirmed conversation draft dismissal', () => {
+  it.each(['keep', 'cancel', 'epoch', 'new-owner'] as const)(
+    'checks a conversation exactly once after accepting the confirmed draft: %s',
+    async (outcome) => {
+      appQueryClient.clear();
+      const item: ForumNotification = {
+        ...notification,
+        source: 'linuxdo',
+        id: 'conversation:fixture',
+        kind: 'private-message',
+        unread: false,
+        target: { type: 'private-conversation', conversationId: '9' }
+      };
+      const detail = { notification: item, title: '会话', messages: [], reply: { format: 'markdown' as const } };
+      const loadDetail = jest.fn(async () => detail);
+      const reply = jest.fn(async () => ({ confirmed: false, message: '等待确认' }));
+      const runtime: NotificationRouteRuntimeValue = {
+        ...routeRuntime({
+          loadDetail,
+          replyToConversation: reply
+        } as unknown as NotificationRouteRuntimeValue['gateway']),
+        activeSources: ['linuxdo'],
+        identityKeys: { linuxdo: 'linuxdo:7' },
+        identitySignature: 'linuxdo:7'
+      };
+      const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+      const navigation = createNavigationContainerRef<FocusTestStackParamList>();
+      const view = await render(linuxDoDetailTree(runtime, item, navigation), { wrapper: QueryTestWrapper });
+      try {
+        await fireEvent.press(await view.findByLabelText('回复私信'));
+        const webView = view.getByTestId('structured-composer-webview');
+        await fireEvent(webView, 'loadEnd');
+        await fireEvent(webView, 'message', {
+          nativeEvent: { data: JSON.stringify({ type: 'READY', payload: { documentEpoch: 0, revision: 0 } }) }
+        });
+        await act(async () => mockDetailNavigationProps.onReplyContentChange?.('已确认草稿'));
+        await act(async () => {
+          await mockDetailNavigationProps.onSubmitReply?.();
+        });
+        await act(async () => {
+          void mockDetailNavigationProps.onSubmitReply?.();
+        });
+        const buttons = alert.mock.calls.at(-1)?.[2];
+        expect(buttons?.map((button) => button.text)).toContain('核对会话');
+        const reads = loadDetail.mock.calls.length;
+        await act(async () =>
+          buttons?.find((button) => button.text === (outcome === 'cancel' ? '取消' : '核对会话'))?.onPress?.()
+        );
+        if (outcome === 'cancel') {
+          expect(loadDetail).toHaveBeenCalledTimes(reads);
+          expect(composerHostMessages(view).filter((event) => event.type === 'REQUEST_SNAPSHOT')).toHaveLength(0);
+          return;
+        }
+        const request = composerHostMessages(view).findLast((event) => event.type === 'REQUEST_SNAPSHOT');
+        expect(request).toBeDefined();
+        if (outcome === 'new-owner') {
+          await view.rerender(
+            linuxDoDetailTree({ ...runtime, identityKeys: { linuxdo: 'linuxdo:8' } }, item, navigation)
+          );
+          expect(view.queryByTestId('structured-composer-webview')).toBeNull();
+          expect(loadDetail).toHaveBeenCalledTimes(reads);
+          return;
+        }
+        if (outcome === 'epoch') {
+          await view.rerender(
+            linuxDoDetailTree({ ...runtime, sessionEpochs: { ...runtime.sessionEpochs, linuxdo: 1 } }, item, navigation)
+          );
+        } else {
+          await fireEvent(webView, 'message', {
+            nativeEvent: {
+              data: JSON.stringify({
+                type: 'ERROR',
+                payload: {
+                  documentEpoch: 0,
+                  revision: 0,
+                  requestId: request?.payload.requestId,
+                  code: 'too-long',
+                  message: '未取得草稿'
+                }
+              })
+            }
+          });
+        }
+        const keep = await view.findByLabelText('按上次草稿收起，最新输入可能丢失');
+        const beforeClose = loadDetail.mock.calls.length;
+        await fireEvent.press(keep);
+        await waitFor(() => expect(loadDetail).toHaveBeenCalledTimes(beforeClose + 1));
+        expect(reply).toHaveBeenCalledTimes(1);
+      } finally {
+        alert.mockRestore();
+        await view.unmount();
+      }
+    }
+  );
+});

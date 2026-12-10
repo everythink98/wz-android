@@ -22,8 +22,8 @@ import type {
 import type { ForumImagePreviewDescriptor } from '@/domain/forum/forumContentMedia';
 import type { SiteSessionViewModels } from '@/domain/session/siteSessionState';
 import { authNoticeForSourceError } from '@/domain/session/siteSessionPrompts';
-import type { DiscourseEmojiUrlMap } from '@/sources/discourse/reactions';
-import { retryEmojiCatalog } from '@/sources/discourse/retryEmojiCatalog';
+import type { DiscourseEmojiUrlMap } from '@/domain/forum/discourseReactions';
+import { retryEmojiCatalog } from '@/sources/emojiCatalog';
 import { forumQueryKeys } from '@/platform/query/serverState';
 import { AppButton, IconButton } from '@/ui/controls/ButtonControls';
 import { AuthNoticeBox, EmptyText } from '@/ui/controls/FeedbackStates';

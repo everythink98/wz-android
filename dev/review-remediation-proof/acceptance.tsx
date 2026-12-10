@@ -15,7 +15,7 @@ import {
   createAccountSessionSnapshot,
   createAccountSessionViewModel
 } from '@/domain/session/siteSessionState';
-import { NotificationDetailRoute } from '@/features/notifications/NotificationRoute';
+import { NotificationDetailRoute } from '@/features/notifications/NotificationDetailRoute';
 import {
   NotificationRouteRuntimeProvider,
   type NotificationRouteRuntimeValue

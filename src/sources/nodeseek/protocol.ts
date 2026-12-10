@@ -329,7 +329,7 @@ function hasNodeSeekSearchResultSurface(root: ReturnType<typeof parseHtml>, url?
   );
 }
 
-export function hasReadableNodeSeekHtml(html: string, url?: string, document?: NodeSeekPageDocument) {
+function hasReadableNodeSeekHtml(html: string, url?: string, document?: NodeSeekPageDocument) {
   const embedded = document ? document.embedded : extractNodeSeekEmbeddedData(html);
   if (
     embedded &&

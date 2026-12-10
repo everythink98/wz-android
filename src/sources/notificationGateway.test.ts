@@ -19,9 +19,9 @@ vi.mock('@/platform/media/prepareUploadImage', () => ({
     cleanup: vi.fn()
   }))
 }));
-vi.mock('./linuxdo/imageUpload', () => ({
+vi.mock('@/sources/linuxdo/imageUpload', () => ({
   loadLinuxDoUploadRules: async () => ({ allowedExtensions: ['png'], maxImageBytes: 4 * 1024 * 1024 }),
-  prepareLinuxDoUploadImage: async (file: unknown) => ({ file, cleanup: () => undefined })
+  prepareLinuxDoUploadImage: vi.fn(async (file: unknown) => ({ file, cleanup: () => undefined }))
 }));
 vi.mock('@/platform/media/boundedUploadImage', () => ({
   validateUploadArtifact: () => 128
@@ -1311,6 +1311,28 @@ describe('notification gateway', () => {
     expect(fetcher.mock.calls.map(([url]) => new URL(url).pathname)).not.toContain('/uploads.json');
   });
 
+  it('releases the prepared image without uploading when the original conversation becomes public', async () => {
+    const { prepareLinuxDoUploadImage } = await import('@/sources/linuxdo/imageUpload');
+    const cleanup = vi.fn();
+    vi.mocked(prepareLinuxDoUploadImage).mockImplementationOnce(async (file) => ({
+      file: { uri: file.uri, name: 'sample.png', mimeType: 'image/png', size: 512 },
+      cleanup
+    }));
+    const fetcher = vi.fn<Fetcher>(async () => Response.json({ ...privateReplyTopic(201), archetype: 'regular' }));
+    const gateway = createNotificationGateway({
+      readAccess: async () => ({ userId: '7', identityKey: 'linuxdo:7', fetcher })
+    });
+    await expect(
+      gateway.uploadReplyImage('linuxdo', {
+        expectedIdentityKey: 'linuxdo:7',
+        privateConversationId: '201',
+        file: { uri: 'file:///sample.png', name: 'sample.png', mimeType: 'image/png' }
+      })
+    ).rejects.toThrow('该私信已转为公开主题');
+    expect(fetcher.mock.calls.map(([url]) => new URL(url).pathname)).toEqual(['/t/201.json']);
+    expect(cleanup).toHaveBeenCalledTimes(1);
+  });
+
   it('uploads private-message images through the existing NodeImage and Discourse clients', async () => {
     const file = {
       uri: 'file:///PRIVATE_IMAGE_NAME.png',
@@ -1349,7 +1371,7 @@ describe('notification gateway', () => {
     );
     expect(JSON.stringify(recordedEvents)).not.toMatch(/PRIVATE_IMAGE_NAME|PRIVATE_NODEIMAGE_KEY/);
 
-    const discourseFetcher = vi.fn(async (input: RequestInfo | URL) => {
+    const discourseFetcher = vi.fn<Fetcher>(async (input) => {
       const url = String(input);
       if (url.endsWith('/t/201.json')) return Response.json(privateReplyTopic(201));
       return url.endsWith('/session/csrf')
@@ -1376,6 +1398,10 @@ describe('notification gateway', () => {
       'https://linux.do/session/csrf',
       'https://linux.do/uploads.json'
     ]);
+
+    const upload = discourseFetcher.mock.calls.at(-1)?.[1];
+    expect(upload?.method).toBe('POST');
+    expect((upload?.body as FormData).get('for_private_message')).toBe('true');
 
     const yaohuoSessionExpired = vi.fn();
     const yaohuoFetcher = vi.fn<Fetcher>(

@@ -17,7 +17,7 @@ import {
 } from '@tanstack/react-query';
 import { captureDiscoursePolicyRead } from '@/platform/query/discoursePolicyCache';
 import type { ReadGateway } from '@/sources/readGateway';
-import { fillNodeSeekReplyPolls } from '@/sources/nodeseek/topicParser';
+import { applyEditedReplyContent, fillNodeSeekReplyPolls } from '@/sources/replyContent';
 import { topicKey } from '@/domain/reader/readerData';
 import type { ReaderCommand, ReaderView } from '@/domain/reader/readerRecordState';
 import { readHistoryReplyBaseline } from '@/platform/storage/readerDataStore';
@@ -40,7 +40,6 @@ import {
   type ReplyWindowEdge
 } from './model/replyPagination';
 import {
-  applyEditedReplyContent,
   matchesReplyRefreshTarget,
   removeRepliesForRefresh,
   replaceConfirmedReplyBody,
@@ -320,11 +319,14 @@ export function useTopicController({
   const activeRepliesQueryIdentityRef = useCommittedRef(enabled && !selectedReadBlocked ? repliesQueryIdentity : '');
   const {
     lifecycle: replyWindows,
+    searchChoice: replySearchChoice,
+    entrySettled,
+    setEntrySettled,
     failures: replyWindowFailures,
     recordFailure: recordReplyWindowFailure,
     clearErrors: clearReplyWindowErrors,
     clearAllErrors: clearAllReplyWindowErrors
-  } = useTopicReplyWindow(replyOrderScope, () => activeRepliesQueryIdentityRef.current);
+  } = useTopicReplyWindow(replyOrderScope, repliesQueryIdentity, () => activeRepliesQueryIdentityRef.current);
   const activateCenteredReplyWindow = useCallback(
     (openingMayBeStale: boolean) => {
       if (openingMayBeStale)
@@ -758,15 +760,12 @@ export function useTopicController({
       };
     }
   );
-  const replyEntry = useRef({ key: repliesQueryIdentity, settled: false });
-  if (replyEntry.current.key !== repliesQueryIdentity)
-    replyEntry.current = { key: repliesQueryIdentity, settled: false };
   const needsOpeningWindow = Boolean(
     enabled &&
     !replyAccessDenied &&
     ordinaryLinuxDoTopic &&
     readingEntry.ready &&
-    !replyEntry.current.settled &&
+    !entrySettled &&
     !targetReply &&
     cachedReplyPages?.pages[0] &&
     previousReplyPage(cachedReplyPages.pages[0], cachedReplyPages.pages)
@@ -844,7 +843,7 @@ export function useTopicController({
       readingEntry.ready &&
       !needsOpeningWindow &&
       Boolean(topicDetail) &&
-      (!ordinaryLinuxDoTopic || !replyEntry.current.settled) &&
+      (!ordinaryLinuxDoTopic || !entrySettled) &&
       (!targetReply || (!ordinaryLinuxDoTopic && Boolean(openingReplies)) || targetBelongsToPreviousWindow),
     initialPageParam: { kind: 'start' } satisfies ReplyPageParam,
     initialData: openingReplies,
@@ -868,11 +867,12 @@ export function useTopicController({
         !queryClient.getQueryState(repliesQueryKey)?.isInvalidated) ||
       repliesQuery.isError
     )
-      replyEntry.current.settled = true;
+      setEntrySettled(true);
   }, [
     readingEntry.ready,
     needsOpeningWindow,
     replyAccessDenied,
+    setEntrySettled,
     repliesQuery.data,
     repliesQuery.isError,
     repliesQuery.isStale,
@@ -1318,14 +1318,16 @@ export function useTopicController({
       });
     }
     return queryClient.getQueryCache().subscribe((event) => {
-      if (event.type === 'removed' && event.query.queryHash === replyEntry.current.key) {
-        replyEntry.current.settled = false;
+      if (event.type === 'removed' && event.query.queryHash === repliesQueryIdentity) {
+        setEntrySettled(false);
         replyWindows.forgetRouteWindow(replyOrderScope);
       }
     });
   }, [
     focused,
     queryClient,
+    repliesQueryIdentity,
+    setEntrySettled,
     repliesReadPlan.cacheScope,
     replyOrderScope,
     replyWindowOwner,
@@ -1335,9 +1337,9 @@ export function useTopicController({
 
   const releaseEntryForManualRefresh = useCallback(() => {
     if (readingEntry.positionReady) return;
-    replyEntry.current.settled = true;
+    setEntrySettled(true);
     readingEntry.failed();
-  }, [readingEntry.failed, readingEntry.positionReady]);
+  }, [readingEntry.failed, readingEntry.positionReady, setEntrySettled]);
 
   const runWholeTopicRefresh = useCallback(
     async function refresh(notifySuccess: boolean, resumedRead?: ResumedTopicRead): Promise<LinuxDoReadResumeOutcome> {
@@ -1630,7 +1632,7 @@ export function useTopicController({
               ? { commentId: command.target.commentId, contentMarkdown: command.contentMarkdown }
               : undefined;
           const refreshedPage = { ...page, items: removeRepliesForRefresh(page.items, deleted) };
-          if (targetedCreatedCommand) replyEntry.current.settled = true;
+          if (targetedCreatedCommand) setEntrySettled(true);
           const pageParam: ReplyCursorPosition = {
             kind: 'cursor',
             page: page.requestedPage,
@@ -1765,6 +1767,7 @@ export function useTopicController({
       repliesQueryIdentity,
       repliesQueryKey,
       replyOrder,
+      setEntrySettled,
       scopedRepliesQueryKey,
       canReadReplyWindow,
       selectedTopic,
@@ -1939,9 +1942,9 @@ export function useTopicController({
   const failRouteLocation = useCallback(() => {
     if (routeLocationKeyRef.current !== routeLocationKey) return;
     if (routeLocationKey) setConsumedRouteLocation(routeLocationKey);
-    replyEntry.current.settled = true;
+    setEntrySettled(true);
     readingEntry.failed();
-  }, [readingEntry.failed, routeLocationKey, routeLocationKeyRef]);
+  }, [readingEntry.failed, routeLocationKey, routeLocationKeyRef, setEntrySettled]);
 
   useLayoutEffect(() => {
     if (!focused || routeLocationConsumed) replyWindows.abandonPendingRoute();
@@ -1957,35 +1960,18 @@ export function useTopicController({
     selectedSource
   ]);
 
-  const [replySearchChoice, setReplySearchChoice] = useState<{
-    isCurrent: () => boolean;
-    choose: (proceed: boolean) => void;
-  } | null>(null);
-  const replySearchChoiceRef = useCommittedRef(replySearchChoice);
-  useEffect(() => {
-    if (replySearchChoice && (!active || !replySearchChoice.isCurrent())) replySearchChoice.choose(false);
-  });
-  useEffect(
-    () => () => replySearchChoice?.choose(false),
-    [replySearchChoice, active, repliesQueryIdentity, routeTargetKey]
+  useLayoutEffect(
+    () => replyWindows.dismissContinuation,
+    [active, repliesQueryIdentity, routeTargetKey, selectedReadBlocked, replyWindows]
   );
 
   const cancelReplyLocation = useCallback(() => {
     if (routeLocationKeyRef.current !== routeLocationKey) return;
     const queryKey = replyWindows.cancelLocation();
-    replySearchChoiceRef.current?.choose(false);
     if (!queryKey) return;
     if (routeLocationKey && targetReply) failRouteLocation();
     void queryClient.cancelQueries({ queryKey });
-  }, [
-    failRouteLocation,
-    queryClient,
-    replySearchChoiceRef,
-    replyWindows,
-    routeLocationKey,
-    routeLocationKeyRef,
-    targetReply
-  ]);
+  }, [failRouteLocation, queryClient, replyWindows, routeLocationKey, routeLocationKeyRef, targetReply]);
 
   const locateReply = useCallback(
     async (
@@ -2000,7 +1986,7 @@ export function useTopicController({
         routeRequest?: RouteRequest;
       } = {}
     ) => {
-      replySearchChoiceRef.current?.choose(false);
+      replyWindows.dismissContinuation();
       if (!active || !topicDetail || !canReadReplyWindow()) return 'stale';
       if (topicLocationForReply(selectedTopic.source, target, topicDetail).kind === 'opening') {
         replyWindows.invalidate();
@@ -2175,12 +2161,8 @@ export function useTopicController({
             return await loadTargetWindow(undefined, cursor);
           } catch (error) {
             if (!(error instanceof NodeSeekReplySearchIncomplete) || selectedTopic.source !== 'nodeseek') throw error;
-            if (!ownsTargetWindow()) return 'stale';
-            const proceed = await new Promise<boolean>((resolve) => {
-              const choice = { isCurrent: ownsTargetWindow, choose: resolve };
-              setReplySearchChoice(choice);
-            });
-            setReplySearchChoice((current) => (current?.isCurrent === ownsTargetWindow ? null : current));
+            if (!interactionActiveRef.current || !ownsTargetWindow()) return 'stale';
+            const proceed = await replyWindows.waitForContinuation(windowRun);
             if (!proceed || !ownsTargetWindow()) return 'stale';
             cursor = error.cursor;
           }
@@ -2235,7 +2217,7 @@ export function useTopicController({
       topicDetail,
       topicQueryKey,
       topicReplies,
-      replySearchChoiceRef,
+      interactionActiveRef,
       repliesQueryIdentity
     ]
   );
@@ -2408,12 +2390,12 @@ export function useTopicController({
         readingEntry.baseline &&
         Math.max(topicDetail?.reading?.highestPostNumber || 0, readingEntry.highest || 0) > readingEntry.baseline
       ),
-    currentTopic,
+
     currentTopicKey,
     loadPreviousReplies,
     loadMoreReplies,
     cancelReplyLocation,
-    ...(active && replySearchChoice?.isCurrent() ? { continueReplySearch: () => replySearchChoice.choose(true) } : {}),
+    ...(active && replySearchChoice?.isCurrent() ? { continueReplySearch: replySearchChoice.proceed } : {}),
     locateReply,
     loadedQuotedReplies,
     authorOnlyQuotedReferences,

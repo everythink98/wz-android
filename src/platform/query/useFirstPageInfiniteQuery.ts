@@ -174,13 +174,13 @@ export async function resumeExactQuery<Data>(
   );
 }
 
-export type InfiniteQueryResumeTarget<Cursor> =
+type InfiniteQueryResumeTarget<Cursor> =
   { kind: 'first' } | { kind: 'settled' } | { kind: 'next' | 'previous'; pageParam: Cursor };
-export type InfiniteQueryResumeState<Page, Cursor> = Pick<
+type InfiniteQueryResumeState<Page, Cursor> = Pick<
   QueryState<InfiniteData<Page, Cursor>, Error>,
   'data' | 'error' | 'status' | 'dataUpdatedAt' | 'errorUpdatedAt'
 >;
-export type InfiniteQueryResumeTargetResolver<Page, Cursor> = (
+type InfiniteQueryResumeTargetResolver<Page, Cursor> = (
   state: InfiniteQueryResumeState<Page, Cursor>
 ) => InfiniteQueryResumeTarget<Cursor> | null | undefined;
 

@@ -1,6 +1,7 @@
+import { useAndroidModalKeyboard } from './useAndroidModalKeyboard';
 import { recordUserInteraction } from '@/platform/network/userPresence';
-import { useContext, useLayoutEffect, useState, type ReactNode, type RefObject } from 'react';
-import { Keyboard, KeyboardAvoidingView, Modal, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import { useContext, useLayoutEffect, type ReactNode, type RefObject } from 'react';
+import { KeyboardAvoidingView, Modal, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { X } from 'lucide-react-native';
 import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
 import { IconButton } from './ButtonControls';
@@ -135,36 +136,8 @@ export function ModalSheetFrame({
     ['onImeInsets']
   );
   const imeStyle = useAnimatedStyle(() => ({ paddingBottom: trackImeInsets ? imeBottom.value : 0 }));
-  // Legacy windows keep their existing KAV fallback. The local animated window
-  // follows native Insets instead of keyboardDidHide's early target visibility.
-  const [androidKeyboardResetKey, setAndroidKeyboardResetKey] = useState(0);
-  const [androidKeyboardVisible, setAndroidKeyboardVisible] = useState(false);
-  const [initialKeyboardTop, setInitialKeyboardTop] = useState<number>();
-  const [windowBottom, setWindowBottom] = useState(0);
-  useLayoutEffect(() => {
-    if (Platform.OS !== 'android' || !visible || !keyboardAvoiding || localImeInsets) {
-      setAndroidKeyboardVisible(false);
-      setInitialKeyboardTop(undefined);
-      setWindowBottom(0);
-      return;
-    }
-    // KeyboardAvoidingView receives future events only. On first layout its window may already avoid the IME.
-    setAndroidKeyboardVisible(Keyboard.isVisible());
-    setInitialKeyboardTop(Keyboard.metrics()?.screenY);
-    const showSubscription = Keyboard.addListener('keyboardDidShow', () => {
-      setInitialKeyboardTop(undefined);
-      setAndroidKeyboardVisible(true);
-    });
-    const hideSubscription = Keyboard.addListener('keyboardDidHide', () => {
-      setAndroidKeyboardVisible(false);
-      setInitialKeyboardTop(undefined);
-      setAndroidKeyboardResetKey((current) => current + 1);
-    });
-    return () => {
-      showSubscription.remove();
-      hideSubscription.remove();
-    };
-  }, [keyboardAvoiding, localImeInsets, visible]);
+  const { androidKeyboardResetKey, androidKeyboardVisible, initialKeyboardTop, windowBottom, setWindowBottom } =
+    useAndroidModalKeyboard(visible && keyboardAvoiding && !localImeInsets);
   const sheet = (
     <>
       <Pressable

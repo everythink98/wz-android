@@ -3,11 +3,9 @@ import { useMemo, useState } from 'react';
 
 import type { ForumNotification, NotificationDetail } from '@/domain/notifications/models';
 import { createSiteSessionStates } from '@/domain/session/siteSessionState';
-import {
-  NotificationDetailScreen,
-  NotificationSettingsScreen,
-  NotificationsScreen
-} from '@/features/notifications/NotificationScreens';
+import { NotificationDetailScreen } from '@/features/notifications/NotificationDetailScreen';
+import { NotificationSettingsScreen } from '@/features/notifications/NotificationSettingsScreen';
+import { NotificationsScreen } from '@/features/notifications/NotificationScreens';
 import { defaultNotificationState, type NotificationState } from '@/platform/notifications/notificationStore';
 import type { VisualScenarioDefinition } from '../../types';
 

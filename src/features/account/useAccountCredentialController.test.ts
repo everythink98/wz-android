@@ -36,10 +36,9 @@ function createController(overrides: Partial<Parameters<typeof useAccountCredent
   const controller = useAccountCredentialController({
     changeLinuxDoPanel: vi.fn(() => true),
     changeNodeSeekLoginPanel: vi.fn(),
-    changeYaohuoLoginPanel: vi.fn(),
+    openCustomLogin: vi.fn(() => true),
     notify,
     refreshAccountStatus: vi.fn(async () => undefined),
-    setYaohuoLoginPrompt: vi.fn(),
     webViewBlockMessage: '',
     ...overrides
   });

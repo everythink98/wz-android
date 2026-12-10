@@ -21,7 +21,6 @@ import {
   canSubmitCustomLoginForm,
   getCustomLoginInlineProvider,
   getCustomLoginPrimaryButtonLabel,
-  type CustomLoginNotice,
   type CustomLoginState,
   type TurnstileCaptchaPayload,
   type YaohuoCaptchaEngine
@@ -39,7 +38,7 @@ import {
   type ReaderTheme
 } from '@/ui/theme/tokens';
 import { CaptchaOnlyWebView, type CaptchaOnlyError, type CaptchaOnlyErrorReason } from './CaptchaOnlyWebView';
-import { LoginField, LoginFields, loginFormInsets, LoginVerificationOptions } from './LoginFormLayout';
+import { LoginField, LoginFields, loginFormInsets, LoginVerificationOptions, toAuthNotice } from './LoginFormLayout';
 
 const REMOUNT_ERROR_REASONS = new Set<CaptchaOnlyErrorReason>([
   'sdk-error',
@@ -59,16 +58,6 @@ type InlineWidgetStatus =
   | { kind: 'ready' }
   | { kind: 'slow' }
   | { kind: 'error'; reason: CaptchaOnlyErrorReason; message: string };
-
-function toAuthNotice(notice: CustomLoginNotice): AuthNotice {
-  if (notice.tone === 'error') {
-    return { kind: 'login-expired', tone: 'danger', message: notice.message };
-  }
-  if (notice.tone === 'warning') {
-    return { kind: 'verification-required', tone: 'warning', message: notice.message };
-  }
-  return { kind: 'anonymous', tone: 'neutral', message: notice.message };
-}
 
 function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
   const fontFamily = fontFamilyValue(settings.uiFontFamily);
@@ -208,7 +197,7 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
   });
 }
 
-export type CustomLoginFormViewProps = {
+type CustomLoginFormViewProps = {
   state: CustomLoginState;
   accountValue: string;
   secretValue: string;
@@ -229,7 +218,7 @@ export type CustomLoginFormViewProps = {
   onInlineCaptchaExpired: () => void;
   onInlineCaptchaError?: (error: CaptchaOnlyError) => void;
   onInlineCaptchaReset?: () => void;
-  onInlineCaptchaMountChange?: (mounted: boolean) => void;
+  onInlineCaptchaMount?: () => () => void;
   onSubmit: () => void;
   onStartBrowserOtp?: () => void;
   onReopenBrowserOtp?: () => void;
@@ -262,7 +251,7 @@ export function CustomLoginFormView({
   onInlineCaptchaExpired,
   onInlineCaptchaError,
   onInlineCaptchaReset,
-  onInlineCaptchaMountChange,
+  onInlineCaptchaMount,
   onSubmit,
   onStartBrowserOtp,
   onReopenBrowserOtp,
@@ -590,7 +579,7 @@ export function CustomLoginFormView({
                     setInlineStatus({ kind: 'error', reason: error.reason, message: error.message });
                     onInlineCaptchaError?.(error);
                   }}
-                  onWebViewMountChange={onInlineCaptchaMountChange}
+                  onWebViewMount={onInlineCaptchaMount}
                 />
               ) : (
                 <LoadingState compact text={isBusy ? primaryLabel : '等待加载人机验证…'} />

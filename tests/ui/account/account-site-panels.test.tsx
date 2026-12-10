@@ -8,10 +8,10 @@ import { LinuxDoVerifyModal } from '@/features/account/components/LinuxDoVerifyM
 import { createAccountHostStyles } from '@/features/account/accountHostStyles';
 import { LoginWebViewAction, LoginWebViewModal } from '@/ui/navigation/LoginWebViewModal';
 import { ShieldCheck } from 'lucide-react-native';
-import type { LinuxDoLevelProfile } from '@/sources/linuxdo/level';
+import type { LinuxDoLevelProfile } from '@/domain/forum/discourseLevel';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { LinuxDoLevelPanel } from '@/features/more/components/LinuxDoLevelPanel';
-import { SiteLoginHost } from '@/features/account/components/SiteLoginHost';
+import { NodeSeekLoginHost } from '@/features/account/components/NodeSeekLoginHost';
 import { NodeSeekAttendancePanel, NodeSeekServicesPanel } from '@/features/more/components/NodeSeekServicesPanel';
 import type { NodeSeekAttendanceBoard } from '@/domain/forum/accountData';
 import { createSiteSessionStates, type SessionSite, type SiteSessionStatus } from '@/domain/session/siteSessionState';
@@ -227,10 +227,9 @@ const officialRiskProfile: LinuxDoLevelProfile = {
 };
 
 function nodeSeekProps(
-  overrides: Partial<ComponentProps<typeof SiteLoginHost>> = {}
-): ComponentProps<typeof SiteLoginHost> {
+  overrides: Partial<ComponentProps<typeof NodeSeekLoginHost>> = {}
+): ComponentProps<typeof NodeSeekLoginHost> {
   return {
-    site: 'nodeseek',
     checking: false,
     credentialAttempt: 3,
     credentialFillPending: false,
@@ -249,35 +248,6 @@ function nodeSeekProps(
     session: session('nodeseek', 'anonymous'),
     styles: accountHostStyles,
     visible: false,
-    webViewBlockMessage: '',
-    webViewRef: { current: null },
-    ...overrides
-  };
-}
-
-function yaohuoProps(
-  overrides: Partial<ComponentProps<typeof SiteLoginHost>> = {}
-): ComponentProps<typeof SiteLoginHost> {
-  return {
-    site: 'yaohuo',
-    checking: false,
-    credentialAttempt: 4,
-    credentialFillPending: false,
-    credentialSaved: true,
-    loading: false,
-    loginFormMode: false,
-    onCheck: jest.fn(),
-    onClear: jest.fn(),
-    onClose: jest.fn(),
-    onLoginFormMessage: () => false,
-    onNavigation: () => true,
-    onRequestCredentialFill: jest.fn(),
-    onSetLoading: jest.fn(),
-    onWebViewState: jest.fn(),
-    prompt: '登录后返回本页检测状态',
-    session: session('yaohuo', 'anonymous'),
-    styles: accountHostStyles,
-    visible: true,
     webViewBlockMessage: '',
     webViewRef: { current: null },
     ...overrides
@@ -322,13 +292,13 @@ describe('Account site panels', () => {
     const settings = { ...readerData.settings, theme: mode };
     const theme = createTheme(settings);
     const styles = createAccountHostStyles(theme, resolveReaderStyleSettings(settings));
-    for (const site of ['nodeseek', 'yaohuo', 'linuxdo'] as const) {
+    for (const site of ['nodeseek', 'linuxdo'] as const) {
       const view = await render(
         <ReaderStyleProvider value={{ settings: resolveReaderStyleSettings(settings), theme }}>
           {site === 'linuxdo' ? (
             <LinuxDoVerifyModal {...linuxDoVerifyProps({ styles })} />
           ) : (
-            <SiteLoginHost {...nodeSeekProps({ site, styles, visible: true })} />
+            <NodeSeekLoginHost {...nodeSeekProps({ styles, visible: true })} />
           )}
         </ReaderStyleProvider>
       );
@@ -424,7 +394,7 @@ describe('Account site panels', () => {
 
   it('keeps a settled NodeSeek login settled across history changes', async () => {
     const onSetLoading = jest.fn();
-    const view = await render(<SiteLoginHost {...nodeSeekProps({ visible: true, onSetLoading })} />);
+    const view = await render(<NodeSeekLoginHost {...nodeSeekProps({ visible: true, onSetLoading })} />);
     const url = 'https://www.nodeseek.com/';
     await act(() => mockLoginWebViewProps.onLoadEnd({ nativeEvent: { url } }));
     onSetLoading.mockClear();
@@ -433,35 +403,26 @@ describe('Account site panels', () => {
     expect(onSetLoading).not.toHaveBeenCalled();
   });
 
-  it.each(['nodeseek', 'yaohuo'] as const)(
-    'keeps an early %s load error until a new main document starts',
-    async (site) => {
-      const onWebViewState = jest.fn();
-      const view = await render(
-        site === 'nodeseek' ? (
-          <SiteLoginHost {...nodeSeekProps({ visible: true, onWebViewState })} />
-        ) : (
-          <SiteLoginHost {...yaohuoProps({ onWebViewState })} />
-        )
-      );
-      const events = mockLoginWebViewProps;
-      const url = events.source.uri;
-      await act(() => {
-        events.onError({ nativeEvent: { url, description: '本次连接失败' } });
-        events.onMainFrameLoadStart({ nativeEvent: { url } });
-        events.onLoadStart?.({ nativeEvent: { url, loading: false } });
-        events.onLoadEnd({ nativeEvent: { url } });
-      });
-      expect(view.getByText(/页面加载失败：本次连接失败/)).toBeTruthy();
-      expect(onWebViewState.mock.calls.map(([state]) => state)).toEqual(['error']);
-      await act(() => {
-        mockLoginWebViewProps.onMainFrameLoadStart({ nativeEvent: { url } });
-        mockLoginWebViewProps.onLoadEnd({ nativeEvent: { url } });
-      });
-      expect(view.queryByText(/本次连接失败/)).toBeNull();
-      expect(onWebViewState.mock.calls.map(([state]) => state)).toEqual(['error', 'start', 'ready']);
-    }
-  );
+  it('keeps an early NodeSeek load error until a new main document starts', async () => {
+    const onWebViewState = jest.fn();
+    const view = await render(<NodeSeekLoginHost {...nodeSeekProps({ visible: true, onWebViewState })} />);
+    const events = mockLoginWebViewProps;
+    const url = events.source.uri;
+    await act(() => {
+      events.onError({ nativeEvent: { url, description: '本次连接失败' } });
+      events.onMainFrameLoadStart({ nativeEvent: { url } });
+      events.onLoadStart?.({ nativeEvent: { url, loading: false } });
+      events.onLoadEnd({ nativeEvent: { url } });
+    });
+    expect(view.getByText(/页面加载失败：本次连接失败/)).toBeTruthy();
+    expect(onWebViewState.mock.calls.map(([state]) => state)).toEqual(['error']);
+    await act(() => {
+      mockLoginWebViewProps.onMainFrameLoadStart({ nativeEvent: { url } });
+      mockLoginWebViewProps.onLoadEnd({ nativeEvent: { url } });
+    });
+    expect(view.queryByText(/本次连接失败/)).toBeNull();
+    expect(onWebViewState.mock.calls.map(([state]) => state)).toEqual(['error', 'start', 'ready']);
+  });
 
   it('keeps shared login controls available with an optional busy footer action', async () => {
     const onClose = jest.fn();
@@ -889,7 +850,7 @@ describe('Account site panels', () => {
       onWebViewState,
       visible: true
     });
-    const view = await render(<SiteLoginHost {...props} />);
+    const view = await render(<NodeSeekLoginHost {...props} />);
 
     expect(view.getByText('正在打开登录页面…')).toBeTruthy();
     expect(view.queryByTestId('nodeseek-login-webview-settled')).toBeNull();
@@ -918,7 +879,7 @@ describe('Account site panels', () => {
     expect(onShowLoginPanelChange).toHaveBeenCalledTimes(1);
 
     await view.rerender(
-      <SiteLoginHost
+      <NodeSeekLoginHost
         {...nodeSeekProps({
           visible: true,
           webViewBlockMessage: '当前环境禁止打开登录页'
@@ -1302,19 +1263,18 @@ describe('Account site panels', () => {
   });
 
   it('lets Android choose the NodeSeek verification WebView user agent', async () => {
-    await render(<SiteLoginHost {...nodeSeekProps({ visible: true })} />);
+    await render(<NodeSeekLoginHost {...nodeSeekProps({ visible: true })} />);
 
     expect(mockLoginWebViewProps.userAgent).toBeUndefined();
   });
 
-  it.each(['linuxdo', 'nodeseek', 'yaohuo'] as const)(
+  it.each(['linuxdo', 'nodeseek'] as const)(
     'keeps the current %s login page when load completion arrives just before its deadline',
     async (site) => {
       let view: Awaited<ReturnType<typeof render>> | undefined;
       const urlBySite = {
         linuxdo: 'https://linux.do/latest',
-        nodeseek: 'https://www.nodeseek.com/',
-        yaohuo: 'https://yaohuo.me/waplogin.aspx?siteid=1000'
+        nodeseek: 'https://www.nodeseek.com/'
       };
       function Harness() {
         const [loading, setLoading] = React.useState(true);
@@ -1331,8 +1291,7 @@ describe('Account site panels', () => {
             />
           );
         }
-        const props = site === 'yaohuo' ? yaohuoProps : nodeSeekProps;
-        return <SiteLoginHost {...props({ visible: true, loading, onSetLoading: setLoading })} />;
+        return <NodeSeekLoginHost {...nodeSeekProps({ visible: true, loading, onSetLoading: setLoading })} />;
       }
       jest.useFakeTimers();
       try {
@@ -1357,7 +1316,7 @@ describe('Account site panels', () => {
     try {
       mockLoginWebViewMountCount = 0;
       const view = await render(
-        <SiteLoginHost
+        <NodeSeekLoginHost
           {...nodeSeekProps({
             loading: true,
             visible: true
@@ -1384,12 +1343,12 @@ describe('Account site panels', () => {
 
   it('waits for the requested login document before probing a saved credential', async () => {
     const props = nodeSeekProps({ visible: true, loading: false });
-    const view = await render(<SiteLoginHost {...props} />);
+    const view = await render(<NodeSeekLoginHost {...props} />);
     const inject = (jest.requireMock('react-native-webview') as { mockInjectJavaScript: jest.Mock })
       .mockInjectJavaScript;
     await act(async () => mockLoginWebViewProps.onLoadEnd({ nativeEvent: { url: 'https://www.nodeseek.com/' } }));
     inject.mockClear();
-    await view.rerender(<SiteLoginHost {...props} loginFormMode credentialAttempt={1} />);
+    await view.rerender(<NodeSeekLoginHost {...props} loginFormMode credentialAttempt={1} />);
     expect(inject).not.toHaveBeenCalled();
     await act(async () => mockLoginWebViewProps.onLoadEnd({ nativeEvent: { url: 'https://www.nodeseek.com/' } }));
     expect(inject).not.toHaveBeenCalled();
@@ -1402,7 +1361,7 @@ describe('Account site panels', () => {
   it('keeps login WebViews mounted while a new credential fill attempt is injected', async () => {
     mockLoginWebViewMountCount = 0;
     const nodeSeek = await render(
-      <SiteLoginHost
+      <NodeSeekLoginHost
         {...nodeSeekProps({
           credentialAttempt: 1,
           loginFormMode: true,
@@ -1416,7 +1375,7 @@ describe('Account site panels', () => {
     nodeSeekWebViewMock.mockInjectJavaScript.mockClear();
 
     await nodeSeek.rerender(
-      <SiteLoginHost
+      <NodeSeekLoginHost
         {...nodeSeekProps({
           credentialAttempt: 2,
           loginFormMode: true,
@@ -1429,32 +1388,6 @@ describe('Account site panels', () => {
       expect.stringContaining('const attempt = 2;')
     );
     await nodeSeek.unmount();
-
-    mockLoginWebViewMountCount = 0;
-    const yaohuo = await render(
-      <SiteLoginHost
-        {...yaohuoProps({
-          credentialAttempt: 1,
-          loginFormMode: true
-        })}
-      />
-    );
-    expect(mockLoginWebViewMountCount).toBe(1);
-    const yaohuoWebViewMock = jest.requireMock('react-native-webview') as { mockInjectJavaScript: jest.Mock };
-    await act(async () => mockLoginWebViewProps.onLoadEnd({ nativeEvent: { url: mockLoginWebViewProps.source.uri } }));
-    yaohuoWebViewMock.mockInjectJavaScript.mockClear();
-
-    await yaohuo.rerender(
-      <SiteLoginHost
-        {...yaohuoProps({
-          credentialAttempt: 2,
-          loginFormMode: true
-        })}
-      />
-    );
-    expect(mockLoginWebViewMountCount).toBe(1);
-    expect(yaohuoWebViewMock.mockInjectJavaScript).toHaveBeenCalledWith(expect.stringContaining('const attempt = 2;'));
-    await yaohuo.unmount();
   });
 
   it('starts the verification page timeout only after its WebView can mount', async () => {
@@ -1549,45 +1482,41 @@ describe('Account site panels', () => {
     }
   );
 
-  it.each(['nodeseek', 'yaohuo'] as const)(
-    'keeps ordinary %s browsing open after a trusted logged-in hint until manual detection',
-    async (site) => {
-      const onCheck = jest.fn();
-      const onClose = jest.fn();
-      const props =
-        site === 'nodeseek' ? nodeSeekProps({ visible: true, onCheck, onClose }) : yaohuoProps({ onCheck, onClose });
-      const view = await render(<SiteLoginHost {...props} />);
-      const url = site === 'nodeseek' ? 'https://www.nodeseek.com/' : 'https://www.yaohuo.me/wapindex.aspx?sid=-2';
-      await act(() => {
-        mockLoginWebViewProps.onMainFrameLoadStart({ nativeEvent: { url, loading: true } });
-        mockLoginWebViewProps.onLoadEnd({ nativeEvent: { url } });
-        mockLoginWebViewProps.onMessage({
-          nativeEvent: {
-            url: new URL(url).origin,
-            data: JSON.stringify({
-              type: `${site}-login`,
-              documentKey: `${url}:1234`,
-              status: 'logged-in',
-              hasChallengeMarker: false
-            })
-          }
-        });
+  it('keeps ordinary NodeSeek browsing open after a trusted logged-in hint until manual detection', async () => {
+    const onCheck = jest.fn();
+    const onClose = jest.fn();
+    const props = nodeSeekProps({ visible: true, onCheck, onClose });
+    const view = await render(<NodeSeekLoginHost {...props} />);
+    const url = 'https://www.nodeseek.com/';
+    await act(() => {
+      mockLoginWebViewProps.onMainFrameLoadStart({ nativeEvent: { url, loading: true } });
+      mockLoginWebViewProps.onLoadEnd({ nativeEvent: { url } });
+      mockLoginWebViewProps.onMessage({
+        nativeEvent: {
+          url: new URL(url).origin,
+          data: JSON.stringify({
+            type: 'nodeseek-login',
+            documentKey: `${url}:1234`,
+            status: 'logged-in',
+            hasChallengeMarker: false
+          })
+        }
       });
-      expect(onCheck).not.toHaveBeenCalled();
-      expect(onClose).not.toHaveBeenCalled();
-      expect(view.getByTestId('mock-login-webview')).toBeTruthy();
-      expect(view.getByTestId('mock-login-webview').parent?.props.pointerEvents).toBe('auto');
-      await fireEvent.press(view.getByLabelText('检测登录'));
-      expect(onCheck).toHaveBeenCalledTimes(1);
-    }
-  );
+    });
+    expect(onCheck).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(view.getByTestId('mock-login-webview')).toBeTruthy();
+    expect(view.getByTestId('mock-login-webview').parent?.props.pointerEvents).toBe('auto');
+    await fireEvent.press(view.getByLabelText('检测登录'));
+    expect(onCheck).toHaveBeenCalledTimes(1);
+  });
 
   it.each([true, false])(
     'checks a pending NodeSeek recovery once after a trusted account hint, origin-only bridge: %s',
     async (originOnly) => {
       const onCheck = jest.fn();
       const props = nodeSeekProps({ visible: true, onCheck, recoveryPending: true });
-      const view = await render(<SiteLoginHost {...props} />);
+      const view = await render(<NodeSeekLoginHost {...props} />);
       const url = 'https://www.nodeseek.com/';
       const message = {
         nativeEvent: {
@@ -1620,14 +1549,14 @@ describe('Account site panels', () => {
     async (failure) => {
       jest.useFakeTimers();
       try {
-        const view = await render(<SiteLoginHost {...yaohuoProps({ loading: true })} />);
+        const view = await render(<NodeSeekLoginHost {...nodeSeekProps({ visible: true, loading: true })} />);
         const old = mockLoginWebViewProps;
         await act(() => {
           if (failure === 'timeout') jest.advanceTimersByTime(12_000);
           else old.onRenderProcessGone();
         });
         expect(view.queryByTestId('mock-login-webview')).toBeNull();
-        await act(() => old.onMainFrameLoadStart({ nativeEvent: { url: 'https://www.yaohuo.me/', loading: true } }));
+        await act(() => old.onMainFrameLoadStart({ nativeEvent: { url: 'https://www.nodeseek.com/', loading: true } }));
         expect(view.queryByTestId('mock-login-webview')).toBeNull();
         await fireEvent.press(view.getByLabelText('重新打开登录页'));
         expect(view.getByTestId('mock-login-webview')).toBeTruthy();
@@ -1640,7 +1569,7 @@ describe('Account site panels', () => {
   it('rejects unsafe NodeSeek recovery hints and gives manual detection priority', async () => {
     const onCheck = jest.fn();
     const props = nodeSeekProps({ visible: true, onCheck, recoveryPending: true });
-    const view = await render(<SiteLoginHost {...props} />);
+    const view = await render(<NodeSeekLoginHost {...props} />);
     const url = 'https://www.nodeseek.com/';
     const hint = {
       type: 'nodeseek-login',
@@ -1668,45 +1597,41 @@ describe('Account site panels', () => {
     expect(onCheck).toHaveBeenCalledTimes(1);
   });
 
-  it.each(['nodeseek', 'yaohuo'] as const)(
-    'ignores %s callbacks after closing and reopening the panel',
-    async (site) => {
-      const onCheck = jest.fn();
-      const onWebViewState = jest.fn();
-      const props =
-        site === 'nodeseek'
-          ? nodeSeekProps({ visible: true, onCheck, onWebViewState, recoveryPending: true })
-          : yaohuoProps({ onCheck, onWebViewState });
-      const view = await render(<SiteLoginHost {...props} />);
-      const old = mockLoginWebViewProps;
-      const url = site === 'nodeseek' ? 'https://www.nodeseek.com/' : 'https://www.yaohuo.me/wapindex.aspx?sid=-2';
-      await view.rerender(<SiteLoginHost {...props} visible={false} />);
-      await view.rerender(<SiteLoginHost {...props} />);
-      await act(() => {
-        old.onMainFrameLoadStart({ nativeEvent: { url } });
-        old.onMessage({
-          nativeEvent: {
-            url,
-            data: JSON.stringify({
-              type: `${site}-login`,
-              documentKey: `${url}:1234`,
-              status: 'logged-in',
-              hasChallengeMarker: false
-            })
-          }
-        });
-        old.onError({ nativeEvent: { description: '旧页面失败' } });
-        old.onLoadEnd({ nativeEvent: { url } });
+  it('ignores NodeSeek callbacks after closing and reopening the panel', async () => {
+    const onCheck = jest.fn();
+    const onWebViewState = jest.fn();
+    const props = nodeSeekProps({ visible: true, onCheck, onWebViewState, recoveryPending: true });
+    const view = await render(<NodeSeekLoginHost {...props} />);
+    const old = mockLoginWebViewProps;
+    const url = 'https://www.nodeseek.com/';
+    await view.rerender(<NodeSeekLoginHost {...props} visible={false} />);
+    await view.rerender(<NodeSeekLoginHost {...props} />);
+    await act(() => {
+      old.onMainFrameLoadStart({ nativeEvent: { url } });
+      old.onMessage({
+        nativeEvent: {
+          url,
+          data: JSON.stringify({
+            type: 'nodeseek-login',
+            documentKey: `${url}:1234`,
+            status: 'logged-in',
+            hasChallengeMarker: false
+          })
+        }
       });
-      expect(onCheck).not.toHaveBeenCalled();
-      expect(onWebViewState).not.toHaveBeenCalled();
-      expect(view.queryByText(`${site === 'nodeseek' ? 'NodeSeek ' : '妖火'}页面加载失败：旧页面失败`)).toBeNull();
-    }
-  );
+      old.onError({ nativeEvent: { description: '旧页面失败' } });
+      old.onLoadEnd({ nativeEvent: { url } });
+    });
+    expect(onCheck).not.toHaveBeenCalled();
+    expect(onWebViewState).not.toHaveBeenCalled();
+    expect(view.queryByText('NodeSeek 页面加载失败：旧页面失败')).toBeNull();
+  });
 
   it('automatically checks an anonymous NodeSeek recovery once without treating load completion as success', async () => {
     const onCheck = jest.fn();
-    const view = await render(<SiteLoginHost {...nodeSeekProps({ visible: true, onCheck, recoveryPending: true })} />);
+    const view = await render(
+      <NodeSeekLoginHost {...nodeSeekProps({ visible: true, onCheck, recoveryPending: true })} />
+    );
     const url = 'https://www.nodeseek.com/';
     await act(() => {
       mockLoginWebViewProps.onMainFrameLoadStart({ nativeEvent: { url } });
@@ -1739,7 +1664,7 @@ describe('Account site panels', () => {
     try {
       const onCheck = jest.fn();
       const view = await render(
-        <SiteLoginHost {...nodeSeekProps({ visible: true, onCheck, recoveryPending: true })} />
+        <NodeSeekLoginHost {...nodeSeekProps({ visible: true, onCheck, recoveryPending: true })} />
       );
       const url = 'https://www.nodeseek.com/';
       const hint = {
@@ -1773,32 +1698,8 @@ describe('Account site panels', () => {
     }
   });
 
-  it('lets Android choose the Yaohuo login WebView user agent', async () => {
-    await render(<SiteLoginHost {...yaohuoProps()} />);
-
-    expect(mockLoginWebViewProps.userAgent).toBeUndefined();
-  });
-
-  it('keeps a confirmed Yaohuo session page open while identity reconciliation runs', async () => {
-    const confirmed = session('yaohuo', 'logged-in');
-    const view = await render(
-      <SiteLoginHost
-        {...yaohuoProps({
-          session: {
-            ...confirmed,
-            isVerifying: true
-          }
-        })}
-      />
-    );
-
-    expect(view.getByTestId('mock-login-webview-uri').props.children).toBe(
-      'https://www.yaohuo.me/wapindex.aspx?sid=-2'
-    );
-  });
-
   it('settles on an explicit error', async () => {
-    const view = await render(<SiteLoginHost {...nodeSeekProps({ loading: true, visible: true })} />);
+    const view = await render(<NodeSeekLoginHost {...nodeSeekProps({ loading: true, visible: true })} />);
 
     await fireEvent.press(view.getByLabelText('模拟 WebView 加载失败'));
     await fireEvent.press(view.getByLabelText('模拟 WebView 消息'));
@@ -1809,80 +1710,12 @@ describe('Account site panels', () => {
   });
 
   it('does not settle from an arbitrary third-party frame message', async () => {
-    const view = await render(<SiteLoginHost {...nodeSeekProps({ loading: true, visible: true })} />);
+    const view = await render(<NodeSeekLoginHost {...nodeSeekProps({ loading: true, visible: true })} />);
 
     await fireEvent.press(view.getByLabelText('模拟 WebView 消息'));
 
     expect(view.queryByTestId('nodeseek-login-webview-settled')).toBeNull();
     expect(view.queryByTestId('nodeseek-login-webview-ready')).toBeNull();
-  });
-
-  it('keeps Yaohuo readiness passive and unmounts it while blocked', async () => {
-    const onCheckYaohuoLogin = jest.fn();
-    const onSetLoadingYaohuoLoginPage = jest.fn();
-    const onWebViewState = jest.fn();
-    const view = await render(
-      <SiteLoginHost
-        {...yaohuoProps({
-          onCheck: onCheckYaohuoLogin,
-          onSetLoading: onSetLoadingYaohuoLoginPage,
-          onWebViewState
-        })}
-      />
-    );
-
-    expect(view.getByText('登录后返回本页检测状态')).toBeTruthy();
-    await fireEvent.press(view.getByLabelText('模拟 WebView 加载完成'));
-    expect(onWebViewState).toHaveBeenCalledWith('ready', 4);
-    expect(onCheckYaohuoLogin).not.toHaveBeenCalled();
-    await fireEvent.press(view.getByLabelText('检测登录'));
-    expect(onCheckYaohuoLogin).toHaveBeenCalledTimes(1);
-    await fireEvent.press(view.getByLabelText('模拟 WebView 加载失败'));
-    expect(view.getByText('妖火页面加载失败：断网')).toBeTruthy();
-    expect(onWebViewState).toHaveBeenCalledWith('error', 4);
-    await fireEvent.press(view.getByLabelText('刷新页面'));
-    expect(onSetLoadingYaohuoLoginPage).toHaveBeenLastCalledWith(true);
-
-    await view.rerender(
-      <SiteLoginHost
-        {...yaohuoProps({
-          onCheck: onCheckYaohuoLogin,
-          onSetLoading: onSetLoadingYaohuoLoginPage,
-          onWebViewState,
-          webViewBlockMessage: '代理状态切换中'
-        })}
-      />
-    );
-    expect(view.getByText('代理状态切换中')).toBeTruthy();
-    expect(view.queryByTestId('mock-login-webview')).toBeNull();
-  });
-
-  it('unmounts a timed-out Yaohuo WebView until the user refreshes', async () => {
-    jest.useFakeTimers();
-    try {
-      mockLoginWebViewMountCount = 0;
-      const view = await render(
-        <SiteLoginHost
-          {...yaohuoProps({
-            loading: true
-          })}
-        />
-      );
-
-      expect(view.getByTestId('mock-login-webview')).toBeTruthy();
-      await act(async () => {
-        jest.advanceTimersByTime(12_000);
-      });
-
-      expect(view.getByText('妖火页面打开超时：请检查网络后重新打开。')).toBeTruthy();
-      expect(view.queryByTestId('mock-login-webview')).toBeNull();
-
-      await fireEvent.press(view.getByLabelText('刷新页面'));
-      expect(view.getByTestId('mock-login-webview')).toBeTruthy();
-      expect(mockLoginWebViewMountCount).toBe(2);
-    } finally {
-      jest.useRealTimers();
-    }
   });
 
   it('shows linux.do block messages and keeps all verification actions available', async () => {

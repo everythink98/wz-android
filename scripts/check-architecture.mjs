@@ -34,11 +34,14 @@ const APP_ROUTES_ALLOWED_INTERNAL_IMPORTS = new Set([
   '@/features/library/LibraryRoute',
   '@/features/library/LibraryRouteRuntime',
   '@/features/more/MoreRoute',
+  '@/features/more/ReadingSettingsRoute',
   '@/features/more/NetworkSettingsRoute',
   '@/features/more/NodeSeekCreditsRoute',
   '@/features/more/LinuxDoCreditRoute',
   '@/features/more/MoreRouteRuntime',
   '@/features/notifications/NotificationRoute',
+  '@/features/notifications/NotificationDetailRoute',
+  '@/features/notifications/NotificationSettingsRoute',
   '@/features/notifications/NotificationRouteRuntime',
   '@/features/search/SearchRoute',
   '@/features/search/SearchRouteRuntime',
@@ -75,7 +78,7 @@ const SECURE_STORE_ALLOWED_FILES = new Set([
   'platform/storage/yaohuoPollChoice.ts',
   'platform/storage/credentialVault.ts',
   'platform/storage/legacyCookieSnapshotMigration.ts',
-  'sources/nodeimage/credentials.ts',
+  'platform/storage/nodeImageCredentials.ts',
   'sources/notificationBackgroundAccess.ts'
 ]);
 const ASYNC_STORAGE_ALLOWED_FILES = new Set([
@@ -86,13 +89,13 @@ const ASYNC_STORAGE_ALLOWED_FILES = new Set([
   'platform/storage/readerDataStore.ts',
   'platform/update/appUpdateDownload.ts',
   'sources/linuxdo/level.ts',
-  'ui/composer/StructuredReplyComposer.tsx'
+  'platform/storage/composerPreferences.ts'
 ]);
 const FORBIDDEN_PAPER_PRIMITIVES = new Set(['Button', 'IconButton', 'TextInput', 'Switch']);
 const THEME_PALETTE_HEX_PATTERN =
   /#(?:1677ff|0958d9|5b9cff|18191b|f9f9fb|111113|1c2024|edeef0|60646c|b0b4ba|e8e8ec|2e3135|ce2c31|ff9592)\b/i;
 const STRICT_DOMAIN_MODEL_FILES = new Set(['domain/forum/models.ts', 'domain/notifications/models.ts']);
-const NAVIGATION_CONTAINER_ALLOWED_FILES = new Set(['app/AppNavigator.tsx', 'app/appNavigation.ts']);
+const NAVIGATION_CONTAINER_ALLOWED_FILES = new Set(['app/AppNavigator.tsx']);
 const PASSWORD_ACCESS_ALLOWED_FILES = new Set([
   'domain/network/proxyScope.ts',
   'features/account/useAccountCredentialController.ts',
@@ -115,94 +118,6 @@ const URL_PASSWORD_RECEIVER_NAMES = new Set([
   'requestUrl',
   'targetUrl',
   'url'
-]);
-const LEGACY_FEATURE_SOURCE_INTERNAL_IMPORTS = new Set([
-  'features/account/HiddenBrowserHost.tsx -> sources/linuxdo/browserFallback.ts',
-  'features/account/HiddenBrowserHost.tsx -> sources/nodeseek/browserFallback.ts',
-  'features/account/useAccountController.ts -> sources/linuxdo/level.ts',
-  'features/account/useAccountRuntime.ts -> sources/nodeseek/attendanceQuery.ts',
-  'features/account/useAccountStatusController.ts -> sources/linuxdo/accountStatus.ts',
-  'features/account/useAccountStatusController.ts -> sources/nodeseek/accountStatus.ts',
-  'features/account/useAccountStatusController.ts -> sources/yaohuo/accountStatus.ts',
-  'features/account/useHiddenBrowserFetchController.ts -> sources/nodeseek/protocol.ts',
-  'features/account/useLinuxDoReadingRuntime.ts -> sources/linuxdo/reading.ts',
-  'features/account/useNodeImageAuthController.ts -> sources/nodeimage/authFlow.ts',
-  'features/account/useNodeImageAuthController.ts -> sources/nodeimage/credentials.ts',
-  'features/account/useNodeSeekCheckInController.ts -> sources/nodeseek/actionClient.ts',
-  'features/account/useNodeSeekCheckInController.ts -> sources/nodeseek/actionRequest.ts',
-  'features/account/useSessionController.ts -> sources/linuxdo/browserFallback.ts',
-  'features/account/useSessionController.ts -> sources/nodeseek/browserFallback.ts',
-  'features/feed/useFeedController.ts -> sources/linuxdo/reader.ts',
-  'features/feed/useFeedController.ts -> sources/yaohuo/protocol.ts',
-  'features/more/components/LinuxDoLevelPanel.tsx -> sources/discourse/level.ts',
-  'features/more/components/LinuxDoLevelPanel.tsx -> sources/linuxdo/level.ts',
-  'features/more/components/MoreAccountPanel.tsx -> sources/discourse/level.ts',
-  'features/more/components/MoreAccountPanel.tsx -> sources/linuxdo/level.ts',
-  'features/more/forumConnectivity.ts -> sources/nodeseek/protocol.ts',
-  'features/more/useAccountOverview.ts -> sources/nodeseek/attendanceQuery.ts',
-  'features/notifications/MessageReplyComposerSheet.tsx -> sources/discourse/reactions.ts',
-  'features/notifications/MessageReplyComposerSheet.tsx -> sources/linuxdo/templates.ts',
-  'features/notifications/NotificationRoute.tsx -> sources/discourse/reactions.ts',
-  'features/notifications/NotificationRoute.tsx -> sources/discourse/retryEmojiCatalog.ts',
-  'features/notifications/NotificationRoute.tsx -> sources/nodeimage/credentials.ts',
-  'features/notifications/NotificationRoute.tsx -> sources/nodeimage/upload.ts',
-  'features/notifications/NotificationScreens.tsx -> sources/discourse/reactions.ts',
-  'features/notifications/NotificationScreens.tsx -> sources/linuxdo/templates.ts',
-  'features/topic-composer/topicCreationActions.ts -> sources/discourse/actionRequest.ts',
-  'features/topic-composer/topicCreationActions.ts -> sources/linuxdo/actionClient.ts',
-  'features/topic-composer/topicCreationActions.ts -> sources/linuxdo/protocol.ts',
-  'features/topic-composer/topicCreationActions.ts -> sources/nodeimage/upload.ts',
-  'features/topic-composer/topicCreationActions.ts -> sources/yaohuo/imageUpload.ts',
-  'features/topic-composer/useTopicComposerController.ts -> sources/linuxdo/pollCapabilities.ts',
-  'features/topic-composer/useTopicComposerController.ts -> sources/linuxdo/templates.ts',
-  'features/topic-composer/useTopicComposerController.ts -> sources/linuxdo/topicCreation.ts',
-  'features/topic-composer/useTopicComposerController.ts -> sources/linuxdo/topicEditing.ts',
-  'features/topic-composer/useTopicComposerController.ts -> sources/linuxdo/uploadUrls.ts',
-  'features/topic-composer/useTopicComposerController.ts -> sources/nodeimage/credentials.ts',
-  'features/topic-composer/useTopicComposerController.ts -> sources/nodeseek/actionClient.ts',
-  'features/topic-composer/useTopicComposerController.ts -> sources/nodeseek/actionRequest.ts',
-  'features/topic-composer/useTopicComposerController.ts -> sources/nodeseek/pendingPolls.ts',
-  'features/topic-composer/useTopicComposerController.ts -> sources/nodeseek/topicCreation.ts',
-  'features/topic-composer/useTopicComposerController.ts -> sources/nodeseek/topicEditing.ts',
-  'features/topic-composer/useTopicComposerController.ts -> sources/yaohuo/topicCreation.ts',
-  'features/topic-composer/useTopicComposerController.ts -> sources/yaohuo/topicEditing.ts',
-  'features/topic-composer/useTopicDraftContext.ts -> sources/discourse/retryEmojiCatalog.ts',
-  'features/topic/TopicScreen.tsx -> sources/discourse/reactions.ts',
-  'features/topic/TopicScreen.tsx -> sources/discourse/retryEmojiCatalog.ts',
-  'features/topic/actions/actionHelpers.ts -> sources/nodeseek/markdown.ts',
-  'features/topic/actions/actionHelpers.ts -> sources/nodeseek/topicParser.ts',
-  'features/topic/actions/useTopicActionsController.ts -> sources/discourse/actionRequest.ts',
-  'features/topic/actions/useTopicActionsController.ts -> sources/discourse/model.ts',
-  'features/topic/actions/useTopicActionsController.ts -> sources/discourse/permissions.ts',
-  'features/topic/actions/useTopicActionsController.ts -> sources/linuxdo/actionClient.ts',
-  'features/topic/actions/useTopicActionsController.ts -> sources/linuxdo/boosts.ts',
-  'features/topic/actions/useTopicActionsController.ts -> sources/linuxdo/policy.ts',
-  'features/topic/actions/useTopicActionsController.ts -> sources/linuxdo/pollCapabilities.ts',
-  'features/topic/actions/useTopicActionsController.ts -> sources/linuxdo/protocol.ts',
-  'features/topic/actions/useTopicActionsController.ts -> sources/linuxdo/reader.ts',
-  'features/topic/actions/useTopicActionsController.ts -> sources/linuxdo/templates.ts',
-  'features/topic/actions/useTopicActionsController.ts -> sources/linuxdo/uploadUrls.ts',
-  'features/topic/actions/useTopicActionsController.ts -> sources/nodeimage/credentials.ts',
-  'features/topic/actions/useTopicActionsController.ts -> sources/nodeimage/upload.ts',
-  'features/topic/actions/useTopicActionsController.ts -> sources/nodeseek/actionClient.ts',
-  'features/topic/actions/useTopicActionsController.ts -> sources/nodeseek/actionRequest.ts',
-  'features/topic/actions/useTopicActionsController.ts -> sources/nodeseek/pendingPolls.ts',
-  'features/topic/actions/useTopicActionsController.ts -> sources/nodeseek/stardust.ts',
-  'features/topic/actions/useTopicActionsController.ts -> sources/yaohuo/actionClient.ts',
-  'features/topic/actions/useTopicActionsController.ts -> sources/yaohuo/actionRequest.ts',
-  'features/topic/actions/useTopicActionsController.ts -> sources/yaohuo/imageUpload.ts',
-  'features/topic/actions/useTopicActionsController.ts -> sources/yaohuo/protocol.ts',
-  'features/topic/components/LinuxDoPostInteractions.tsx -> sources/discourse/reactions.ts',
-  'features/topic/components/NodeSeekStardustCard.tsx -> sources/nodeseek/protocol.ts',
-  'features/topic/components/NodeSeekStardustCard.tsx -> sources/nodeseek/stardust.ts',
-  'features/topic/components/NodeSeekStardustPaymentsSheet.tsx -> sources/nodeseek/stardust.ts',
-  'features/topic/components/ReplyComposerSheet.tsx -> sources/discourse/reactions.ts',
-  'features/topic/components/ReplyComposerSheet.tsx -> sources/linuxdo/templates.ts',
-  'features/topic/components/ReplyItem.tsx -> sources/discourse/reactions.ts',
-  'features/topic/components/ReplyItem.tsx -> sources/linuxdo/reactions.ts',
-  'features/topic/components/TopicContentList.tsx -> sources/discourse/reactions.ts',
-  'features/topic/components/TopicContentList.tsx -> sources/linuxdo/reactions.ts',
-  'features/topic/useTopicController.ts -> sources/nodeseek/topicParser.ts'
 ]);
 const SECRET_ENV_PATTERN =
   /(?:WZ_ANDROID_KEYSTORE|WZ_ANDROID_KEY_ALIAS|KEYSTORE_PASSWORD|KEY_PASSWORD|\.env\.release\.local)/;
@@ -1143,13 +1058,12 @@ function dependencyIssue(fromFile, toFile) {
   }
   if (
     isProductionSourceFile(fromFile) &&
-    fromRoot === 'features' &&
+    (fromRoot === 'features' || fromRoot === 'app') &&
     toRoot === 'sources' &&
-    toParts.length > 2 &&
-    !LEGACY_FEATURE_SOURCE_INTERNAL_IMPORTS.has(`${fromFile} -> ${toFile}`)
+    toParts.length > 2
   ) {
     return {
-      code: 'features-no-source-internals',
+      code: fromRoot === 'app' ? 'app-no-source-internals' : 'features-no-source-internals',
       message: `${fromFile} 不得直接依赖 source adapter 内部模块 ${toFile}，请通过 @/domain/ 或 @/sources/<gateway> 共享契约`
     };
   }

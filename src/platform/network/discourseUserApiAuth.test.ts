@@ -27,7 +27,6 @@ import {
   claimDiscourseAuthRedirectCallback,
   DISCOURSE_AUTH_REDIRECT_URL,
   isDiscourseAuthRedirectUrl,
-  isUserApiKeyCryptoAvailable,
   LINUXDO_USER_API_APPLICATION_NAME,
   LINUXDO_USER_API_CLIENT_ID,
   LINUXDO_USER_API_SCOPES,
@@ -116,7 +115,6 @@ describe('Discourse User-API-Key OTP auth orchestration', () => {
 
   it('delegates to the default native UserApiKeyCrypto Expo module and fails closed when unavailable', async () => {
     expect(USER_API_KEY_CRYPTO_MODULE_NAME).toBe('UserApiKeyCrypto');
-    expect(isUserApiKeyCryptoAvailable()).toBe(false);
 
     await expect(
       startLinuxDoBrowserOtpAuth({
@@ -135,7 +133,6 @@ describe('Discourse User-API-Key OTP auth orchestration', () => {
       deleteKeyAlias: vi.fn(async () => undefined),
       cleanupExpiredKeyAliases: vi.fn(async () => 1)
     };
-    expect(isUserApiKeyCryptoAvailable()).toBe(true);
 
     const started = await startLinuxDoBrowserOtpAuth({
       initialBaseline: BASELINE_A,

@@ -60,7 +60,7 @@ export function LoginWebViewAction({
 
 export type InlineLoginWebView = { presented: boolean; bottom?: number };
 
-export type LoginWebViewSurfaceProps = {
+type LoginWebViewSurfaceProps = {
   actions?: ReactNode;
   backAction?: ReactNode;
   children: ReactNode;

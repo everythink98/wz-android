@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { applyEditedReplyContent } from '@/sources/replyContent';
 import {
-  applyEditedReplyContent,
   matchesReplyRefreshTarget,
   markCurrentNodeSeekOwnRepliesUnlikable,
   removeRepliesForRefresh,

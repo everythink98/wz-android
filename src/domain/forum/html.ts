@@ -126,13 +126,13 @@ export function decodeHtmlEntities(value: unknown) {
   return decoded;
 }
 
-export interface HtmlAttributeReadableNode {
+interface HtmlAttributeReadableNode {
   attributes?: Record<string, string | undefined>;
   rawAttributes?: Record<string, string | null | undefined>;
   getAttribute?: (name: string) => string | undefined;
 }
 
-export interface HtmlAttributeWritableNode extends HtmlAttributeReadableNode {
+interface HtmlAttributeWritableNode extends HtmlAttributeReadableNode {
   setAttribute?: (name: string, value: string) => void;
 }
 

@@ -27,7 +27,7 @@ import { normalizeMediaReferrerPolicy, type MediaReferrerPolicy } from './mediaR
 
 export { FORUM_INLINE_MEDIA_LINE_TAG, FORUM_STICKER_ROW_TAG, FORUM_STICKER_TAG };
 export const INLINE_FORUM_IMAGE_TAG = FORUM_INLINE_IMAGE_TAG;
-export const DISPLAY_CANDIDATE_KIND_ATTR = 'data-forum-display-candidate-kind';
+const DISPLAY_CANDIDATE_KIND_ATTR = 'data-forum-display-candidate-kind';
 export const ORIGINAL_IMAGE_SOURCE_ATTR = 'data-forum-original-src';
 export const FORUM_BOUNDED_INLINE_IMAGE_ATTRIBUTE = 'data-forum-bounded-inline-image';
 export const FORUM_FLOW_IMAGE_CONTEXT_ATTRIBUTE = 'data-forum-flow-image-context';
@@ -476,7 +476,7 @@ export function parseForumImageDimension(value: string) {
   return match ? Number(match[0]) : 0;
 }
 
-export function forumImageAttributesFromText(value: string): Record<string, string> {
+function forumImageAttributesFromText(value: string): Record<string, string> {
   const attributes: Record<string, string> = {};
   const pattern = /([^\s"'=<>`/]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>`]+)))?/g;
   let match = pattern.exec(value);
@@ -513,13 +513,13 @@ export function forumImagePreviewDescriptorsFromHtmlFallback(html: string): Foru
   return descriptors;
 }
 
-export function forumImageTagName(value: unknown) {
+function forumImageTagName(value: unknown) {
   if (!value || typeof value !== 'object') return '';
   const element = value as { rawTagName?: string | null; tagName?: string };
   return String(element.rawTagName || element.tagName || '').toLowerCase();
 }
 
-export function isV2exEmbeddedForumImage(attributes: Record<string, string | undefined>) {
+function isV2exEmbeddedForumImage(attributes: Record<string, string | undefined>) {
   return /(^|\s)embedded_image(\s|$)/i.test(forumImageAttributeValue(attributes, 'class'));
 }
 
@@ -569,7 +569,7 @@ export function isBoundedInlineForumImage(attributes: Record<string, string | un
   return /^true$/i.test(forumImageAttributeValue(attributes, FORUM_BOUNDED_INLINE_IMAGE_ATTRIBUTE));
 }
 
-export function isForumAvatarImage(attributes: Record<string, string | undefined>) {
+function isForumAvatarImage(attributes: Record<string, string | undefined>) {
   const className = forumImageAttributeValue(attributes, 'class');
   const src = forumImageAttributeValue(attributes, 'src');
   const width = parseForumImageDimension(forumImageAttributeValue(attributes, 'width'));

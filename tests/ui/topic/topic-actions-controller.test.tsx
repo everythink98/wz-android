@@ -64,7 +64,7 @@ jest.mock('expo-document-picker', () => ({
 
 jest.mock('@/sources/nodeimage/upload', () => ({
   ...jest.requireActual<typeof import('@/sources/nodeimage/upload')>('@/sources/nodeimage/upload'),
-  uploadNodeSeekReplyImageWithApiKey: jest.fn()
+  uploadNodeSeekReplyImage: jest.fn()
 }));
 
 jest.mock('@/platform/media/prepareUploadImage', () => ({
@@ -78,7 +78,7 @@ jest.mock('@/platform/media/boundedUploadImage', () => ({
   validateUploadArtifact: () => 128
 }));
 
-jest.mock('@/sources/nodeimage/credentials', () => ({
+jest.mock('@/platform/storage/nodeImageCredentials', () => ({
   currentNodeImageApiKeyGeneration: jest.fn()
 }));
 
@@ -104,8 +104,8 @@ import { appQueryClient, forumQueryKeys, forumWriteReceiptKeys } from '@/platfor
 import { prepareForumReplySubmission } from '@/platform/query/forumReplySubmission';
 import { captureDiscoursePolicyRead, recordDiscoursePolicyReceipt } from '@/platform/query/discoursePolicyCache';
 import { initialForumSessionEpochs, type ForumSessionEpochs } from '@/platform/query/sessionEpochs';
-import { currentNodeImageApiKeyGeneration } from '@/sources/nodeimage/credentials';
-import { uploadNodeSeekReplyImageWithApiKey } from '@/sources/nodeimage/upload';
+import { currentNodeImageApiKeyGeneration } from '@/platform/storage/nodeImageCredentials';
+import { uploadNodeSeekReplyImage } from '@/sources/nodeimage/upload';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import {
   createSiteSessionStates,
@@ -162,7 +162,7 @@ const runLinuxDoActionActual = jest.requireActual<typeof import('@/sources/linux
   '@/sources/linuxdo/actionClient'
 ).runLinuxDoAction;
 const mockGetDocument = jest.mocked(DocumentPicker.getDocumentAsync);
-const mockUploadNodeSeekReplyImage = jest.mocked(uploadNodeSeekReplyImageWithApiKey);
+const mockUploadNodeSeekReplyImage = jest.mocked(uploadNodeSeekReplyImage);
 const mockCurrentNodeImageGeneration = jest.mocked(currentNodeImageApiKeyGeneration);
 
 const poll: TopicPoll = {
@@ -1424,7 +1424,7 @@ describe('topic action query mutations', () => {
         pending =
           stage === 'cookie'
             ? hook.result.current.actions.submitReply()
-            : hook.result.current.actions.uploadReplyImage();
+            : hook.result.current.actions.uploadReplyImageMarkup();
       });
       await waitFor(() => expect(entered).toHaveBeenCalled());
       await act(async () =>
@@ -1454,7 +1454,7 @@ describe('topic action query mutations', () => {
       const hook = await renderActions({ topicDetail: opening, notify, fetcher });
       await act(async () => hook.result.current.topicSession.commands.composer.changeContent('结束后保留的草稿'));
       const staleSubmit = hook.result.current.actions.submitReply;
-      const staleUpload = hook.result.current.actions.uploadReplyImage;
+      const staleUpload = hook.result.current.actions.uploadReplyImageMarkup;
       await act(async () =>
         hook.rerender({
           sessionEpochs: initialForumSessionEpochs,
@@ -1529,7 +1529,7 @@ describe('topic action query mutations', () => {
       await act(async () => {
         pending =
           action === 'upload'
-            ? hook.result.current.actions.uploadReplyImage()
+            ? hook.result.current.actions.uploadReplyImageMarkup()
             : hook.result.current.actions.submitReply();
       });
       await waitFor(() => expect(entered).toHaveBeenCalled());
@@ -1573,9 +1573,13 @@ describe('topic action query mutations', () => {
     );
     expect(hook.result.current.topicSession.state.replyComposerIntent.kind).toBe('edit');
     expect(hook.result.current.canReplyAtRender).toBe(false);
-    await act(async () => hook.result.current.actions.uploadReplyImage());
+    await act(async () => {
+      const markup = await hook.result.current.actions.uploadReplyImageMarkup();
+      expect(markup).toContain('upload://edit.png');
+      hook.result.current.topicSession.commands.composer.changeContent('edited reply ' + markup);
+    });
     expect(mockGetDocument).toHaveBeenCalledTimes(1);
-    expect(hook.result.current.topicSession.state.replyContent).toContain('upload://edit.png');
+
     expect(hook.result.current.topicSession.state.replyComposerIntent.kind).toBe('edit');
     await act(async () => hook.result.current.actions.submitReply());
     expect(mockRunLinuxDoAction).toHaveBeenCalledWith(
@@ -2179,7 +2183,7 @@ describe('topic action query mutations', () => {
     const hook = await renderActions({ ensureWritableSession });
 
     await act(async () => {
-      await hook.result.current.actions.uploadReplyImage();
+      await hook.result.current.actions.uploadReplyImageMarkup();
     });
 
     expect(mockGetDocument).not.toHaveBeenCalled();
@@ -2935,7 +2939,7 @@ describe('topic action query mutations', () => {
         target: { ticket: { identityKey } }
       });
       const staleSubmitReply = hook.result.current.actions.submitReply;
-      const staleUploadReplyImage = hook.result.current.actions.uploadReplyImage;
+      const staleUploadReplyImage = hook.result.current.actions.uploadReplyImageMarkup;
 
       identityKey = nextIdentityKey;
       sessionEpoch = 1;
@@ -2949,7 +2953,7 @@ describe('topic action query mutations', () => {
         await staleSubmitReply();
         await staleUploadReplyImage();
         await hook.result.current.actions.submitReply();
-        await hook.result.current.actions.uploadReplyImage();
+        await hook.result.current.actions.uploadReplyImageMarkup();
       });
 
       expect(ensureNodeImageApiKey).not.toHaveBeenCalled();
@@ -2988,7 +2992,7 @@ describe('topic action query mutations', () => {
       hook.result.current.topicSession.commands.composer.changeContent('同账号返回后保留的草稿');
     });
     const staleSubmitReply = hook.result.current.actions.submitReply;
-    const staleUploadReplyImage = hook.result.current.actions.uploadReplyImage;
+    const staleUploadReplyImage = hook.result.current.actions.uploadReplyImageMarkup;
 
     active = false;
     await hook.rerender({
@@ -3005,7 +3009,7 @@ describe('topic action query mutations', () => {
       await staleSubmitReply();
       await staleUploadReplyImage();
       await hook.result.current.actions.submitReply();
-      await hook.result.current.actions.uploadReplyImage();
+      await hook.result.current.actions.uploadReplyImageMarkup();
     });
 
     expect(ensureNodeImageApiKey).not.toHaveBeenCalled();
@@ -3207,8 +3211,12 @@ describe('topic action query mutations', () => {
     expect(fetcher).not.toHaveBeenCalled();
     await act(async () => hook.result.current.actions.editReply(reply));
     expect(hook.result.current.topicSession.state.replyContent).toBe('old');
-    await act(async () => hook.result.current.actions.uploadReplyImage());
-    expect(hook.result.current.topicSession.state.replyContent).toContain('upload://edit.png');
+    await act(async () => {
+      const markup = await hook.result.current.actions.uploadReplyImageMarkup();
+      expect(markup).toContain('upload://edit.png');
+      hook.result.current.topicSession.commands.composer.changeContent('edited reply ' + markup);
+    });
+
     await act(async () => hook.result.current.actions.submitReply());
     const requests = fetcher.mock.calls
       .map(([input, init]) => [init?.method, new URL(String(input)).pathname])
@@ -3271,7 +3279,7 @@ describe('topic action query mutations', () => {
       expect(hook.result.current.topicSession.state.replyComposerIntent.kind).toBe('edit');
       await act(async () => hook.result.current.topicSession.commands.composer.changeContent('private edit draft'));
       expect(hook.result.current.topicSession.state.replyContent).toBe('private edit draft');
-      await act(async () => hook.result.current.actions.uploadReplyImage());
+      await act(async () => hook.result.current.actions.uploadReplyImageMarkup());
       if (outcome === 'other session') {
         const sessions = projectTestAccountSessions(loggedInStates('linuxdo'));
         await hook.rerender({
@@ -3320,7 +3328,7 @@ describe('topic action query mutations', () => {
       await act(async () => hook.result.current.actions.editReply(reply));
       let upload!: Promise<string | undefined>;
       await act(async () => {
-        upload = hook.result.current.actions.uploadReplyImage();
+        upload = hook.result.current.actions.uploadReplyImageMarkup();
       });
       await waitFor(() => expect(mockGetDocument).toHaveBeenCalledTimes(1));
       seedTopicCache(opening, [
@@ -3600,7 +3608,7 @@ describe('topic action query mutations', () => {
     });
     mockGetDocument.mockResolvedValueOnce({ canceled: true, assets: null });
     await act(async () => {
-      await hook.result.current.actions.uploadReplyImage();
+      await hook.result.current.actions.uploadReplyImageMarkup();
     });
     expect(mockGetDocument).toHaveBeenCalledTimes(allowed ? 1 : 0);
     await act(async () => {
@@ -3714,7 +3722,7 @@ describe('topic action query mutations', () => {
     });
     seedTopicCache(nodeSeekDetail, invalidation === 'missing' ? [] : [{ ...reply, canEdit: false }]);
     await act(async () => {
-      await hook.result.current.actions.uploadReplyImage();
+      await hook.result.current.actions.uploadReplyImageMarkup();
     });
 
     expect(ensureNodeImageApiKey).not.toHaveBeenCalled();
@@ -3751,7 +3759,7 @@ describe('topic action query mutations', () => {
     });
     let upload!: Promise<unknown>;
     await act(async () => {
-      upload = hook.result.current.actions.uploadReplyImage();
+      upload = hook.result.current.actions.uploadReplyImageMarkup();
       await Promise.resolve();
     });
     await waitFor(() => expect(ensureNodeImageApiKey).toHaveBeenCalledTimes(1));
@@ -4115,6 +4123,40 @@ describe('topic action query mutations', () => {
     }
   );
 
+  it.each(['reply', 'delete'] as const)(
+    'blocks a Yaohuo %s when managed cookies identify conflicting accounts',
+    async (action) => {
+      const topic = detailFor('yaohuo', { categoryId: '177' });
+      const reply = {
+        ...ownYaohuoReply,
+        canDelete: true,
+        deletePath: '/bbs/book_re_del.aspx?action=godel&siteid=1000&classid=177&reid=9&id=' + topic.id
+      };
+      const opening = { ...topic, replies: [reply], replyCount: 1 };
+      seedTopicCache(opening, [reply]);
+      const fetcher = jest.fn<typeof fetch>();
+      const notify = jest.fn();
+      jest.mocked(readManagedCookieHeader).mockResolvedValueOnce({
+        status: 'ok',
+        header: 'sidyaohuo=first-session; SIDYAOHUO=second-session'
+      });
+      jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => {
+        buttons?.find(({ text }) => text === '删除')?.onPress?.();
+      });
+      const hook = await renderActions({ fetcher, notify, topicDetail: opening, topicReplies: [reply] });
+      await act(() => hook.result.current.topicSession.commands.composer.changeContent('受保护的回复草稿'));
+      await act(async () => {
+        if (action === 'reply') await hook.result.current.actions.submitReply();
+        else await hook.result.current.actions.deleteReply(reply);
+      });
+      expect(readManagedCookieHeader).toHaveBeenCalledTimes(1);
+      expect(mockRunYaohuoAction).not.toHaveBeenCalled();
+      expect(fetcher).not.toHaveBeenCalled();
+      expect(notify).toHaveBeenCalledWith('妖火登录状态存在冲突，请重新检测登录状态');
+      expect(hook.result.current.topicSession.state.replyContent).toBe('受保护的回复草稿');
+    }
+  );
+
   it('reports a malformed Yaohuo delete link through the write diagnostic path without sending it', async () => {
     const events = captureDiagnosticEvents();
     const topic = detailFor('yaohuo');
@@ -4326,9 +4368,10 @@ describe('topic action query mutations', () => {
       bookmarkId: 987
     });
     expect(notify).toHaveBeenCalledWith('收藏已提交');
+    expect(readManagedCookieHeader).not.toHaveBeenCalled();
   });
 
-  it('marks Yaohuo favorite unknown when POST /bbs/Share.aspx?format=json dispatches without confirming favoriteId', async () => {
+  it('rechecks an unconfirmed Yaohuo favorite without sending another write', async () => {
     const fetcher = jest.fn<typeof fetch>(async (_input, init) => {
       prepareRequestToSend(init);
       return new Response('{}');
@@ -4347,7 +4390,10 @@ describe('topic action query mutations', () => {
     });
     const { detailKey } = seedTopicCache(yaohuoDetail);
     const notify = jest.fn();
-    const hook = await renderActions({ fetcher, notify, topicDetail: yaohuoDetail });
+    const getTopic = jest
+      .fn<ReadGateway['getTopic']>()
+      .mockResolvedValue(prepareTopicContent({ ...yaohuoDetail, bookmarked: true, bookmarkId: 987 }));
+    const hook = await renderActions({ fetcher, notify, topicDetail: yaohuoDetail, interactionReads: { getTopic } });
 
     await act(async () => {
       await hook.result.current.actions.favoriteOnYaohuoSite();
@@ -4356,6 +4402,14 @@ describe('topic action query mutations', () => {
     expect(fetcher).toHaveBeenCalledTimes(1);
     expect(notify).toHaveBeenCalledWith('收藏结果待核对。再次点击可读取原站状态。');
     expect(appQueryClient.getQueryData<TopicDetail>(detailKey)?.bookmarked).toBe(false);
+
+    await act(() => hook.result.current.actions.favoriteOnYaohuoSite());
+    expect(getTopic).toHaveBeenCalledTimes(1);
+    expect(getTopic).toHaveBeenCalledWith({ source: 'yaohuo', id: yaohuoDetail.id, topic: yaohuoDetail });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(mockRunYaohuoAction).toHaveBeenCalledTimes(1);
+    expect(appQueryClient.getQueryData<TopicDetail>(detailKey)).toMatchObject({ bookmarked: true, bookmarkId: 987 });
+    expect(notify).toHaveBeenCalledWith('已核对原站收藏状态');
   });
 
   it('cancels a Yaohuo favorite and clears the visible state', async () => {
@@ -4387,6 +4441,7 @@ describe('topic action query mutations', () => {
     expect(appQueryClient.getQueryData<TopicDetail>(detailKey)).toMatchObject({ bookmarked: false });
     expect(appQueryClient.getQueryData<TopicDetail>(detailKey)?.bookmarkId).toBeUndefined();
     expect(notify).toHaveBeenCalledWith('已取消收藏');
+    expect(readManagedCookieHeader).not.toHaveBeenCalled();
   });
 
   it('rolls back an unknown Yaohuo result without depending on its message', async () => {
@@ -4828,6 +4883,40 @@ describe('topic action query mutations', () => {
     expect(showYaohuoLogin).not.toHaveBeenCalled();
   });
 
+  it.each([false, true])('rechecks the Yaohuo account at dispatch when bookmarked is %s', async (bookmarked) => {
+    mockRunYaohuoAction.mockImplementationOnce(runYaohuoActionActual);
+    const queued = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const send = jest.fn();
+    let ticketCurrent = true;
+    const fetcher = jest.fn<typeof fetch>(async (_input, init) => {
+      queued.resolve();
+      await resume.promise;
+      prepareRequestToSend(init);
+      send();
+      return new Response('{}');
+    });
+    const topic = detailFor('yaohuo', { bookmarked, bookmarkId: bookmarked ? 987 : undefined, categoryId: '177' });
+    seedTopicCache(topic);
+    const hook = await renderActions({
+      topicDetail: topic,
+      fetcher,
+      isWritableSessionTicketCurrent: () => ticketCurrent
+    });
+    let action!: Promise<void>;
+    await act(async () => {
+      action = hook.result.current.actions.favoriteOnYaohuoSite();
+      await queued.promise;
+    });
+    ticketCurrent = false;
+    await act(async () => {
+      resume.resolve();
+      await action;
+    });
+    expect(send).not.toHaveBeenCalled();
+    expect(readManagedCookieHeader).not.toHaveBeenCalled();
+  });
+
   it.each(['identity', 'key-generation'] as const)(
     'blocks NodeImage transport when %s changes during file preparation',
     async (change) => {
@@ -4853,14 +4942,14 @@ describe('topic action query mutations', () => {
       });
       let pending!: Promise<unknown>;
       await act(async () => {
-        pending = hook.result.current.actions.uploadReplyImage();
+        pending = hook.result.current.actions.uploadReplyImageMarkup();
       });
       await waitFor(() => expect(mockUploadNodeSeekReplyImage).toHaveBeenCalledTimes(1));
       if (change === 'identity') ticketCurrent = false;
       else generation++;
       await act(async () => {
         prepared.resolve();
-        await pending;
+        await expect(pending).resolves.toBeUndefined();
       });
       expect(authenticatedFetcher).not.toHaveBeenCalled();
       expect(hook.result.current.topicSession.state.replyContent).toBe('');
@@ -4894,7 +4983,7 @@ describe('topic action query mutations', () => {
       });
       let pending!: Promise<unknown>;
       await act(async () => {
-        pending = hook.result.current.actions.uploadReplyImage();
+        pending = hook.result.current.actions.uploadReplyImageMarkup();
         await sent.promise;
       });
       const snapshot = Promise.withResolvers<void>();
@@ -4913,7 +5002,7 @@ describe('topic action query mutations', () => {
       await act(async () => {
         if (outcome === 'transport-error') receipt.reject(new Error('图片连接中断'));
         else receipt.resolve('https://nodeimage.com/late.png');
-        await pending;
+        await expect(pending).resolves.toBeUndefined();
       });
       await act(() => snapshot.resolve());
       expect(hook.result.current.topicSession.state.replyContent).toBe('');
@@ -4936,7 +5025,7 @@ describe('topic action query mutations', () => {
     const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
     let pending!: Promise<unknown>;
     await act(() => {
-      pending = hook.result.current.actions.uploadReplyImage();
+      pending = hook.result.current.actions.uploadReplyImageMarkup();
     });
     await waitFor(() => expect(alert.mock.calls[0]?.[0]).toBe('核对上次上传结果'));
     await act(() => hook.result.current.actions.cancelReplyUpload());
@@ -4994,14 +5083,14 @@ describe('topic action query mutations', () => {
     let pending!: Promise<unknown>;
 
     await act(async () => {
-      pending = hook.result.current.actions.uploadReplyImage();
+      pending = hook.result.current.actions.uploadReplyImageMarkup();
       await Promise.resolve();
     });
     await waitFor(() => expect(mockUploadNodeSeekReplyImage).toHaveBeenCalledTimes(1));
     generation += 1;
     await act(async () => {
       upload.resolve('https://nodeimage.com/late.png');
-      await pending;
+      await expect(pending).resolves.toBeUndefined();
     });
 
     expect(hook.result.current.topicSession.state.replyContent).toBe('existing draft');
@@ -5055,7 +5144,7 @@ describe('topic action query mutations', () => {
     let pending!: Promise<unknown>;
     try {
       await act(async () => {
-        pending = hook.result.current.actions.uploadReplyImage();
+        pending = hook.result.current.actions.uploadReplyImageMarkup();
       });
       await waitFor(() => expect(mockGetDocument).toHaveBeenCalledTimes(1));
       focusManager.setFocused(false);
@@ -5075,9 +5164,8 @@ describe('topic action query mutations', () => {
         await pending;
       });
       expect(fetcher.mock.calls.map(([, init]) => init?.method)).toEqual(['OPTIONS', 'POST']);
-      expect(hook.result.current.topicSession.state.replyContent).toContain(
-        '[img]https://images.example.com/photo.png[/img]'
-      );
+      await expect(pending).resolves.toBe('[img]https://images.example.com/photo.png[/img]');
+      expect(hook.result.current.topicSession.state.replyContent).toBe('');
     } finally {
       focusManager.setFocused(undefined);
     }
@@ -5111,7 +5199,7 @@ describe('topic action query mutations', () => {
       const hook = await renderActions({ topicDetail: topic, fetcher, isWritableSessionTicketCurrent: () => current });
       let pending!: Promise<unknown>;
       await act(async () => {
-        pending = hook.result.current.actions.uploadReplyImage();
+        pending = hook.result.current.actions.uploadReplyImageMarkup();
       });
       await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
       await waitFor(() => expect(hook.result.current.actions.replyImageUploading).toBe(true));
@@ -5122,9 +5210,10 @@ describe('topic action query mutations', () => {
       });
       expect(transport).toHaveBeenCalledTimes(owner === 'current' ? 1 : 0);
       await waitFor(() => expect(hook.result.current.actions.replyImageUploading).toBe(false));
-      expect(hook.result.current.topicSession.state.replyContent.includes('https://images.example.com/photo.png')).toBe(
-        owner === 'current'
+      await expect(pending).resolves.toBe(
+        owner === 'current' ? '[img]https://images.example.com/photo.png[/img]' : undefined
       );
+      expect(hook.result.current.topicSession.state.replyContent).toBe('');
     }
   );
 
@@ -5145,7 +5234,7 @@ describe('topic action query mutations', () => {
     const hook = await renderActions({ topicDetail: topic, fetcher, notify, onSessionExpired });
     await act(async () => hook.result.current.topicSession.commands.composer.changeContent('保留原稿'));
     await act(async () => {
-      await hook.result.current.actions.uploadReplyImage();
+      await hook.result.current.actions.uploadReplyImageMarkup();
     });
     expect(fetcher.mock.calls.map(([, init]) => init?.method)).toEqual(['OPTIONS', 'POST']);
     expect(onSessionExpired).not.toHaveBeenCalled();
@@ -5176,7 +5265,7 @@ describe('topic action query mutations', () => {
     });
 
     await act(async () => {
-      await hook.result.current.actions.uploadReplyImage();
+      await hook.result.current.actions.uploadReplyImageMarkup();
     });
 
     expect(mockGetDocument).toHaveBeenCalledTimes(1);
@@ -5221,7 +5310,7 @@ describe('topic action query mutations', () => {
         showLinuxDoVerification,
         isRouteFocused: () => focused
       });
-      await act(() => hook.result.current.actions.uploadReplyImage());
+      await act(() => hook.result.current.actions.uploadReplyImageMarkup());
       expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
       if (kind === 'rejected') expect(notify).toHaveBeenCalledWith('该文件类型不允许上传');
       if (kind === 'challenge') expect(showLinuxDoVerification).toHaveBeenCalledTimes(1);
@@ -5262,7 +5351,7 @@ describe('topic action query mutations', () => {
 
       let pending!: Promise<unknown>;
       await act(async () => {
-        pending = hook.result.current.actions.uploadReplyImage();
+        pending = hook.result.current.actions.uploadReplyImageMarkup();
         await sent.promise;
       });
       focused = false;
@@ -5302,7 +5391,7 @@ describe('topic action query mutations', () => {
       ensureNodeImageApiKey: async () => 'key',
       notify
     });
-    await act(() => hook.result.current.actions.uploadReplyImage());
+    await act(() => hook.result.current.actions.uploadReplyImageMarkup());
     expect(notify).toHaveBeenCalledWith('图片已插入');
     expect(hook.result.current.actions.replyUploadUncertain).toBe(false);
   });
@@ -5314,7 +5403,7 @@ describe('topic action query mutations', () => {
     const hook = await renderActions({ ensureNodeImageApiKey, notify });
     await act(async () => {
       hook.result.current.topicSession.commands.composer.changeContent('existing draft');
-      await hook.result.current.actions.uploadReplyImage();
+      await hook.result.current.actions.uploadReplyImageMarkup();
     });
 
     expect(ensureNodeImageApiKey).toHaveBeenCalledTimes(1);
@@ -5332,7 +5421,7 @@ describe('topic action query mutations', () => {
     mockCurrentNodeImageGeneration.mockReturnValue(5);
     mockUploadNodeSeekReplyImage.mockImplementationOnce(
       jest.requireActual<typeof import('@/sources/nodeimage/upload')>('@/sources/nodeimage/upload')
-        .uploadNodeSeekReplyImageWithApiKey
+        .uploadNodeSeekReplyImage
     );
     mockGetDocument.mockResolvedValueOnce({
       canceled: false,
@@ -5380,7 +5469,7 @@ describe('topic action query mutations', () => {
     expect(notify).not.toHaveBeenCalledWith('图片已插入');
   });
 
-  it('releases image-upload busy state after inserting Markdown', async () => {
+  it('releases image-upload busy state after returning Markdown to the editor', async () => {
     const upload = Promise.withResolvers<Record<string, unknown>>();
     mockRunLinuxDoAction.mockImplementationOnce(async () => upload.promise);
     mockGetDocument.mockResolvedValueOnce({
@@ -5389,11 +5478,20 @@ describe('topic action query mutations', () => {
     });
     const linuxDoDetail = detailFor('linuxdo', { canCreatePost: true, polls: [] });
     seedTopicCache(linuxDoDetail);
+    const receiptKey = forumWriteReceiptKeys.uploadUncertain('linuxdo', {
+      identityKey: 'linuxdo:123',
+      sessionEpoch: 0,
+      targetKey: `topic-reply:linuxdo:${linuxDoDetail.id}`
+    });
+    appQueryClient.setQueryData(receiptKey, true);
+    const alert = jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => {
+      buttons?.find((button) => button.text === '已核对，重新上传')?.onPress?.();
+    });
     const hook = await renderActions({ topicDetail: linuxDoDetail });
     let pending!: Promise<unknown>;
 
     await act(async () => {
-      pending = hook.result.current.actions.uploadReplyImage();
+      pending = hook.result.current.actions.uploadReplyImageMarkup();
       await Promise.resolve();
     });
     await waitFor(() => expect(mockRunLinuxDoAction).toHaveBeenCalledTimes(1));
@@ -5403,8 +5501,12 @@ describe('topic action query mutations', () => {
       await pending;
     });
 
-    expect(hook.result.current.topicSession.state.replyContent).toContain('upload://test.jpeg');
+    await expect(pending).resolves.toContain('upload://test.jpeg');
+    expect(hook.result.current.topicSession.state.replyContent).toBe('');
     expect(hook.result.current.actions.actionBusy).toBe(false);
+    expect(alert).toHaveBeenCalledTimes(1);
+    expect(appQueryClient.getQueryState(receiptKey)).toBeUndefined();
+    expect(hook.result.current.actions.replyUploadUncertain).toBe(false);
   });
 
   it.each([
@@ -7099,13 +7201,13 @@ describe('topic action query mutations', () => {
     const hook = await renderActions({ topicDetail: linuxDoDetail });
     let pending!: Promise<unknown>;
     await act(async () => {
-      pending = hook.result.current.actions.uploadReplyImage();
+      pending = hook.result.current.actions.uploadReplyImageMarkup();
       await Promise.resolve();
     });
     await waitFor(() => expect(mockRunLinuxDoAction).toHaveBeenCalledTimes(1));
 
     await act(async () => {
-      await expect(hook.result.current.actions.uploadReplyImage()).resolves.toBeUndefined();
+      await expect(hook.result.current.actions.uploadReplyImageMarkup()).resolves.toBeUndefined();
     });
     expect(events).toContainEqual(
       expect.objectContaining({
@@ -7142,7 +7244,7 @@ describe('topic action query mutations', () => {
     });
 
     await act(async () => {
-      await expect(hook.result.current.actions.uploadReplyImage()).resolves.toBeUndefined();
+      await expect(hook.result.current.actions.uploadReplyImageMarkup()).resolves.toBeUndefined();
     });
 
     expect(notify).toHaveBeenCalledTimes(1);
@@ -7305,17 +7407,17 @@ describe('topic action query mutations', () => {
     seedTopicCache(topic);
     const hook = await renderActions({ topicDetail: topic, fetcher, notify });
 
-    await act(() => hook.result.current.actions.uploadReplyImage());
+    await act(() => hook.result.current.actions.uploadReplyImageMarkup());
     expect(uploadPosts).toBe(1);
     expect(hook.result.current.actions.replyUploadUncertain).toBe(true);
 
-    await act(() => hook.result.current.actions.uploadReplyImage());
+    await act(() => hook.result.current.actions.uploadReplyImageMarkup());
     expect(alert).toHaveBeenCalledTimes(1);
     expect(uploadPosts).toBe(2);
     expect(notify).toHaveBeenCalledWith('该文件类型不允许上传');
     expect(hook.result.current.actions.replyUploadUncertain).toBe(true);
 
-    await act(() => hook.result.current.actions.uploadReplyImage());
+    await act(() => hook.result.current.actions.uploadReplyImageMarkup());
     expect(alert).toHaveBeenCalledTimes(2);
     expect(uploadPosts).toBe(2);
   });

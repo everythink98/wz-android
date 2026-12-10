@@ -49,7 +49,7 @@ export type NetworkMode = 'system' | 'proxy';
 
 export type NetworkProxyApplyStatus = 'loading' | 'disabled' | 'applying' | 'applied' | 'failed';
 
-export type NetworkProxyStatus = {
+type NetworkProxyStatus = {
   ok: boolean;
   port?: number;
   message?: string;

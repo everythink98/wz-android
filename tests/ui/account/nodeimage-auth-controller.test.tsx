@@ -10,7 +10,7 @@ jest.mock('@/platform/android/secureRandom', () => ({
   nativeSecureRandomHex: jest.fn(async () => 'a'.repeat(32))
 }));
 
-jest.mock('@/sources/nodeimage/credentials', () => ({
+jest.mock('@/platform/storage/nodeImageCredentials', () => ({
   beginNodeImageApiKeyAuthorization: jest.fn(() => 3),
   clearNodeImageApiKey: jest.fn(async () => true),
   currentNodeImageApiKeyGeneration: jest.fn(() => 3),
@@ -21,7 +21,7 @@ jest.mock('@/sources/nodeimage/credentials', () => ({
 }));
 
 import { useNodeImageAuthController } from '@/features/account/useNodeImageAuthController';
-import * as nodeImageCredentials from '@/sources/nodeimage/credentials';
+import * as nodeImageCredentials from '@/platform/storage/nodeImageCredentials';
 
 function nodeSeekSession() {
   return {
@@ -125,7 +125,7 @@ function useRealNodeImageCredentials(
     pauseWriteMatching?: string;
   } = {}
 ) {
-  const actual = jest.requireActual<typeof nodeImageCredentials>('@/sources/nodeimage/credentials');
+  const actual = jest.requireActual<typeof nodeImageCredentials>('@/platform/storage/nodeImageCredentials');
   const storageKey = actual.NODEIMAGE_API_KEY_STORAGE_KEY;
   const values = new Map<string, string>(options.initialValue ? [[storageKey, options.initialValue]] : []);
   const writeStarted = Promise.withResolvers<void>();
@@ -323,7 +323,8 @@ describe('NodeImage auth controller', () => {
     jest
       .mocked(nodeImageCredentials.nodeImageApiKeyUseStatus)
       .mockImplementation(
-        jest.requireActual<typeof nodeImageCredentials>('@/sources/nodeimage/credentials').nodeImageApiKeyUseStatus
+        jest.requireActual<typeof nodeImageCredentials>('@/platform/storage/nodeImageCredentials')
+          .nodeImageApiKeyUseStatus
       );
     const { hook, setRuntime } = await createControllerHarness();
     setRuntime({ authSurfaceOpen: false, identityKey: 'nodeseek:57', sessionEpoch: 6 });

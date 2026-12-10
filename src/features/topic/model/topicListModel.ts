@@ -1,7 +1,7 @@
 import type { QuotedPostReference, Reply, Source } from '@/domain/forum/models';
 import type { CompiledForumContentRow } from '@/domain/forum/topicContentSplit';
 import type { TopicContentItem } from './topicOpeningPresentation';
-import type { TopicReplyListItem } from './replyListModel';
+import { getReplyKey, type TopicReplyListItem } from './replyListModel';
 import type { TopicSelectionItem } from '../selection/TopicSelectionSurface';
 import { stableTextHash } from './contentIdentity';
 import { stripHtml } from '@/domain/forum/text';
@@ -16,6 +16,17 @@ export type TopicListItem =
   | { type: 'topicQuoteContent'; key: string; content: TopicContentItem; instanceKey: string; source: Source }
   | { type: 'topicAcceptedAnswer'; key: string; content: TopicContentItem[]; preview: boolean }
   | { type: 'topicPostlude'; key: string };
+
+export function topicListContentScope(item: TopicListItem, purpose: 'body' | 'media' = 'body') {
+  if (item.type === 'topicQuoteSummary') return `topic-quote:${item.content.instanceKey}`;
+  if (item.type === 'topicQuoteContent') return `topic-quote:${item.instanceKey}`;
+  if (item.type === 'topicContent') return 'opening';
+  if (item.type === 'replyQuoteSummary') return purpose === 'media' ? `reply-quote:${item.key}` : '';
+  if (item.type === 'replyQuoteContent') return `reply-quote:${item.instanceKey}`;
+  if (item.type === 'replyContent') return `reply:${getReplyKey(item.reply)}:body`;
+  if (item.type === 'replySignatureContent') return `reply:${getReplyKey(item.reply)}:signature`;
+  return '';
+}
 
 export function topicListItemKey(item: TopicListItem) {
   return item.key;

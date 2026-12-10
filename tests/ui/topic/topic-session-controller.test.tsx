@@ -4830,16 +4830,17 @@ describe('topic query controller', () => {
     );
   });
 
-  it.each([false, true])(
-    'waits for explicit continuation of a NodeSeek location and drops a canceled search (%s)',
-    async (cancel) => {
+  it.each(['continue', 'cancel', 'replace'] as const)(
+    'waits for the current NodeSeek location to receive its own continuation (%s)',
+    async (action) => {
       const cursor = { topicId: firstTopic.id, commentId: 31, nextPage: 9, lastPage: 14, seedPage: 1 };
       const detail = { ...firstDetail, replyCount: 30, replies: [firstReply] };
       const getReplies = jest.fn<TestGetReplies>(async ({ position }) => {
+        const commentId = position.kind === 'target' ? (position.target.commentId ?? 31) : 31;
         if (position.kind === 'target' && !position.target.nodeSeekScan)
-          throw new NodeSeekReplySearchIncomplete(cursor);
+          throw new NodeSeekReplySearchIncomplete({ ...cursor, commentId });
         return {
-          items: [{ ...firstReply, commentId: 31, floor: 101 }],
+          items: [{ ...firstReply, commentId, floor: 101 }],
           currentPage: 11,
           currentOffset: 100,
           nextPage: null,
@@ -4860,6 +4861,30 @@ describe('topic query controller', () => {
         getReplies.mock.calls.filter(([args]) => args.position.kind === 'target').map(([args]) => args.position);
       expect(targets()).toHaveLength(1);
       const proceed = hook.result.current.controller.continueReplySearch!;
+      if (action === 'replace') {
+        let replacement: Promise<unknown> | undefined;
+        await act(async () => {
+          replacement = hook.result.current.controller.locateReply({ commentId: 32 });
+        });
+        await waitFor(() => {
+          expect(hook.result.current.controller.continueReplySearch).toBeInstanceOf(Function);
+          expect(hook.result.current.controller.continueReplySearch).not.toBe(proceed);
+        });
+        await act(async () => {
+          proceed();
+          await pending;
+        });
+        expect(await pending).toBe('stale');
+        expect(targets()).toHaveLength(2);
+        await act(async () => {
+          hook.result.current.controller.continueReplySearch!();
+          await replacement;
+        });
+        expect(await replacement).toBe('completed');
+        expect(targets()[2]).toMatchObject({ target: { commentId: 32, nodeSeekScan: { ...cursor, commentId: 32 } } });
+        return;
+      }
+      const cancel = action === 'cancel';
       await act(async () => {
         if (cancel) hook.result.current.controller.cancelReplyLocation();
         proceed();

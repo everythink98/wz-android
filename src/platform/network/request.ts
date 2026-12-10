@@ -100,7 +100,7 @@ export function prepareRequestToSend(init?: RequestInit): RequestInit | undefine
   return beforeSend || dispatchState || hasUploadTransport ? transportInit : init;
 }
 
-export type PreparedDeferredRequest = {
+type PreparedDeferredRequest = {
   init: RequestInit | undefined;
   commitBeforeSend: () => void;
 };
@@ -216,7 +216,7 @@ type RequestInitWithTimeout = RequestInit & {
   [REQUEST_BODY_CLEANUP]?: (cleanup: () => void) => void;
 };
 
-export interface FetchWithTimeoutOptions {
+interface FetchWithTimeoutOptions {
   fetcher?: Fetcher;
   signal?: AbortSignal;
   timeoutMs?: number;

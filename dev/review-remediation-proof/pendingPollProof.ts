@@ -8,7 +8,7 @@ import {
   normalizePendingNodeSeekPoll
 } from '@/domain/forum/structuredComposer';
 import { saveNodeSeekPollJournalEntry } from '@/platform/persistence/nodeSeekPollJournal';
-import { materializePendingNodeSeekPolls } from '@/sources/nodeseek/pendingPolls';
+import { materializePendingNodeSeekPolls } from '@/sources/pendingNodeSeekPolls';
 
 export async function verifyPendingPollMaterialization(
   run: (name: string, task: () => Promise<void>, metrics?: Record<string, unknown>) => Promise<void>

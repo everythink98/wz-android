@@ -42,12 +42,7 @@ export function createLibraryStyles(theme: ReaderTheme, settings: ReaderStyleSet
       fontFamily: appFontFamily,
       ...textSizeStyle(fontSize(12), fontSize(17))
     },
-    replyAvatarText: {
-      color: theme.primary,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(fontSize(13)),
-      fontWeight: '700'
-    },
+
     toolbarRow: {
       alignItems: 'center',
       flexDirection: 'row',

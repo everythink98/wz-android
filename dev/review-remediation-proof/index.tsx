@@ -13,11 +13,8 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import type { FlashListRef } from '@shopify/flash-list';
 import WebView from 'react-native-webview';
 import { HTMLElement } from 'node-html-parser';
-import {
-  LINUXDO_BROWSER_FETCH_SCRIPT,
-  NODESEEK_BROWSER_FETCH_SCRIPT,
-  useHiddenBrowserFetchController
-} from '@/features/account/useHiddenBrowserFetchController';
+import { useHiddenBrowserFetchController } from '@/features/account/useHiddenBrowserFetchController';
+import { linuxDoBrowserDocument, nodeSeekBrowserDocument } from '@/sources/browserDocuments';
 import { useUserController } from '@/features/user/useUserController';
 import { useNotificationsRuntime } from '@/features/notifications/useNotificationsRuntime';
 import { appQueryClient } from '@/platform/query/serverState';
@@ -144,13 +141,7 @@ function BrowserProbe({
     completeLinuxDoBrowserFetch: observe,
     completeNodeSeekBrowserFetch: observe
   });
-  const script =
-    source === 'nodeseek'
-      ? NODESEEK_BROWSER_FETCH_SCRIPT.replaceAll('__NODESEEK_BROWSER_FETCH_ID__', '42').replaceAll(
-          '__NODESEEK_BROWSER_FETCH_OWNER__',
-          '"user"'
-        )
-      : LINUXDO_BROWSER_FETCH_SCRIPT.replaceAll('__LINUXDO_BROWSER_FETCH_ID__', '42');
+  const script = source === 'nodeseek' ? nodeSeekBrowserDocument(42, 'user') : linuxDoBrowserDocument(42);
   const escaped = body.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
   return (
     <WebView

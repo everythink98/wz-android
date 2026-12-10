@@ -1,4 +1,4 @@
-export type PolicyRun = {
+type PolicyRun = {
   readonly scope: string;
   readonly controller: AbortController;
   readonly busyDuringConfirmation: boolean;

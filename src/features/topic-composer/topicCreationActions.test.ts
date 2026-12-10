@@ -88,8 +88,7 @@ describe('创建主题附件边界', () => {
         context,
         fetcher,
         userAgent: 'fixture',
-        signal: new AbortController().signal,
-        ensureNodeImageApiKey: async () => null
+        signal: new AbortController().signal
       })
     ).rejects.toThrow('最终发布');
     expect(fetcher).not.toHaveBeenCalled();
@@ -138,8 +137,7 @@ describe('创建主题附件边界', () => {
         context: { source: 'yaohuo', categories: [], kinds: ['normal'], allowedFileExtensions: [] },
         fetcher,
         userAgent: 'fixture',
-        signal: new AbortController().signal,
-        ensureNodeImageApiKey: async () => null
+        signal: new AbortController().signal
       })
     ).resolves.toBe('[img]https://cdn.example.com/topic.png[/img]');
     expect(fetcher.mock.calls.map(([, init]) => init?.method)).toEqual(['OPTIONS', 'POST']);
@@ -176,8 +174,7 @@ describe('创建主题附件边界', () => {
         context,
         fetcher,
         userAgent: 'fixture',
-        signal: new AbortController().signal,
-        ensureNodeImageApiKey: async () => null
+        signal: new AbortController().signal
       })
     ).resolves.toBe('![old.heif](upload://saved-heif.heif)');
     expect(fetcher.mock.calls.map(([url, init]) => `${init?.method ?? 'GET'} ${url}`)).toEqual([
@@ -209,8 +206,7 @@ describe('创建主题附件边界', () => {
           context: heifContext,
           fetcher: uploadFetcher,
           userAgent: 'fixture',
-          signal: new AbortController().signal,
-          ensureNodeImageApiKey: async () => null
+          signal: new AbortController().signal
         })
       ).resolves.toBe('![prepared.heif](upload://prepared-heif.heif)');
       expect(uploadFetcher).toHaveBeenCalledTimes(2);
@@ -226,8 +222,7 @@ describe('创建主题附件边界', () => {
         context: { ...linuxdo, allowedExtensions: ['heif', 'jpg'] },
         fetcher: blockedFetcher,
         userAgent: 'fixture',
-        signal: new AbortController().signal,
-        ensureNodeImageApiKey: async () => null
+        signal: new AbortController().signal
       })
     ).rejects.toThrow('图片类型与文件内容不一致');
 
@@ -238,8 +233,7 @@ describe('创建主题附件边界', () => {
         context: { ...linuxdo, allowedExtensions: ['png', 'heif'] },
         fetcher: blockedFetcher,
         userAgent: 'fixture',
-        signal: new AbortController().signal,
-        ensureNodeImageApiKey: async () => null
+        signal: new AbortController().signal
       })
     ).rejects.toThrow('图片格式与文件名不一致');
 
@@ -250,8 +244,7 @@ describe('创建主题附件边界', () => {
         context: { ...linuxdo, allowedExtensions: ['heic'] },
         fetcher: blockedFetcher,
         userAgent: 'fixture',
-        signal: new AbortController().signal,
-        ensureNodeImageApiKey: async () => null
+        signal: new AbortController().signal
       })
     ).rejects.toThrow('文件类型');
 
@@ -263,8 +256,7 @@ describe('创建主题附件边界', () => {
         context: heifContext,
         fetcher: blockedFetcher,
         userAgent: 'fixture',
-        signal: new AbortController().signal,
-        ensureNodeImageApiKey: async () => null
+        signal: new AbortController().signal
       })
     ).rejects.toThrow('4.0 MiB');
     expect(blockedFetcher).not.toHaveBeenCalled();

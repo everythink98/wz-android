@@ -7,7 +7,6 @@ import {
   useCallback,
   useContext,
   useEffect,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -66,7 +65,7 @@ import { sourceLabel } from '@/domain/forum/presentation';
 import { isFeedFilterSource, isTopicCreationSource } from '@/domain/forum/sourceCatalog';
 import { NavigationBackdropTarget, NavigationGlass } from '@/ui/navigation/NavigationGlass';
 import { LoadingCover } from '@/ui/controls/ContentLoadingPlaceholder';
-import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
+import { useFeedListPaint } from './useFeedListPaint';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 
 const AUTO_LOAD_SCROLL_STEP = 80;
@@ -219,26 +218,13 @@ export const FeedScreen = memo(function FeedScreen({
   }, [initialContentTerminal, reportInitialContentReady]);
   const visibleFeedItems = useMemo(() => (allSourcesDisabled ? [] : feedItems), [allSourcesDisabled, feedItems]);
   const waitingForTopics = busy && visibleFeedItems.length === 0;
-  const sourceList = useMemo(() => ({ source: feedSource, mounted: false, painted: false }), [feedSource]);
-  const showList = !waitingForTopics || sourceList.mounted;
-  useLayoutEffect(() => {
-    if (showList) sourceList.mounted = true;
-  }, [showList, sourceList]);
-  const batch = useMemo(() => ({ sourceList, waitingForTopics }), [sourceList, waitingForTopics]);
-  const currentBatch = useCommittedRef(batch);
-  const [paintedBatch, setPaintedBatch] = useState<typeof batch>();
-  const showLoadingCover = waitingForTopics || (visibleFeedItems.length > 0 && paintedBatch !== batch);
-  const onFeedListLoad = useCallback(() => {
-    if (currentBatch.current.sourceList !== sourceList) return;
-    sourceList.painted = true;
-    if (currentBatch.current === batch) setPaintedBatch(batch);
-    handleInitialListLoad();
-  }, [batch, currentBatch, handleInitialListLoad, sourceList]);
-  const onFeedRowsLayout = useCallback(() => {
-    if (sourceList.painted && currentBatch.current === batch && listRef.current?.getLayout(0)?.isHeightMeasured) {
-      setPaintedBatch(batch);
-    }
-  }, [batch, currentBatch, listRef, sourceList]);
+  const { showList, showLoadingCover, onFeedListLoad, onFeedRowsLayout } = useFeedListPaint(
+    feedSource,
+    waitingForTopics,
+    visibleFeedItems.length,
+    listRef,
+    handleInitialListLoad
+  );
   const activeFeedSourceIndex = Math.max(
     0,
     enabledFeedSourceItems.findIndex((item) => item.value === feedSource)

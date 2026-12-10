@@ -18,7 +18,7 @@ import {
 } from '@/platform/network/request';
 import { sendUploadViaXhr } from '@/platform/network/uploadTransport';
 import { useNetworkProxyRuntime } from '@/platform/network/useNetworkProxyRuntime';
-import { withLinuxDoPresence } from '@/sources/linuxdo/presence';
+import { withLinuxDoPresence } from '@/sources/presenceTransport';
 import { uploadProofCases } from './cases.mjs';
 
 // Isolated Metro entry selected only by scripts/run-upload-transport-device-proof.mjs via

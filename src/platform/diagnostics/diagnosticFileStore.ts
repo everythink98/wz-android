@@ -17,7 +17,7 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const MAX_PENDING_BYTES = 128 * 1024;
 
-export type DiagnosticSessionStatus =
+type DiagnosticSessionStatus =
   | 'anonymous'
   | 'verified'
   | 'logged-in'

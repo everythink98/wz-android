@@ -1,7 +1,6 @@
 import { sameMediaSequence } from './mediaSequence';
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { getReplyKey } from '../model/replyListModel';
-import { topicListCompiledRow, type TopicListItem } from '../model/topicListModel';
+import { topicListCompiledRow, topicListContentScope, type TopicListItem } from '../model/topicListModel';
 
 type ViewableTopicListItem = {
   index?: number | null;
@@ -29,17 +28,6 @@ type ViewportItemMetadata = {
   regionsByIndex: ReadonlyMap<number, readonly string[]>;
 };
 
-function contentScope(item: TopicListItem) {
-  if (item.type === 'topicQuoteSummary') return `topic-quote:${item.content.instanceKey}`;
-  if (item.type === 'topicQuoteContent') return `topic-quote:${item.instanceKey}`;
-  if (item.type === 'topicContent') return 'opening';
-  if (item.type === 'replyQuoteSummary' || item.type === 'replyQuoteContent')
-    return `reply-quote:${item.key.split(':body:', 1)[0]}`;
-  if (item.type === 'replyContent') return `reply:${getReplyKey(item.reply)}:body`;
-  if (item.type === 'replySignatureContent') return `reply:${getReplyKey(item.reply)}:signature`;
-  return '';
-}
-
 function dynamicRegionIdentities(item: TopicListItem) {
   const identities: string[] = [];
   if (item.type === 'topicQuoteSummary' || item.type === 'topicQuoteContent') {
@@ -53,7 +41,7 @@ function dynamicRegionIdentities(item: TopicListItem) {
   }
 
   const row = topicListCompiledRow(item);
-  const scope = contentScope(item);
+  const scope = topicListContentScope(item, 'media');
   if (!row || !scope) return identities;
   if (row.type === 'disclosureHeader') {
     identities.push(`${scope}:disclosure:${row.disclosureKind}:${row.semanticId}`);

@@ -8,20 +8,10 @@ import {
   uploadTransportFromInit,
   withUploadTransport,
   type UploadProgressEvent,
-  type UploadProgressPhase,
   type UploadTransportOptions
 } from './request';
 
-export {
-  DEFAULT_UPLOAD_RESPONSE_TIMEOUT_MS,
-  DEFAULT_UPLOAD_STALL_TIMEOUT_MS,
-  UPLOAD_SINGLE_SHOT_HEADER,
-  uploadTransportFromInit,
-  withUploadTransport,
-  type UploadProgressEvent,
-  type UploadProgressPhase,
-  type UploadTransportOptions
-};
+export { UPLOAD_SINGLE_SHOT_HEADER, uploadTransportFromInit, withUploadTransport, type UploadProgressEvent };
 
 const XHR_HEADERS_RECEIVED = 2;
 const NULL_BODY_STATUSES = new Set([204, 205, 304]);
@@ -144,7 +134,7 @@ function abortXhrSafely(xhr: XMLHttpRequest) {
   }
 }
 
-export type UploadTransportHooks = {
+type UploadTransportHooks = {
   onBeforeSend?: () => void;
 };
 

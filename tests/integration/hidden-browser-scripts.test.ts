@@ -1,12 +1,10 @@
 // @vitest-environment jsdom
+import { NODESEEK_ACCOUNT_DOCUMENT_TIMEOUT_MS, NODESEEK_BROWSER_FETCH_TIMEOUT_MS } from '@/sources/browserFetchTiming';
 import type {} from 'vitest/jsdom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Linter } from 'eslint';
 import { JSDOM } from 'jsdom';
-import {
-  LINUXDO_BROWSER_FETCH_SCRIPT,
-  NODESEEK_BROWSER_FETCH_SCRIPT
-} from '@/features/account/useHiddenBrowserFetchController';
+import { linuxDoBrowserDocument, nodeSeekBrowserDocument } from '@/sources/browserDocuments';
 import {
   normalizePostData,
   parseRenderedNodeSeekTopicHtml,
@@ -23,8 +21,6 @@ import { loadLinuxDoTopicCreationContext } from '@/sources/linuxdo/topicCreation
 import {
   createBrowserFetchQueue,
   forumBrowserResponse,
-  NODESEEK_ACCOUNT_DOCUMENT_TIMEOUT_MS,
-  NODESEEK_BROWSER_FETCH_TIMEOUT_MS,
   type BrowserFetchQueueRequest
 } from '@/features/account/browserFetchQueue';
 import type { BrowserFetchOwner } from '@/platform/network/browserFetchIntent';
@@ -51,10 +47,7 @@ function runNodeSeekBrowserFetchScript(
   });
   const stop = vi.spyOn(window, 'stop').mockImplementation(() => undefined);
 
-  const script = NODESEEK_BROWSER_FETCH_SCRIPT.replace(
-    '__NODESEEK_BROWSER_FETCH_ID__',
-    String(bridge?.id ?? 7)
-  ).replace('__NODESEEK_BROWSER_FETCH_OWNER__', JSON.stringify(owner ?? null));
+  const script = nodeSeekBrowserDocument(bridge?.id ?? 7, owner);
   window.eval(script);
 
   return {
@@ -78,7 +71,7 @@ function runLinuxDoBrowserFetchScript(url: string, html: string, innerText?: str
     value: { postMessage }
   });
 
-  const script = LINUXDO_BROWSER_FETCH_SCRIPT.replace('__LINUXDO_BROWSER_FETCH_ID__', '9');
+  const script = linuxDoBrowserDocument(9);
   window.eval(script);
 
   return { postMessage, evaluateAgain: () => window.eval(script) };
@@ -108,10 +101,7 @@ describe('hidden browser fetch scripts', () => {
   const nodeSeekAccountScripts = [
     {
       type: 'nodeseek-browser-fetch',
-      script: NODESEEK_BROWSER_FETCH_SCRIPT.replace('__NODESEEK_BROWSER_FETCH_ID__', '7').replace(
-        '__NODESEEK_BROWSER_FETCH_OWNER__',
-        '"account"'
-      )
+      script: nodeSeekBrowserDocument(7, 'account')
     },
     { type: 'nodeseek-login', script: NODESEEK_LOGIN_PROBE_SCRIPT }
   ] as const;

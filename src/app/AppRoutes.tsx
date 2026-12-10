@@ -34,8 +34,8 @@ const getNotificationsRoute = () =>
   require('@/features/notifications/NotificationRoute')
     .NotificationsRoute as typeof import('@/features/notifications/NotificationRoute').NotificationsRoute;
 const getReadingSettingsRoute = () =>
-  require('@/features/more/MoreRoute')
-    .ReadingSettingsRoute as typeof import('@/features/more/MoreRoute').ReadingSettingsRoute;
+  require('@/features/more/ReadingSettingsRoute')
+    .ReadingSettingsRoute as typeof import('@/features/more/ReadingSettingsRoute').ReadingSettingsRoute;
 const getNetworkSettingsRoute = () =>
   require('@/features/more/NetworkSettingsRoute')
     .NetworkSettingsRoute as typeof import('@/features/more/NetworkSettingsRoute').NetworkSettingsRoute;
@@ -46,11 +46,11 @@ const getLinuxDoCreditRoute = () =>
   require('@/features/more/LinuxDoCreditRoute')
     .LinuxDoCreditRoute as typeof import('@/features/more/LinuxDoCreditRoute').LinuxDoCreditRoute;
 const getNotificationDetailRoute = () =>
-  require('@/features/notifications/NotificationRoute')
-    .NotificationDetailRoute as typeof import('@/features/notifications/NotificationRoute').NotificationDetailRoute;
+  require('@/features/notifications/NotificationDetailRoute')
+    .NotificationDetailRoute as typeof import('@/features/notifications/NotificationDetailRoute').NotificationDetailRoute;
 const getNotificationSettingsRoute = () =>
-  require('@/features/notifications/NotificationRoute')
-    .NotificationSettingsRoute as typeof import('@/features/notifications/NotificationRoute').NotificationSettingsRoute;
+  require('@/features/notifications/NotificationSettingsRoute')
+    .NotificationSettingsRoute as typeof import('@/features/notifications/NotificationSettingsRoute').NotificationSettingsRoute;
 
 type NavigatorProps = ComponentProps<typeof AppNavigator>;
 

@@ -1,6 +1,5 @@
 import { prepareBoundedUploadImage } from '@/platform/media/boundedUploadImage';
-import type { UploadImageAsset } from '@/platform/media/prepareUploadImage';
-import { MAX_REPLY_IMAGE_UPLOAD_BYTES } from '@/sources/imageUpload';
+import { MAX_REPLY_IMAGE_UPLOAD_BYTES, normalizeReplyImageAsset } from '@/sources/imageUpload';
 import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
 import { RequestCanceledError } from '@/platform/network/request';
 import { linuxDoUploadByteLimit, linuxDoUploadExtensions, loadLinuxDoComposerRules } from './pollCapabilities';
@@ -22,10 +21,11 @@ export async function loadLinuxDoUploadRules(
   return rules;
 }
 
-export function prepareLinuxDoUploadImage(
-  asset: UploadImageAsset,
+export async function prepareLinuxDoUploadImage(
+  asset: Parameters<typeof normalizeReplyImageAsset>[0],
   rules: Parameters<typeof prepareBoundedUploadImage>[1],
   signal?: AbortSignal
 ) {
-  return prepareBoundedUploadImage(asset, rules, Math.max(MAX_REPLY_IMAGE_UPLOAD_BYTES, rules.maxImageBytes), signal);
+  const maxInputBytes = Math.max(MAX_REPLY_IMAGE_UPLOAD_BYTES, rules.maxImageBytes);
+  return prepareBoundedUploadImage(normalizeReplyImageAsset(asset, maxInputBytes), rules, maxInputBytes, signal);
 }

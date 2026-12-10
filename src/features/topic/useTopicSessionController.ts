@@ -12,7 +12,6 @@ import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { createComposerDismissal } from '@/ui/sheets/composerDismissal';
 import { createReplySearchCache, filterRepliesByQuery } from './model/replySearch';
 import type { ReplyEditTarget, ReplyFilter, ReplyTarget } from './model/types';
-import { appendReplyImageMarkup } from '@/sources/imageUpload';
 import { filterRepliesWithImages } from './model/topicDerivedData';
 import type { Reply, ReplyOrder, Source, Topic, TopicDetail } from '@/domain/forum/models';
 import { userFromReply, userFromTopic } from '@/domain/forum/userNavigation';
@@ -325,13 +324,6 @@ export function useTopicSessionController({
     },
     [committedOwner, draftScope, owner, ownsDraft]
   );
-  const appendReplyMarkup = useCallback(
-    (markup: string, expectedRevision?: number) => {
-      if (expectedRevision !== undefined && expectedRevision !== replyDraftRevisionRef.current) return;
-      updateDraft((draft) => ({ ...draft, content: appendReplyImageMarkup(draft.content, markup) }));
-    },
-    [updateDraft]
-  );
   const changeReplyContent = useCallback(
     (content: string) => {
       updateDraft((draft) => (draft.content === content ? draft : { ...draft, content }));
@@ -385,7 +377,6 @@ export function useTopicSessionController({
 
   const composerCommands = useMemo(
     () => ({
-      appendMarkup: appendReplyMarkup,
       changeContent: changeReplyContent,
       changeSnapshot: changeReplySnapshot,
       changeFace: changeReplyFace,
@@ -402,7 +393,6 @@ export function useTopicSessionController({
       toggle: toggleReplyComposer
     }),
     [
-      appendReplyMarkup,
       changeReplyContent,
       changeReplySnapshot,
       changeReplyFace,

@@ -51,7 +51,7 @@ type ProxyApplyPhase =
   | { kind: 'applying'; operation: ProxyApplyOperation }
   | { kind: 'failed'; cause: 'storage' | 'damaged' | 'apply'; error: string };
 type ProxyApplyState = ProxyApplyPhase & { confirmed?: NetworkProxyState };
-export type NetworkProxyApplyState = ProxyApplyState;
+type NetworkProxyApplyState = ProxyApplyState;
 export type CurrentNetworkProxyStatus = {
   mode: NetworkMode;
   applyKind: NetworkProxyApplyState['kind'];

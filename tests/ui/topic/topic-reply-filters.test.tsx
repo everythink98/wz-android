@@ -2,6 +2,8 @@ import { nativeHostMocks } from '../nativeHostMocks';
 import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { inactivePostInteractionActions } from '../topicInteractionFixture';
+import { composerHostMessages } from '../composerHostMessages';
+import * as keyboardHandoff from '@/ui/hooks/useKeyboardHandoff';
 import { createStardustPayments } from '@/features/topic/actions/stardustPayments';
 import { projectTestAccountSessions, testAccountUser } from '../../helpers/accountSessions';
 import { act, fireEvent, render, waitFor, within } from '../render';
@@ -67,7 +69,7 @@ import { createDiscourseReadingRuntime } from '@/platform/query/discourseReading
 import { QueryClient } from '@tanstack/react-query';
 import type { ToggleTopicBodyQuoteOptions } from '@/domain/forum/quotedPosts';
 import type { DiscourseSource } from '@/domain/forum/sourceCatalog';
-import type { DiscourseEmojiUrlMap } from '@/sources/discourse/reactions';
+import type { DiscourseEmojiUrlMap } from '@/domain/forum/discourseReactions';
 import { ReaderStyleProvider } from '@/ui/theme/ReaderStyleProvider';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
@@ -356,7 +358,6 @@ jest.mock('expo-video', () => ({
   VideoView: () => null,
   useVideoPlayer: () => ({ pause: jest.fn(), play: jest.fn(), playing: false })
 }));
-jest.mock('react-native-webview', () => ({ WebView: () => null }));
 
 jest.mock('react-native-render-html', () => {
   const ReactModule = require('react') as typeof React;
@@ -875,6 +876,7 @@ function TopicFilterHarness({
   onVerifyNodeSeek = jest.fn(),
   onVerifyLinuxDo = jest.fn(),
   composerRouteFocused = active,
+  uploadReplyImageMarkup = async () => undefined,
   onVotePoll = jest.fn(),
   onDiscourseBookmark = jest.fn(),
   onToggleTopicBodyQuote = jest.fn(),
@@ -934,6 +936,7 @@ function TopicFilterHarness({
   onVerifyNodeSeek?: () => void;
   onVerifyLinuxDo?: () => void;
   composerRouteFocused?: boolean;
+  uploadReplyImageMarkup?: TopicActionsController['uploadReplyImageMarkup'];
   onVotePoll?: (poll: TopicPoll, optionIds: string[]) => void;
   onDiscourseBookmark?: () => void;
   onToggleTopicBodyQuote?: (options: ToggleTopicBodyQuoteOptions) => void;
@@ -1041,8 +1044,7 @@ function TopicFilterHarness({
     stardustPayer: 'nodeseek:fixture',
     stardustReadScope: null,
     submitReply: async () => undefined,
-    uploadReplyImage: async () => undefined,
-    uploadReplyImageMarkup: async () => undefined,
+    uploadReplyImageMarkup,
     useLinuxDoTemplate: async () => undefined,
     policySubmissions: {},
     setPolicyAcceptance: async () => undefined,
@@ -1598,6 +1600,66 @@ describe('Topic reply filters', () => {
       }
     }
   );
+
+  it('delivers uploaded Markdown from TopicScreen to the requesting reply editor', async () => {
+    const detail = { ...topic, source: 'nodeseek' as const };
+    const markdown = '![photo](https://example.invalid/photo.png)';
+    const upload = jest.fn(async () => markdown);
+    function Harness() {
+      const session = useTopicSessionController({ notify: () => undefined, topic: detail });
+      return (
+        <TopicFilterHarness
+          selectedTopic={detail}
+          topicDetail={detail}
+          sessionOverride={session}
+          canUseNodeSeekActions
+          uploadReplyImageMarkup={upload}
+        />
+      );
+    }
+    const screen = await render(<Harness />);
+    await fireEvent.press(screen.getByLabelText('写回复'));
+    const props = mockReplyComposerSheet.mock.lastCall?.[0];
+    if (!props?.visible) throw new Error('Reply editor did not open');
+    const { ReplyComposerSheet: ActualSheet } = jest.requireActual<
+      typeof import('@/features/topic/components/ReplyComposerSheet')
+    >('@/features/topic/components/ReplyComposerSheet');
+    const keyboard = jest.spyOn(keyboardHandoff, 'useKeyboardHandoff').mockReturnValue(async () => {});
+    try {
+      const sheet = await render(<ActualSheet {...props} />);
+      const editor = sheet.getByTestId('structured-composer-webview');
+      const message = (type: string, payload: object) =>
+        fireEvent(editor, 'message', { nativeEvent: { data: JSON.stringify({ type, payload }) } });
+      await fireEvent(editor, 'loadEnd');
+      await message('READY', { documentEpoch: 0, revision: 0 });
+      await message('REQUEST_HOST_ACTION', {
+        requestId: 'reply-photo',
+        action: 'upload-image',
+        data: { uploadId: 'photo', documentEpoch: 0 }
+      });
+      await waitFor(() =>
+        expect(composerHostMessages(sheet)).toContainEqual({
+          type: 'COMMAND',
+          payload: { name: 'begin-image-upload', uploadId: 'photo', documentEpoch: 0 }
+        })
+      );
+      await message('UPLOAD_COMMAND_RESULT', {
+        command: 'begin-image-upload',
+        uploadId: 'photo',
+        documentEpoch: 0,
+        accepted: true
+      });
+      await waitFor(() =>
+        expect(composerHostMessages(sheet)).toContainEqual({
+          type: 'COMMAND',
+          payload: { name: 'host-action-result', requestId: 'reply-photo', result: { markdown } }
+        })
+      );
+      expect(upload).toHaveBeenCalledTimes(1);
+    } finally {
+      keyboard.mockRestore();
+    }
+  });
 
   it('leaves keyboard avoidance to the reply editor after opening it from a still-focused search', async () => {
     const detail = { ...topic, source: 'nodeseek' as const };

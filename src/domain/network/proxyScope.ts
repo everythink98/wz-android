@@ -1,6 +1,6 @@
 import { sha256Hex } from './sha256';
 
-export type NetworkProxyScopeMode = 'system' | 'proxy';
+type NetworkProxyScopeMode = 'system' | 'proxy';
 
 export type NetworkProxyScopeProfile = {
   id?: string;

@@ -66,8 +66,8 @@ describe('login form adapters', () => {
   });
 
   it.each(siteCases)('fills $adapter.site with native input events and never submits', ({ adapter, html }) => {
-    const accountValue = 'a"b\\c</script>\u2028账号';
-    const passwordValue = "p'\\\\n</script>\u2029密码";
+    const accountValue = 'a"b\\c</script>&>\u2028账号';
+    const passwordValue = "p'\\\\n</script>&>\u2029密码";
     const page = createPage(adapter, html);
     const form = page.pageDocument.querySelector('form') as HTMLFormElement;
     const account = form.querySelector('input:not([type="password"])') as HTMLInputElement;

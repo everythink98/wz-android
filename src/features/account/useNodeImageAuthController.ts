@@ -24,7 +24,7 @@ import {
   type NodeImageAuthOwner,
   type NodeImageAuthPhase,
   type NodeImageAuthState
-} from '@/sources/nodeimage/authFlow';
+} from '@/sources/nodeImageAuthorization';
 import {
   beginNodeImageApiKeyAuthorization,
   clearNodeImageApiKey,
@@ -34,7 +34,7 @@ import {
   nodeImageApiKeyUseStatus,
   saveNodeImageApiKeyForGeneration,
   type NodeImageApiKeyCredential
-} from '@/sources/nodeimage/credentials';
+} from '@/platform/storage/nodeImageCredentials';
 import { nativeSecureRandomHex } from '@/platform/android/secureRandom';
 import type { AccountReconcileResult } from '@/domain/session/sessionContracts';
 import { siteSessionIdentityKey } from '@/domain/session/siteSessionState';

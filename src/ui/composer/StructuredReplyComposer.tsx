@@ -1,7 +1,7 @@
+import { useComposerHostActionBridge, type ComposerHostServices } from './useComposerHostActionBridge';
+import { useComposerBridgeSync } from './useComposerBridgeSync';
 import { createComposerWriteOperations } from './composerWriteOperations';
-import AsyncStorage from '@react-native-async-storage/async-storage';
-import { normalizeYaohuoEmoji, type YaohuoEmoji, type YaohuoMention } from '@/domain/forum/yaohuoUbbDocument';
-import { YAOHUO_FACE_ITEMS } from './expressionCatalogs';
+import { readComposerMode, saveComposerMode } from '@/platform/storage/composerPreferences';
 import { PortalHost } from '@gorhom/portal';
 import { AppState, Pressable, StyleSheet, Text, View, type ViewInstance } from 'react-native';
 import { focusManager } from '@tanstack/react-query';
@@ -20,7 +20,6 @@ import {
 } from 'react';
 import { WebView, type WebViewMessageEvent, type WebViewNavigation } from 'react-native-webview';
 import { ChevronDown, CodeXml, Maximize2, Minimize2, Redo2, TextCursorInput, Undo2, X } from 'lucide-react-native';
-import type { LinuxDoPollCapabilities } from '@/domain/forum/linuxDoPoll';
 import { composerMarkdownIsEmpty, isTopicReplyIntent } from '@/domain/forum/structuredComposer';
 import type {
   ComposerIntent,
@@ -34,7 +33,6 @@ import { recordUserInteraction } from '@/platform/network/userPresence';
 import {
   composerEditorMessageSchema,
   nextComposerRequestId,
-  MAX_COMPOSER_ACTION_ERROR_LENGTH,
   MAX_COMPOSER_EMOJI_COUNT,
   type ComposerHostMessage,
   type ComposerToolbarAction,
@@ -62,7 +60,6 @@ import {
 } from './composerDocumentLifecycle';
 import { createComposerHandoffs, type ComposerImageHandoff } from './composerHandoffs';
 
-type TemplateSummary = { id: string; title: string; content: string };
 type EmojiUrlMap = Record<string, string>;
 const EMPTY_EMOJI_URLS: EmojiUrlMap = {};
 type EditorDraft = Pick<ComposerSnapshot, 'markdown' | 'pendingNodeSeekPolls'>;
@@ -152,10 +149,6 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
   });
 }
 
-function modePreferenceKey(site: ComposerIntent['site']) {
-  return `wz:composer:mode:${site}`;
-}
-
 function isAppForeground(state = AppState.currentState) {
   return state !== 'background' && state !== 'inactive' && focusManager.isFocused();
 }
@@ -164,7 +157,7 @@ type RenderComposerAccessory = (state: { submitting: boolean; isSubmitting: () =
 
 export const StructuredReplyComposer = forwardRef<
   StructuredReplyComposerHandle,
-  {
+  ComposerHostServices & {
     actionBusy: boolean;
     awaitKeyboardSettled?: () => Promise<void>;
     closeLabel?: string;
@@ -193,9 +186,6 @@ export const StructuredReplyComposer = forwardRef<
     submitLabel?: string;
     title?: string;
     visible: boolean;
-    onLoadLinuxDoPollCapabilities?: () => Promise<LinuxDoPollCapabilities>;
-    onResolveLinuxDoUpload?: (shortUrl: string) => Promise<string>;
-    onLoadLinuxDoTemplates?: () => Promise<TemplateSummary[]>;
     onOpenChange?: (open: boolean) => void;
     onCloseWithConfirmedDraft?: () => void;
     onTogglePreview?: () => void;
@@ -211,11 +201,7 @@ export const StructuredReplyComposer = forwardRef<
     onSubmit?: (snapshot: ComposerSnapshot, settleSubmission: ComposerSubmissionSettlement) => unknown;
     onUploadImage?: (onPickerOpening?: () => void) => unknown;
     onUploadVideo?: (onPickerOpening?: () => void) => unknown;
-    onLoadYaohuoEmoji?: (category: string, signal?: AbortSignal) => Promise<YaohuoEmoji[]>;
-    onLoadYaohuoMentions?: (query: string, signal?: AbortSignal) => Promise<YaohuoMention[]>;
-    onSelectYaohuoFace?: (face: string) => void;
     pickerRoute?: { isFocused: () => boolean; addListener: (name: 'blur', callback: () => void) => () => void };
-    onUseLinuxDoTemplate?: (id: string) => Promise<void>;
   }
 >(
   (
@@ -366,7 +352,6 @@ export const StructuredReplyComposer = forwardRef<
     const imageHandoffPending = Boolean(uploadHandoff);
     const publishHandoffs = useCallback(() => setHandoffView(handoffs.snapshot), [handoffs]);
     const [panelLayout, setPanelLayout] = useState<'compact' | 'form' | 'expression'>('compact');
-    const panelRead = useRef<AbortController | null>(null);
     const expandedPanel = panelLayout === 'form';
     const expressionPanel = panelLayout === 'expression';
     const [toolbarState, setToolbarState] = useState<ComposerToolbarState | null>(null);
@@ -420,8 +405,6 @@ export const StructuredReplyComposer = forwardRef<
         acceptsDocumentCommands(),
       [acceptsDocumentCommands, currentIntentKey, currentReplyTarget, intentKey, replyTarget]
     );
-    const sentThemeRef = useRef(editorTheme);
-    const sentDiscourseEmojiRef = useRef<readonly { name: string; url: string }[] | null>(null);
     const wasVisibleRef = useRef(visible);
     const readyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const initializationTraceRef = useRef<DiagnosticTrace | null>(null);
@@ -437,9 +420,6 @@ export const StructuredReplyComposer = forwardRef<
     );
     const memberId =
       intent.site === 'nodeseek' && nodeSeekMemberId && /^\d+$/.test(nodeSeekMemberId) ? nodeSeekMemberId : null;
-    const sentNodeSeekMemberRef = useRef(memberId);
-    const activeYaohuoFace = yaohuoReply ? (yaohuoFace ?? '') : '';
-    const sentYaohuoFaceRef = useRef(activeYaohuoFace);
     const initPayload = useMemo(
       () => ({
         site: intent.site,
@@ -508,16 +488,26 @@ export const StructuredReplyComposer = forwardRef<
       },
       [currentIntentKey]
     );
-    const syncNodeSeekMember = useCallback(() => {
-      if (intent.site !== 'nodeseek' || sentNodeSeekMemberRef.current === memberId) return;
-      sentNodeSeekMemberRef.current = memberId;
-      send({ type: 'SET_NODESEEK_MEMBER', payload: { documentEpoch: documentEpochRef.current, memberId } });
-    }, [intent.site, memberId, send]);
-    const syncYaohuoFace = useCallback(() => {
-      if (!yaohuoReply || sentYaohuoFaceRef.current === activeYaohuoFace) return;
-      sentYaohuoFaceRef.current = activeYaohuoFace;
-      send({ type: 'SET_YAOHUO_FACE', payload: { documentEpoch: documentEpochRef.current, face: activeYaohuoFace } });
-    }, [activeYaohuoFace, send, yaohuoReply]);
+    const { beginHostAction, cancelPanelRead } = useComposerHostActionBridge({
+      documentEpochRef,
+      mountedRef: mounted,
+      uploadAvailableRef: uploadAvailable,
+      send,
+      site: intent.site,
+      onLoadLinuxDoPollCapabilities,
+      onResolveLinuxDoUpload,
+      onLoadLinuxDoTemplates,
+      onLoadYaohuoEmoji,
+      onLoadYaohuoMentions,
+      onSelectYaohuoFace,
+      onUseLinuxDoTemplate
+    });
+    const { acknowledgeInit, syncDocumentProps } = useComposerBridgeSync({
+      send,
+      acceptsDocumentCommands,
+      documentEpochRef,
+      payload: initPayload
+    });
     useEffect(() => {
       if (!inlineUpload || !ready || !visible || !uploadProgress || !uploadId) return;
       send({
@@ -572,10 +562,10 @@ export const StructuredReplyComposer = forwardRef<
       [cancelUploadCommand, handoffs, writes]
     );
     const invalidatePanelHandoff = useCallback(() => {
-      panelRead.current?.abort();
+      cancelPanelRead();
       handoffs.invalidatePanel();
       publishHandoffs();
-    }, [handoffs, publishHandoffs]);
+    }, [cancelPanelRead, handoffs, publishHandoffs]);
 
     useLayoutEffect(() => {
       if (!canPrepareImageHandoff && !(canKeepImageHandoff && handoffs.imagePickerOpen))
@@ -678,6 +668,12 @@ export const StructuredReplyComposer = forwardRef<
         restoring?.intentKey === intentKey && restoring.content === content
           ? restoring.draft
           : { markdown: content, pendingNodeSeekPolls: initPayload.pendingNodeSeekPolls };
+      acknowledgeInit(initPayload);
+      initKeyRef.current = intentKey;
+      lastConfirmedDraft.current = draft;
+      lastExternalSentRef.current = draft.markdown;
+      lastContentPropRef.current = content;
+      lastRevisionRef.current = 0;
       send({
         type: 'INIT',
         payload: {
@@ -687,20 +683,11 @@ export const StructuredReplyComposer = forwardRef<
           documentEpoch: documentEpochRef.current
         }
       });
-      sentThemeRef.current = initPayload.theme;
-      sentNodeSeekMemberRef.current = initPayload.nodeSeekMemberId ?? null;
-      sentYaohuoFaceRef.current = yaohuoReply ? (initPayload.yaohuoFace ?? '') : '';
-      sentDiscourseEmojiRef.current = discourseEmoji;
-      initKeyRef.current = intentKey;
-      lastConfirmedDraft.current = draft;
-      lastExternalSentRef.current = draft.markdown;
-      lastContentPropRef.current = content;
-      lastRevisionRef.current = 0;
     }, [
       cancelUploadCommand,
       clearReadyTimer,
       content,
-      discourseEmoji,
+      acknowledgeInit,
       documentLifecycle,
       initPayload,
       intentKey,
@@ -709,8 +696,7 @@ export const StructuredReplyComposer = forwardRef<
       send,
       transitionDocument,
       watchInitialization,
-      writes,
-      yaohuoReply
+      writes
     ]);
 
     useEffect(() => {
@@ -722,7 +708,7 @@ export const StructuredReplyComposer = forwardRef<
         return;
       }
       transitionDocument('mode-loading');
-      void AsyncStorage.getItem(modePreferenceKey(intent.site))
+      void readComposerMode(intent.site)
         .catch((error: unknown) => {
           recordDiagnosticError('webview', 'composer-error', error, { site: intent.site });
           return null;
@@ -756,24 +742,8 @@ export const StructuredReplyComposer = forwardRef<
     }, [ready, replacementDocument, sendInit]);
 
     useEffect(() => {
-      if (ready && !documentLifecycle.initializing) syncNodeSeekMember();
-    }, [documentLifecycle, ready, syncNodeSeekMember]);
-
-    useEffect(() => {
-      if (ready && acceptsDocumentCommands()) syncYaohuoFace();
-    }, [acceptsDocumentCommands, ready, syncYaohuoFace]);
-
-    useEffect(() => {
-      if (!ready || sentThemeRef.current === editorTheme) return;
-      sentThemeRef.current = editorTheme;
-      send({ type: 'SET_THEME', payload: editorTheme });
-    }, [editorTheme, ready, send]);
-
-    useEffect(() => {
-      if (!ready || intent.site !== 'linuxdo' || sentDiscourseEmojiRef.current === discourseEmoji) return;
-      sentDiscourseEmojiRef.current = discourseEmoji;
-      send({ type: 'COMMAND', payload: { name: 'set-discourse-emoji', discourseEmoji } });
-    }, [discourseEmoji, intent.site, ready, send]);
+      if (ready) syncDocumentProps();
+    }, [ready, syncDocumentProps]);
 
     useEffect(() => {
       if (!ready || content === lastContentPropRef.current) return;
@@ -999,7 +969,7 @@ export const StructuredReplyComposer = forwardRef<
 
     useEffect(
       () => () => {
-        panelRead.current?.abort();
+        cancelPanelRead();
         writes.cancelSubmission();
         cancelUploadCommand();
         clearReadyTimer();
@@ -1009,7 +979,7 @@ export const StructuredReplyComposer = forwardRef<
         rejectSnapshots('编辑器已关闭', 'canceled');
         send({ type: 'DESTROY' });
       },
-      [cancelUploadCommand, clearReadyTimer, rejectSnapshots, send, writes]
+      [cancelPanelRead, cancelUploadCommand, clearReadyTimer, rejectSnapshots, send, writes]
     );
 
     const discardDocumentOperations = (reason: 'renderer_gone' | 'superseded') => {
@@ -1123,7 +1093,7 @@ export const StructuredReplyComposer = forwardRef<
           return;
         }
         if (message.type === 'PANEL_CHANGED') {
-          if (!message.payload.open) panelRead.current?.abort();
+          if (!message.payload.open) cancelPanelRead();
           onPanelChange?.(message.payload.open);
           const layout = message.payload.open ? (message.payload.layout ?? 'compact') : 'compact';
           const expanded = layout === 'form';
@@ -1150,8 +1120,7 @@ export const StructuredReplyComposer = forwardRef<
         }
         if (message.type === 'READY') {
           transitionDocument('ready');
-          syncNodeSeekMember();
-          syncYaohuoFace();
+          syncDocumentProps();
           if (initializationTraceRef.current)
             finishDiagnosticTrace(initializationTraceRef.current, 'success', { state: 'ready' });
           initializationTraceRef.current = null;
@@ -1181,7 +1150,7 @@ export const StructuredReplyComposer = forwardRef<
           );
           if (modePreferenceRef.current !== message.payload.mode) {
             modePreferenceRef.current = message.payload.mode;
-            void AsyncStorage.setItem(modePreferenceKey(intent.site), message.payload.mode).catch((error: unknown) =>
+            void saveComposerMode(intent.site, message.payload.mode).catch((error: unknown) =>
               recordDiagnosticError('webview', 'composer-error', error, { site: intent.site })
             );
           }
@@ -1228,39 +1197,11 @@ export const StructuredReplyComposer = forwardRef<
         }
         if (message.type === 'REQUEST_HOST_ACTION') {
           const { action, data } = message.payload;
-          const legacyEpoch =
-            action === 'prepare-panel' || action === 'upload-image' || action === 'upload-video'
-              ? (data as { documentEpoch?: unknown } | undefined)?.documentEpoch
-              : undefined;
-          const requestEpoch = message.payload.documentEpoch ?? legacyEpoch ?? 0;
-          if (requestEpoch !== documentEpochRef.current) return;
-          const localEmoji = action === 'load-yaohuo-emoji' && data === 'recent';
-          const read =
-            !localEmoji && (action === 'load-yaohuo-emoji' || action === 'load-yaohuo-mentions')
-              ? new AbortController()
-              : null;
-          if (read) {
-            panelRead.current?.abort();
-            panelRead.current = read;
-          }
+          const request = beginHostAction(message.payload);
+          if (!request) return;
+          const { epoch: requestEpoch, reply } = request;
           let imageRequest: ComposerImageHandoff | undefined;
           let panelRequest: object | undefined;
-          const reply = (result?: unknown, actionError?: string) => {
-            if (requestEpoch !== documentEpochRef.current || !mounted.current) return;
-            if (read?.signal.aborted) {
-              result = undefined;
-              actionError = '面板已关闭';
-            }
-            send({
-              type: 'COMMAND',
-              payload: {
-                name: 'host-action-result',
-                requestId: message.payload.requestId,
-                ...(result === undefined ? {} : { result }),
-                ...(actionError ? { error: actionError.slice(0, MAX_COMPOSER_ACTION_ERROR_LENGTH) } : {})
-              }
-            });
-          };
           void (async () => {
             try {
               if (
@@ -1374,76 +1315,8 @@ export const StructuredReplyComposer = forwardRef<
                 )
                   onCancelUpload?.();
                 reply();
-              } else if (action === 'load-yaohuo-emoji' || action === 'remember-yaohuo-emoji') {
-                if (intent.site !== 'yaohuo' || (!localEmoji && !uploadAvailable.current))
-                  throw new Error('表情面板已关闭');
-                const key = 'wz:composer:yaohuo-recent-emoji';
-                const readRecent = async () => {
-                  const saved = await AsyncStorage.getItem(key);
-                  if (!saved) return [];
-                  try {
-                    const items: unknown = JSON.parse(saved);
-                    return Array.isArray(items)
-                      ? items.slice(0, 24).flatMap((item) => {
-                          const emoji = normalizeYaohuoEmoji(item);
-                          return emoji ? [emoji] : [];
-                        })
-                      : [];
-                  } catch {
-                    return [];
-                  }
-                };
-                if (action === 'remember-yaohuo-emoji') {
-                  const emoji = normalizeYaohuoEmoji(data);
-                  if (!emoji) throw new Error('表情无效');
-                  const recent = await readRecent();
-                  if (requestEpoch !== documentEpochRef.current) return;
-                  await AsyncStorage.setItem(
-                    key,
-                    JSON.stringify([emoji, ...recent.filter((item) => item.urls[0] !== emoji.urls[0])].slice(0, 24))
-                  );
-                  reply();
-                } else if (localEmoji) reply(await readRecent());
-                else if (typeof data === 'string' && onLoadYaohuoEmoji)
-                  reply(await onLoadYaohuoEmoji(data, read?.signal));
-                else throw new Error('表情分类无效');
-              } else if (action === 'load-yaohuo-mentions') {
-                if (
-                  intent.site !== 'yaohuo' ||
-                  !onLoadYaohuoMentions ||
-                  !uploadAvailable.current ||
-                  typeof data !== 'string'
-                )
-                  throw new Error('当前入口不支持提及用户');
-                reply(await onLoadYaohuoMentions(data.slice(0, 20), read?.signal));
-              } else if (action === 'select-yaohuo-face') {
-                if (
-                  intent.site !== 'yaohuo' ||
-                  !onSelectYaohuoFace ||
-                  !uploadAvailable.current ||
-                  !YAOHUO_FACE_ITEMS.some((item) => item.value === data)
-                )
-                  throw new Error('经典表情无效');
-                onSelectYaohuoFace(data as string);
-                reply();
-              } else if (message.payload.action === 'resolve-linuxdo-upload') {
-                if (intent.site !== 'linuxdo' || !onResolveLinuxDoUpload) throw new Error('当前入口不支持图片地址解析');
-                const shortUrl = (message.payload.data as { shortUrl?: unknown } | undefined)?.shortUrl;
-                if (typeof shortUrl !== 'string') throw new Error('图片短地址不正确');
-                reply({ url: await onResolveLinuxDoUpload(shortUrl) });
-              } else if (message.payload.action === 'load-linuxdo-templates') {
-                if (!onLoadLinuxDoTemplates) throw new Error('当前入口不支持动态模板');
-                reply({ templates: await onLoadLinuxDoTemplates() });
-              } else if (message.payload.action === 'load-linuxdo-poll-capabilities') {
-                if (!onLoadLinuxDoPollCapabilities) throw new Error('当前入口不支持 LinuxDo 投票配置');
-                reply(await onLoadLinuxDoPollCapabilities());
               } else {
-                if (!onUseLinuxDoTemplate) throw new Error('当前入口不支持动态模板');
-                const data = message.payload.data as { id?: unknown } | undefined;
-                const id = String(data?.id || '').trim();
-                if (!id) throw new Error('模板 id 不正确');
-                await onUseLinuxDoTemplate(id);
-                reply({ used: true });
+                reply(await request.runService());
               }
             } catch (actionError) {
               if (imageRequest && imageRequest.epoch === documentEpochRef.current)
@@ -1457,7 +1330,7 @@ export const StructuredReplyComposer = forwardRef<
                 });
               reply(undefined, (actionError instanceof Error && actionError.message) || '操作失败');
             } finally {
-              if (read && panelRead.current === read) panelRead.current = null;
+              request.finish();
               if (panelRequest && handoffs.panel === panelRequest) {
                 handoffs.releasePanel(panelRequest);
                 if (mounted.current) publishHandoffs();
@@ -1487,25 +1360,20 @@ export const StructuredReplyComposer = forwardRef<
         }
       },
       [
+        beginHostAction,
+        cancelPanelRead,
         intent.kind,
         intent.site,
         intentKey,
         currentIntentKey,
         clearReadyTimer,
         localError,
-        onLoadLinuxDoPollCapabilities,
-        onResolveLinuxDoUpload,
-        onLoadLinuxDoTemplates,
         onSnapshot,
         onPendingBodyChange,
         onUploadImage,
         onUploadVideo,
         onCancelUpload,
-        onLoadYaohuoEmoji,
-        onLoadYaohuoMentions,
-        onSelectYaohuoFace,
         pickerRoute,
-        onUseLinuxDoTemplate,
         onTogglePreview,
         onPanelChange,
         onReturnToEditor,
@@ -1521,8 +1389,7 @@ export const StructuredReplyComposer = forwardRef<
         rendererGone,
         send,
         sendUploadCommand,
-        syncNodeSeekMember,
-        syncYaohuoFace,
+        syncDocumentProps,
         transitionDocument,
         visible,
         uploadAvailable,

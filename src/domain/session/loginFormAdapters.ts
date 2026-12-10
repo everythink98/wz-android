@@ -1,3 +1,4 @@
+import { safeInjectedJson } from '@/domain/network/scriptEncoding';
 import type { CredentialSite } from './sessionContracts';
 import { sourceCatalog } from '@/domain/forum/sourceCatalog';
 
@@ -88,13 +89,6 @@ function matchesConfigUrl(config: LoginFormConfig, url: string) {
   } catch {
     return false;
   }
-}
-
-function safeInjectedJson(value: unknown) {
-  return JSON.stringify(value)
-    .replace(/</g, '\\u003c')
-    .replace(/\u2028/g, '\\u2028')
-    .replace(/\u2029/g, '\\u2029');
 }
 
 function createLoginFormScript(config: LoginFormConfig, attempt: number, credentials?: LoginCredentials) {

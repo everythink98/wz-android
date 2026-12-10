@@ -1,13 +1,12 @@
+import { isBrowserReadPair } from '@/sources/browserReadGateway';
 import { useCallback, useEffect, useRef, type RefObject } from 'react';
 import { View } from 'react-native';
 import { WebView, type WebViewMessageEvent, type WebViewProps } from 'react-native-webview';
 import type { WebViewHttpError } from 'react-native-webview/lib/WebViewTypes';
 import { shouldHandleBrowserHttpError } from './browserFetchQueue';
-import { LINUXDO_BROWSER_FETCH_SCRIPT, NODESEEK_BROWSER_FETCH_SCRIPT } from './useHiddenBrowserFetchController';
+import { linuxDoBrowserDocument, nodeSeekBrowserDocument } from '@/sources/browserDocuments';
 import type { LinuxDoBrowserFetchRequest, NodeSeekBrowserFetchRequest } from './useSessionController';
 
-import { isLinuxDoBrowserRequestPair } from '@/sources/linuxdo/browserFallback';
-import { isNodeSeekBrowserRequestPair } from '@/sources/nodeseek/browserFallback';
 import type { AccountHostStyles } from './accountHostStyles';
 
 type HiddenBrowserState = {
@@ -131,10 +130,7 @@ export function HiddenBrowserHost({
   const linuxDoBrowserFetchRequest = state.linuxDo.request;
   const nodeSeekBrowserFetchRequest = state.nodeSeek.request;
   const nodeSeekBrowserFetchScript = nodeSeekBrowserFetchRequest
-    ? NODESEEK_BROWSER_FETCH_SCRIPT.replace(
-        '__NODESEEK_BROWSER_FETCH_ID__',
-        String(nodeSeekBrowserFetchRequest.id)
-      ).replace('__NODESEEK_BROWSER_FETCH_OWNER__', JSON.stringify(nodeSeekBrowserFetchRequest.owner ?? null))
+    ? nodeSeekBrowserDocument(nodeSeekBrowserFetchRequest.id, nodeSeekBrowserFetchRequest.owner)
     : '';
   useEffect(() => {
     if (!blockedMessage) {
@@ -156,7 +152,10 @@ export function HiddenBrowserHost({
   const handleNodeSeekBrowserNavigation = useCallback(
     (request: { url?: string }) => {
       const url = request.url || '';
-      if (!url || (nodeSeekBrowserFetchRequest && isNodeSeekBrowserRequestPair(url, nodeSeekBrowserFetchRequest.url))) {
+      if (
+        !url ||
+        (nodeSeekBrowserFetchRequest && isBrowserReadPair('nodeseek', url, nodeSeekBrowserFetchRequest.url))
+      ) {
         return true;
       }
       if (nodeSeekBrowserFetchRequest) {
@@ -169,7 +168,7 @@ export function HiddenBrowserHost({
   const handleLinuxDoBrowserNavigation = useCallback(
     (request: { url?: string }) => {
       const url = request.url || '';
-      if (!url || (linuxDoBrowserFetchRequest && isLinuxDoBrowserRequestPair(url, linuxDoBrowserFetchRequest.url))) {
+      if (!url || (linuxDoBrowserFetchRequest && isBrowserReadPair('linuxdo', url, linuxDoBrowserFetchRequest.url))) {
         return true;
       }
       if (linuxDoBrowserFetchRequest) {
@@ -216,7 +215,7 @@ export function HiddenBrowserHost({
               if (
                 (owner === 'account' || owner === 'account-overview') &&
                 loadedUrl &&
-                isNodeSeekBrowserRequestPair(loadedUrl, url) &&
+                isBrowserReadPair('nodeseek', loadedUrl, url) &&
                 new URL(url).pathname === '/' &&
                 new URL(loadedUrl).pathname === '/'
               ) {
@@ -232,7 +231,7 @@ export function HiddenBrowserHost({
             onHttpError={(error) => {
               if (
                 !shouldHandleBrowserHttpError(nodeSeekBrowserFetchRequest.url, error.url, (url) =>
-                  isNodeSeekBrowserRequestPair(url, nodeSeekBrowserFetchRequest.url)
+                  isBrowserReadPair('nodeseek', url, nodeSeekBrowserFetchRequest.url)
                 )
               ) {
                 return;
@@ -252,10 +251,7 @@ export function HiddenBrowserHost({
           <HiddenBrowserDocument
             key={linuxDoBrowserFetchRequest.id}
             browserRef={linuxDoBrowserWebViewRef}
-            script={LINUXDO_BROWSER_FETCH_SCRIPT.replace(
-              '__LINUXDO_BROWSER_FETCH_ID__',
-              String(linuxDoBrowserFetchRequest.id)
-            )}
+            script={linuxDoBrowserDocument(linuxDoBrowserFetchRequest.id)}
             styles={styles}
             source={{ uri: linuxDoBrowserFetchRequest.url }}
             userAgent={linuxDoBrowserFetchRequest.userAgent || state.linuxDo.userAgent}
@@ -271,7 +267,7 @@ export function HiddenBrowserHost({
             onHttpError={(error) => {
               if (
                 !shouldHandleBrowserHttpError(linuxDoBrowserFetchRequest.url, error.url, (url) =>
-                  isLinuxDoBrowserRequestPair(url, linuxDoBrowserFetchRequest.url)
+                  isBrowserReadPair('linuxdo', url, linuxDoBrowserFetchRequest.url)
                 )
               ) {
                 return;

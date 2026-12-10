@@ -5,6 +5,19 @@ import { uploadOutcomeIsUnknown } from '@/platform/network/uploadOutcome';
 import { prepareUploadImage } from '@/platform/media/prepareUploadImage';
 import { mockUploadReceipt, mockYaohuoUploadCapability } from '../helpers/uploadReceipt';
 import { widePngWithMetadata } from '../helpers/uploadPng';
+import { buildDiscourseActionRequest } from '@/sources/discourse/actionRequest';
+import { buildNodeSeekReplyRequest } from '@/sources/nodeseek/actionRequest';
+import { appendReplyImageMarkup, normalizeReplyImageAsset, replyImageMarkupForSource } from '@/sources/imageUpload';
+import { prepareLinuxDoUploadImage } from '@/sources/linuxdo/imageUpload';
+import { validateUploadArtifact } from '@/platform/media/boundedUploadImage';
+import {
+  nodeImageApiKeyFromResponse,
+  nodeImageUploadErrorMessage,
+  nodeImageUrlFromUploadResponse,
+  uploadNodeSeekReplyImage
+} from '@/sources/nodeimage/upload';
+import { isNodeImageApiKeyExpiredError } from '@/sources/nodeImageUploadAccess';
+import { uploadYaohuoReplyImage, yaohuoImageUrlFromUploadResponse } from '@/sources/yaohuo/imageUpload';
 
 const nativeImage = vi.hoisted(() => ({
   bytes: new Uint8Array([0xff, 0xd8, 0xff]),
@@ -51,20 +64,6 @@ beforeEach(() => {
   nativeImage.save.mockResolvedValue({ uri: 'file:///cache/converted.webp', width: 400, height: 600 });
   nativeImage.render.mockResolvedValue({ saveAsync: nativeImage.save, release: nativeImage.releaseImage });
 });
-import { buildDiscourseActionRequest } from '@/sources/discourse/actionRequest';
-import { buildNodeSeekReplyRequest } from '@/sources/nodeseek/actionRequest';
-import { appendReplyImageMarkup, normalizeReplyImageAsset, replyImageMarkupForSource } from '@/sources/imageUpload';
-import { prepareLinuxDoUploadImage } from '@/sources/linuxdo/imageUpload';
-import { validateUploadArtifact } from '@/platform/media/boundedUploadImage';
-import {
-  nodeImageApiKeyFromResponse,
-  isNodeImageApiKeyExpiredError,
-  nodeImageUploadErrorMessage,
-  nodeImageUrlFromUploadResponse,
-  uploadNodeSeekReplyImage,
-  uploadNodeSeekReplyImageWithApiKey
-} from '@/sources/nodeimage/upload';
-import { uploadYaohuoReplyImage, yaohuoImageUrlFromUploadResponse } from '@/sources/yaohuo/imageUpload';
 
 function imageUploadFetcher(expected: { uri: string; name: string; type: string }, response: Response) {
   const append = vi.spyOn(FormData.prototype, 'append');
@@ -566,7 +565,6 @@ describe('reply image upload helpers', () => {
 
   it('never replays the same NodeImage upload after an authorization failure', async () => {
     const headers: string[] = [];
-    let ensureCalls = 0;
     const fetcher = async (_input: string, init?: RequestInit) => {
       headers.push((init?.headers as Record<string, string>)['X-API-Key']);
       if (headers.length === 1) {
@@ -576,11 +574,8 @@ describe('reply image upload helpers', () => {
     };
 
     await expect(
-      uploadNodeSeekReplyImageWithApiKey({
-        ensureApiKey: async () => {
-          ensureCalls += 1;
-          return 'old-secret';
-        },
+      uploadNodeSeekReplyImage({
+        apiKey: 'old-secret',
         file: {
           uri: 'file:///cache/photo.png',
           name: 'photo.png',
@@ -594,7 +589,6 @@ describe('reply image upload helpers', () => {
     );
 
     expect(headers).toEqual(['old-secret']);
-    expect(ensureCalls).toBe(1);
   });
 
   it('dry-runs a successful NodeSeek image upload into a floor reply payload without posting it', async () => {

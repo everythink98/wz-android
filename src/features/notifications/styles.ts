@@ -38,16 +38,7 @@ export function createNotificationStyles(theme: ReaderTheme, settings: ReaderSty
       flexWrap: 'wrap'
     },
     unreadControl: { minHeight: 44, alignItems: 'center', flexDirection: 'row', gap: 7 },
-    controlSummary: {
-      flex: 1,
-      minWidth: 0,
-      alignItems: 'center',
-      justifyContent: 'flex-end',
-      flexDirection: 'row',
-      flexWrap: 'wrap',
-      columnGap: 12,
-      rowGap: 4
-    },
+
     controlLabel: {
       color: theme.ink,
       fontFamily: uiFontFamily,
@@ -153,11 +144,7 @@ export function createNotificationStyles(theme: ReaderTheme, settings: ReaderSty
       paddingTop: 12
     },
     settingsContent: { gap: 20, padding: 16, paddingBottom: 40 },
-    settingsIntro: {
-      color: theme.muted,
-      fontFamily: uiFontFamily,
-      ...textSizeStyle(uiFontSize(13), uiFontSize(20))
-    },
+
     settingsSection: {
       borderTopColor: theme.line,
       borderTopWidth: StyleSheet.hairlineWidth
@@ -213,12 +200,7 @@ export function createNotificationStyles(theme: ReaderTheme, settings: ReaderSty
       borderWidth: StyleSheet.hairlineWidth,
       padding: 11
     },
-    conversationOriginalLabel: {
-      color: theme.muted,
-      fontFamily: uiFontFamily,
-      ...textSizeStyle(uiFontSize(11), uiFontSize(16)),
-      fontWeight: '600'
-    },
+
     detailHeaderContent: { gap: 12 },
     conversationSpacer: { flexGrow: 1 },
     conversationHistory: { minHeight: 48, alignItems: 'center', justifyContent: 'center', gap: 6 },

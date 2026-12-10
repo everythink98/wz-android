@@ -13,7 +13,7 @@ export type NotificationSourceAuthority = {
   sessionEpoch: number;
 };
 
-export type NotificationSourceRetryPosition = {
+type NotificationSourceRetryPosition = {
   seq: number;
   pageIndex: number;
   cursor: string | undefined;

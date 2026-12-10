@@ -33,7 +33,7 @@ import { canonicalEnabledSourcesKey, projectContentSourcePreferences } from '@/d
 import { useContentSourceQueryCleanup } from './useContentSourceQueryCleanup';
 import { createTopicListItemStateIndex } from '@/domain/forum/topicListItemState';
 import { useDiscourseVisited } from '@/platform/query/useDiscourseVisited';
-import { withLinuxDoPresence } from '@/sources/linuxdo/presence';
+import { withLinuxDoPresence } from '@/sources/presenceTransport';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 import { useAppTopicNavigationRuntime } from './useAppTopicNavigationRuntime';
 

@@ -45,6 +45,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
+import org.robolectric.shadows.ShadowLog
 import org.robolectric.shadows.ShadowNetworkCapabilities
 import org.robolectric.shadows.ShadowNetworkInfo
 import org.robolectric.annotation.Config
@@ -244,6 +245,7 @@ class NetworkProxyProfileTest {
 
   @Test fun managedRequestsReachEveryForumThroughTheSelectedHttpOrSocksProxy() {
     val hosts = listOf("linux.do", "www.nodeseek.com", "www.v2ex.com", "www.yaohuo.me")
+    val initialLogCount = ShadowLog.getLogsForTag("WzNetworkProxy").size
     for (protocol in listOf("http", "socks5")) {
       ServerSocket(0, 4, InetAddress.getByName("127.0.0.1")).use { upstream ->
         upstream.soTimeout = 3000
@@ -293,6 +295,12 @@ class NetworkProxyProfileTest {
           worker.shutdownNow()
         }
       }
+    }
+    val messages = ShadowLog.getLogsForTag("WzNetworkProxy").drop(initialLogCount).map { it.msg }
+    assertTrue(messages.any { it.contains("local proxy started") })
+    assertTrue(messages.any { it.contains("local proxy stopped") })
+    for (destination in hosts + "127.0.0.1") {
+      assertFalse("proxy lifecycle exposed a destination", messages.any { it.contains(destination) })
     }
   }
 

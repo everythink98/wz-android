@@ -1,3 +1,4 @@
+import { safeInjectedJson } from '@/domain/network/scriptEncoding';
 import { NODESEEK_BROWSER_GUEST_CONTROLS } from './nodeSeekGuestControls';
 import { NODEIMAGE_AUTH_URL, NODEIMAGE_URL } from '@/domain/forum/sourceUrls';
 
@@ -568,10 +569,6 @@ ${nodeImageVerifiedStatusBracketScript}
 })();
 true;
 `;
-}
-
-function safeInjectedJson(value: unknown) {
-  return JSON.stringify(value).replace(/</g, '\\u003c');
 }
 
 function requiredNodeImageAuthNonce(nonce: string) {

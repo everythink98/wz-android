@@ -19,7 +19,7 @@ import {
 const atomNames = { image: 'yaohuoImage', video: 'yaohuoVideo', mention: 'yaohuoMention' } as const;
 const atomNodeNames = new Set<string>(Object.values(atomNames));
 
-export function yaohuoUbbContent(raw: string): JSONContent {
+function yaohuoUbbContent(raw: string): JSONContent {
   const { lines, breaks } = splitYaohuoLines(raw);
   const atoms = yaohuoUbbAtoms(raw);
   let next = 0;

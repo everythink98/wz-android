@@ -46,7 +46,8 @@ import {
   markOriginalImageDisplayed,
   originalImageDisplayRevision,
   OriginalImageUpgradeBoundary,
-  subscribeOriginalImageDisplay,
+  originalImageDisplayIdentity,
+  subscribeOriginalImageIdentity,
   useOriginalImageDisplayRevision,
   useOriginalImageUpgradeEnabled
 } from '@/platform/media/originalImageLoading';
@@ -687,7 +688,7 @@ it('retains a displayed original across equal rerenders while active revisions e
   try {
     for (let index = 0; index < 513; index++) {
       const image = { uri: `https://img.example.com/retained-revision-pressure-${index}.png` };
-      releases.push(subscribeOriginalImageDisplay(image, () => {}));
+      releases.push(subscribeOriginalImageIdentity(originalImageDisplayIdentity(image), () => {}));
       markOriginalImageDisplayed(image);
     }
     expect(view.result.current).toBe(1);

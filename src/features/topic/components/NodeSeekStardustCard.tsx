@@ -3,7 +3,7 @@ import { useRecyclingState } from '@shopify/flash-list';
 import { StyleSheet, Text, View } from 'react-native';
 import { RefreshCw } from 'lucide-react-native';
 import { normalizeNodeSeekStardustRefId, type NodeSeekStardustReceive } from '@/domain/forum/structuredComposer';
-import type { NodeSeekStardustStatus } from '@/sources/nodeseek/stardust';
+import type { NodeSeekStardustStatus } from '@/domain/forum/nodeSeekStardust';
 import { AppButton } from '@/ui/controls/ButtonControls';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import {
@@ -18,7 +18,7 @@ import {
 import { topicActionDecisionMessage } from '../actions/topicActionDecision';
 import type { TopicActionsController } from '../actions/useTopicActionsController';
 import { Avatar } from '@/ui/avatar/Avatar';
-import { NODESEEK_BASE_URL } from '@/sources/nodeseek/protocol';
+import { NODESEEK_URL as NODESEEK_BASE_URL } from '@/domain/forum/sourceUrls';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import {
   formatStardustPaymentSummary,

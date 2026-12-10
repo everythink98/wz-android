@@ -1,4 +1,4 @@
-import type { Category } from '@/domain/forum/models';
+import { isYaohuoContentHost } from '@/domain/forum/topicLinkIdentity.cjs';
 import { absoluteUrl, elementText, parseHtml, parsePositiveInteger } from '@/domain/forum/html';
 import { sourceCatalog } from '@/domain/forum/sourceCatalog';
 
@@ -28,25 +28,6 @@ export function isYaohuoLoginRedirect(response: Response, requestUrl: string) {
   );
 }
 export const YAOHUO_BBS_REFERER = `${YAOHUO_BASE_URL}/bbs/`;
-export const YAOHUO_CATEGORIES: Category[] = [
-  { source: 'yaohuo', id: '177', name: '妖火茶馆' },
-  { source: 'yaohuo', id: '213', name: '悬赏问答' },
-  { source: 'yaohuo', id: '201', name: '资源共享' },
-  { source: 'yaohuo', id: '197', name: '综合技术' },
-  { source: 'yaohuo', id: '204', name: '活动线报' },
-  { source: 'yaohuo', id: '203', name: '免流讨论' },
-  { source: 'yaohuo', id: '240', name: '贴图视频' },
-  { source: 'yaohuo', id: '299', name: '拼团互助' },
-  { source: 'yaohuo', id: '221', name: '站内活动' },
-  { source: 'yaohuo', id: '198', name: '投诉建议' },
-  { source: 'yaohuo', id: '199', name: '站务处理' },
-  { source: 'yaohuo', id: '288', name: '网站公告' }
-];
-
-export function isYaohuoHost(hostname: string) {
-  const host = hostname.toLowerCase();
-  return host === 'www.yaohuo.me' || host === 'yaohuo.me';
-}
 
 function normalizeYaohuoUrl(url: URL) {
   url.hostname = 'www.yaohuo.me';
@@ -61,7 +42,7 @@ export function isYaohuoRequestUrl(url: string, baseUrl = YAOHUO_BASE_URL) {
       !parsed.port &&
       !parsed.username &&
       !parsed.password &&
-      isYaohuoHost(parsed.hostname)
+      isYaohuoContentHost(parsed.hostname)
     );
   } catch {
     return false;

@@ -157,6 +157,15 @@ describe('Native behavior test selection', () => {
       relatedNativeTasks(['modules/forum-platform/android/src/main/java/com/wz/reader/ForumPlatformPackage.kt'])
     ).toContain(':forum-platform:testDebugUnitTest');
   });
+  it('runs both native networking suites for a newly extracted Kotlin file', () => {
+    const file = 'modules/forum-platform/android/src/main/java/com/wz/reader/network/NewRequestOwner.kt';
+    expect(relatedNativeTasks([file])).toEqual(
+      expect.arrayContaining([
+        ':forum-platform:testDebugUnitTest',
+        ':react-native:packages:react-native:ReactAndroid:testDebugUnitTest'
+      ])
+    );
+  });
   it.each([
     ['modules/forum-content-selection/android/src/main/renamed.kt', ':forum-content-selection:testDebugUnitTest'],
     ['src/features/topic/selection/TopicSelectionSurface.tsx', ':forum-content-selection:testDebugUnitTest'],
@@ -165,10 +174,6 @@ describe('Native behavior test selection', () => {
     ['patches/expo-document-picker+58.0.5.patch', ':app:testReleaseUnitTest'],
     ['patches/expo-sharing+58.0.24.patch', ':app:testReleaseUnitTest'],
     ['src/platform/network/request.ts', ':app:testReleaseUnitTest'],
-    [
-      'modules/forum-platform/android/src/main/java/com/wz/reader/network/NetworkProxyRuntime.kt',
-      ':forum-platform:testDebugUnitTest'
-    ],
     [
       'modules/forum-platform/android/src/main/java/com/wz/reader/svg/SvgRendererModule.kt',
       ':forum-platform:testDebugUnitTest'
@@ -188,8 +193,11 @@ describe('Native behavior test selection', () => {
     ['src/features/topic/rendering/TopicSplitDisclosure.tsx', ':forum-platform:testDebugUnitTest'],
     ['src/features/account/components/CaptchaOnlyWebView.tsx', ':app:testReleaseUnitTest'],
     ['src/features/account/components/CleanAuthSubmitWebView.tsx', ':app:testReleaseUnitTest'],
+    ['src/features/account/components/useWebViewDocumentMount.ts', ':app:testReleaseUnitTest'],
+    ['src/domain/network/scriptEncoding.ts', ':app:testReleaseUnitTest'],
     ['src/ui/sheets/ComposerBottomSheet.tsx', ':app:testReleaseUnitTest'],
     ['src/ui/sheets/FixedComposerPanel.tsx', ':app:testReleaseUnitTest'],
+    ['src/ui/controls/useAndroidModalKeyboard.ts', ':app:testReleaseUnitTest'],
     ['src/ui/hooks/useKeyboardHandoff.ts', ':app:testReleaseUnitTest'],
     ['src/ui/composer/ComposerKeyboardHost.tsx', ':app:testReleaseUnitTest'],
     [
@@ -197,6 +205,8 @@ describe('Native behavior test selection', () => {
       ':app:testReleaseUnitTest'
     ],
     ['src/ui/composer/StructuredReplyComposer.tsx', ':app:testReleaseUnitTest'],
+    ['src/ui/composer/useComposerBridgeSync.ts', ':app:testReleaseUnitTest'],
+    ['src/ui/composer/useComposerHostActionBridge.ts', ':app:testReleaseUnitTest'],
     ['patches/expo-file-system+58.0.16.patch', ':expo-file-system:testDebugUnitTest'],
     ['src/platform/update/download.ts', ':expo-file-system:testDebugUnitTest'],
     ['patches/expo-image+58.0.19.patch', ':expo-image:testDebugUnitTest'],

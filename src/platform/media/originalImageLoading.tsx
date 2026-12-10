@@ -72,11 +72,7 @@ export function originalImageDisplayRevision(source: ImageURISource | null) {
   return identity ? displayRevisions.get(identity) || 0 : 0;
 }
 
-export function subscribeOriginalImageDisplay(source: ImageURISource | null, listener: () => void) {
-  return subscribeOriginalImageIdentity(originalImageDisplayIdentity(source), listener);
-}
-
-function subscribeOriginalImageIdentity(identity: string, listener: () => void) {
+export function subscribeOriginalImageIdentity(identity: string, listener: () => void) {
   if (!identity) {
     return () => {};
   }

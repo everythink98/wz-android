@@ -1,3 +1,4 @@
+import { accountStatusUrl } from '@/domain/forum/sourceUrls';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { recordStartupPhase } from '@/platform/diagnostics/startupTiming';
 import { CancelledError, useQuery } from '@tanstack/react-query';
@@ -31,9 +32,6 @@ import {
   markAccountSessionMigrationCompleted,
   saveAccountSessionSnapshot
 } from '@/platform/storage/accountSessionStore';
-import { NODESEEK_ACCOUNT_STATUS_URL } from '@/sources/nodeseek/accountStatus';
-import { LINUXDO_ACCOUNT_STATUS_URL } from '@/sources/linuxdo/accountStatus';
-import { YAOHUO_ACCOUNT_STATUS_URL } from '@/sources/yaohuo/accountStatus';
 import {
   beginDiagnosticTrace,
   finishDiagnosticTrace,
@@ -686,12 +684,7 @@ export function useAccountStatusController({
             (signal) =>
               Promise.all(
                 [...enabledSourcesRef.current].map(async (source) => {
-                  const url =
-                    source === 'nodeseek'
-                      ? NODESEEK_ACCOUNT_STATUS_URL
-                      : source === 'linuxdo'
-                        ? LINUXDO_ACCOUNT_STATUS_URL
-                        : YAOHUO_ACCOUNT_STATUS_URL;
+                  const url = accountStatusUrl[source];
                   try {
                     const result = await withAbortableTimeout(
                       () => restoreCommands.current.readManagedCookieHeader(url),

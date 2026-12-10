@@ -1,7 +1,7 @@
 import { parse, type HTMLElement } from 'node-html-parser';
 import { elementText } from '@/domain/forum/html';
 import { parseForumUserLink } from '@/domain/forum/links';
-import type { DiscourseLevelRequirement } from '@/sources/discourse/level';
+import type { DiscourseLevelRequirement } from '@/domain/forum/discourseLevel';
 import { LINUXDO_BASE_URL } from './protocol';
 
 export const LINUXDO_CONNECT_HOME = 'https://connect.linux.do/';

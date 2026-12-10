@@ -1,9 +1,8 @@
+import { submitNodeSeekAttendance } from '@/sources/accountAttendance';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useMutation } from '@tanstack/react-query';
 import type { NodeSeekAttendanceBoard, NodeSeekCheckInState } from '@/domain/forum/accountData';
 import { isRecord } from '@/domain/forum/html';
-import { buildNodeSeekAttendanceRequest } from '@/sources/nodeseek/actionRequest';
-import { runNodeSeekAction } from '@/sources/nodeseek/actionClient';
 import { errorMessage } from '@/platform/network/errors';
 import {
   rejectUnauthorizedResponse,
@@ -263,13 +262,13 @@ export function useNodeSeekCheckInController({
       const dispatchState: RequestDispatchState = { mayHaveSent: false };
       let result: unknown;
       try {
-        result = await runNodeSeekAction({
+        result = await submitNodeSeekAttendance({
           fetcher: withRequestBeforeSend(
             withDiagnosticFetcher(trace, authenticatedFetcher),
             () => assertCurrent(ticket),
             dispatchState
           ),
-          request: buildNodeSeekAttendanceRequest({ random }),
+          random,
           signal,
           userAgent: getNodeSeekUserAgent()
         });

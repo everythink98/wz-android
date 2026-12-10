@@ -7,8 +7,8 @@ import {
   type SiteSessionViewModels
 } from '@/domain/session/siteSessionState';
 import type { ReadGateway } from '@/sources/readGateway';
-import type { LinuxDoLevelProfile } from '@/sources/linuxdo/level';
-import { formatDiscourseLevelHeading } from '@/sources/discourse/level';
+import type { LinuxDoLevelProfile } from '@/domain/forum/discourseLevel';
+import { formatDiscourseLevelHeading } from '@/domain/forum/discourseLevel';
 import type { NodeSeekAttendanceBoard, NodeSeekCheckInState, NodeSeekCreditCurrency } from '@/domain/forum/accountData';
 import type { ForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { ExpandableContent, MenuButton } from '@/ui/controls/ExpandableControls';

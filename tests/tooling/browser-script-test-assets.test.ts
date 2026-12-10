@@ -13,7 +13,7 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import { NODESEEK_BROWSER_FETCH_SCRIPT } from '@/features/account/useHiddenBrowserFetchController';
+import { NODESEEK_BROWSER_FETCH_SCRIPT } from '@/sources/nodeseek/browserDocument';
 
 const root = process.cwd();
 const scratch = path.join(root, '.codex-tmp');

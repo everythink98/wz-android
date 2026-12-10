@@ -125,12 +125,7 @@ export function createUserStyles(theme: ReaderTheme, settings: ReaderStyleSettin
       flexWrap: 'wrap',
       gap: 12
     },
-    initialLoading: {
-      alignItems: 'center',
-      flexDirection: 'row',
-      gap: 8,
-      paddingVertical: 16
-    },
+
     activityTabs: {
       alignItems: 'center',
       flexDirection: 'row',
@@ -247,11 +242,7 @@ export function createUserStyles(theme: ReaderTheme, settings: ReaderStyleSettin
       flexWrap: 'wrap',
       gap: 4
     },
-    profileStatStacked: {
-      flexDirection: 'column',
-      alignItems: 'flex-start',
-      gap: 2
-    },
+
     profileStatLabel: {
       color: theme.muted,
       fontFamily: uiFontFamily,

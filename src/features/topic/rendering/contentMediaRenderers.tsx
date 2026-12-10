@@ -589,7 +589,6 @@ export function createContentMediaRenderers({
       fontScale: settings.fontScale,
       imageStyle: htmlRendererStyles.inlineForumImage,
       mediaContext,
-      mediaSessionIdentity,
       nodeSeekMediaUserAgent,
       renderImage: (props) => (
         <ManagedTopicMediaImage

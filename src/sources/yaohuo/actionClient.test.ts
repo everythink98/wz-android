@@ -314,8 +314,7 @@ describe('runYaohuoAction', () => {
       content: '生日快乐',
       face: '微笑',
       replyFloor: 11,
-      toUserId: 22,
-      sid: 'secret'
+      toUserId: 22
     });
     for (let attempt = 1; attempt <= 2; attempt++) {
       await expect(runYaohuoAction({ request, fetcher })).resolves.toEqual({
@@ -483,8 +482,7 @@ describe('runYaohuoAction', () => {
       request: buildYaohuoReplyRequest({
         topicId: '123',
         classId: '177',
-        content: '谢谢分享',
-        sid: 'secret'
+        content: '谢谢分享'
       }),
       fetcher
     });
@@ -1046,8 +1044,7 @@ describe('runYaohuoAction', () => {
         request: buildYaohuoReplyRequest({
           topicId: '123',
           classId: '177',
-          content: '谢谢分享',
-          sid: 'secret'
+          content: '谢谢分享'
         }),
         fetcher: failedReplyFetcher
       })
@@ -1077,8 +1074,7 @@ describe('runYaohuoAction', () => {
         request: buildYaohuoReplyRequest({
           topicId: '123',
           classId: '177',
-          content: '谢谢分享',
-          sid: 'secret'
+          content: '谢谢分享'
         }),
         fetcher
       })
@@ -1277,8 +1273,7 @@ describe('runYaohuoAction', () => {
         face: '淡定.gif',
         replyFloor: 11,
         toUserId: 22,
-        notifyTopicAuthor,
-        sid: 'secret-sid'
+        notifyTopicAuthor
       });
       await expect(runYaohuoAction({ request, fetcher })).resolves.toEqual({
         status: 'confirmed',
@@ -1294,8 +1289,7 @@ describe('runYaohuoAction', () => {
 
       const deleteReq = buildYaohuoDeleteReplyRequest({
         expectedTopicId: '123',
-        deletePath: '/bbs/book_re_del.aspx?action=go&id=123&reid=8&classid=177&sid=leaked',
-        sid: 'secret-sid'
+        deletePath: '/bbs/book_re_del.aspx?action=go&id=123&reid=8&classid=177&sid=leaked'
       });
       expect(new URLSearchParams(deleteReq.path.split('?')[1] || '').has('sid')).toBe(false);
 

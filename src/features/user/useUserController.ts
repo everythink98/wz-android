@@ -1,3 +1,4 @@
+import { claimReadError } from '@/platform/query/claimReadError';
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   CancelledError,
@@ -132,14 +133,8 @@ export function useUserController({
     topics: new WeakMap()
   }));
   const claimUserError = useCallback(
-    (lane: UserErrorLane, queryKey: QueryKey, error: unknown) => {
-      const query = queryClient.getQueryCache().find({ queryKey, exact: true });
-      if (!query || query.state.fetchStatus !== 'idle' || !error || query.state.error !== error) return false;
-      const handled = handledUserErrors[lane];
-      if (handled.get(query) === query.state.errorUpdateCount) return false;
-      handled.set(query, query.state.errorUpdateCount);
-      return true;
-    },
+    (lane: UserErrorLane, queryKey: QueryKey, error: unknown) =>
+      claimReadError(queryClient, handledUserErrors[lane], queryKey, error),
     [handledUserErrors, queryClient]
   );
   const selectedUser = useMemo(

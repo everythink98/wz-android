@@ -6,7 +6,6 @@ import type {
   DiscourseSecondFactorMethod,
   SecondFactorChallenge
 } from '@/domain/session/customLoginMachine';
-import type { AuthNotice } from '@/domain/session/siteSessionPrompts';
 import { AppButton } from '@/ui/controls/ButtonControls';
 import { MenuButton } from '@/ui/controls/ExpandableControls';
 import { AuthNoticeBox } from '@/ui/controls/FeedbackStates';
@@ -18,19 +17,9 @@ import {
   type ReaderStyleSettings,
   type ReaderTheme
 } from '@/ui/theme/tokens';
-import { LoginField, LoginFields, loginFormInsets, LoginVerificationOptions } from './LoginFormLayout';
+import { LoginField, LoginFields, loginFormInsets, LoginVerificationOptions, toAuthNotice } from './LoginFormLayout';
 
 const NODESEEK_TOTP_COUNTDOWN_SECONDS = 30;
-
-function toAuthNotice(notice: CustomLoginNotice): AuthNotice {
-  if (notice.tone === 'error') {
-    return { kind: 'login-expired', tone: 'danger', message: notice.message };
-  }
-  if (notice.tone === 'warning') {
-    return { kind: 'verification-required', tone: 'warning', message: notice.message };
-  }
-  return { kind: 'anonymous', tone: 'neutral', message: notice.message };
-}
 
 function nodeSeekCountdown(): number {
   return NODESEEK_TOTP_COUNTDOWN_SECONDS - (Math.floor(Date.now() / 1000) % NODESEEK_TOTP_COUNTDOWN_SECONDS);
@@ -96,7 +85,7 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
   });
 }
 
-export type TwoFactorStepViewProps = {
+type TwoFactorStepViewProps = {
   challenge: SecondFactorChallenge;
   selectedMethod?: DiscourseSecondFactorMethod;
   codeValue: string;

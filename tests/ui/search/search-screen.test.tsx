@@ -2411,6 +2411,24 @@ describe('Search state', () => {
     expect(onLoadMoreSearchSource).not.toHaveBeenCalled();
   });
 
+  it('requires the current search list to report its sentinel after a new gesture', async () => {
+    const onLoadMoreSearchSource = jest.fn<(source: Source, page: number) => void>();
+    const group: SearchGroup = { source: 'v2ex', label: 'V2EX', items: [firstTopic], hasMore: true, nextPage: 2 };
+    const props = createSearchScreenProps({ onLoadMoreSearchSource, searchGroups: [group], searchSource: 'v2ex' });
+    const view = await render(<SearchScreen {...props} />);
+    const previousVisibility = view.getByTestId('search-complete').props.onViewableItemsChanged;
+    const sentinel = visibleLoadMore(group, 2, 2);
+    const visibility = { viewableItems: [sentinel], changed: [sentinel] };
+    await view.rerender(<SearchScreen {...props} readScope="other-search" />);
+    await view.rerender(<SearchScreen {...props} />);
+    const currentList = view.getByTestId('search-complete');
+    await fireEvent(currentList, 'scrollBeginDrag');
+    await act(() => previousVisibility(visibility));
+    expect(onLoadMoreSearchSource).not.toHaveBeenCalled();
+    await fireEvent(currentList, 'viewableItemsChanged', visibility);
+    expect(onLoadMoreSearchSource).toHaveBeenCalledWith('v2ex', 2);
+  });
+
   it('does not arm automatic pagination while a search request is busy', async () => {
     const onLoadMoreSearchSource = jest.fn<(source: Source, page: number) => void>();
     const group: SearchGroup = {

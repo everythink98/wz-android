@@ -1,8 +1,7 @@
+import type { LinuxDoTemplate } from '@/domain/forum/topicComposer';
 import { MAX_COMPOSER_MARKDOWN_LENGTH } from '@/domain/forum/structuredComposer';
 import type { Fetcher } from '@/platform/network/request';
 import { runLinuxDoAction } from './actionClient';
-
-export type LinuxDoTemplate = { id: string; title: string; content: string };
 
 export function normalizeLinuxDoTemplates(value: unknown): LinuxDoTemplate[] {
   const rows = Array.isArray(value)

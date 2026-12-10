@@ -10,12 +10,8 @@ import { EditorView } from '@codemirror/view';
 import { act, createElement, StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { NODESEEK_STICKER_CATEGORIES } from '@/domain/forum/nodeSeekStickers';
-import {
-  ComposerEditorRuntime,
-  composerEditorExtensions,
-  sanitizePastedHtml,
-  setGfmColumnAlignment
-} from './editorRuntime';
+import { ComposerEditorRuntime } from './editorRuntime';
+import { composerEditorExtensions, sanitizePastedHtml, setGfmColumnAlignment } from './markdownComposerEditors';
 import { createEditorRuntimeDocument, editorRuntimeDocumentSite } from './editorRuntimeDocument';
 import { composerEditorMessageSchema, type ComposerToolbarAction } from './structuredComposerBridge';
 import {
@@ -202,6 +198,38 @@ describe('Composer editor runtime codec', () => {
       mount.mockRestore();
     }
   });
+
+  it.each(['destroy', 'replace'] as const)(
+    'isolates a second editor when an owner retires through %s',
+    async (transition) => {
+      const config = {
+        site: 'nodeseek' as const,
+        intentKind: 'reply' as const,
+        markdown: '',
+        mode: 'source' as const,
+        pendingNodeSeekPolls: [],
+        discourseEmoji: [],
+        theme: TEST_THEME,
+        documentEpoch: 1
+      };
+      const open = () => {
+        const requests: string[] = [];
+        const owner = createEditorRuntimeDocument('nodeseek', (request) => requests.push(request.requestId));
+        owner.installing(config);
+        owner.installed();
+        const pending = owner.requestHostAction(config, 'prepare-panel');
+        return { owner, pending, requestId: requests[0]! };
+      };
+      const first = open();
+      const second = open();
+      if (transition === 'destroy') first.owner.destroyed();
+      else first.owner.queue({ ...config, documentEpoch: 2 });
+      first.owner.settleHostAction(first.requestId, 'retired');
+      second.owner.settleHostAction(second.requestId, 'active');
+      await expect(first.pending).rejects.toThrow('编辑文档已关闭');
+      await expect(second.pending).resolves.toBe('active');
+    }
+  );
 
   it('retires the old document immediately on a schema switch and honors a following destroy', async () => {
     const mount = vi.spyOn(Editor.prototype, 'mount');
@@ -1899,6 +1927,24 @@ describe('Composer editor runtime codec', () => {
       expect(events().findLast((event) => event.type === 'PANEL_CHANGED').payload.open).toBe(false);
     }
   );
+
+  it('opens the link form when the host acknowledges a panel request during dispatch', async () => {
+    const { host, send, postMessage } = await mountRuntime({ documentEpoch: 7, markdown: '保留选区' });
+    postMessage.mockImplementation((raw) => {
+      const message = composerEditorMessageSchema.parse(JSON.parse(raw));
+      if (message.type !== 'REQUEST_HOST_ACTION' || message.payload.action !== 'prepare-panel') return;
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          data: JSON.stringify({
+            type: 'COMMAND',
+            payload: { name: 'host-action-result', requestId: message.payload.requestId }
+          })
+        })
+      );
+    });
+    await send({ type: 'COMMAND', payload: { name: 'toolbar-action', documentEpoch: 7, action: 'link' } });
+    expect(host.querySelector('[aria-label="链接设置"]')).not.toBeNull();
+  });
 
   it.each(['blur', 'read-only', 'mode', 'init', 'destroy', 'reject'] as const)(
     'discards prepare-panel acknowledgement after %s invalidates its owner',

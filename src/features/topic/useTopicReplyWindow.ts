@@ -18,14 +18,27 @@ type RouteTarget =
   | { phase: 'awaiting-verification'; request: RouteRequest; present: () => void }
   | { phase: 'settled'; request: RouteRequest };
 
-function createWindowLifecycle(activeScope: () => string) {
+type ReplySearchChoice = { isCurrent: () => boolean; proceed: () => void };
+type ActiveLocation = { run: ReplyWindowRun; queryKey: readonly unknown[] } & (
+  { phase: 'scanning' } | { phase: 'awaiting-choice'; resolve: (proceed: boolean) => void }
+);
+
+function createWindowLifecycle(activeScope: () => string, publishChoice: (choice: ReplySearchChoice | null) => void) {
   let currentRun: ReplyWindowRun | null = null;
-  let location: { run: ReplyWindowRun; queryKey: readonly unknown[] } | null = null;
+  let location: ActiveLocation | null = null;
   let route: RouteTarget = { phase: 'empty' };
   const ownedCaches = new Map<string, readonly unknown[]>();
+  const finishChoice = (proceed: boolean) => {
+    if (location?.phase !== 'awaiting-choice') return;
+    const { run, queryKey, resolve } = location;
+    location = { phase: 'scanning', run, queryKey };
+    publishChoice(null);
+    resolve(proceed && run.isCurrent());
+  };
   const isPendingRoute = (request: RouteRequest) =>
     (route.phase === 'pending' || route.phase === 'awaiting-verification') && route.request === request;
   const beginRead = (scope: string) => {
+    finishChoice(false);
     const run: ReplyWindowRun = {
       isCurrent: () => run.ownsIntent() && activeScope() === scope,
       ownsIntent: () => currentRun === run
@@ -36,14 +49,33 @@ function createWindowLifecycle(activeScope: () => string) {
   return {
     beginRead,
     invalidate() {
+      finishChoice(false);
       currentRun = null;
     },
     beginLocation(scope: string, queryKey: readonly unknown[]) {
       const run = beginRead(scope);
-      location = { run, queryKey };
+      location = { phase: 'scanning', run, queryKey };
       return run;
     },
+    waitForContinuation(run: ReplyWindowRun): Promise<boolean> {
+      if (location?.phase !== 'scanning' || location.run !== run || !run.isCurrent()) return Promise.resolve(false);
+      const { queryKey } = location;
+      return new Promise((resolve) => {
+        const choice = { phase: 'awaiting-choice', run, queryKey, resolve } as const;
+        location = choice;
+        publishChoice({
+          isCurrent: run.isCurrent,
+          proceed: () => {
+            if (location === choice) finishChoice(true);
+          }
+        });
+      });
+    },
+    dismissContinuation() {
+      finishChoice(false);
+    },
     cancelLocation() {
+      finishChoice(false);
       const owned = location;
       location = null;
       if (owned?.run === currentRun) currentRun = null;
@@ -109,8 +141,19 @@ function createWindowLifecycle(activeScope: () => string) {
   };
 }
 
-export function useTopicReplyWindow(orderScope: string, activeScope: () => string) {
-  const [lifecycle] = useState(() => createWindowLifecycle(activeScope));
+export function useTopicReplyWindow(orderScope: string, queryIdentity: string, activeScope: () => string) {
+  const [searchChoice, publishChoice] = useState<ReplySearchChoice | null>(null);
+  const [lifecycle] = useState(() => createWindowLifecycle(activeScope, publishChoice));
+  const [entry, setEntry] = useState({ identity: queryIdentity, visit: 0, settled: false });
+  if (entry.identity !== queryIdentity) setEntry({ identity: queryIdentity, visit: entry.visit + 1, settled: false });
+  const visit = entry.visit;
+  const setEntrySettled = useCallback(
+    (settled: boolean) =>
+      setEntry((current) =>
+        current.visit === visit && current.settled !== settled ? { ...current, settled } : current
+      ),
+    [visit]
+  );
   const [failuresByKey, setFailures] = useState<Record<string, ReplyWindowFailures>>({});
   const recordFailure = useCallback(
     (slot: ReplyWindowErrorSlot, failure: ReplyFailure | null) => {
@@ -135,6 +178,9 @@ export function useTopicReplyWindow(orderScope: string, activeScope: () => strin
   const clearAllErrors = useCallback(() => setFailures({}), []);
   return {
     lifecycle,
+    searchChoice,
+    entrySettled: entry.settled,
+    setEntrySettled,
     failures: failuresByKey[orderScope] || EMPTY_FAILURES,
     recordFailure,
     clearErrors,

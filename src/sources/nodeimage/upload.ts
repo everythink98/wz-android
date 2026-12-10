@@ -1,3 +1,4 @@
+import { NODEIMAGE_API_KEY_UNAVAILABLE_MESSAGE, type NodeImageUploadError } from '@/sources/nodeImageUploadAccess';
 import {
   fetchWithTimeout,
   isDefinitiveHttpRejection,
@@ -16,9 +17,6 @@ import { assertUploadResponseOrigin } from '@/platform/network/uploadOutcome';
 import { isCloudflareChallengeResponse } from '@/platform/network/cloudflareChallenge';
 
 const NODEIMAGE_UPLOAD_URL = 'https://api.nodeimage.com/api/upload';
-export const NODEIMAGE_API_KEY_UNAVAILABLE_MESSAGE = 'NodeImage API Key 不可用，请到账号中心重新获取授权或手动粘贴';
-type NodeImageUploadError = Error & { nodeImageApiKeyExpired?: boolean };
-type NodeImageApiKeyProvider = () => Promise<string | null | undefined>;
 
 export function nodeImageUrlFromUploadResponse(data: unknown) {
   const record = data && typeof data === 'object' ? (data as Record<string, unknown>) : {};
@@ -50,10 +48,6 @@ export function nodeImageApiKeyFromResponse(data: unknown) {
   const record = data && typeof data === 'object' ? (data as Record<string, unknown>) : {};
   const dataRecord = record.data && typeof record.data === 'object' ? (record.data as Record<string, unknown>) : {};
   return String(record.api_key || record.apiKey || dataRecord.api_key || dataRecord.apiKey || '').trim();
-}
-
-export function isNodeImageApiKeyExpiredError(error: unknown) {
-  return Boolean(error && typeof error === 'object' && (error as NodeImageUploadError).nodeImageApiKeyExpired);
 }
 
 export async function uploadNodeSeekReplyImage({
@@ -127,26 +121,4 @@ export async function uploadNodeSeekReplyImage({
   } finally {
     prepared.cleanup();
   }
-}
-
-export async function uploadNodeSeekReplyImageWithApiKey({
-  ensureApiKey,
-  file,
-  fetcher = fetch,
-  signal,
-  onProgress,
-  timeoutMs = 30_000
-}: {
-  ensureApiKey: NodeImageApiKeyProvider;
-  file: NormalizedReplyImageAsset;
-  fetcher?: Fetcher;
-  signal?: AbortSignal;
-  onProgress?: (event: UploadProgressEvent) => void;
-  timeoutMs?: number;
-}) {
-  const apiKey = await ensureApiKey();
-  if (!apiKey) {
-    return '';
-  }
-  return uploadNodeSeekReplyImage({ apiKey, file, fetcher, signal, onProgress, timeoutMs });
 }

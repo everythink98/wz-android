@@ -36,7 +36,11 @@ describe('managed media session epoch', () => {
     const identity = (lane: 'public' | 'authenticated') =>
       mediaSessionIdentityForSource('linuxdo', epochs, 'ready', lane);
     expect(identity('public')).not.toBe(identity('authenticated'));
-    expect(identity('public')).toBe(identity('public'));
+    const afterAccountChange = { ...epochs, linuxdo: epochs.linuxdo + 1 };
+    expect(identity('public')).toBe(mediaSessionIdentityForSource('linuxdo', { ...epochs }, 'ready', 'public'));
+    expect(identity('public')).not.toBe(
+      mediaSessionIdentityForSource('linuxdo', afterAccountChange, 'ready', 'public')
+    );
     expect(
       forumMediaSourceHeaderValue({ contentSource: 'linuxdo', sessionIdentity: identity('public'), readLane: 'public' })
     ).toBe('anonymous');

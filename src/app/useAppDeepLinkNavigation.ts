@@ -14,7 +14,7 @@ export type DiscourseAuthRedirectEvent = {
   url: string;
 };
 
-export type AppDeepLinkNavigationOptions = {
+type AppDeepLinkNavigationOptions = {
   onDiscourseAuthRedirect?: (event: DiscourseAuthRedirectEvent) => void;
   onInitialAuthDeepLinkSettled?: (hasAuthRedirect: boolean) => void;
 };

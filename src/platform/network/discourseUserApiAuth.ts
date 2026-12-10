@@ -38,7 +38,7 @@ export type UserApiKeyCryptoAdapter = {
   cleanupExpiredKeyAliases?(maxAgeMs?: number): Promise<number | void>;
 };
 
-export type BuildLinuxDoUserApiAuthUrlParams = {
+type BuildLinuxDoUserApiAuthUrlParams = {
   publicKeyPem: string;
   nonce: string;
   clientId?: string;
@@ -49,7 +49,7 @@ export type BuildLinuxDoUserApiAuthUrlParams = {
   baseUrl?: string;
 };
 
-export type StartedLinuxDoBrowserOtpAuth = {
+type StartedLinuxDoBrowserOtpAuth = {
   attemptId: string;
   keyAlias: string;
   nonce: string;
@@ -58,12 +58,12 @@ export type StartedLinuxDoBrowserOtpAuth = {
   pending: PendingLinuxDoOtpAuth;
 };
 
-export type ParsedDiscourseAuthRedirect = {
+type ParsedDiscourseAuthRedirect = {
   payloadB64: string;
   otpB64: string;
 };
 
-export type ClaimLinuxDoOtpCallbackResult =
+type ClaimLinuxDoOtpCallbackResult =
   | {
       status: 'claimed';
       attemptId: string;
@@ -86,10 +86,6 @@ type NativeUserApiKeyCryptoModule = {
 
 function readNativeUserApiKeyCryptoModule() {
   return requireOptionalNativeModule<NativeUserApiKeyCryptoModule>(USER_API_KEY_CRYPTO_MODULE_NAME);
-}
-
-export function isUserApiKeyCryptoAvailable() {
-  return Boolean(readNativeUserApiKeyCryptoModule());
 }
 
 function getDefaultUserApiKeyCryptoAdapter(): UserApiKeyCryptoAdapter {

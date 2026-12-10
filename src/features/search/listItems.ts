@@ -62,7 +62,7 @@ export function searchGroupRetryPage(group: SearchGroup) {
   return group.retainedResults ? group.retainedResults.retryPage : (group.nextPage ?? null);
 }
 
-export function searchGroupMeta(group: SearchGroup) {
+function searchGroupMeta(group: SearchGroup) {
   const hasCachedResults = group.items.length > 0 && (!group.error || group.retainedResults);
   if (group.loading) {
     return hasCachedResults ? `${group.items.length} 条 · 刷新中` : '搜索中';

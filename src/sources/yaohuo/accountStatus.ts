@@ -1,3 +1,4 @@
+import { accountStatusUrl } from '@/domain/forum/sourceUrls';
 import { summarizeCookieHeader } from '@/platform/network/cookieHeaderNames';
 import { errorMessage, isCanceledRequest } from '@/platform/network/errors';
 import { REQUEST_CANCELED_MESSAGE, type Fetcher } from '@/platform/network/request';
@@ -20,8 +21,6 @@ import { checkYaohuoLoginDirect, fetchYaohuoHtml } from './reader';
 import { parseYaohuoUserProfileDocument } from './userParser';
 import { parseYaohuoListDocument } from './feedParser';
 import { YAOHUO_BASE_URL, yaohuoUserProfileActivityUrl } from './protocol';
-
-export const YAOHUO_ACCOUNT_STATUS_URL = `${YAOHUO_BASE_URL}/wapindex.aspx?sid=-2`;
 
 async function enrichYaohuoAccountName(user: UserIdentity, fetcher: Fetcher, signal: AbortSignal) {
   if ((user.displayName || user.username).trim() !== user.id) return user;
@@ -66,7 +65,7 @@ export async function readYaohuoAccountStatus({
 }): Promise<AccountStatusObservation> {
   const trace = beginDiagnosticTrace('session', 'refresh', { source: 'yaohuo' });
   try {
-    const cookieHeader = managedCookieHeaderOrThrow(await readManagedCookieHeader(YAOHUO_ACCOUNT_STATUS_URL));
+    const cookieHeader = managedCookieHeaderOrThrow(await readManagedCookieHeader(accountStatusUrl.yaohuo));
     if (signal.aborted) throw new Error(REQUEST_CANCELED_MESSAGE);
     const cookieSummary = summarizeCookieHeader(cookieHeader).names;
     const diagnosticFetcher = withDiagnosticFetcher(trace, fetcher);

@@ -2315,6 +2315,10 @@ describe('Feed controller sessions', () => {
     });
     await waitFor(() => expect(getFeed).toHaveBeenCalledTimes(2));
     expect(getFeed).toHaveBeenLastCalledWith(expect.objectContaining({ source: 'nodeseek' }), expect.any(Object));
+    const nodeSeekControls = {
+      setCategory: hook.result.current.setCategoryFilter,
+      setFilter: hook.result.current.setFeedFilter
+    };
 
     await act(async () => {
       hook.result.current.changeFeedSource('linuxdo');
@@ -2322,10 +2326,14 @@ describe('Feed controller sessions', () => {
     await waitFor(() => expect(getFeed).toHaveBeenCalledTimes(3));
 
     await act(async () => {
+      nodeSeekControls.setCategory('daily');
+      nodeSeekControls.setFilter('replyTime');
       lateRead.resolve({ items: [lateTopic], errors: {}, hasMore: false, nextPage: null });
       await lateRead.promise;
     });
     expect(hook.result.current.feedSource).toBe('linuxdo');
+    expect(hook.result.current.categoryFilter).toBe('');
+    expect(hook.result.current.feedFilter).toBe('latest');
     expect(hook.result.current.activeFeedState.items).not.toContainEqual(lateTopic);
 
     await act(async () => {

@@ -3063,7 +3063,6 @@ describe('Topic real child components', () => {
       'none'
     );
     expect(onPresentationChange).not.toHaveBeenCalled();
-    expect(onPresentationChange).not.toHaveBeenCalled();
     expect(onOpenChange).not.toHaveBeenCalled();
 
     await view.rerender(

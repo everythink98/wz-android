@@ -12,11 +12,9 @@ import { formatDateTime } from '@/domain/forum/presentation';
 import { createEmptyReaderData, type ReaderSettings } from '@/domain/reader/readerData';
 import type { ForumNotification, NotificationDetail } from '@/domain/notifications/models';
 import type { NotificationState } from '@/platform/notifications/notificationStore';
-import {
-  NotificationDetailScreen as NotificationDetailScreenView,
-  NotificationSettingsScreen,
-  NotificationsScreen
-} from '@/features/notifications/NotificationScreens';
+import { NotificationDetailScreen as NotificationDetailScreenView } from '@/features/notifications/NotificationDetailScreen';
+import { NotificationSettingsScreen } from '@/features/notifications/NotificationSettingsScreen';
+import { NotificationsScreen } from '@/features/notifications/NotificationScreens';
 import { act, fireEvent, render, waitFor, within } from '../render';
 import { resolveReaderStyleSettings, createTheme, lineHeightMultiplier } from '@/ui/theme/tokens';
 import { ReaderStyleProvider } from '@/ui/theme/ReaderStyleProvider';
@@ -209,6 +207,51 @@ function notificationState(globalEnabled = true): NotificationState {
 }
 
 describe('notification screens', () => {
+  it('reports visible private floors on layout and stops measuring when stationary or covered', async () => {
+    jest.useFakeTimers();
+    const onPrivateVisiblePosts = jest.fn<(floors: readonly number[]) => void>();
+    const props = {
+      contentWidth: 360,
+      detail: {
+        notification: { ...notification, kind: 'private-message' as const },
+        title: '私信',
+        messages: [{ id: 'read-2', postNumber: 2, author: 'alice', createdAt: null, contentText: '正文' }]
+      },
+      loading: false,
+      onOpenTopic: jest.fn(),
+      onRetry: jest.fn(),
+      onPrivateVisiblePosts
+    };
+    try {
+      const view = await render(<NotificationDetailScreen {...props} privateReadActive={false} />);
+      await fireEvent(view.getByTestId('notification-detail-scroll'), 'layout', {
+        nativeEvent: { layout: { y: 0, height: 100 } }
+      });
+      await fireEvent(view.getByTestId('notification-message-read-2'), 'layout', {
+        nativeEvent: { layout: { y: 50, height: 100 } }
+      });
+      await act(() => jest.advanceTimersByTime(30));
+      expect(onPrivateVisiblePosts).not.toHaveBeenCalled();
+      await view.rerender(<NotificationDetailScreen {...props} />);
+      await act(() => jest.advanceTimersByTime(30));
+      expect(onPrivateVisiblePosts).toHaveBeenLastCalledWith([2]);
+      onPrivateVisiblePosts.mockClear();
+      await act(() => jest.advanceTimersByTime(3000));
+      expect(onPrivateVisiblePosts).not.toHaveBeenCalled();
+      await view.rerender(<NotificationDetailScreen {...props} replyVisible />);
+      expect(onPrivateVisiblePosts).toHaveBeenLastCalledWith([]);
+      onPrivateVisiblePosts.mockClear();
+      await act(() => jest.advanceTimersByTime(3000));
+      expect(onPrivateVisiblePosts).not.toHaveBeenCalled();
+      await view.rerender(<NotificationDetailScreen {...props} />);
+      await act(() => jest.advanceTimersByTime(30));
+      expect(onPrivateVisiblePosts).toHaveBeenLastCalledWith([2]);
+      await view.unmount();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('shares presentation styles across HTML messages and recalculates when the theme changes', async () => {
     const screenStyles = jest.spyOn(notificationStyles, 'createNotificationStyles');
     const htmlStyles = jest.spyOn(forumHtmlStyles, 'buildHtmlRenderingStyles');

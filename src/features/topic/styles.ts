@@ -488,38 +488,7 @@ export function createTopicStyles(theme: ReaderTheme, settings: ReaderStyleSetti
       ...textSizeStyle(uiFontSize(12), uiFontSize(18)),
       fontVariant: ['tabular-nums']
     },
-    pollParticipationPill: {
-      alignItems: 'center',
-      flexDirection: 'row',
-      gap: 5,
-      backgroundColor: alphaColor(theme.primary, theme.dark ? 0.15 : 0.075),
-      borderColor: alphaColor(theme.primary, theme.dark ? 0.28 : 0.18),
-      borderRadius: readerRadii.badge,
-      borderWidth: StyleSheet.hairlineWidth,
-      minHeight: 26,
-      paddingHorizontal: 9,
-      paddingVertical: 3
-    },
-    pollParticipationText: {
-      color: theme.primary,
-      fontFamily: uiFontFamily,
-      fontSize: uiFontSize(12),
-      fontWeight: '700',
-      includeFontPadding: false,
-      lineHeight: uiFontSize(16)
-    },
-    pollMetaPill: {
-      backgroundColor: alphaColor(theme.primary, theme.dark ? 0.12 : 0.06),
-      borderColor: alphaColor(theme.primary, theme.dark ? 0.18 : 0.12),
-      borderRadius: readerRadii.badge,
-      borderWidth: StyleSheet.hairlineWidth,
-      color: theme.muted,
-      fontFamily: uiFontFamily,
-      ...textSizeStyle(uiFontSize(12), uiFontSize(16)),
-      fontWeight: '600',
-      paddingHorizontal: 7,
-      paddingVertical: 3
-    },
+
     pollStatePill: {
       backgroundColor: alphaColor(theme.ink, theme.dark ? 0.1 : 0.04),
       borderColor: alphaColor(theme.ink, theme.dark ? 0.16 : 0.08),
@@ -958,24 +927,7 @@ export function createTopicStyles(theme: ReaderTheme, settings: ReaderStyleSetti
       includeFontPadding: false,
       lineHeight: uiFontSize(16)
     },
-    replyAcceptedSolution: {
-      alignItems: 'center',
-      alignSelf: 'stretch',
-      borderTopColor: theme.line,
-      borderTopWidth: StyleSheet.hairlineWidth,
-      flexDirection: 'row',
-      gap: 5,
-      marginTop: 4,
-      paddingTop: 8
-    },
-    replyAcceptedSolutionText: {
-      color: theme.primary,
-      fontFamily: uiFontFamily,
-      fontSize: uiFontSize(12),
-      fontWeight: '700',
-      includeFontPadding: false,
-      lineHeight: uiFontSize(16)
-    },
+
     replySystemEvent: {
       paddingVertical: 12
     },

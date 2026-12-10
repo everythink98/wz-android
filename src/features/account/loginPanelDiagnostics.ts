@@ -3,15 +3,14 @@ import type { DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 import type { LoginWebViewFailureReason } from './credentialDiagnostics';
 
 export type LoginTransportState = 'start' | 'ready' | 'error' | 'renderer-gone' | 'timeout' | 'auto-check';
-type Source = 'nodeseek' | 'yaohuo';
+const source = 'nodeseek';
 type TraceSlot = { kind: 'idle' } | { kind: 'active'; trace: DiagnosticTrace; requestId: number };
 type Terminal = { kind: 'open' } | { kind: 'failed'; requestId: number };
-type ObservedPanel = { kind: 'hidden' } | { kind: 'visible'; requestId: number };
 
-export function createLoginPanelDiagnostics(source: Source) {
+export function createNodeSeekLoginPanelDiagnostics() {
   let traceSlot: TraceSlot = { kind: 'idle' };
   let terminal: Terminal = { kind: 'open' };
-  let observed: ObservedPanel = { kind: 'hidden' };
+  let wasVisible = false;
 
   const finish = (
     trace: DiagnosticTrace,
@@ -34,18 +33,17 @@ export function createLoginPanelDiagnostics(source: Source) {
     finish,
     currentTrace,
     observePanel(visible: boolean, requestId: number) {
-      const opened =
-        visible && (observed.kind === 'hidden' || (source === 'yaohuo' && observed.requestId !== requestId));
-      if (opened) markDiagnosticStage(currentTrace(requestId, 'open'), 'guard', { source, state: 'open' });
-      else if (!visible && observed.kind === 'visible' && traceSlot.kind === 'active')
+      if (visible && !wasVisible)
+        markDiagnosticStage(currentTrace(requestId, 'open'), 'guard', { source, state: 'open' });
+      else if (!visible && wasVisible && traceSlot.kind === 'active')
         finish(traceSlot.trace, 'canceled', { reason: 'canceled' });
-      observed = visible ? { kind: 'visible', requestId } : { kind: 'hidden' };
+      wasVisible = visible;
     },
     recordWebView(
       requestId: number,
       state: LoginTransportState,
       attempt: number,
-      onFailure: (site: Source, attempt: number, reason: LoginWebViewFailureReason) => void
+      onFailure: (site: typeof source, attempt: number, reason: LoginWebViewFailureReason) => void
     ) {
       if (terminal.kind === 'failed' && terminal.requestId === requestId) {
         if (state === 'start') terminal = { kind: 'open' };

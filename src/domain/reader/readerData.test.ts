@@ -14,7 +14,7 @@ import {
   topicKey,
   userKey,
   userSummary,
-  validateStoredReaderData
+  readStoredReaderSnapshot
 } from './readerData';
 import type { Topic, UserProfile } from '@/domain/forum/models';
 
@@ -65,7 +65,7 @@ describe('Android reader data helpers', () => {
 
   it('inherits the previous shared size when migrating local settings, including a reader-data-only snapshot', () => {
     const oldSettings = { fontScale: 1.3, fontFamily: 'serif' };
-    const local = validateStoredReaderData({ ...createEmptyReaderData(), settings: oldSettings });
+    const local = readStoredReaderSnapshot({ ...createEmptyReaderData(), settings: oldSettings }).data;
     expect(local.settings).toEqual(sanitizeReaderSettings(oldSettings));
     expect(local.settings).toMatchObject({
       fontScale: 1.3,
@@ -81,7 +81,7 @@ describe('Android reader data helpers', () => {
     (fontFamily) => {
       const empty = createEmptyReaderData();
       const value = { ...empty, settings: { ...empty.settings, fontFamily } };
-      expect(validateStoredReaderData(value).settings.fontFamily).toBe('system');
+      expect(readStoredReaderSnapshot(value).data.settings.fontFamily).toBe('system');
       expect(mergeReaderData(empty, readReaderBackupContent(value)).settings.fontFamily).toBe('system');
     }
   );
@@ -137,7 +137,7 @@ describe('Android reader data helpers', () => {
         history: { [topicKey(item)]: record },
         followedUsers: { [userKey(user)]: { user, followedAt: record.savedAt } }
       };
-      expect(validateStoredReaderData(data)).toEqual(data);
+      expect(readStoredReaderSnapshot(data).data).toEqual(data);
       const clean = sanitizeReaderData(data);
       expect(clean.favorites[topicKey(item)].topic.createdAt).toBe('');
       expect(clean.history[topicKey(item)].topic.createdAt).toBe('');
@@ -159,7 +159,7 @@ describe('Android reader data helpers', () => {
         ...createEmptyReaderData(),
         favorites: { [topicKey(topic)]: { topic: { ...topic, ...patch }, savedAt } }
       };
-      expect(() => validateStoredReaderData(data)).toThrow('主题记录');
+      expect(() => readStoredReaderSnapshot(data).data).toThrow('主题记录');
       expect(sanitizeReaderData(data).favorites[topicKey(topic)]?.topic).toMatchObject({ id: topic.id });
     }
     const item = { ...topic, createdAt: '', lastReplyAt: '' };
@@ -169,7 +169,7 @@ describe('Android reader data helpers', () => {
       { deletedRecords: { favorites: { [topicKey(item)]: '' } } }
     ]) {
       const data = { ...createEmptyReaderData(), ...invalid };
-      expect(() => validateStoredReaderData(data)).toThrow();
+      expect(() => readStoredReaderSnapshot(data).data).toThrow();
       const clean = sanitizeReaderData(data);
       expect(clean.favorites).toEqual({});
       expect(clean.followedUsers).toEqual({});

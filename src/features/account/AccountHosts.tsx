@@ -6,7 +6,7 @@ import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { AccountHost } from './AccountHost';
 import { HiddenBrowserHost } from './HiddenBrowserHost';
 import { createAccountHostStyles } from './accountHostStyles';
-import { SiteLoginHost } from './components/SiteLoginHost';
+import { NodeSeekLoginHost } from './components/NodeSeekLoginHost';
 import { LinuxDoCreditAuthModal } from './components/LinuxDoCreditAuthModal';
 import { UnifiedLoginModal } from './components/UnifiedLoginModal';
 import { CleanAuthSubmitWebView, type CleanAuthSubmitRequest } from './components/CleanAuthSubmitWebView';
@@ -24,10 +24,8 @@ type AccountHostsView = {
   inlineRecovery?: import('@/ui/navigation/LoginWebViewModal').InlineLoginWebView;
   checking: boolean;
   checkNodeSeekLoginAndRetry: () => unknown;
-  checkYaohuoLoginAndClose: () => unknown;
   hasPendingNodeSeekRecovery: boolean;
   changeNodeSeekLoginPanel: (visible: boolean) => void;
-  changeYaohuoLoginPanel: (visible: boolean) => void;
   handleLinuxDoBrowserFetchMessage: (event: WebViewMessageEvent) => void;
   handleNodeSeekBrowserFetchMessage: (event: WebViewMessageEvent) => void;
   linuxDoBrowserWebViewRef: RefObject<WebView | null>;
@@ -37,18 +35,14 @@ type AccountHostsView = {
   linuxDoWebViewUserAgent: string;
   loadingLinuxDoPage: boolean;
   loadingLoginPage: boolean;
-  loadingYaohuoLoginPage: boolean;
   mountLinuxDoWebView: boolean;
   nodeSeekBrowserWebViewRef: RefObject<WebView | null>;
   nodeSeekWebViewUserAgent: string;
   setLoadingLoginPage: (value: boolean) => void;
-  setLoadingYaohuoLoginPage: (value: boolean) => void;
   showLinuxDoPanel: boolean;
   showLoginPanel: boolean;
-  showYaohuoLoginPanel: boolean;
   webViewRef: RefObject<WebView | null>;
-  yaohuoLoginPrompt: string;
-  yaohuoWebViewRef: RefObject<WebView | null>;
+  yaohuoDocumentRef: RefObject<WebView | null>;
 };
 
 export type AccountHostsProps = {
@@ -96,10 +90,9 @@ export function AccountHosts({
   const authBlock = (source: 'nodeseek' | 'linuxdo' | 'yaohuo') =>
     blockedMessage || authSurfaceBlockMessages[source] || '';
 
-  const { clearLinuxDoCookie, clearLogin, clearYaohuoLogin } = account;
+  const { clearLinuxDoCookie, clearLogin } = account;
   const { openAccountLogin, retireCredentialFillDocument } = credentials;
-  const { changeNodeSeekLoginPanel, changeYaohuoLoginPanel, checkNodeSeekLoginAndRetry, checkYaohuoLoginAndClose } =
-    view;
+  const { changeNodeSeekLoginPanel, checkNodeSeekLoginAndRetry } = view;
 
   const handleClearLinuxDoCookie = useCallback(() => {
     void clearLinuxDoCookie();
@@ -123,19 +116,6 @@ export function AccountHosts({
   );
   const handleRequestNodeSeekCredentialFill = useCallback(() => openAccountLogin('nodeseek', true), [openAccountLogin]);
 
-  const handleCheckYaohuoLogin = useCallback(() => {
-    void checkYaohuoLoginAndClose();
-  }, [checkYaohuoLoginAndClose]);
-  const handleClearYaohuoLogin = useCallback(() => {
-    void clearYaohuoLogin();
-  }, [clearYaohuoLogin]);
-  const handleCloseYaohuoLogin = useCallback(() => changeYaohuoLoginPanel(false), [changeYaohuoLoginPanel]);
-  const handleYaohuoLoginFormDocumentRetired = useCallback(
-    (attempt: number) => retireCredentialFillDocument('yaohuo', attempt),
-    [retireCredentialFillDocument]
-  );
-  const handleRequestYaohuoCredentialFill = useCallback(() => openAccountLogin('yaohuo', true), [openAccountLogin]);
-
   const hiddenBrowserState = useMemo(
     () => ({
       linuxDo: {
@@ -157,7 +137,6 @@ export function AccountHosts({
 
   const customLoginLinuxDoActive = Boolean(customLogin?.visible && customLogin.site === 'linuxdo');
   const customLoginNodeSeekActive = Boolean(customLogin?.visible && customLogin.site === 'nodeseek');
-  const customLoginYaohuoActive = Boolean(customLogin?.visible && customLogin.site === 'yaohuo');
   const customLoginSessionSummary = customLogin?.site ? accountSessionViewModels[customLogin.site].summaryLabel : '';
 
   return (
@@ -165,6 +144,7 @@ export function AccountHosts({
       {customLogin ? (
         <UnifiedLoginModal
           controller={customLogin}
+          activeDocumentRef={customLogin.site === 'yaohuo' ? view.yaohuoDocumentRef : undefined}
           credentials={credentials}
           sessionSummary={customLoginSessionSummary}
         />
@@ -243,8 +223,7 @@ export function AccountHosts({
         requestLinuxDoCredentialFill={handleRequestLinuxDoCredentialFill}
         closeNodeImageAuthPanel={nodeImage.panel.close}
       />
-      <SiteLoginHost
-        site="nodeseek"
+      <NodeSeekLoginHost
         recoveryPending={view.hasPendingNodeSeekRecovery}
         checking={view.checking}
         credentialAttempt={
@@ -269,32 +248,6 @@ export function AccountHosts({
         onRequestCredentialFill={handleRequestNodeSeekCredentialFill}
         onSetLoading={view.setLoadingLoginPage}
         onWebViewState={account.recordNodeSeekLoginWebViewState}
-      />
-      <SiteLoginHost
-        site="yaohuo"
-        checking={view.checking}
-        credentialAttempt={
-          credentials.credentialFillAttempt?.site === 'yaohuo' ? credentials.credentialFillAttempt.attempt : 0
-        }
-        credentialFillPending={credentials.pendingCredentialFillSite === 'yaohuo'}
-        credentialSaved={credentials.credentialSummaries.yaohuo.hasCredential}
-        loginFormMode={credentials.credentialLoginSite === 'yaohuo'}
-        loading={view.loadingYaohuoLoginPage}
-        prompt={view.yaohuoLoginPrompt}
-        session={accountSessionViewModels.yaohuo}
-        styles={styles}
-        visible={view.showYaohuoLoginPanel && !customLoginYaohuoActive}
-        webViewBlockMessage={authBlock('yaohuo')}
-        webViewRef={view.yaohuoWebViewRef}
-        onCheck={handleCheckYaohuoLogin}
-        onClear={handleClearYaohuoLogin}
-        onClose={handleCloseYaohuoLogin}
-        onLoginFormDocumentRetired={handleYaohuoLoginFormDocumentRetired}
-        onLoginFormMessage={credentials.handleCredentialLoginFormMessage}
-        onNavigation={loginNavigation.yaohuo}
-        onRequestCredentialFill={handleRequestYaohuoCredentialFill}
-        onSetLoading={view.setLoadingYaohuoLoginPage}
-        onWebViewState={account.recordYaohuoLoginWebViewState}
       />
     </>
   );

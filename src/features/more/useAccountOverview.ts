@@ -5,7 +5,7 @@ import type { AccountOverview, NodeSeekAccountOverview } from '@/domain/forum/ac
 import type { ReadGateway } from '@/sources/readGateway';
 import type { ForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { forumQueryKeys } from '@/platform/query/serverState';
-import { nodeSeekAttendanceKey, nodeSeekAttendanceQuery } from '@/sources/nodeseek/attendanceQuery';
+import { nodeSeekAttendanceKey, nodeSeekAttendanceQuery } from '@/sources/accountAttendance';
 
 export type AccountOverviewGateway = Pick<
   ReadGateway,

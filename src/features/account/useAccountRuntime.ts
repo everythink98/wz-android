@@ -16,7 +16,7 @@ import type { Fetcher } from '@/platform/network/request';
 import type { CurrentNetworkProxyStatus } from '@/platform/network/useNetworkProxyRuntime';
 import { accountQueryKeys, appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
 import { initialForumSessionEpochs, type ForumSessionEpochs } from '@/platform/query/sessionEpochs';
-import { nodeSeekAttendanceQuery } from '@/sources/nodeseek/attendanceQuery';
+import { nodeSeekAttendanceQuery } from '@/sources/accountAttendance';
 import { errorMessage } from '@/platform/network/errors';
 import { cookieNamesFromHeader } from '@/platform/network/cookieHeaderNames';
 import { beginDiagnosticTrace, finishDiagnosticTrace } from '@/platform/diagnostics/diagnostics';
@@ -86,6 +86,7 @@ import { useCustomLoginController, type DiscourseAuthRedirectInput } from './use
 import type { LoginWebViewFailureReason } from './credentialDiagnostics';
 import { useNodeImageAuthController } from './useNodeImageAuthController';
 import { invalidateLinuxDoCreditQueries, useLinuxDoCreditAuthController } from './useLinuxDoCreditAuthController';
+import { useNodeSeekRecoveryIntent } from './useNodeSeekRecoveryIntent';
 import { useNodeSeekCheckInController } from './useNodeSeekCheckInController';
 import { useSessionController } from './useSessionController';
 import { useLinuxDoReadingRuntime } from './useLinuxDoReadingRuntime';
@@ -120,108 +121,7 @@ async function readNodeSeekSessionNames() {
     return cookieNamesFromHeader(cookies.header).filter((name) => ['session', 'connect.sid', 'sid'].includes(name));
 }
 
-type NodeSeekLoginCheck = { source: 'nodeseek'; requestId: number };
-type LoginPanelCheck = NodeSeekLoginCheck | { source: 'yaohuo'; requestId: number };
-type NodeSeekForegroundRead = Pick<SessionRuntimeSnapshot, 'identityKey' | 'sessionEpoch'> & {
-  surfaceGeneration: number;
-};
-type NodeSeekRecoveryIntent =
-  | { phase: 'consumed' }
-  | { phase: 'pending'; recovery: ReadRecovery }
-  | { phase: 'checking'; check: NodeSeekLoginCheck; recovery: ReadRecovery | null }
-  | {
-      phase: 'resuming';
-      check: NodeSeekLoginCheck;
-      recovery: ReadRecovery;
-      scope: NodeSeekForegroundRead;
-      controller: AbortController;
-    };
-
-function useNodeSeekRecoveryIntent() {
-  const current = useRef<NodeSeekRecoveryIntent>({ phase: 'consumed' });
-  const [snapshot, setSnapshot] = useState(current.current);
-  const publish = useCallback((next: NodeSeekRecoveryIntent) => {
-    const previous = current.current;
-    current.current = next;
-    if (previous.phase === 'resuming') previous.controller.abort();
-    setSnapshot(next);
-  }, []);
-  useLayoutEffect(
-    () => () => {
-      const intent = current.current;
-      if (intent.phase === 'resuming') intent.controller.abort();
-    },
-    []
-  );
-  const request = useCallback(
-    (recovery: ReadRecovery) => {
-      const intent = current.current;
-      const previous = intent.phase === 'consumed' ? null : intent.recovery;
-      if (previous && (previous === recovery || previous.isCurrent?.() !== false)) return false;
-      publish({ phase: 'pending', recovery });
-      previous?.cancel?.();
-      return true;
-    },
-    [publish]
-  );
-  const begin = useCallback(
-    (check: NodeSeekLoginCheck) => {
-      const recovery = current.current.phase === 'consumed' ? null : current.current.recovery;
-      publish({ phase: 'checking', check, recovery });
-      return recovery;
-    },
-    [publish]
-  );
-  const owns = useCallback((check: NodeSeekLoginCheck) => {
-    const intent = current.current;
-    return 'check' in intent && intent.check === check;
-  }, []);
-  const beginResume = useCallback(
-    (check: NodeSeekLoginCheck, scope: NodeSeekForegroundRead) => {
-      const intent = current.current;
-      if (intent.phase !== 'checking' || intent.check !== check || !intent.recovery) return null;
-      const controller = new AbortController();
-      publish({ phase: 'resuming', check, recovery: intent.recovery, scope, controller });
-      return controller.signal;
-    },
-    [publish]
-  );
-  const resumeScope = useCallback((check: NodeSeekLoginCheck) => {
-    const intent = current.current;
-    return intent.phase === 'resuming' && intent.check === check && !intent.controller.signal.aborted
-      ? intent.scope
-      : undefined;
-  }, []);
-  const settle = useCallback(
-    (check: NodeSeekLoginCheck) => {
-      const intent = current.current;
-      if (!('check' in intent) || intent.check !== check) return;
-      publish(intent.recovery ? { phase: 'pending', recovery: intent.recovery } : { phase: 'consumed' });
-    },
-    [publish]
-  );
-  const clear = useCallback(
-    (canceled: boolean) => {
-      const intent = current.current;
-      if (intent.phase === 'consumed') return;
-      publish({ phase: 'consumed' });
-      if (canceled) intent.recovery?.cancel?.();
-    },
-    [publish]
-  );
-  return {
-    pending: snapshot.phase !== 'consumed' && snapshot.recovery !== null,
-    request,
-    begin,
-    owns,
-    beginResume,
-    resumeScope,
-    settle,
-    clear
-  };
-}
-
-export type LinuxDoRecoveryRoute = { key: string; tab: boolean; reading: boolean };
+type LinuxDoRecoveryRoute = { key: string; tab: boolean; reading: boolean };
 type LinuxDoRecoveryNavigation = {
   getPublishedRoute: () => LinuxDoRecoveryRoute | undefined;
   getRoute: () => LinuxDoRecoveryRoute | undefined;
@@ -288,20 +188,12 @@ export function useAccountRuntime({
   const enabledSourcesRef = useCommittedRef(enabledSources);
   const getEnabledSources = useCallback(() => enabledSourcesRef.current, [enabledSourcesRef]);
   const webViewRef = useRef<WebView>(null);
-  const yaohuoWebViewRef = useRef<WebView>(null);
+  const yaohuoDocumentRef = useRef<WebView>(null);
   const linuxDoWebViewRef = useRef<WebView>(null);
   const nodeSeekBrowserWebViewRef = useRef<WebView>(null);
   const linuxDoBrowserWebViewRef = useRef<WebView>(null);
   const nodeSeekLoginPanelRequestRef = useRef(0);
-  const yaohuoLoginPanelRequestRef = useRef(0);
   const checkingRequestIdRef = useRef(0);
-  const loginPanelCheckRef = useRef<LoginPanelCheck | null>(null);
-  const [loginPanelCheck, setLoginPanelCheck] = useState<LoginPanelCheck | null>(null);
-  const publishLoginPanelCheck = useCallback((check: LoginPanelCheck | null) => {
-    loginPanelCheckRef.current = check;
-    setLoginPanelCheck(check);
-  }, []);
-  const ownsLoginPanelCheck = useCallback((check: LoginPanelCheck) => loginPanelCheckRef.current === check, []);
   const verificationAppActiveRef = useCommittedRef(appActive);
   const linuxDoWebViewSessionRef = useRef(0);
   const linuxDoWebViewMountTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -317,8 +209,6 @@ export function useAccountRuntime({
     () => false
   );
   const customLoginActiveSiteRef = useRef<SessionSite | null>(null);
-  const suppressLinuxDoVerificationTicketCloseRef = useRef(false);
-  const suppressLinuxDoQueuedFillCancelRef = useRef(false);
   const webViewBlockMessageRef = useCommittedRef(webViewBlockMessage);
   const proxyEnabledRef = useCommittedRef(proxyEnabled);
   const readCurrentNetworkProxyStatusPropRef = useCommittedRef(readCurrentNetworkProxyStatus);
@@ -360,7 +250,6 @@ export function useAccountRuntime({
     [commitUserAgent]
   );
   const [loadingLoginPage, setLoadingLoginPage] = useState(true);
-  const [loadingYaohuoLoginPage, setLoadingYaohuoLoginPage] = useState(true);
   const [loadingLinuxDoPage, setLoadingLinuxDoPage] = useState(true);
   const [linuxDoWebViewError, setLinuxDoWebViewError] = useState('');
   const [linuxDoWebViewKey, setLinuxDoWebViewKey] = useState(0);
@@ -373,13 +262,11 @@ export function useAccountRuntime({
   const [linuxDoCookies] = useState(createLinuxDoCookieHandoff);
   useEffect(
     () => () => {
-      loginPanelCheckRef.current = null;
       linuxDoCookies.release();
     },
     [linuxDoCookies]
   );
   const [checking, setChecking] = useState(false);
-  const [yaohuoLoginPrompt, setYaohuoLoginPrompt] = useState('');
   const handleCredentialLoginWebViewFailure = useCallback(
     (site: CredentialSite, attempt: number, reason: LoginWebViewFailureReason) =>
       credentialFailureHandlerRef.current(site, attempt, reason),
@@ -444,16 +331,17 @@ export function useAccountRuntime({
   );
   const awaitLoginUnmount = useCallback(
     (source: 'nodeseek' | 'yaohuo') =>
-      (source === 'nodeseek' ? webViewRef : yaohuoWebViewRef).current
+      (source === 'nodeseek' ? webViewRef : yaohuoDocumentRef).current
         ? new Promise<void>((resolve) => loginUnmountWaiters.current[source].add(resolve))
         : Promise.resolve(),
-    [webViewRef, yaohuoWebViewRef]
+    [webViewRef, yaohuoDocumentRef]
   );
   const authSurfaceVisible = useCallback(
     (surface: AuthSurface) => isAuthSurfaceVisible(authSurfaceRegistryRef.current, surface),
     []
   );
   const {
+    checking: nodeSeekChecking,
     pending: hasPendingNodeSeekRecovery,
     request: requestNodeSeekRecovery,
     begin: beginNodeSeekRecoveryCheck,
@@ -463,16 +351,11 @@ export function useAccountRuntime({
     settle: settleNodeSeekRecoveryCheck,
     clear: clearNodeSeekRecovery
   } = useNodeSeekRecoveryIntent();
-  const cancelLoginPanelCheck = useCallback(
-    (source?: 'nodeseek' | 'yaohuo') => {
-      if (!loginPanelCheckRef.current || (source && loginPanelCheckRef.current.source !== source)) return;
-      if (loginPanelCheckRef.current.source === 'nodeseek') settleNodeSeekRecoveryCheck(loginPanelCheckRef.current);
-      publishLoginPanelCheck(null);
-      ++checkingRequestIdRef.current;
-      setChecking(false);
-    },
-    [publishLoginPanelCheck, settleNodeSeekRecoveryCheck]
-  );
+  const cancelLoginPanelCheck = useCallback(() => {
+    if (!settleNodeSeekRecoveryCheck()) return;
+    ++checkingRequestIdRef.current;
+    setChecking(false);
+  }, [settleNodeSeekRecoveryCheck]);
   const beginAccountIdentityCheckRef = useRef<(source: SessionSite, surfaceGeneration?: number) => void>(
     () => undefined
   );
@@ -505,9 +388,7 @@ export function useAccountRuntime({
   const canReadDuringHandoff = useCallback(
     (snapshot: SessionRuntimeSnapshot) => {
       if (snapshot.source !== 'nodeseek' || !snapshot.authSurfaceOpen) return false;
-      const check = loginPanelCheckRef.current;
-      if (check?.source !== 'nodeseek') return false;
-      const foregroundRead = nodeSeekRecoveryResumeScope(check);
+      const foregroundRead = nodeSeekRecoveryResumeScope();
       if (!foregroundRead) return false;
       const surface = authSurfaceRegistryRef.current.active['nodeseek-login'];
       return (
@@ -1305,35 +1186,9 @@ export function useAccountRuntime({
     surfaceVisible: showNodeImagePanel,
     webViewBlocked: Boolean(webViewBlockMessage || authSurfaceBlockMessage('nodeseek'))
   });
-  const closeYaohuoLoginPanel = useCallback(
-    (reason: AuthSurfaceCloseReason = 'close-button') => {
-      if (!authSurfaceVisible('yaohuo-login')) return;
-      cancelLoginPanelCheck('yaohuo');
-      handleClearCredentialLoginIntent('yaohuo');
-      yaohuoLoginPanelRequestRef.current += 1;
-      yaohuoWebViewRef.current?.stopLoading();
-      setYaohuoLoginPrompt('');
-      setLoadingYaohuoLoginPage(false);
-      finishAuthSurfaceTicket('yaohuo-login', reason);
-    },
-    [authSurfaceVisible, cancelLoginPanelCheck, finishAuthSurfaceTicket, handleClearCredentialLoginIntent]
-  );
-  const changeYaohuoLoginPanel = useCallback(
-    (visible: boolean, closeReason: AuthSurfaceCloseReason = 'close-button') => {
-      if (visible) {
-        if (!enabledSessionSourceSet.has('yaohuo')) return;
-        if (authSurfaceVisible('yaohuo-login')) return;
-        if (!prepareAuthSurfaceOpenRef.current('yaohuo-login')) return;
-        beginAuthSurfaceTicket('yaohuo-login', 'yaohuo');
-        yaohuoLoginPanelRequestRef.current += 1;
-        setLoadingYaohuoLoginPage(true);
-        yaohuoWebViewRef.current?.reload();
-        return;
-      }
-      closeYaohuoLoginPanel(closeReason);
-    },
-    [authSurfaceVisible, beginAuthSurfaceTicket, closeYaohuoLoginPanel, enabledSessionSourceSet]
-  );
+  const closeYaohuoLoginPanel = useCallback((reason: AuthSurfaceCloseReason = 'close-button') => {
+    closeCustomLoginForSurfaceRef.current('yaohuo-login', reason);
+  }, []);
   const changeNodeSeekLoginPanel = useCallback(
     (visible: boolean, closeReason: AuthSurfaceCloseReason = 'close-button') => {
       if (visible && (!canOpenAuthSurface() || !enabledSessionSourceSet.has('nodeseek'))) return;
@@ -1347,7 +1202,7 @@ export function useAccountRuntime({
       if (visible) {
         beginAuthSurfaceTicket('nodeseek-login', 'nodeseek');
       } else {
-        cancelLoginPanelCheck('nodeseek');
+        cancelLoginPanelCheck();
         clearNodeSeekRecovery(closeReason !== 'success');
         handleClearCredentialLoginIntent('nodeseek');
       }
@@ -1507,10 +1362,7 @@ export function useAccountRuntime({
     isLinuxDoSurfaceVisible: isLinuxDoPanelVisible,
     isRecoveryRouteFocused,
     notify,
-    onQueuedLinuxDoLoginCanceled: () => {
-      if (suppressLinuxDoQueuedFillCancelRef.current) return;
-      handleClearCredentialLoginIntent('linuxdo');
-    },
+    onQueuedLinuxDoLoginCanceled: () => handleClearCredentialLoginIntent('linuxdo'),
     onBeforeLinuxDoSurfaceOpened: () => {
       if (customLoginActiveSiteRef.current === 'linuxdo') {
         closeCustomLoginForSurfaceRef.current('linuxdo-login', 'switch-surface');
@@ -1518,11 +1370,9 @@ export function useAccountRuntime({
       prepareAuthSurfaceOpenRef.current('linuxdo-login');
     },
     onLoginWebViewFailure: handleCredentialLoginWebViewFailure,
-    onLinuxDoSurfaceClosed: ({ authoritativeResult, reason, parentTraceId }) => {
-      if (!suppressLinuxDoQueuedFillCancelRef.current) {
-        handleClearCredentialLoginIntent('linuxdo');
-      }
-      if (suppressLinuxDoVerificationTicketCloseRef.current) return;
+    onLinuxDoSurfaceClosed: ({ authoritativeResult, reason, parentTraceId, handoff }) => {
+      if (!handoff) handleClearCredentialLoginIntent('linuxdo');
+      if (handoff?.keepTicket) return;
       const initializationIncomplete = !authoritativeResult && reason === 'initialization-incomplete';
       const registry = authSurfaceRegistryRef.current;
       const login = registry.active['linuxdo-login'];
@@ -1763,15 +1613,8 @@ export function useAccountRuntime({
       else if (surface === 'linuxdo-packet') void packetAuthorizationRef.current?.close(reason, handoff);
       else if (surface === 'nodeimage-auth') closeNodeImageAuthPanel(reason);
       else if (surface === 'nodeseek-login') changeNodeSeekLoginPanel(false, reason);
-      else closeYaohuoLoginPanel(reason);
     },
-    [
-      changeNodeSeekLoginPanel,
-      closeLinuxDoPanel,
-      closeLinuxDoCreditPanel,
-      closeNodeImageAuthPanel,
-      closeYaohuoLoginPanel
-    ]
+    [changeNodeSeekLoginPanel, closeLinuxDoPanel, closeLinuxDoCreditPanel, closeNodeImageAuthPanel]
   );
   const prepareAuthSurfaceOpen = useCallback(
     (openingSurface: AuthSurface) => {
@@ -1792,10 +1635,7 @@ export function useAccountRuntime({
       changeNodeSeekLoginPanel(false, 'source-disabled');
       closeNodeImageAuthPanel('source-disabled');
     }
-    if (!enabledSessionSourceSet.has('yaohuo')) {
-      closeCustomLoginForSurfaceRef.current('yaohuo-login', 'source-disabled');
-      closeYaohuoLoginPanel('source-disabled');
-    }
+    if (!enabledSessionSourceSet.has('yaohuo')) closeYaohuoLoginPanel('source-disabled');
     if (!enabledSessionSourceSet.has('linuxdo')) {
       discardLinuxDoHandoffs(authSurfaceRegistryRef.current);
       closeCustomLoginForSurfaceRef.current('linuxdo-login', 'source-disabled');
@@ -1849,7 +1689,6 @@ export function useAccountRuntime({
     checkingRequestIdRef,
     clearLinuxDoLoginState: () => clearLoginState('linuxdo'),
     clearNodeSeekLoginState: () => clearLoginState('nodeseek'),
-    clearYaohuoLoginState: () => clearLoginState('yaohuo'),
     commitNodeSeekWebViewUserAgent,
     isAccountCenterFocused,
     sessionEpochs: session.forumSessionEpochs,
@@ -1870,10 +1709,7 @@ export function useAccountRuntime({
     showLinuxDoVerification: verification.showLinuxDoVerification,
     readGateway,
     showLoginPanel,
-    showYaohuoLoginPanel,
-    webViewRef,
-    yaohuoLoginPanelRequestRef,
-    yaohuoWebViewRef
+    webViewRef
   });
   const openCustomLoginBridge = useCallback(
     (site: SessionSite, fill = false) => openCustomLoginRef.current(site, fill),
@@ -1882,7 +1718,6 @@ export function useAccountRuntime({
   const credentials = useAccountCredentialController({
     changeLinuxDoPanel: verification.changeLinuxDoPanel,
     changeNodeSeekLoginPanel,
-    changeYaohuoLoginPanel,
     canPrepareCredentialFill: (site) => enabledSourcesRef.current.includes(site) && !getWebViewPreparation(site)?.error,
     notify,
     openCustomLogin: openCustomLoginBridge,
@@ -1891,7 +1726,6 @@ export function useAccountRuntime({
         onSiteChecked,
         reconcile: (site) => reconcileAccountStatus(site, { foreground: true })
       }),
-    setYaohuoLoginPrompt,
     webViewBlockMessage
   });
   const readAccountSessionSnapshot = useCallback(
@@ -1909,32 +1743,14 @@ export function useAccountRuntime({
       if (surface === 'linuxdo-login') {
         const handOverOpenTicket =
           isLinuxDoPanelVisible() && authSurfaceRegistryRef.current.active['linuxdo-login']?.phase === 'open';
-        suppressLinuxDoQueuedFillCancelRef.current = true;
-        suppressLinuxDoVerificationTicketCloseRef.current = handOverOpenTicket;
-        try {
-          closeLinuxDoPanel(true, 'switch-surface');
-        } finally {
-          suppressLinuxDoVerificationTicketCloseRef.current = false;
-          suppressLinuxDoQueuedFillCancelRef.current = false;
-        }
+        closeLinuxDoPanel(true, 'switch-surface', false, { keepTicket: handOverOpenTicket });
       } else if (surface === 'nodeseek-login') {
         if (authSurfaceVisible('nodeseek-login') && customLoginActiveSiteRef.current !== 'nodeseek') {
           changeNodeSeekLoginPanel(false, 'switch-surface');
         }
-      } else if (surface === 'yaohuo-login') {
-        if (authSurfaceVisible('yaohuo-login') && customLoginActiveSiteRef.current !== 'yaohuo') {
-          closeYaohuoLoginPanel('switch-surface');
-        }
       }
     },
-    [
-      authSurfaceVisible,
-      changeNodeSeekLoginPanel,
-      closeLinuxDoPanel,
-      closeYaohuoLoginPanel,
-      isLinuxDoPanelVisible,
-      prepareAuthSurfaceOpen
-    ]
+    [authSurfaceVisible, changeNodeSeekLoginPanel, closeLinuxDoPanel, isLinuxDoPanelVisible, prepareAuthSurfaceOpen]
   );
   const finishCustomLoginSurfaceTicket = useCallback(
     (
@@ -2023,7 +1839,8 @@ export function useAccountRuntime({
   const { closeCustomLogin, handleDiscourseAuthRedirect, openCustomLogin: openCustomLoginSurface } = customLogin;
   useCommitRefValue(openCustomLoginRef, openCustomLoginSurface);
   useCommitRefValue(closeCustomLoginForSurfaceRef, (surface, reason) => {
-    if (!customLogin.visible || !customLogin.site || `${customLogin.site}-login` !== surface) return false;
+    const activeSite = customLoginActiveSiteRef.current;
+    if (!activeSite || `${activeSite}-login` !== surface) return false;
     closeCustomLogin(reason);
     return true;
   });
@@ -2309,7 +2126,6 @@ export function useAccountRuntime({
   const showYaohuoLogin = useCallback(
     (message = '请先登录妖火。') => {
       if (!canOpenAuthSurface()) return;
-      setYaohuoLoginPrompt(message);
       openCustomLoginSurface('yaohuo', false, {
         notice: message ? { tone: 'info', message } : null
       });
@@ -2329,7 +2145,6 @@ export function useAccountRuntime({
   );
   const checkNodeSeekLoginAndRetry = useCallback(async () => {
     if (
-      loginPanelCheckRef.current ||
       !verificationAppActiveRef.current ||
       !authSurfaceVisible('nodeseek-login') ||
       !enabledSourcesRef.current.includes('nodeseek')
@@ -2337,12 +2152,12 @@ export function useAccountRuntime({
       return false;
     const surface = authSurfaceRegistryRef.current.active['nodeseek-login'];
     if (surface?.phase !== 'open') return false;
-    const check: NodeSeekLoginCheck = { source: 'nodeseek', requestId: nodeSeekLoginPanelRequestRef.current };
-    publishLoginPanelCheck(check);
-    const recovery = beginNodeSeekRecoveryCheck(check);
+    const operation = beginNodeSeekRecoveryCheck(nodeSeekLoginPanelRequestRef.current);
+    if (!operation) return false;
+    const { check, recovery } = operation;
     const initial = readSessionRuntimeSnapshot('nodeseek');
     const isCurrent = () =>
-      ownsLoginPanelCheck(check) &&
+      ownsNodeSeekRecoveryCheck(check) &&
       nodeSeekLoginPanelRequestRef.current === check.requestId &&
       verificationAppActiveRef.current &&
       authSurfaceRegistryRef.current.active['nodeseek-login'] === surface &&
@@ -2350,7 +2165,7 @@ export function useAccountRuntime({
       enabledSourcesRef.current.includes('nodeseek');
     try {
       const accountResult = await account.checkNodeSeekAccount(Boolean(recovery));
-      if (!isCurrent() || !ownsNodeSeekRecoveryCheck(check)) return false;
+      if (!isCurrent()) return false;
       if (
         accountResult.status === 'changed' ||
         (recovery && readSessionRuntimeSnapshot('nodeseek').identityKey !== initial.identityKey)
@@ -2379,7 +2194,6 @@ export function useAccountRuntime({
       if (
         signal.aborted ||
         !isCurrent() ||
-        !ownsNodeSeekRecoveryCheck(check) ||
         readSessionRuntimeSnapshot('nodeseek').identityKey !== initial.identityKey ||
         readSessionRuntimeSnapshot('nodeseek').sessionEpoch !== initial.sessionEpoch
       )
@@ -2399,22 +2213,17 @@ export function useAccountRuntime({
       }
       return false;
     } catch (error) {
-      if (isCurrent() && ownsNodeSeekRecoveryCheck(check)) notify('NodeSeek 原页面恢复失败：' + errorMessage(error));
+      if (isCurrent()) notify('NodeSeek 原页面恢复失败：' + errorMessage(error));
       return false;
     } finally {
-      if (ownsLoginPanelCheck(check)) {
-        publishLoginPanelCheck(null);
-        settleNodeSeekRecoveryCheck(check);
-      }
+      settleNodeSeekRecoveryCheck(check);
     }
   }, [
     account,
     beginNodeSeekRecoveryCheck,
     beginNodeSeekRecoveryResume,
     enabledSourcesRef,
-    ownsLoginPanelCheck,
     ownsNodeSeekRecoveryCheck,
-    publishLoginPanelCheck,
     settleNodeSeekRecoveryCheck,
     authSurfaceVisible,
     changeNodeSeekLoginPanel,
@@ -2423,56 +2232,13 @@ export function useAccountRuntime({
     session,
     verificationAppActiveRef
   ]);
-  const checkYaohuoLoginAndClose = useCallback(async () => {
-    if (
-      loginPanelCheckRef.current ||
-      !verificationAppActiveRef.current ||
-      !authSurfaceVisible('yaohuo-login') ||
-      !enabledSourcesRef.current.includes('yaohuo')
-    )
-      return false;
-    const check = { source: 'yaohuo' as const, requestId: yaohuoLoginPanelRequestRef.current };
-    publishLoginPanelCheck(check);
-    try {
-      const confirmed = await account.checkYaohuoCookie();
-      if (
-        !confirmed ||
-        !ownsLoginPanelCheck(check) ||
-        yaohuoLoginPanelRequestRef.current !== check.requestId ||
-        !verificationAppActiveRef.current ||
-        !authSurfaceVisible('yaohuo-login') ||
-        !enabledSourcesRef.current.includes('yaohuo')
-      )
-        return false;
-      closeYaohuoLoginPanel('success');
-      return true;
-    } finally {
-      if (ownsLoginPanelCheck(check)) publishLoginPanelCheck(null);
-    }
-  }, [
-    account,
-    authSurfaceVisible,
-    closeYaohuoLoginPanel,
-    enabledSourcesRef,
-    ownsLoginPanelCheck,
-    publishLoginPanelCheck,
-    verificationAppActiveRef
-  ]);
   const closePanels = useCallback(() => {
     closeCustomLogin('navigation-away');
     changeNodeSeekLoginPanel(false, 'navigation-away');
     closeNodeImageAuthPanel('navigation-away');
-    closeYaohuoLoginPanel('navigation-away');
     closeLinuxDoPanel(true, 'navigation-away');
     closeLinuxDoCreditPanel('navigation-away');
-  }, [
-    changeNodeSeekLoginPanel,
-    closeCustomLogin,
-    closeLinuxDoPanel,
-    closeLinuxDoCreditPanel,
-    closeNodeImageAuthPanel,
-    closeYaohuoLoginPanel
-  ]);
+  }, [changeNodeSeekLoginPanel, closeCustomLogin, closeLinuxDoPanel, closeLinuxDoCreditPanel, closeNodeImageAuthPanel]);
   const closeTopmostSurface = useCallback(() => {
     if (recoveryPanel.phase !== 'idle') {
       if (!linuxDoPanelVisible) return null;
@@ -2621,12 +2387,10 @@ export function useAccountRuntime({
     status,
     verification,
     view: {
-      checking: checking || loginPanelCheck !== null,
+      checking: checking || nodeSeekChecking,
       checkNodeSeekLoginAndRetry,
-      checkYaohuoLoginAndClose,
       hasPendingNodeSeekRecovery,
       changeNodeSeekLoginPanel,
-      changeYaohuoLoginPanel,
       handleLinuxDoBrowserFetchMessage,
       handleNodeSeekBrowserFetchMessage,
       linuxDoBrowserWebViewRef,
@@ -2636,20 +2400,16 @@ export function useAccountRuntime({
       linuxDoWebViewUserAgent,
       loadingLinuxDoPage,
       loadingLoginPage,
-      loadingYaohuoLoginPage,
       mountLinuxDoWebView,
       nodeSeekBrowserWebViewRef,
       nodeSeekWebViewUserAgent,
       setLoadingLoginPage,
-      setLoadingYaohuoLoginPage,
       showLinuxDoPanel: linuxDoPanelOpen,
       recoveryPanel,
       inlineRecovery,
       showLoginPanel,
-      showYaohuoLoginPanel,
       webViewRef,
-      yaohuoLoginPrompt,
-      yaohuoWebViewRef
+      yaohuoDocumentRef
     }
   });
 

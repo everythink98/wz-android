@@ -5,26 +5,25 @@ import { sanitizeWebViewUserAgent } from '@/platform/android/userAgent';
 import { errorMessage } from '@/platform/network/errors';
 import type { ForumReadPlan } from '@/domain/forum/readPlan';
 import { isLinuxDoCloudflareError } from '@/sources/errors';
-import { withoutConnectProgress } from '@/sources/linuxdo/level';
+import { withoutConnectProgress } from '@/domain/forum/discourseLevel';
 import type { ReadGateway } from '@/sources/readGateway';
 import type { Screen } from '@/ui/navigation/types';
 import { sourceReadRecoveryOutcome } from '@/sources/sourceErrors';
 import { shouldOpenLoginWebViewUrl } from '@/platform/network/loginWebViewNavigation';
 import type { LoginWebViewFailureReason } from './credentialDiagnostics';
-import { finishDiagnosticTrace, markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
-import { normalizeDiagnosticReason, type DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
+import { markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
+import { normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
 import { forumQueryKeys } from '@/platform/query/serverState';
 import type { ForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import type { LinuxDoReadResumeOutcome, AccountReconcileResult } from '@/domain/session/sessionContracts';
 import type { ReadRecovery } from '@/platform/query/readRecovery';
 import { useCommitRefValue } from '@/ui/hooks/useCommittedRef';
-import { createLoginPanelDiagnostics, type LoginTransportState } from './loginPanelDiagnostics';
+import { createNodeSeekLoginPanelDiagnostics, type LoginTransportState } from './loginPanelDiagnostics';
 
 const NODESEEK_MESSAGE_HOSTS = ['nodeseek.com'];
 
 type Ref<T> = RefObject<T>;
 export type LoginWebViewDiagnosticState = LoginTransportState;
-type AccountSource = 'nodeseek' | 'yaohuo';
 
 type LinuxDoLevelRequest = { epoch: number; readPlanScope: string } & (
   { kind: 'command'; resolve: (completed: boolean) => void } | { kind: 'verification'; recovery: ReadRecovery }
@@ -34,7 +33,6 @@ export function useAccountController({
   checkingRequestIdRef,
   clearLinuxDoLoginState,
   clearNodeSeekLoginState,
-  clearYaohuoLoginState,
   commitNodeSeekWebViewUserAgent,
   isAccountCenterFocused,
   sessionEpochs,
@@ -50,26 +48,22 @@ export function useAccountController({
   showLinuxDoVerification,
   readGateway,
   showLoginPanel,
-  showYaohuoLoginPanel,
-  webViewRef,
-  yaohuoLoginPanelRequestRef,
-  yaohuoWebViewRef
+  webViewRef
 }: {
   checkingRequestIdRef: Ref<number>;
   clearLinuxDoLoginState: () => Promise<boolean>;
   clearNodeSeekLoginState: () => Promise<boolean>;
-  clearYaohuoLoginState: () => Promise<boolean>;
   commitNodeSeekWebViewUserAgent: (userAgent: string) => void;
   isAccountCenterFocused?: () => boolean;
   sessionEpochs: ForumSessionEpochs;
   nodeSeekLoginPanelRequestRef: Ref<number>;
   notify: (message: string) => void;
-  onLoginWebViewFailure: (site: AccountSource, attempt: number, reason: LoginWebViewFailureReason) => void;
+  onLoginWebViewFailure: (site: 'nodeseek', attempt: number, reason: LoginWebViewFailureReason) => void;
   linuxDoLevelPlan: ForumReadPlan;
   resetLinuxDoLevelState: () => void;
   resetLinuxDoWebView: () => void;
   reconcileAccountStatus: (
-    source: AccountSource,
+    source: 'nodeseek',
     options?: { publishAnonymous?: boolean }
   ) => Promise<AccountReconcileResult>;
   setChecking: Dispatch<SetStateAction<boolean>>;
@@ -77,16 +71,10 @@ export function useAccountController({
   showLinuxDoVerification: (message?: string, recovery?: ReadRecovery) => void | boolean | Promise<void | boolean>;
   readGateway: Pick<ReadGateway, 'getLinuxDoLevelProfile' | 'getReadPlan'>;
   showLoginPanel: boolean;
-  showYaohuoLoginPanel: boolean;
   webViewRef: Ref<WebView | null>;
-  yaohuoLoginPanelRequestRef: Ref<number>;
-  yaohuoWebViewRef: Ref<WebView | null>;
 }) {
   const queryClient = useQueryClient();
-  const [loginDiagnostics] = useState(() => ({
-    nodeseek: createLoginPanelDiagnostics('nodeseek'),
-    yaohuo: createLoginPanelDiagnostics('yaohuo')
-  }));
+  const [loginDiagnostics] = useState(createNodeSeekLoginPanelDiagnostics);
   const [linuxDoLevelRequest, setLinuxDoLevelRequest] = useState<LinuxDoLevelRequest | null>(null);
   const linuxDoLevelRequestRef = useRef<LinuxDoLevelRequest | null>(null);
   const linuxDoLevelScreenRef = useRef(screen);
@@ -270,50 +258,14 @@ export function useAccountController({
     showLinuxDoVerification
   ]);
 
-  const finishLoginTrace = useCallback(
-    (
-      source: AccountSource,
-      trace: DiagnosticTrace,
-      outcome: Parameters<typeof finishDiagnosticTrace>[1],
-      fields: Record<string, unknown> = {}
-    ) => loginDiagnostics[source].finish(trace, outcome, fields),
-    [loginDiagnostics]
-  );
-
-  const currentLoginTrace = useCallback(
-    (source: AccountSource, mode: 'open' | 'manual') => {
-      const requestId =
-        source === 'nodeseek' ? nodeSeekLoginPanelRequestRef.current : yaohuoLoginPanelRequestRef.current;
-      return loginDiagnostics[source].currentTrace(requestId, mode);
-    },
-    [loginDiagnostics, nodeSeekLoginPanelRequestRef, yaohuoLoginPanelRequestRef]
-  );
-
   useEffect(() => {
-    loginDiagnostics.nodeseek.observePanel(showLoginPanel, nodeSeekLoginPanelRequestRef.current);
+    loginDiagnostics.observePanel(showLoginPanel, nodeSeekLoginPanelRequestRef.current);
   }, [loginDiagnostics, nodeSeekLoginPanelRequestRef, showLoginPanel]);
 
-  useEffect(() => {
-    loginDiagnostics.yaohuo.observePanel(showYaohuoLoginPanel, yaohuoLoginPanelRequestRef.current);
-  });
-
-  const recordLoginWebViewState = useCallback(
-    (source: AccountSource, state: LoginWebViewDiagnosticState, attempt: number) => {
-      const requestId =
-        source === 'nodeseek' ? nodeSeekLoginPanelRequestRef.current : yaohuoLoginPanelRequestRef.current;
-      loginDiagnostics[source].recordWebView(requestId, state, attempt, onLoginWebViewFailure);
-    },
-    [loginDiagnostics, nodeSeekLoginPanelRequestRef, onLoginWebViewFailure, yaohuoLoginPanelRequestRef]
-  );
-
   const recordNodeSeekLoginWebViewState = useCallback(
-    (state: LoginWebViewDiagnosticState, attempt = 0) => recordLoginWebViewState('nodeseek', state, attempt),
-    [recordLoginWebViewState]
-  );
-
-  const recordYaohuoLoginWebViewState = useCallback(
-    (state: LoginWebViewDiagnosticState, attempt = 0) => recordLoginWebViewState('yaohuo', state, attempt),
-    [recordLoginWebViewState]
+    (state: LoginWebViewDiagnosticState, attempt = 0) =>
+      loginDiagnostics.recordWebView(nodeSeekLoginPanelRequestRef.current, state, attempt, onLoginWebViewFailure),
+    [loginDiagnostics, nodeSeekLoginPanelRequestRef, onLoginWebViewFailure]
   );
 
   const handleLoginMessage = useCallback(
@@ -329,7 +281,7 @@ export function useAccountController({
         ) {
           return;
         }
-        const trace = currentLoginTrace('nodeseek', 'open');
+        const trace = loginDiagnostics.currentTrace(nodeSeekLoginPanelRequestRef.current, 'open');
         markDiagnosticStage(trace, 'parse', {
           source: 'nodeseek',
           messageRecognized: true,
@@ -343,39 +295,38 @@ export function useAccountController({
         // Ignore unrelated page messages.
       }
     },
-    [commitNodeSeekWebViewUserAgent, currentLoginTrace]
+    [commitNodeSeekWebViewUserAgent, loginDiagnostics, nodeSeekLoginPanelRequestRef]
   );
 
-  const checkAccount = useCallback(
-    async (source: AccountSource, recoveringRead = false) => {
-      const trace = currentLoginTrace(source, 'manual');
+  const checkNodeSeekAccount = useCallback(
+    async (recoveringRead = false) => {
+      const trace = loginDiagnostics.currentTrace(nodeSeekLoginPanelRequestRef.current, 'manual');
       const requestId = ++checkingRequestIdRef.current;
       setChecking(true);
       try {
         const result = await (recoveringRead
-          ? reconcileAccountStatus(source, { publishAnonymous: true })
-          : reconcileAccountStatus(source));
+          ? reconcileAccountStatus('nodeseek', { publishAnonymous: true })
+          : reconcileAccountStatus('nodeseek'));
         if (requestId !== checkingRequestIdRef.current || result.status === 'stale') {
-          finishLoginTrace(source, trace, 'stale', { reason: 'stale' });
+          loginDiagnostics.finish(trace, 'stale', { reason: 'stale' });
           return { status: 'stale' } as const;
         }
         if (result.status === 'unknown') {
-          notify(result.error || `${source === 'nodeseek' ? 'NodeSeek' : '妖火'}登录状态暂时无法确认，请重试。`);
-          finishLoginTrace(source, trace, 'failure', { reason: 'unknown' });
+          notify(result.error || 'NodeSeek登录状态暂时无法确认，请重试。');
+          loginDiagnostics.finish(trace, 'failure', { reason: 'unknown' });
           return result;
         }
         if (result.status === 'anonymous') {
-          if (!recoveringRead) notify(`${source === 'nodeseek' ? 'NodeSeek' : '妖火'}当前未登录。`);
-          finishLoginTrace(
-            source,
+          if (!recoveringRead) notify('NodeSeek当前未登录。');
+          loginDiagnostics.finish(
             trace,
             recoveringRead ? 'success' : 'blocked',
             recoveringRead ? {} : { reason: 'login_required' }
           );
           return result;
         }
-        notify(`已确认${source === 'nodeseek' ? ' NodeSeek' : '妖火'}当前账号。`);
-        finishLoginTrace(source, trace, 'success', {
+        notify('已确认 NodeSeek当前账号。');
+        loginDiagnostics.finish(trace, 'success', {
           identityChanged: result.status === 'changed'
         });
         return result;
@@ -383,11 +334,11 @@ export function useAccountController({
         const message = errorMessage(error);
         if (requestId === checkingRequestIdRef.current) {
           notify(message);
-          finishLoginTrace(source, trace, 'failure', {
+          loginDiagnostics.finish(trace, 'failure', {
             reason: normalizeDiagnosticReason(error)
           });
         } else {
-          finishLoginTrace(source, trace, 'stale', { reason: 'stale' });
+          loginDiagnostics.finish(trace, 'stale', { reason: 'stale' });
         }
         return { status: 'unknown', error: message } as const;
       } finally {
@@ -396,17 +347,8 @@ export function useAccountController({
         }
       }
     },
-    [checkingRequestIdRef, currentLoginTrace, finishLoginTrace, notify, reconcileAccountStatus, setChecking]
+    [checkingRequestIdRef, loginDiagnostics, nodeSeekLoginPanelRequestRef, notify, reconcileAccountStatus, setChecking]
   );
-
-  const checkNodeSeekAccount = useCallback(
-    (recoveringRead = false) => checkAccount('nodeseek', recoveringRead),
-    [checkAccount]
-  );
-  const checkYaohuoCookie = useCallback(async () => {
-    const result = await checkAccount('yaohuo');
-    return result.status === 'same' || result.status === 'changed';
-  }, [checkAccount]);
 
   const clearLogin = useCallback(async () => {
     try {
@@ -419,18 +361,6 @@ export function useAccountController({
       notify(errorMessage(error));
     }
   }, [clearNodeSeekLoginState, notify, webViewRef]);
-
-  const clearYaohuoLogin = useCallback(async () => {
-    try {
-      if (!(await clearYaohuoLoginState())) {
-        return;
-      }
-      yaohuoWebViewRef.current?.reload();
-      notify('已清除妖火登录 Cookie。');
-    } catch (error) {
-      notify(errorMessage(error));
-    }
-  }, [clearYaohuoLoginState, notify, yaohuoWebViewRef]);
 
   const clearLinuxDoCookie = useCallback(async () => {
     try {
@@ -494,13 +424,10 @@ export function useAccountController({
 
   return {
     checkNodeSeekAccount,
-    checkYaohuoCookie,
     clearLinuxDoCookie,
     clearLogin,
-    clearYaohuoLogin,
     handleLoginMessage,
     recordNodeSeekLoginWebViewState,
-    recordYaohuoLoginWebViewState,
     linuxDoLevelBusy: levelAllowed && linuxDoLevelQuery.isFetching,
     linuxDoLevelError: levelError,
     linuxDoLevelProfile: levelProfile,

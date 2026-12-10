@@ -12,7 +12,6 @@ import {
 
 import { MoreScreen } from './MoreScreen';
 
-import { ReadingSettingsScreen } from './ReadingSettingsScreen';
 import { useBackupStatusController } from './useBackupStatusController';
 import { useDiagnosticLogController } from './useDiagnosticLogController';
 import { useReaderSettingsController } from './useReaderSettingsController';
@@ -173,10 +172,4 @@ export function MoreRoute() {
       onContentSourcesExpandedChange={setContentSourcesExpanded}
     />
   );
-}
-
-export function ReadingSettingsRoute() {
-  const runtime = useMoreRouteRuntime();
-  const { updateSettings } = useReaderSettingsController({ commitReaderData: runtime.reader.commit });
-  return <ReadingSettingsScreen settings={runtime.reader.data.settings} onUpdateSettings={updateSettings} />;
 }

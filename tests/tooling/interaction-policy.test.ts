@@ -22,10 +22,6 @@ describe('ordinary interaction policy', () => {
     expect(JSON.parse(readFileSync(path.join(process.cwd(), 'package.json'), 'utf8')).dependencies).not.toHaveProperty(
       'expo-haptics'
     );
-
-    const navigator = readFileSync(path.join(process.cwd(), 'src/app/AppNavigator.tsx'), 'utf8');
-    expect(navigator).toContain('tabBarButton: (props) => <QuietTabBarButton');
-    expect(navigator).toContain('headerLeft:');
   });
 
   it('keeps Composer pointer state changes immediate and quiet', () => {

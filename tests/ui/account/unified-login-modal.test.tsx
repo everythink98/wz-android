@@ -12,6 +12,7 @@ import {
 } from '@/domain/session/customLoginMachine';
 import { LOGIN_FORM_ADAPTERS } from '@/domain/session/loginFormAdapters';
 import { accountSessionSnapshotFromEvent, createAccountSessionSnapshot } from '@/domain/session/siteSessionState';
+import { CleanAuthSubmitWebView } from '@/features/account/components/CleanAuthSubmitWebView';
 import { CaptchaOnlyWebView } from '@/features/account/components/CaptchaOnlyWebView';
 import { useAccountRuntime } from '@/features/account/useAccountRuntime';
 import { createSiteAccountViews } from '@/features/more/accountCenter';
@@ -3204,8 +3205,37 @@ describe('UnifiedLoginModal routing, NodeSeek emailSignIn & deep-link intercepti
     }
   });
 
+  it('ignores renderer failures from a replaced clean submit document', async () => {
+    const onResult = jest.fn();
+    const request = { site: 'yaohuo' as const, attemptId: 'attempt_first', submitScript: 'true;' };
+    const view = await render(<CleanAuthSubmitWebView testID="owned-submit" request={request} onResult={onResult} />);
+    try {
+      const previous = mockMountedWebViews.get('owned-submit')!;
+      await view.rerender(
+        <CleanAuthSubmitWebView
+          testID="owned-submit"
+          request={{ ...request, attemptId: 'attempt_second' }}
+          onResult={onResult}
+        />
+      );
+      await act(() => (previous.props.onRenderProcessGone as () => void)());
+      expect(onResult).not.toHaveBeenCalled();
+      await act(() => (mockMountedWebViews.get('owned-submit')!.props.onRenderProcessGone as () => void)());
+      expect(onResult).toHaveBeenCalledTimes(1);
+      expect(onResult).toHaveBeenCalledWith(
+        expect.objectContaining({ attemptId: 'attempt_second', reason: 'renderer-gone', writeSent: false })
+      );
+    } finally {
+      await view.unmount();
+    }
+  });
+
   it('guards CaptchaOnlyWebView resetTrigger while mounted and never injects on key swap or unmount', async () => {
-    const onMountChange = jest.fn();
+    const firstUnmount = jest.fn();
+    const secondUnmount = jest.fn();
+    const onMount = jest.fn(() => firstUnmount);
+    const onSecondMount = jest.fn(() => secondUnmount);
+    const onError = jest.fn();
     const view = await render(
       <CaptchaOnlyWebView
         site="nodeseek"
@@ -3215,13 +3245,15 @@ describe('UnifiedLoginModal routing, NodeSeek emailSignIn & deep-link intercepti
         resetTrigger={0}
         testID="direct-stage1-webview"
         onToken={jest.fn()}
-        onWebViewMountChange={onMountChange}
+        onError={onError}
+        onWebViewMount={onMount}
       />
     );
     try {
-      const firstInject = mockMountedWebViews.get('direct-stage1-webview')!.injectJavaScript;
+      const firstDocument = mockMountedWebViews.get('direct-stage1-webview')!;
+      const firstInject = firstDocument.injectJavaScript;
       expect(firstInject).not.toHaveBeenCalled();
-      expect(onMountChange).toHaveBeenCalledWith(true);
+      expect(onMount).toHaveBeenCalledTimes(1);
 
       await view.rerender(
         <CaptchaOnlyWebView
@@ -3232,7 +3264,7 @@ describe('UnifiedLoginModal routing, NodeSeek emailSignIn & deep-link intercepti
           resetTrigger={1}
           testID="direct-stage1-webview"
           onToken={jest.fn()}
-          onWebViewMountChange={onMountChange}
+          onWebViewMount={onMount}
         />
       );
       expect(firstInject).toHaveBeenCalledTimes(1);
@@ -3249,18 +3281,25 @@ describe('UnifiedLoginModal routing, NodeSeek emailSignIn & deep-link intercepti
           resetTrigger={1}
           testID="direct-stage1-webview"
           onToken={jest.fn()}
-          onWebViewMountChange={onMountChange}
+          onError={onError}
+          onWebViewMount={onSecondMount}
         />
       );
       expect(firstInject).not.toHaveBeenCalled();
 
       const secondInject = mockMountedWebViews.get('direct-stage1-webview')!.injectJavaScript;
       expect(secondInject).not.toBe(firstInject);
+      await act(() => (firstDocument.props.onRenderProcessGone as () => void)());
+      expect(onError).not.toHaveBeenCalled();
+      expect(firstUnmount).toHaveBeenCalledTimes(1);
+      expect(secondUnmount).not.toHaveBeenCalled();
       expect(secondInject).not.toHaveBeenCalled();
 
       await view.unmount();
       expect(secondInject).not.toHaveBeenCalled();
-      expect(onMountChange.mock.calls).toEqual([[true], [false], [true], [false]]);
+      expect(onMount).toHaveBeenCalledTimes(1);
+      expect(onSecondMount).toHaveBeenCalledTimes(1);
+      expect(secondUnmount).toHaveBeenCalledTimes(1);
     } finally {
       await view.unmount();
     }

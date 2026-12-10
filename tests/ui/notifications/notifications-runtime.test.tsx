@@ -20,7 +20,7 @@ import {
   type NotificationOperationOutcome
 } from '@/features/notifications/useNotificationsRuntime';
 import { useAccountRuntime } from '@/features/account/useAccountRuntime';
-import { NotificationDetailRoute } from '@/features/notifications/NotificationRoute';
+import { NotificationDetailRoute } from '@/features/notifications/NotificationDetailRoute';
 import {
   NotificationRouteRuntimeProvider,
   type NotificationRouteRuntimeValue

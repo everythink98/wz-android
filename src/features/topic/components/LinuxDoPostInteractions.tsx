@@ -35,7 +35,7 @@ import { ChevronDown, Rocket, Smile, X } from 'lucide-react-native';
 import { useReducedMotion } from 'react-native-reanimated';
 import type { DiscourseBoost, Reply, TopicDetail, UserReference } from '@/domain/forum/models';
 import { discourseBoostStats } from '@/domain/forum/discourseInteractions';
-import type { DiscourseEmojiUrlMap } from '@/sources/discourse/reactions';
+import type { DiscourseEmojiUrlMap } from '@/domain/forum/discourseReactions';
 import { isLinuxDoCloudflareError } from '@/sources/errors';
 import { errorMessage } from '@/platform/network/errors';
 import type { TopicActionsController } from '../actions/useTopicActionsController';

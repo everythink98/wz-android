@@ -7,7 +7,7 @@ interface LibrarySection {
   records: TopicRecord[];
 }
 
-export interface LibraryFilters {
+interface LibraryFilters {
   source: FeedSource;
   category: string;
 }

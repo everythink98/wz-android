@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { Button, Text, View } from 'react-native';
 import { NavigationContainer } from '@react-navigation/native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
-import { NotificationDetailRoute } from '@/features/notifications/NotificationRoute';
+import { NotificationDetailRoute } from '@/features/notifications/NotificationDetailRoute';
 import {
   NotificationRouteRuntimeProvider,
   type NotificationRouteRuntimeValue

@@ -2,7 +2,7 @@ import type { Topic } from '@/domain/forum/models';
 import type { DiscoursePostPolicy } from '@/domain/forum/discoursePolicy';
 import type { NotificationSource } from '@/domain/forum/sourceCatalog';
 
-export type NotificationKind = 'mention' | 'reply' | 'private-message' | 'chat' | 'reaction' | 'system' | 'other';
+type NotificationKind = 'mention' | 'reply' | 'private-message' | 'chat' | 'reaction' | 'system' | 'other';
 
 export interface NotificationCategory {
   id: string;

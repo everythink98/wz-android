@@ -72,7 +72,7 @@ const CONTENT_TOO_COMPLEX_CALLOUT_TITLE_HTML = `<div class="${DISCOURSE_CALLOUT_
 const DISCOURSE_POLL_PLACEHOLDER_TAG = 'forum-discourse-poll';
 export const NODESEEK_POLL_PLACEHOLDER_TAG = 'forum-nodeseek-poll';
 const FORUM_INLINE_IMAGE_TAG = INLINE_FORUM_IMAGE_TAG;
-export const FORUM_COMPACT_CONTENT_CLASS = 'forum-reply-content';
+const FORUM_COMPACT_CONTENT_CLASS = 'forum-reply-content';
 
 export function discoursePollPlaceholder(name: string) {
   return `<${DISCOURSE_POLL_PLACEHOLDER_TAG} name="${escapeHtmlAttribute(name)}"></${DISCOURSE_POLL_PLACEHOLDER_TAG}>`;
@@ -288,7 +288,7 @@ export type PreparedTopicDetail = TopicDetail & {
 
 export type PreparedRepliesResponse = RepliesResponse & { items: PreparedReply[] };
 
-export const EMPTY_COMPILED_FORUM_CONTENT: CompiledForumContent = {
+const EMPTY_COMPILED_FORUM_CONTENT: CompiledForumContent = {
   materializationBudget: { metrics: null, regionCount: 0 },
   previewImages: [],
   rows: []

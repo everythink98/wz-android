@@ -463,12 +463,19 @@ describe('UnifiedLoginModal restored legacy compatibility mode', () => {
       await fireEvent.press(await view.findByTestId('login-method-legacy-webview'));
       const webView = await view.findByTestId('login-webview');
 
+      const firstDocument = mockMountedWebViews.get('login-webview')!;
+      expect(firstDocument.props.userAgent).toBeUndefined();
+      expect(firstDocument.props.injectedJavaScript).toBeUndefined();
+
       // Starts loading on mount.
       expect(view.getByText('正在打开登录页面…')).toBeTruthy();
 
       // Finishes loading on loadEnd.
       await fireEvent(webView, 'loadEnd', { nativeEvent: { url: 'https://www.yaohuo.me/waplogin.aspx?siteid=1000' } });
       expect(view.queryByText('正在打开登录页面…')).toBeNull();
+
+      expect(firstDocument.injectJavaScript).not.toHaveBeenCalled();
+      expect(fetcher).not.toHaveBeenCalled();
 
       // Resumes loading on mainFrameLoadStart, stops on onError and shows errorBox.
       await fireEvent(webView, 'mainFrameLoadStart', { nativeEvent: { url: 'https://www.yaohuo.me/waplogin.aspx' } });
@@ -483,6 +490,12 @@ describe('UnifiedLoginModal restored legacy compatibility mode', () => {
       expect(view.queryByText(/net::ERR_CONNECTION_TIMED_OUT/)).toBeNull();
       expect(view.getByText('正在打开登录页面…')).toBeTruthy();
 
+      await act(() =>
+        (firstDocument.props.onError as (event: unknown) => void)({ nativeEvent: { description: '旧页面错误' } })
+      );
+      expect(view.queryByText(/旧页面错误/)).toBeNull();
+      expect(view.getByText('正在打开登录页面…')).toBeTruthy();
+
       // onRenderProcessGone hides loading pill and renders errorBox.
       await fireEvent(view.getByTestId('login-webview'), 'renderProcessGone', {});
       expect(view.queryByText('正在打开登录页面…')).toBeNull();
@@ -494,6 +507,7 @@ describe('UnifiedLoginModal restored legacy compatibility mode', () => {
       await rerender({ webViewBlockMessage: '代理切换中，请稍候。' });
       expect(view.queryByText('正在打开登录页面…')).toBeNull();
       expect(view.getByText('代理切换中，请稍候。')).toBeTruthy();
+      expect(view.queryByTestId('login-webview')).toBeNull();
     } finally {
       await view.unmount();
     }

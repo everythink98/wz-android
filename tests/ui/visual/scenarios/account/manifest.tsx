@@ -16,7 +16,8 @@ import { createAccountHostStyles } from '@/features/account/accountHostStyles';
 import { CustomLoginFormView } from '@/features/account/components/CustomLoginFormView';
 import { LinuxDoVerifyModal } from '@/features/account/components/LinuxDoVerifyModal';
 import { LoginFormHeader } from '@/features/account/components/LoginFormLayout';
-import { SiteLoginHost } from '@/features/account/components/SiteLoginHost';
+import { LegacyLoginWebViewSurface } from '@/features/account/components/LegacyLoginWebViewSurface';
+import { NodeSeekLoginHost } from '@/features/account/components/NodeSeekLoginHost';
 import { TwoFactorStepView } from '@/features/account/components/TwoFactorStepView';
 import { AccountCenterPanel } from '@/features/more/components/AccountCenterPanel';
 import { LinuxDoLevelPanel } from '@/features/more/components/LinuxDoLevelPanel';
@@ -25,7 +26,7 @@ import { createMoreScreenStyles } from '@/features/more/styles';
 import { emptyCredentialSummaries, type CredentialSummaries } from '@/platform/storage/credentialVault';
 import { buildDiscourseLevelProfileFromSummary } from '@/sources/discourse/level';
 import { parseLinuxDoConnectProgress } from '@/sources/linuxdo/connectLevel';
-import type { LinuxDoLevelProfile } from '@/sources/linuxdo/level';
+import type { LinuxDoLevelProfile } from '@/domain/forum/discourseLevel';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import type { VisualScenarioDefinition } from '../../types';
 
@@ -307,7 +308,25 @@ function LoginBlockedScenario({ site }: { site: 'nodeseek' | 'yaohuo' }) {
         insets: { top: 0, right: 0, bottom: 0, left: 0 }
       }}
     >
-      <SiteLoginHost {...props} site={site} prompt="登录完成后，点击下方检测登录状态。" />
+      {site === 'nodeseek' ? (
+        <NodeSeekLoginHost {...props} />
+      ) : visible ? (
+        <LegacyLoginWebViewSurface
+          state={{ phase: 'legacy_webview', site, notice: null }}
+          sessionSummary={props.session.summaryLabel}
+          loading={false}
+          checking={false}
+          error={props.webViewBlockMessage}
+          canFill={false}
+          onBack={props.onClose}
+          onClose={props.onClose}
+          onFill={noop}
+          onOpenSitePage={noop}
+          onClear={noop}
+          onCheck={noop}
+          onRefresh={noop}
+        />
+      ) : null}
     </SafeAreaProvider>
   );
 }

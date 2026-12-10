@@ -4,12 +4,10 @@ import { getV2exCategories, getV2exFeed } from '@/sources/v2ex/reader';
 import { getYaohuoCategoriesDirect, getYaohuoFeedDirect } from '@/sources/yaohuo/reader';
 import {
   applyFeedTopicUpdate,
-  getLinuxDoCategories,
-  getLinuxDoFeed,
   mergeTopicsWithLinuxDoMetadata,
-  stripLinuxDoTopicReading,
-  type LinuxDoReadAuth
-} from '@/sources/linuxdo/reader';
+  stripLinuxDoTopicReading
+} from '@/sources/linuxdo/feedReadingEvidence';
+import { getLinuxDoCategories, getLinuxDoFeed, type LinuxDoReadAuth } from '@/sources/linuxdo/reader';
 import { isDiscourseSource, sourceValues } from '@/domain/forum/sourceCatalog';
 import { balanceTopicsBySource } from '@/domain/forum/feed';
 import { nextPagePosition, pagePosition, type PagePosition } from '@/domain/forum/pagination';
@@ -747,3 +745,5 @@ export function getSourceCategories({
     v2ex: () => getV2exCategories({ ...options, v2exNodeDirectory })
   });
 }
+
+export { applyFeedTopicUpdate };

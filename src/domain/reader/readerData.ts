@@ -369,7 +369,7 @@ function isPrivateTopic(topic: unknown, privateKeys?: ReadonlySet<string>) {
   return topic.isPrivateMessage === true || Boolean(privateKeys?.size && privateKeys.has(storedTopicKey(topic) ?? ''));
 }
 
-export function isPrivateTopicRecord(
+function isPrivateTopicRecord(
   record: unknown
 ): record is { topic: Record<string, unknown> & { isPrivateMessage: true } } {
   return isRecord(record) && isRecord(record.topic) && record.topic.isPrivateMessage === true;
@@ -772,9 +772,6 @@ export function sanitizeReaderData(value: unknown, privateKeys = privateReaderTo
 }
 
 // Migration validates the persisted representation without rewriting summaries, keys or retention.
-export function validateStoredReaderData(value: unknown): ReaderData {
-  return readStoredReaderSnapshot(value).data;
-}
 
 export function readStoredReaderSnapshot(value: unknown, knownPrivateKeys?: ReadonlySet<string>) {
   const privateTopicKeys = privateReaderTopicKeys(value, knownPrivateKeys);

@@ -2684,10 +2684,9 @@ describe('credential observer lifetime', () => {
       controller = useAccountCredentialController({
         changeLinuxDoPanel: () => true,
         changeNodeSeekLoginPanel: () => undefined,
-        changeYaohuoLoginPanel: () => undefined,
+        openCustomLogin: () => true,
         notify: notifyCallback,
         refreshAccountStatus: async () => undefined,
-        setYaohuoLoginPrompt: () => undefined,
         webViewBlockMessage: ''
       });
       useLayoutEffect(() => {
@@ -3576,12 +3575,11 @@ it.each(['nodeseek', 'linuxdo', 'yaohuo'] as const)(
       await waitFor(() => expect(write).toHaveBeenCalled());
       expect(first.view.queryByLabelText('清除登录')).toBeNull();
       const triggerClear = () => {
-        const account = first.runtime().hosts.element.props.account;
-        return site === 'linuxdo'
-          ? account.clearLinuxDoCookie()
-          : site === 'nodeseek'
-            ? account.clearLogin()
-            : account.clearYaohuoLogin();
+        const { account, customLogin } = first.runtime().hosts.element.props;
+        if (site === 'linuxdo') return account.clearLinuxDoCookie();
+        if (site === 'nodeseek') return account.clearLogin();
+        customLogin?.onLegacyWebViewClearLogin();
+        return Promise.resolve();
       };
       let pendingClear!: Promise<unknown>;
       await act(async () => {
@@ -4307,6 +4305,41 @@ it.each(['nodeseek', 'yaohuo'] as const)(
   }
 );
 
+it('queues a NodeSeek recovery requested during a manual identity check', async () => {
+  seedNodeSeekAccount();
+  await saveAccountSessionSnapshot(appQueryClient.getQueryData(accountQueryKeys.snapshot('nodeseek'))!);
+  const first = Promise.withResolvers<void>();
+  const identity = () => new Response('<html><a class="Username" href="/space/42">alice</a></html>');
+  const fetcher = jest
+    .fn(async () => identity())
+    .mockImplementationOnce(async () => {
+      await first.promise;
+      return identity();
+    });
+  const resume = jest.fn(async () => 'completed' as const);
+  const { view, runtime } = await renderSiteRuntime('nodeseek', fetcher);
+  try {
+    await act(async () => runtime().hosts.requestNodeSeekVerification('需要检测'));
+    await fireEvent.press(view.getByLabelText('检测登录'));
+    await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
+    await act(async () =>
+      runtime().hosts.requestNodeSeekVerification('待读取', { queryKey: ['pending-read'], resume })
+    );
+    await act(async () => {
+      await runtime().hosts.element.props.view.checkNodeSeekLoginAndRetry();
+    });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(resume).not.toHaveBeenCalled();
+    await act(async () => first.resolve());
+    await fireEvent.press(await view.findByText('检测并继续'));
+    await waitFor(() => expect(resume).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(runtime().hosts.surfaces.nodeseek).toBe(false));
+  } finally {
+    first.resolve();
+    await view.unmount();
+  }
+});
+
 it('keeps the same NodeSeek window through a rejected exact recovery and closes only after its explicit retry succeeds', async () => {
   seedNodeSeekAccount();
   await saveAccountSessionSnapshot(appQueryClient.getQueryData(accountQueryKeys.snapshot('nodeseek'))!);
@@ -4524,70 +4557,106 @@ it('cancels an exact NodeSeek page when verification closes before its response'
   }
 });
 
+it('ignores a delayed Android dismiss from the previous Yaohuo login ticket', async () => {
+  const { view, runtime } = await renderSiteRuntime('yaohuo', async () => new Response('', { status: 401 }));
+  try {
+    await act(async () => runtime().hosts.showYaohuoLogin());
+    await view.findByTestId('custom-login-form-view');
+    const previous = view.root?.queryAll((node) => String(node.type) === 'Modal')[0]?.props.onRequestClose;
+    expect(typeof previous).toBe('function');
+    await fireEvent.press(view.getByLabelText('关闭'));
+    await act(async () => runtime().hosts.showYaohuoLogin());
+    await view.findByTestId('custom-login-form-view');
+    await act(async () => previous());
+    expect(runtime().hosts.surfaces.yaohuo).toBe(true);
+    expect(view.getByTestId('custom-login-form-view')).toBeTruthy();
+  } finally {
+    await view.unmount();
+  }
+});
+
+it('switches from Yaohuo to NodeSeek before the first login panel paints', async () => {
+  const hook = await renderRuntime(async () => new Response('', { status: 401 }), true, ['yaohuo', 'nodeseek']);
+  try {
+    await act(async () => {
+      const { hosts } = hook.result.current;
+      hosts.showYaohuoLogin();
+      hosts.requestNodeSeekVerification();
+    });
+    expect(hook.result.current.hosts.surfaces.yaohuo).toBe(false);
+    expect(hook.result.current.hosts.surfaces.nodeseek).toBe(true);
+    expect(hook.result.current.hosts.element.props.customLogin?.visible).toBe(false);
+  } finally {
+    await hook.unmount();
+  }
+});
+
 it.each(['complete', 'reopened', 'background'] as const)(
-  'closes only the current Yaohuo panel after authoritative identity on %s',
+  'validates only the current Yaohuo login ticket on %s',
   async (exit) => {
     const pending = Promise.withResolvers<void>();
     const next = Promise.withResolvers<void>();
-    const closingProbe = Promise.withResolvers<void>();
-    let requests = 0;
-    let reopened = false;
-    let webViewAttached = () => false;
-    const detachedProbe = jest.fn(() => closingProbe.promise);
-    const fetcher = jest.fn(async () => {
-      requests += 1;
-      if (reopened && !webViewAttached()) await detachedProbe();
-      else await (requests === 1 ? pending : next).promise;
-      return new Response(
-        '<div class="top2"><a href="/myfile.aspx">我的地盘</a><a href="/bbs/userinfo.aspx?touserid=7">火友</a><a href="/bbs/book_list_search.aspx">帖子</a><a href="/bbs/messagelist.aspx">信箱</a></div>'
-      );
-    });
+    const identity =
+      '<div class="top2"><a href="/myfile.aspx">我的地盘</a><a href="/bbs/userinfo.aspx?touserid=7">火友</a><a href="/bbs/book_list_search.aspx">帖子</a><a href="/bbs/messagelist.aspx">信箱</a></div>';
+    const fetcher = jest
+      .fn(async () => {
+        await next.promise;
+        return new Response(identity);
+      })
+      .mockImplementationOnce(async () => {
+        await pending.promise;
+        return new Response(identity);
+      });
     const { view, runtime, active } = await renderSiteRuntime('yaohuo', fetcher);
-    webViewAttached = () => view.queryByTestId('login-webview') !== null;
-    await act(async () => runtime().hosts.element.props.view.changeYaohuoLoginPanel(true));
-    const onCheck = runtime().hosts.element.props.view.checkYaohuoLoginAndClose;
-    await act(async () => {
-      onCheck();
-      onCheck();
-    });
-    expect(fetcher).toHaveBeenCalledTimes(1);
-    expect(
-      events.filter((event) => event.source === 'yaohuo' && event.operation === 'check' && event.phase === 'intent')
-    ).toHaveLength(1);
-    if (exit === 'reopened') {
-      await fireEvent.press(view.getByLabelText('关闭'));
-      await act(async () => runtime().hosts.element.props.view.changeYaohuoLoginPanel(true));
-      reopened = true;
-      await fireEvent.press(view.getByText('检测登录'));
-    }
-    if (exit === 'background') {
-      await active(false);
-      await active(true);
-    }
-    await act(async () => pending.resolve());
-    expect(runtime().hosts.surfaces.yaohuo).toBe(exit !== 'complete');
-    if (exit === 'reopened') {
-      expect(view.getByLabelText('正在检测…').props.accessibilityState.disabled).toBe(true);
-      await act(async () => next.resolve());
-      try {
-        await waitFor(() => expect(detachedProbe).toHaveBeenCalledTimes(1));
-        expect(runtime().hosts.surfaces.yaohuo).toBe(false);
-        expect(runtime().read.notificationPrivateAccessAllowed('yaohuo', 'yaohuo:7', 'settled-session')).toBe(false);
-      } finally {
-        await act(async () => closingProbe.resolve());
+    const baseline = {
+      ...createAccountSessionSnapshot('yaohuo'),
+      status: 'anonymous' as const,
+      identityTrust: 'none' as const
+    };
+    appQueryClient.setQueryData(accountQueryKeys.snapshot('yaohuo'), baseline);
+    await saveAccountSessionSnapshot(baseline);
+    const open = async () => {
+      await act(async () => runtime().hosts.showYaohuoLogin());
+      await fireEvent.press(await view.findByTestId('login-method-legacy-webview'));
+    };
+    try {
+      await open();
+      expect(view.getByTestId('unified-login-legacy-webview')).toBeTruthy();
+      const check = runtime().hosts.element.props.customLogin!.onLegacyWebViewCheckLogin;
+      await act(async () => {
+        await Promise.all([check(), check()]);
+      });
+      await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
+      if (exit === 'reopened') {
+        await fireEvent.press(view.getByLabelText('关闭'));
+        await open();
       }
-      expect(runtime().read.notificationPrivateAccessAllowed('yaohuo', 'yaohuo:7', 'settled-session')).toBe(true);
+      if (exit === 'background') await active(false);
+      await act(async () => pending.resolve());
+      if (exit === 'complete') {
+        await waitFor(() => expect(runtime().hosts.surfaces.yaohuo).toBe(false));
+        expect(runtime().read.accountSessionViewModels.yaohuo.currentUser?.id).toBe('7');
+        expect(runtime().read.notificationPrivateAccessAllowed('yaohuo', 'yaohuo:7', 'settled-session')).toBe(true);
+      } else {
+        if (exit === 'background') await active(true);
+        expect(runtime().hosts.surfaces.yaohuo).toBe(true);
+        expect(runtime().read.notificationPrivateAccessAllowed('yaohuo', 'yaohuo:7', 'settled-session')).toBe(false);
+        if (exit === 'reopened') {
+          expect(view.getByTestId('unified-login-legacy-webview')).toBeTruthy();
+          await fireEvent.press(view.getByTestId('legacy-webview-check-button'));
+        } else {
+          expect(view.getByTestId('login-confirmation-pending')).toBeTruthy();
+          await fireEvent.press(view.getByRole('button', { name: '重新核对当前账号' }));
+        }
+        await act(async () => next.resolve());
+        await waitFor(() => expect(runtime().hosts.surfaces.yaohuo).toBe(false));
+        expect(runtime().read.accountSessionViewModels.yaohuo.currentUser?.id).toBe('7');
+      }
+    } finally {
+      pending.resolve();
+      next.resolve();
+      await view.unmount();
     }
-    if (exit === 'complete') {
-      expect(runtime().read.notificationPrivateAccessAllowed('yaohuo', 'yaohuo:7', 'settled-session')).toBe(false);
-      await act(async () => next.resolve());
-      await waitFor(() =>
-        expect(runtime().read.notificationPrivateAccessAllowed('yaohuo', 'yaohuo:7', 'settled-session')).toBe(true)
-      );
-      expect(runtime().read.accountSessionViewModels.yaohuo.currentUser?.id).toBe('7');
-      expect(fetcher).toHaveBeenCalledTimes(2);
-    }
-    await view.unmount();
   }
 );
 

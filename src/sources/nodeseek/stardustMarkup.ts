@@ -1,14 +1,9 @@
 import type { HTMLElement, Node } from 'node-html-parser';
 import { FORUM_NODESEEK_STARDUST_TAG } from '@/domain/forum/contentTags';
 import { escapeHtmlAttribute, escapeHtmlText, forumNodeText, parseHtml } from '@/domain/forum/html';
-import {
-  nodeSeekStardustMarkerRanges,
-  nodeSeekStardustReceiveFromAttributes,
-  type NodeSeekStardustReceive
-} from '@/domain/forum/structuredComposer';
+import { nodeSeekStardustMarkerRanges, type NodeSeekStardustReceive } from '@/domain/forum/structuredComposer';
 
 export const NODESEEK_STARDUST_PLACEHOLDER_TAG = FORUM_NODESEEK_STARDUST_TAG;
-export { nodeSeekStardustReceiveFromAttributes };
 
 function nodeSeekStardustPlaceholderHtml(receive: NodeSeekStardustReceive) {
   return `<${NODESEEK_STARDUST_PLACEHOLDER_TAG} member-id="${escapeHtmlAttribute(

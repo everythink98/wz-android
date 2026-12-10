@@ -8,7 +8,7 @@ import {
   getYaohuoTopicDirect,
   searchYaohuoDirect
 } from './reader';
-import { parseYaohuoListDocument, parseYaohuoListHtml, parseYaohuoSearchHtml } from './feedParser';
+import { parseYaohuoListDocument, parseYaohuoListHtml } from './feedParser';
 import { parseYaohuoCurrentUserHtml } from './sessionParser';
 import { parseYaohuoDate } from './normalization';
 import { parseYaohuoFavoriteRecordId, parseYaohuoRepliesDocument, parseYaohuoTopicHtml } from './topicParser';
@@ -161,9 +161,13 @@ describe('Android direct yaohuo API', () => {
     };
     await expect(redirectedFeed(loginUrl)).rejects.toMatchObject({ reason: 'expired', loginRequired: true });
     await expect(redirectedFeed('https://example.org/waplogin.aspx?siteid=1000')).rejects.toThrow('妖火链接不属于');
-    for (const parse of [parseYaohuoListHtml, parseYaohuoSearchHtml]) {
-      expect(() => parse(html, { url: loginUrl })).toThrow('妖火登录已失效');
-    }
+    expect(() => parseYaohuoListHtml(html, { url: loginUrl })).toThrow('妖火登录已失效');
+    const response = new Response(html);
+    Object.defineProperty(response, 'url', { value: loginUrl });
+    await expect(searchYaohuoDirect({ query: '主题', yaohuoFetcher: async () => response })).rejects.toMatchObject({
+      reason: 'expired',
+      loginRequired: true
+    });
   });
 
   it('preserves site notices for direct reads without inventing a topic or fetching favorites', async () => {
@@ -329,17 +333,17 @@ describe('Android direct yaohuo API', () => {
     );
   });
 
-  it('keeps yaohuo search pagination metadata', () => {
-    const result = parseYaohuoSearchHtml(
-      `
+  it('keeps yaohuo search pagination metadata', async () => {
+    const result = await searchYaohuoDirect({
+      query: '搜索',
+      page: 1,
+      limit: 1,
+      yaohuoFetcher: async () =>
+        new Response(`
       <div class="listdata"><a href="/bbs-123.html">搜索结果</a>/alice/阅1/05-20 10:00</div>
-      <a href="/bbs/book_list.aspx?action=search&page=2">下一页</a>
-    `,
-      {
-        page: 1,
-        limit: 1
-      }
-    );
+      <a href="/bbs/book_list.aspx?action=search&amp;type=title&amp;key=搜索&amp;page=2">下一页</a>
+    `)
+    });
 
     expect(result.items.map((item) => item.id)).toEqual(['123']);
     expect(result.hasMore).toBe(true);
@@ -438,21 +442,21 @@ describe('Android direct yaohuo API', () => {
     });
   });
 
-  it('keeps yaohuo search results in the official page order while parsing times', () => {
+  it('keeps yaohuo search results in the official page order while parsing times', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-05-25T01:00:00+08:00'));
     try {
-      const result = parseYaohuoSearchHtml(
-        `
+      const result = await searchYaohuoDirect({
+        query: '搜索',
+        page: 1,
+        limit: 30,
+        yaohuoFetcher: async () =>
+          new Response(`
         <div class="listdata line1"><a href="/bbs-1539321.html">旧搜索结果</a>/alice/阅1 <span class="right">昨天 00:05</span></div>
         <div class="listdata line2"><a href="/bbs-1539322.html">新搜索结果</a>/bob/阅1 <span class="right">今天 23:50</span></div>
         <div class="listdata line1"><a href="/bbs-1539323.html">下午搜索结果</a>/carol/阅1 <span class="right">下午 3:20</span></div>
-      `,
-        {
-          page: 1,
-          limit: 30
-        }
-      );
+      `)
+      });
 
       expect(result.items.map((item) => item.id)).toEqual(['1539321', '1539322', '1539323']);
       expect(result.items[0].createdAt).toBe('2026-05-23T16:05:00.000Z');
@@ -1078,7 +1082,6 @@ describe('Android direct yaohuo API', () => {
 
     const detail = await getYaohuoTopicDirect({
       topic,
-      replyLimit: 30,
       yaohuoFetcher
     });
 

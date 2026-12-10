@@ -9,7 +9,7 @@ import type { ForumNotification } from '@/domain/notifications/models';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { MoreRoute } from '@/features/more/MoreRoute';
 import { MoreRouteRuntimeProvider, type MoreRouteRuntimeValue } from '@/features/more/MoreRouteRuntime';
-import { NotificationDetailRoute } from '@/features/notifications/NotificationRoute';
+import { NotificationDetailRoute } from '@/features/notifications/NotificationDetailRoute';
 import {
   NotificationRouteRuntimeProvider,
   type NotificationRouteRuntimeValue
@@ -75,11 +75,9 @@ jest.mock('expo-video', () => ({
 jest.mock('@/features/topic/TopicScreen', () => ({ TopicScreen: (props: unknown) => mockTopicScreen(props) }));
 jest.mock('@/features/user/UserScreen', () => ({ UserScreen: () => null }));
 jest.mock('@/features/user/useUserController', () => ({ useUserController: jest.fn() }));
-jest.mock('@/features/notifications/NotificationScreens', () => ({
-  NotificationDetailScreen: () => null,
-  NotificationSettingsScreen: () => null,
-  NotificationsScreen: () => null
-}));
+jest.mock('@/features/notifications/NotificationScreens', () => ({ NotificationsScreen: () => null }));
+jest.mock('@/features/notifications/NotificationDetailScreen', () => ({ NotificationDetailScreen: () => null }));
+jest.mock('@/features/notifications/NotificationSettingsScreen', () => ({ NotificationSettingsScreen: () => null }));
 jest.mock('@/features/more/components/MoreAccountPanel', () => ({ MoreAccountPanel: () => null }));
 jest.mock('@/features/more/components/MoreUpdatePanel', () => ({ MoreUpdatePanel: () => null }));
 jest.mock('@/features/more/components/MoreUtilityPanels', () => ({

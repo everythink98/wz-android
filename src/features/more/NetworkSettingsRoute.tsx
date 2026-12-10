@@ -13,7 +13,7 @@ import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { createUiFontSizer, readerRadii, type ReaderStyleSettings, type ReaderTheme } from '@/ui/theme/tokens';
 import { errorMessage } from '@/platform/network/errors';
 import { sourceCatalog, sourceValues, type Source } from '@/domain/forum/sourceCatalog';
-import { checkForumConnectivity } from './forumConnectivity';
+import { checkForumConnectivity } from '@/sources/forumConnectivity';
 import {
   activeNetworkProxyProfile,
   networkMode,

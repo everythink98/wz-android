@@ -19,7 +19,7 @@ import { normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPoli
 import { createKeyedSerialRunner } from '@/platform/concurrency/keyedSerialRunner';
 
 export const NOTIFICATION_BACKGROUND_TASK = 'wz-message-notifications';
-export const NOTIFICATION_CHANNEL_ID = 'message-notifications';
+const NOTIFICATION_CHANNEL_ID = 'message-notifications';
 const NOTIFICATION_COLOR = '#1677FF';
 
 type NotificationDigestNativeModule = {

@@ -138,7 +138,7 @@ export function serializeTopicDraftInputSnapshot(draft: TopicDraft): string {
   });
 }
 
-export type RestoredTopicDraft =
+type RestoredTopicDraft =
   | {
       stored: null;
       draft: null;

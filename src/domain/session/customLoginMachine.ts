@@ -11,7 +11,7 @@ import {
 
 export type CustomLoginSite = SessionSite;
 
-export type CustomLoginEntryMode = 'account' | 'fill' | 'cf-recovery' | 'cold-start-otp';
+type CustomLoginEntryMode = 'account' | 'fill' | 'cf-recovery' | 'cold-start-otp';
 
 export type YaohuoCaptchaEngine = 'cloudflare' | 'engagelab' | 'aliyun';
 
@@ -19,28 +19,11 @@ export type Stage1CaptchaProvider = 'turnstile' | 'hcaptcha' | 'engagelab' | 'al
 
 export type DiscourseSecondFactorMethod = 1 | 2;
 
-export type CustomLoginPhase =
-  | 'preparing'
-  | 'custom_form'
-  | 'captcha_popup_stage1'
-  | 'clean_submit_stage2'
-  | 'two_factor'
-  | 'github_oauth'
-  | 'browser_otp_wait'
-  | 'browser_otp_prepare'
-  | 'browser_otp_redeem'
-  | 'legacy_webview'
-  | 'session_init'
-  | 'confirmation_pending'
-  | 'verifying'
-  | 'confirmed'
-  | 'cancelled';
-
-export type CustomFormSubstate = 'form_idle' | 'inline_ready';
+type CustomFormSubstate = 'form_idle' | 'inline_ready';
 
 export type RevokeStatus = 'revoked' | 'failed' | 'skipped';
 
-export type LegacyWebViewReason =
+type LegacyWebViewReason =
   | 'cf-recovery'
   | 'user-fallback'
   | 'nodeseek-email-signin'
@@ -70,7 +53,7 @@ export type TurnstileCaptchaPayload = {
   obtainedAt: number;
 };
 
-export type HCaptchaPayload = {
+type HCaptchaPayload = {
   provider: 'hcaptcha';
   token: string;
   obtainedAt: number;
@@ -94,19 +77,19 @@ export type AliyunCaptchaPayload = {
 export type Stage1CaptchaPayload =
   TurnstileCaptchaPayload | HCaptchaPayload | EngageLabCaptchaPayload | AliyunCaptchaPayload;
 
-export type DiscourseSessionReceipt = {
+type DiscourseSessionReceipt = {
   kind: 'discourse-session';
   site: 'linuxdo';
   userId: string;
   username: string;
 };
 
-export type OtpRedirectedReceipt = {
+type OtpRedirectedReceipt = {
   kind: 'otp-redirected';
   site: 'linuxdo';
 };
 
-export type CredentialSubmitReceipt = {
+type CredentialSubmitReceipt = {
   kind: 'credential-submit';
   site: SessionSite;
   enteredAccount?: string;
@@ -114,14 +97,14 @@ export type CredentialSubmitReceipt = {
   username?: string;
 };
 
-export type RejectedReceipt = {
+type RejectedReceipt = {
   kind: 'rejected';
   site: SessionSite;
   message: string;
   code?: string;
 };
 
-export type UncertainReceipt = {
+type UncertainReceipt = {
   kind: 'uncertain';
   site: SessionSite;
   reason?: string;
@@ -132,7 +115,7 @@ export type UncertainReceipt = {
 export type LoginSubmissionReceipt =
   DiscourseSessionReceipt | OtpRedirectedReceipt | CredentialSubmitReceipt | RejectedReceipt | UncertainReceipt;
 
-export type LoginOutcomeKind =
+type LoginOutcomeKind =
   | 'confirmed-login'
   | 'confirmed-switch'
   | 'confirmed-reauth'
@@ -141,7 +124,7 @@ export type LoginOutcomeKind =
   | 'still-logged-out'
   | 'unconfirmed';
 
-export type LoginOutcomeEvaluation = {
+type LoginOutcomeEvaluation = {
   kind: LoginOutcomeKind;
   confirmed: boolean;
   actualUser?: UserIdentity;
@@ -185,25 +168,25 @@ type CustomLoginBaseState = {
   revokeStatus?: RevokeStatus;
 };
 
-export type CustomLoginPreparingState = CustomLoginBaseState & {
+type CustomLoginPreparingState = CustomLoginBaseState & {
   phase: 'preparing';
   preparationError?: string;
 };
 
-export type CustomLoginFormState = CustomLoginBaseState & {
+type CustomLoginFormState = CustomLoginBaseState & {
   phase: 'custom_form';
   formSubstate: CustomFormSubstate;
   inlineCaptcha: TurnstileCaptchaPayload | null;
 };
 
-export type CustomLoginCaptchaPopupState = CustomLoginBaseState & {
+type CustomLoginCaptchaPopupState = CustomLoginBaseState & {
   phase: 'captcha_popup_stage1';
   attemptId: string;
   provider: Exclude<Stage1CaptchaProvider, 'turnstile'>;
   enteredAccount: string;
 };
 
-export type CustomLoginStage2State = CustomLoginBaseState & {
+type CustomLoginStage2State = CustomLoginBaseState & {
   phase: 'clean_submit_stage2';
   submissionDispatched?: true;
   attemptId: string;
@@ -215,36 +198,36 @@ export type CustomLoginStage2State = CustomLoginBaseState & {
   stageStatusText: string;
 };
 
-export type CustomLoginTwoFactorState = CustomLoginBaseState & {
+type CustomLoginTwoFactorState = CustomLoginBaseState & {
   phase: 'two_factor';
   challenge: SecondFactorChallenge;
   selectedMethod?: DiscourseSecondFactorMethod;
 };
 
-export type CustomLoginGitHubOAuthState = CustomLoginBaseState & {
+type CustomLoginGitHubOAuthState = CustomLoginBaseState & {
   phase: 'github_oauth';
   attemptId: string;
 };
 
-export type CustomLoginBrowserOtpWaitState = CustomLoginBaseState & {
+type CustomLoginBrowserOtpWaitState = CustomLoginBaseState & {
   phase: 'browser_otp_wait';
   attemptId: string;
   fallbackVisible: boolean;
 };
 
-export type CustomLoginBrowserOtpPrepareState = CustomLoginBaseState & {
+type CustomLoginBrowserOtpPrepareState = CustomLoginBaseState & {
   phase: 'browser_otp_prepare';
   substage: 'preparing-redemption';
   attemptId: string;
 };
 
-export type CustomLoginBrowserOtpRedeemState = CustomLoginBaseState & {
+type CustomLoginBrowserOtpRedeemState = CustomLoginBaseState & {
   phase: 'browser_otp_redeem';
   submissionDispatched?: true;
   attemptId: string;
 };
 
-export type CustomLoginLegacyWebViewState = CustomLoginBaseState & {
+type CustomLoginLegacyWebViewState = CustomLoginBaseState & {
   phase: 'legacy_webview';
   attemptId: string;
   legacyReason: LegacyWebViewReason;
@@ -259,25 +242,25 @@ type LoginVerification = {
   returnPhaseOnUnconfirmed: 'custom_form' | 'legacy_webview';
 };
 
-export type CustomLoginSessionInitState = CustomLoginBaseState & {
+type CustomLoginSessionInitState = CustomLoginBaseState & {
   phase: 'session_init';
   challengeVisible?: boolean;
 } & ({ resumeOtp: true; attemptId: string } | ({ resumeOtp?: false } & LoginVerification));
 
-export type CustomLoginVerifyingState = CustomLoginBaseState & LoginVerification & { phase: 'verifying' };
+type CustomLoginVerifyingState = CustomLoginBaseState & LoginVerification & { phase: 'verifying' };
 
 type CustomLoginConfirmationPendingState = Omit<CustomLoginVerifyingState, 'phase'> & {
   phase: 'confirmation_pending';
   retryPhase: 'session_init' | 'verifying';
 };
 
-export type CustomLoginConfirmedState = CustomLoginBaseState & {
+type CustomLoginConfirmedState = CustomLoginBaseState & {
   phase: 'confirmed';
   confirmedUser: UserIdentity;
   outcome: LoginOutcomeEvaluation;
 };
 
-export type CustomLoginCancelledState = CustomLoginBaseState & {
+type CustomLoginCancelledState = CustomLoginBaseState & {
   phase: 'cancelled';
   cancelReason?: string;
 };
@@ -566,7 +549,7 @@ export type CustomLoginEvent =
       reason?: string;
     };
 
-export type CreateCustomLoginStateOptions = {
+type CreateCustomLoginStateOptions = {
   sessionId: string;
   site: CustomLoginSite;
   entryMode: CustomLoginEntryMode;

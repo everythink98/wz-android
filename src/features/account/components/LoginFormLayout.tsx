@@ -1,3 +1,5 @@
+import type { CustomLoginNotice } from '@/domain/session/customLoginMachine';
+import type { AuthNotice } from '@/domain/session/siteSessionPrompts';
 import type { ComponentProps, ReactNode } from 'react';
 import { StyleSheet, Text, TextInput, useWindowDimensions, View, type TextInputProps } from 'react-native';
 import { ArrowLeft, X, type LucideIcon } from 'lucide-react-native';
@@ -12,6 +14,16 @@ import {
   type ReaderStyleSettings,
   type ReaderTheme
 } from '@/ui/theme/tokens';
+
+export function toAuthNotice(notice: CustomLoginNotice): AuthNotice {
+  if (notice.tone === 'error') {
+    return { kind: 'login-expired', tone: 'danger', message: notice.message };
+  }
+  if (notice.tone === 'warning') {
+    return { kind: 'verification-required', tone: 'warning', message: notice.message };
+  }
+  return { kind: 'anonymous', tone: 'neutral', message: notice.message };
+}
 
 export const loginFormInsets = { maxWidth: 480, horizontal: 20 };
 

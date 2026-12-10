@@ -29,7 +29,6 @@ type ForumStickerRenderersOptions = {
   fontScale: number;
   imageStyle?: StyleProp<ImageStyle>;
   mediaContext: ForumMediaRequestContext;
-  mediaSessionIdentity: string;
   nodeSeekMediaUserAgent?: string;
   renderImage?: (props: ForumStickerImageRenderProps) => ReactNode;
   textStyle?: StyleProp<TextStyle>;

@@ -1,3 +1,4 @@
+import { verticalPopupPosition } from '@/ui/controls/popupPlacement';
 import { useStartupPageLayout } from '@/ui/navigation/startupPageLayout';
 import { createLibraryStyles, type LibraryStyles } from './styles';
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactElement, type RefObject } from 'react';
@@ -366,7 +367,7 @@ export const LibraryScreen = memo(function LibraryScreen({
         const end = Math.max(start, windowWidth - safeRight - margin);
         const minWidth = Math.min(180, end - start);
         const left = Math.max(start, Math.min(x, end - minWidth));
-        const opensAbove = y + height / 2 > windowHeight / 2;
+        const verticalPosition = verticalPopupPosition(y, height, windowHeight);
         setCategoryMenu({
           tab,
           placement: {
@@ -374,10 +375,10 @@ export const LibraryScreen = memo(function LibraryScreen({
             left,
             minWidth,
             maxWidth: end - left,
-            ...(opensAbove ? { bottom: Math.max(margin, windowHeight - y + 4) } : { top: y + height + 4 }),
+            ...verticalPosition,
             maxHeight: Math.max(
               160,
-              opensAbove ? y - safeTop - margin : windowHeight - y - height - safeBottom - margin
+              'bottom' in verticalPosition ? y - safeTop - margin : windowHeight - y - height - safeBottom - margin
             )
           }
         });

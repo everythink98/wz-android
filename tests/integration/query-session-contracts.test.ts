@@ -1,12 +1,70 @@
 import { describe, expect, it, vi } from 'vitest';
 import { onlineManager, InfiniteQueryObserver, QueryObserver } from '@tanstack/react-query';
-import { accountQueryKeys, createAppQueryClient, forumQueryKeys } from '@/platform/query/serverState';
+import {
+  accountQueryKeys,
+  createAppQueryClient,
+  createUploadReceiptAttempt,
+  forumQueryKeys,
+  forumWriteReceiptKeys
+} from '@/platform/query/serverState';
 import { resumeExactQuery, resumeInfiniteQueryPage } from '@/platform/query/useFirstPageInfiniteQuery';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { canonicalEnabledSourcesKey } from '@/domain/reader/contentSourcePreferences';
 import { resetForumSourceQueries } from '@/features/account/sessionQueryOwnership';
 
 describe('forum server state', () => {
+  it.each([true, false])(
+    'releases overlapping unknown uploads only after both are confirmed (newer first: %s)',
+    (newerFirst) => {
+      const client = createAppQueryClient();
+      const key = forumWriteReceiptKeys.uploadUncertain('linuxdo', {
+        identityKey: 'linuxdo:7',
+        sessionEpoch: 1,
+        targetKey: 'linuxdo-pm:42'
+      });
+      try {
+        const older = createUploadReceiptAttempt(client, key);
+        const newer = createUploadReceiptAttempt(client, key);
+        newer.markUncertain();
+        older.markUncertain();
+        const [first, last] = newerFirst ? [newer, older] : [older, newer];
+        first.confirm();
+        expect(createUploadReceiptAttempt(client, key).needsReview).toBe(true);
+        last.confirm();
+        expect(client.getQueryState(key)).toBeUndefined();
+      } finally {
+        client.clear();
+      }
+    }
+  );
+
+  it('removes confirmed upload locks without acknowledging newer unknown results or another target', () => {
+    const client = createAppQueryClient();
+    const key = (targetKey: string) =>
+      forumWriteReceiptKeys.uploadUncertain('linuxdo', { identityKey: 'linuxdo:7', sessionEpoch: 1, targetKey });
+    const current = key('linuxdo-pm:42');
+    const other = key('linuxdo-pm:43');
+    try {
+      client.setQueryData(current, true);
+      client.setQueryData(other, true);
+      const older = createUploadReceiptAttempt(client, current);
+      const newer = createUploadReceiptAttempt(client, current);
+      expect(older.needsReview).toBe(true);
+      newer.markUncertain();
+      older.confirm();
+      expect(createUploadReceiptAttempt(client, current).needsReview).toBe(true);
+      newer.confirm();
+      expect(client.getQueryState(current)).toBeUndefined();
+      newer.markUncertain();
+      expect(client.getQueryState(current)).toBeUndefined();
+      expect(client.getQueryData(other)).toBe(true);
+      createUploadReceiptAttempt(client, other).confirm();
+      expect(client.getQueryState(other)).toBeUndefined();
+    } finally {
+      client.clear();
+    }
+  });
+
   it('lets a later cache refetch use the saved transport after the recovery owner leaves', async () => {
     const client = createAppQueryClient();
     const queryKey = ['recovered-cache'];

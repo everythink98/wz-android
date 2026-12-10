@@ -5,7 +5,7 @@ import { CheckSquare, Square, X } from 'lucide-react-native';
 import { AppButton, IconButton } from '@/ui/controls/ButtonControls';
 import type { TopicStyles } from '../styles';
 import type { ReplyComposerIntent } from '../useTopicSessionController';
-import type { DiscourseEmojiUrlMap } from '@/sources/discourse/reactions';
+import type { DiscourseEmojiUrlMap } from '@/domain/forum/discourseReactions';
 import { readerRadii, type ReaderTheme } from '@/ui/theme/tokens';
 import type { Source } from '@/domain/forum/models';
 import type { YaohuoEmoji, YaohuoMention } from '@/domain/forum/yaohuoUbbDocument';
@@ -21,7 +21,7 @@ import type {
   ComposerSubmissionSettlement,
   PendingNodeSeekPoll
 } from '@/domain/forum/structuredComposer';
-import type { LinuxDoTemplate } from '@/sources/linuxdo/templates';
+import type { LinuxDoTemplate } from '@/domain/forum/topicComposer';
 import type { LinuxDoPollCapabilities } from '@/domain/forum/linuxDoPoll';
 import type { UploadProgressEvent } from '@/platform/network/request';
 import type { YaohuoReplyFile } from '@/sources/composerGateway';

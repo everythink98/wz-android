@@ -3,7 +3,8 @@ import type { ImageURISource } from 'react-native';
 import {
   markOriginalImageDisplayed,
   originalImageDisplayRevision,
-  subscribeOriginalImageDisplay
+  originalImageDisplayIdentity,
+  subscribeOriginalImageIdentity
 } from './originalImageLoading';
 
 describe('original image progressive loading', () => {
@@ -32,8 +33,8 @@ describe('original image progressive loading', () => {
     const sourceB = { uri: 'https://img.example.com/notified-original-b.png' };
     const listenerA = vi.fn();
     const listenerB = vi.fn();
-    const unsubscribeA = subscribeOriginalImageDisplay(sourceA, listenerA);
-    const unsubscribeB = subscribeOriginalImageDisplay(sourceB, listenerB);
+    const unsubscribeA = subscribeOriginalImageIdentity(originalImageDisplayIdentity(sourceA), listenerA);
+    const unsubscribeB = subscribeOriginalImageIdentity(originalImageDisplayIdentity(sourceB), listenerB);
 
     markOriginalImageDisplayed(sourceA);
 
@@ -55,7 +56,7 @@ describe('original image progressive loading', () => {
     expect(originalImageDisplayRevision(sources[0])).toBe(0);
     expect(originalImageDisplayRevision(sources[1])).toBe(1);
 
-    const unsubscribe = subscribeOriginalImageDisplay(sources[1], () => {});
+    const unsubscribe = subscribeOriginalImageIdentity(originalImageDisplayIdentity(sources[1]), () => {});
     unsubscribe();
     markOriginalImageDisplayed(sources[513]);
 
@@ -66,7 +67,7 @@ describe('original image progressive loading', () => {
   it('retains active revision listeners until they unsubscribe', () => {
     const activeSource = { uri: 'https://img.example.com/active-original.png' };
     markOriginalImageDisplayed(activeSource);
-    const unsubscribe = subscribeOriginalImageDisplay(activeSource, () => {});
+    const unsubscribe = subscribeOriginalImageIdentity(originalImageDisplayIdentity(activeSource), () => {});
 
     Array.from({ length: 512 }, (_, index) => ({
       uri: `https://img.example.com/active-pressure-${index}.png`
@@ -85,7 +86,9 @@ describe('original image progressive loading', () => {
     const sources = Array.from({ length: 2_048 }, (_, index) => ({ uri: `${prefix}${index}.png` }));
     const active = sources.slice(0, 1_024);
     let notifications = 0;
-    const releases = active.map((source) => subscribeOriginalImageDisplay(source, () => notifications++));
+    const releases = active.map((source) =>
+      subscribeOriginalImageIdentity(originalImageDisplayIdentity(source), () => notifications++)
+    );
     const originalHas = Map.prototype.has;
     let membershipProbes = 0;
     const has = vi.spyOn(Map.prototype, 'has').mockImplementation(function (this: Map<unknown, unknown>, key) {
@@ -113,11 +116,13 @@ describe('original image progressive loading', () => {
   it.each([false, true])('keeps a resubscribed callback after repeated cleanup (shared set: %s)', (sharedSet) => {
     const source = { uri: `https://img.example.com/repeated-original-cleanup-${sharedSet}.png` };
     const listener = vi.fn();
-    const oldRelease = subscribeOriginalImageDisplay(source, listener);
-    const retainOtherListener = sharedSet ? subscribeOriginalImageDisplay(source, () => {}) : () => {};
+    const oldRelease = subscribeOriginalImageIdentity(originalImageDisplayIdentity(source), listener);
+    const retainOtherListener = sharedSet
+      ? subscribeOriginalImageIdentity(originalImageDisplayIdentity(source), () => {})
+      : () => {};
     markOriginalImageDisplayed(source);
     oldRelease();
-    const release = subscribeOriginalImageDisplay(source, listener);
+    const release = subscribeOriginalImageIdentity(originalImageDisplayIdentity(source), listener);
     try {
       oldRelease();
       markOriginalImageDisplayed(source);

@@ -122,7 +122,6 @@ const actions: TopicActionsController = {
   stardustPayer: 'nodeseek:fixture',
   stardustReadScope: null,
   submitReply: unexpected,
-  uploadReplyImage: unexpected,
   uploadReplyImageMarkup: unexpected,
   useLinuxDoTemplate: unexpected,
   policySubmissions: {},
