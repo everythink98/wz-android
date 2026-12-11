@@ -3245,6 +3245,12 @@ describe('notification detail route', () => {
     resolveWriteAccess({ identityKey: 'nodeseek:next-account', userId: 'next-account' });
 
     await waitFor(() => expect(view.getByText(/账号状态已变化/)).toBeTruthy());
+    await waitFor(() => expect(runtime.refreshSnapshots).toHaveBeenCalledTimes(1));
+    expect(runtime.refreshSnapshots).toHaveBeenCalledWith({
+      source: 'nodeseek',
+      identityKey: 'nodeseek:new-account',
+      sessionEpoch: 0
+    });
     expect(sourceAdapter.markRead).not.toHaveBeenCalled();
   });
 });

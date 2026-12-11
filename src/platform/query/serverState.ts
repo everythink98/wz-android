@@ -12,6 +12,8 @@ import type { SourceSearchFilter } from '@/domain/forum/searchFilters';
 import { isSessionSource, type DiscourseSource, type NotificationSource } from '@/domain/forum/sourceCatalog';
 import type { FeedSource, ReplyOrder, Source } from '@/domain/forum/models';
 import type { ReaderPageRequest } from '@/domain/reader/readerRecordState';
+import type { RequestDispatchState } from '@/platform/network/request';
+import { uploadOutcomeIsUnknown } from '@/platform/network/uploadOutcome';
 import { initialForumSessionEpochs, type ForumSessionEpochs } from './sessionEpochs';
 
 function sessionEpochKey(source: FeedSource, epochs: ForumSessionEpochs) {
@@ -122,14 +124,33 @@ export function createUploadReceiptAttempt(client: QueryClient, key: QueryKey) {
   };
   const reviewed = new Set(pendingUploads());
   const upload = Symbol('upload');
-  let phase: 'active' | 'uncertain' | 'confirmed' = 'active';
+  let phase: 'active' | 'received' | 'uncertain' | 'confirmed' = 'active';
   return {
     needsReview: reviewed.size > 0,
-    markUncertain() {
-      if (phase !== 'active') return;
-      phase = 'uncertain';
-      const concurrent = pendingUploads().filter((token) => !reviewed.has(token));
-      client.setQueryData<UploadReceipt>(key, [...concurrent, upload]);
+    async transfer<T>(
+      signal: AbortSignal,
+      ownsReceipt: () => boolean,
+      task: (dispatch: RequestDispatchState, received: () => void) => Promise<T>
+    ): Promise<T> {
+      const dispatch = { mayHaveSent: false };
+      const interrupted = (error?: unknown) => {
+        if (phase !== 'active' || !uploadOutcomeIsUnknown(dispatch, error) || !ownsReceipt()) return;
+        phase = 'uncertain';
+        const concurrent = pendingUploads().filter((token) => !reviewed.has(token));
+        client.setQueryData<UploadReceipt>(key, [...concurrent, upload]);
+      };
+      const abort = () => interrupted();
+      signal.addEventListener('abort', abort, { once: true });
+      try {
+        return await task(dispatch, () => {
+          if (phase === 'active') phase = 'received';
+        });
+      } catch (error) {
+        if (!signal.aborted) interrupted(error);
+        throw error;
+      } finally {
+        signal.removeEventListener('abort', abort);
+      }
     },
     confirm() {
       if (phase === 'confirmed') return;

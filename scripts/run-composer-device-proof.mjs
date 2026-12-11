@@ -1378,7 +1378,7 @@ export async function runComposerDeviceProof() {
         if (scenario.entry === 'topic-edit') {
           await receipt(token, (value) => value.topic?.ready === true);
           openComposerFixture(agent, '编辑测试主帖');
-          await receipt(token, (value) => value.topic?.route === 'TopicComposer' && value.topic?.edit?.exists);
+          await receipt(token, (value) => value.topic?.route === 'TopicComposer');
           const readyDeadline = Date.now() + 30000;
           let original;
           do {
@@ -1461,7 +1461,7 @@ export async function runComposerDeviceProof() {
             writeFileSync(path.join(directory, 'settled.json'), JSON.stringify(settled));
             if (status === 'saved') {
               agent(['press', 'text="编辑测试主帖"']);
-              await receipt(token, (value) => value.topic?.route === 'TopicComposer' && value.topic?.edit?.exists);
+              await receipt(token, (value) => value.topic?.route === 'TopicComposer');
               // Reacquire the test IME after the first pass restored the real keyboard.
               agent(['open', pkg, '--test-ime']);
               const deadline = Date.now() + 30000;

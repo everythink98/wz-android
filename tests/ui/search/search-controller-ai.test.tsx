@@ -1061,9 +1061,21 @@ describe('linux.do AI search controller', () => {
     await waitFor(() =>
       expect(group()).toMatchObject({ items: [topic('1'), topic('2'), topic('3')], retainedResults: { retryPage: 2 } })
     );
-    await act(async () => {
-      await hook.result.current.loadMoreSearchSource('v2ex', 2, true);
+    const observedPages: number[][] = [];
+    const unsubscribe = appQueryClient.getQueryCache().subscribe((event) => {
+      if (event.type !== 'updated' || event.action.type !== 'success') return;
+      const data = event.query.state.data as { pageParams?: number[] } | undefined;
+      if (data?.pageParams) observedPages.push([...data.pageParams]);
     });
+    try {
+      await act(async () => {
+        await hook.result.current.loadMoreSearchSource('v2ex', 2, true);
+      });
+    } finally {
+      unsubscribe();
+    }
+    expect(observedPages).toContainEqual([1, 2]);
+    expect(observedPages).not.toContainEqual([1, 2, 2]);
     await waitFor(() => expect(group()?.items).toEqual(['1', '2', '3', '4'].map(topic)));
     expect(group()?.error).toBeUndefined();
     expect(searchTopics.mock.calls.map(([options]) => options.page)).toEqual([1, 1, 2, 2]);

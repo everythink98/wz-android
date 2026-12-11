@@ -12,10 +12,22 @@ import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { canonicalEnabledSourcesKey } from '@/domain/reader/contentSourcePreferences';
 import { resetForumSourceQueries } from '@/features/account/sessionQueryOwnership';
 
+async function interruptDispatchedUpload(attempt: ReturnType<typeof createUploadReceiptAttempt>) {
+  const transport = new AbortController();
+  await attempt.transfer(
+    transport.signal,
+    () => true,
+    async (dispatch) => {
+      dispatch.mayHaveSent = true;
+      transport.abort();
+    }
+  );
+}
+
 describe('forum server state', () => {
   it.each([true, false])(
     'releases overlapping unknown uploads only after both are confirmed (newer first: %s)',
-    (newerFirst) => {
+    async (newerFirst) => {
       const client = createAppQueryClient();
       const key = forumWriteReceiptKeys.uploadUncertain('linuxdo', {
         identityKey: 'linuxdo:7',
@@ -25,8 +37,8 @@ describe('forum server state', () => {
       try {
         const older = createUploadReceiptAttempt(client, key);
         const newer = createUploadReceiptAttempt(client, key);
-        newer.markUncertain();
-        older.markUncertain();
+        await interruptDispatchedUpload(newer);
+        await interruptDispatchedUpload(older);
         const [first, last] = newerFirst ? [newer, older] : [older, newer];
         first.confirm();
         expect(createUploadReceiptAttempt(client, key).needsReview).toBe(true);
@@ -38,7 +50,7 @@ describe('forum server state', () => {
     }
   );
 
-  it('removes confirmed upload locks without acknowledging newer unknown results or another target', () => {
+  it('removes confirmed upload locks without acknowledging newer unknown results or another target', async () => {
     const client = createAppQueryClient();
     const key = (targetKey: string) =>
       forumWriteReceiptKeys.uploadUncertain('linuxdo', { identityKey: 'linuxdo:7', sessionEpoch: 1, targetKey });
@@ -50,12 +62,12 @@ describe('forum server state', () => {
       const older = createUploadReceiptAttempt(client, current);
       const newer = createUploadReceiptAttempt(client, current);
       expect(older.needsReview).toBe(true);
-      newer.markUncertain();
+      await interruptDispatchedUpload(newer);
       older.confirm();
       expect(createUploadReceiptAttempt(client, current).needsReview).toBe(true);
       newer.confirm();
       expect(client.getQueryState(current)).toBeUndefined();
-      newer.markUncertain();
+      await interruptDispatchedUpload(newer);
       expect(client.getQueryState(current)).toBeUndefined();
       expect(client.getQueryData(other)).toBe(true);
       createUploadReceiptAttempt(client, other).confirm();

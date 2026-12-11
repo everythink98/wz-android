@@ -6,13 +6,7 @@ import { siteSessionIdentityKey } from '@/domain/session/siteSessionState';
 import { beginDiagnosticTrace, finishDiagnosticTrace, withDiagnosticFetcher } from '@/platform/diagnostics/diagnostics';
 import { withPickedAttachmentCopies } from '@/platform/media/pickedAttachmentCopies';
 import { errorMessage } from '@/platform/network/errors';
-import {
-  RequestCanceledError,
-  type RequestDispatchState,
-  type UploadProgressEvent,
-  withRequestBeforeSend
-} from '@/platform/network/request';
-import { uploadOutcomeIsUnknown } from '@/platform/network/uploadOutcome';
+import { RequestCanceledError, type UploadProgressEvent, withRequestBeforeSend } from '@/platform/network/request';
 import { createUploadReceiptAttempt, forumWriteReceiptKeys, useUploadReceiptLock } from '@/platform/query/serverState';
 import { currentNodeImageApiKeyGeneration } from '@/platform/storage/nodeImageCredentials';
 import {
@@ -44,8 +38,8 @@ import {
   topicReplyActionKey
 } from './actionHelpers';
 import { HandledMutationError } from './topicActionDelivery';
-import type { ReplyCache, TopicActionsRuntime, TopicWriteControls } from './topicActionRuntime';
-import { replyEditTargetIsCurrent, STALE_REPLY_EDIT_MESSAGE, topicReplyTargetKey } from './topicReplyWriteCache';
+import type { TopicActionContext, TopicActionsRuntime } from './topicActionRuntime';
+import { topicReplyTargetKey } from './topicReplyWriteCache';
 import type { TopicSiteRequests } from './useTopicSiteRequests';
 
 type ReplyMediaUpload = {
@@ -87,6 +81,7 @@ export function useTopicReplyMedia(
     authenticatedFetcher,
     currentWritableTicket,
     assertWritableTicket,
+    assertCurrentReplyEdit,
     assertReplyNotEnded,
     cacheKeys,
     executeMutation,
@@ -94,8 +89,9 @@ export function useTopicReplyMedia(
     runLinuxDoRequest,
     actionBusy
   }: Pick<
-    TopicWriteControls,
+    TopicActionContext,
     | 'authenticatedFetcher'
+    | 'assertCurrentReplyEdit'
     | 'currentWritableTicket'
     | 'assertWritableTicket'
     | 'assertReplyNotEnded'
@@ -111,7 +107,6 @@ export function useTopicReplyMedia(
     commands: { composer: topicComposer }
   } = topicSession;
   const detail = currentTopicActionTopic(topicDetail, selectedTopic);
-  const detachReplyEdit = topicComposer.detachEdit;
   const replyDismissal = topicComposer.dismissal;
   const replyUpload = useRef<ReplyMediaUpload | null>(null);
   const [replyUploadProgress, setReplyUploadProgress] = useState<UploadProgressEvent>();
@@ -304,7 +299,6 @@ export function useTopicReplyMedia(
           trace,
           isCurrent,
           task: async (ticket) => {
-            const dispatchState: RequestDispatchState = { mayHaveSent: false };
             const receiptKey = forumWriteReceiptKeys.uploadUncertain(ticket.source, {
               identityKey: ticket.identityKey,
               sessionEpoch: ticket.sessionEpoch,
@@ -318,22 +312,15 @@ export function useTopicReplyMedia(
             if (signal.aborted) throw new RequestCanceledError();
             const editRepliesKey = editTarget ? cacheKeys(actionTopic as TopicDetail, ticket).repliesKey : null;
             const assertCurrentEditTarget = (serverConfirmed = false) => {
-              if (
-                !editTarget ||
-                !editRepliesKey ||
-                replyEditTargetIsCurrent(
+              if (editTarget && editRepliesKey)
+                assertCurrentReplyEdit(
                   editTarget,
                   ticket,
                   actionTopic.source,
                   actionTopic.id,
-                  queryClient.getQueryData<ReplyCache>(editRepliesKey)
-                )
-              ) {
-                return;
-              }
-              detachReplyEdit(editTarget);
-              notify(STALE_REPLY_EDIT_MESSAGE);
-              throw new HandledMutationError(STALE_REPLY_EDIT_MESSAGE, 'blocked', 'permission_denied', serverConfirmed);
+                  editRepliesKey,
+                  serverConfirmed
+                );
             };
             assertWritableTicket(ticket);
             let nodeSeekApiKey: string | null = null;
@@ -371,118 +358,116 @@ export function useTopicReplyMedia(
                   kind === 'video'
                     ? normalizeYaohuoVideoAsset(picked.assets[0])
                     : normalizeReplyImageAsset(picked.assets[0]);
-                let imageUrl = '';
-                const markUncertain = (error?: unknown) => {
-                  if (uploadOutcomeIsUnknown(dispatchState, error) && currentWritableTicket(ticket))
-                    receipt.markUncertain();
-                };
-                signal.addEventListener('abort', markUncertain, { once: true });
                 const assertUploadOwner = () => {
                   if (!isCurrent() || !focusManager.isFocused()) throw new RequestCanceledError();
                   assertWritableTicket(ticket);
                   assertCurrentEditTarget();
                   if (!editTarget) assertReplyNotEnded();
                 };
-                try {
-                  if (kind === 'video' && !(await confirmVideoCompatibility(file.name, signal)))
-                    throw new HandledMutationError('已取消上传', 'canceled', 'canceled');
-                  assertUploadOwner();
-                  if (isDiscourseSource(actionTopic.source)) {
-                    imageUrl = await uploadLinuxDoReplyImage(
-                      file,
-                      {
-                        fetcher: withRequestBeforeSend(
-                          withDiagnosticFetcher(trace, authenticatedFetcher),
-                          assertUploadOwner
-                        ),
-                        userAgent: linuxDoUserAgent(),
-                        expectedIdentityKey: ticket.identityKey,
-                        sessionEpoch: ticket.sessionEpoch,
-                        signal,
-                        onProgress: reportProgress,
-                        assertCurrent: assertUploadOwner
-                      },
-                      {
-                        kind: 'topic',
-                        privateMessage: editTarget?.isPrivateMessage ?? actionTopic.isPrivateMessage,
-                        runAction: (action) =>
-                          runLinuxDoRequest(action, trace, ticket, {
-                            replyTopic: actionTopic,
-                            ...(editTarget ? { editedReply: editTarget } : {}),
-                            beforeSend: assertUploadOwner,
+                return receipt
+                  .transfer(
+                    signal,
+                    () => currentWritableTicket(ticket),
+                    async (dispatchState, received) => {
+                      let imageUrl = '';
+                      if (kind === 'video' && !(await confirmVideoCompatibility(file.name, signal)))
+                        throw new HandledMutationError('已取消上传', 'canceled', 'canceled');
+                      assertUploadOwner();
+                      if (isDiscourseSource(actionTopic.source)) {
+                        imageUrl = await uploadLinuxDoReplyImage(
+                          file,
+                          {
+                            fetcher: withRequestBeforeSend(
+                              withDiagnosticFetcher(trace, authenticatedFetcher),
+                              assertUploadOwner
+                            ),
+                            userAgent: linuxDoUserAgent(),
+                            expectedIdentityKey: ticket.identityKey,
+                            sessionEpoch: ticket.sessionEpoch,
                             signal,
-                            dispatchState,
-                            onUploadProgress: reportProgress
-                          })
-                      }
-                    );
-                  } else if (isYaohuoActionTopic(actionTopic)) {
-                    imageUrl = await uploadHostedForumMedia(
-                      file,
-                      { source: 'yaohuo', kind, bed },
-                      {
-                        fetcher: (input, init) =>
-                          withRequestBeforeSend(
-                            withDiagnosticFetcher(trace, fetcher),
-                            assertUploadOwner,
-                            init?.method === 'POST' ? dispatchState : undefined
-                          )(input, init),
-                        signal,
-                        onProgress: reportProgress
-                      }
-                    );
-                  } else if (isNodeSeekActionTopic(actionTopic) && nodeSeekApiKey) {
-                    imageUrl = await uploadHostedForumMedia(
-                      file,
-                      { source: 'nodeseek', apiKey: nodeSeekApiKey },
-                      {
-                        fetcher: withRequestBeforeSend(
-                          withDiagnosticFetcher(trace, authenticatedFetcher),
-                          () => {
-                            assertUploadOwner();
-                            if (nodeImageGeneration !== currentNodeImageApiKeyGeneration()) {
-                              throw new HandledMutationError('NodeImage 凭据已变化', 'stale', 'stale');
-                            }
+                            onProgress: reportProgress,
+                            assertCurrent: assertUploadOwner
                           },
-                          dispatchState
-                        ),
-                        signal,
-                        onProgress: reportProgress
+                          {
+                            kind: 'topic',
+                            privateMessage: editTarget?.isPrivateMessage ?? actionTopic.isPrivateMessage,
+                            runAction: (action) =>
+                              runLinuxDoRequest(action, trace, ticket, {
+                                replyTopic: actionTopic,
+                                ...(editTarget ? { editedReply: editTarget } : {}),
+                                beforeSend: assertUploadOwner,
+                                signal,
+                                dispatchState,
+                                onUploadProgress: reportProgress
+                              })
+                          }
+                        );
+                      } else if (isYaohuoActionTopic(actionTopic)) {
+                        imageUrl = await uploadHostedForumMedia(
+                          file,
+                          { source: 'yaohuo', kind, bed },
+                          {
+                            fetcher: (input, init) =>
+                              withRequestBeforeSend(
+                                withDiagnosticFetcher(trace, fetcher),
+                                assertUploadOwner,
+                                init?.method === 'POST' ? dispatchState : undefined
+                              )(input, init),
+                            signal,
+                            onProgress: reportProgress
+                          }
+                        );
+                      } else if (isNodeSeekActionTopic(actionTopic) && nodeSeekApiKey) {
+                        imageUrl = await uploadHostedForumMedia(
+                          file,
+                          { source: 'nodeseek', apiKey: nodeSeekApiKey },
+                          {
+                            fetcher: withRequestBeforeSend(
+                              withDiagnosticFetcher(trace, authenticatedFetcher),
+                              () => {
+                                assertUploadOwner();
+                                if (nodeImageGeneration !== currentNodeImageApiKeyGeneration()) {
+                                  throw new HandledMutationError('NodeImage 凭据已变化', 'stale', 'stale');
+                                }
+                              },
+                              dispatchState
+                            ),
+                            signal,
+                            onProgress: reportProgress
+                          }
+                        );
+                        if (nodeImageGeneration !== currentNodeImageApiKeyGeneration()) {
+                          if (imageUrl) received();
+                          throw new HandledMutationError('NodeImage 凭据已变化', 'stale', 'stale', true);
+                        }
                       }
-                    );
-                    if (nodeImageGeneration !== currentNodeImageApiKeyGeneration()) {
-                      throw new HandledMutationError('NodeImage 凭据已变化', 'stale', 'stale', true);
+                      if (!isCurrent()) throw new RequestCanceledError();
+                      if (imageUrl) received();
+                      assertWritableTicket(ticket, Boolean(imageUrl));
+                      assertCurrentEditTarget(Boolean(imageUrl));
+                      if (!imageUrl)
+                        throw Object.assign(new Error('图片上传结果不正确'), { reason: 'invalid_response' });
+                      return {
+                        applyResult: () => {
+                          uploadedMarkup =
+                            kind === 'video'
+                              ? `[movie]${imageUrl}[/movie]`
+                              : replyImageMarkupForSource(actionTopic.source, imageUrl, file.name);
+                          receipt.confirm();
+                        },
+                        successMessage: kind === 'video' ? '视频已上传' : '图片已插入'
+                      };
                     }
-                  }
-                  if (!isCurrent()) {
-                    if (!signal.aborted && imageUrl) markUncertain();
-                    throw new RequestCanceledError();
-                  }
-                  assertWritableTicket(ticket, Boolean(imageUrl));
-                  assertCurrentEditTarget(Boolean(imageUrl));
-                  if (!imageUrl) throw Object.assign(new Error('图片上传结果不正确'), { reason: 'invalid_response' });
-                  return {
-                    applyResult: () => {
-                      uploadedMarkup =
-                        kind === 'video'
-                          ? `[movie]${imageUrl}[/movie]`
-                          : replyImageMarkupForSource(actionTopic.source, imageUrl, file.name);
-                      receipt.confirm();
-                    },
-                    successMessage: kind === 'video' ? '视频已上传' : '图片已插入'
-                  };
-                } catch (error) {
-                  if (!signal.aborted && !imageUrl) markUncertain(error);
-                  if (signal.aborted) throw new RequestCanceledError();
-                  if (isNodeImageApiKeyExpiredError(error)) {
-                    const message = errorMessage(error);
-                    notify(message);
-                    throw new HandledMutationError(message, 'blocked', 'missing_credential');
-                  }
-                  throw error;
-                } finally {
-                  signal.removeEventListener('abort', markUncertain);
-                }
+                  )
+                  .catch((error: unknown) => {
+                    if (signal.aborted) throw new RequestCanceledError();
+                    if (isNodeImageApiKeyExpiredError(error)) {
+                      const message = errorMessage(error);
+                      notify(message);
+                      throw new HandledMutationError(message, 'blocked', 'missing_credential');
+                    }
+                    throw error;
+                  });
               }
             );
           }
@@ -500,7 +485,7 @@ export function useTopicReplyMedia(
       assertReplyNotEnded,
       assertWritableTicket,
       cacheKeys,
-      detachReplyEdit,
+      assertCurrentReplyEdit,
       ensureNodeImageApiKey,
       executeMutation,
       authenticatedFetcher,

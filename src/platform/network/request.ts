@@ -83,9 +83,8 @@ export function withRequestBeforeSend(
   };
 }
 
-export function prepareRequestToSend(init?: RequestInit): RequestInit | undefined {
-  if (!init) return init;
-  if (init.signal?.aborted) throw new RequestCanceledError();
+function prepareRequestDispatch(init: RequestInit, cancellation: Pick<RequestInit, 'signal'> = init) {
+  if (cancellation.signal?.aborted) throw new RequestCanceledError();
   const hasUploadTransport = UPLOAD_TRANSPORT in init;
   const {
     [REQUEST_BEFORE_SEND]: beforeSend,
@@ -94,42 +93,33 @@ export function prepareRequestToSend(init?: RequestInit): RequestInit | undefine
     ...transportInit
   } = init as GuardedRequestInit;
   void _uploadTransport;
-  beforeSend?.();
-  if (init.signal?.aborted) throw new RequestCanceledError();
-  for (const observer of dispatchState || []) observer.mayHaveSent = true;
-  return beforeSend || dispatchState || hasUploadTransport ? transportInit : init;
-}
-
-type PreparedDeferredRequest = {
-  init: RequestInit | undefined;
-  commitBeforeSend: () => void;
-};
-
-export function prepareDeferredRequestToSend(init?: RequestInit): PreparedDeferredRequest {
-  if (!init) {
-    return { init, commitBeforeSend: () => undefined };
+  function assertCurrent() {
+    if (cancellation.signal?.aborted) throw new RequestCanceledError();
+    beforeSend?.();
+    if (cancellation.signal?.aborted) throw new RequestCanceledError();
   }
-  const signal = init.signal;
-  if (signal?.aborted) throw new RequestCanceledError();
-  const hasUploadTransport = UPLOAD_TRANSPORT in init;
-  const {
-    [REQUEST_BEFORE_SEND]: beforeSend,
-    [REQUEST_DISPATCH_STATE]: dispatchState,
-    [UPLOAD_TRANSPORT]: _uploadTransport,
-    ...transportInit
-  } = init as GuardedRequestInit;
-  void _uploadTransport;
-  beforeSend?.();
-  if (signal?.aborted) throw new RequestCanceledError();
   return {
     init: beforeSend || dispatchState || hasUploadTransport ? transportInit : init,
-    commitBeforeSend: () => {
-      if (signal?.aborted) throw new RequestCanceledError();
-      beforeSend?.();
-      if (signal?.aborted) throw new RequestCanceledError();
+    assertCurrent,
+    commitBeforeSend() {
+      assertCurrent();
       for (const observer of dispatchState || []) observer.mayHaveSent = true;
     }
   };
+}
+
+export function prepareRequestToSend(init?: RequestInit): RequestInit | undefined {
+  if (!init) return init;
+  const request = prepareRequestDispatch(init);
+  request.commitBeforeSend();
+  return request.init;
+}
+
+export function prepareDeferredRequestToSend(init?: RequestInit) {
+  if (!init) return { init, commitBeforeSend: () => undefined };
+  const request = prepareRequestDispatch(init, { signal: init.signal });
+  request.assertCurrent();
+  return { init: request.init, commitBeforeSend: request.commitBeforeSend };
 }
 
 async function isLinuxDoUnauthorizedChallenge(response: Response, signal?: AbortSignal | null) {

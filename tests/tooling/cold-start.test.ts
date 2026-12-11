@@ -58,7 +58,9 @@ it.each([
   'reused-process',
   'reused-pid',
   'changed-build',
-  'changed-installation'
+  'changed-installation',
+  'changed-uid',
+  'changed-apk'
 ] as const)('freezes cold-start evidence for %s', async (scenario) => {
   const parent = path.resolve('.codex-tmp/cold-start-tests');
   mkdirSync(parent, { recursive: true });
@@ -81,10 +83,15 @@ it.each([
         throw new Error(`Unexpected command: ${command} ${args.join(' ')}`);
       calls.push(args);
       if (args.includes('path')) return 'package:/data/app/controlled/base.apk\n';
-      if (args.includes('sha256sum')) return `${digest}  /data/app/controlled/base.apk\n`;
+      if (args.includes('sha256sum')) {
+        const sha = scenario === 'changed-apk' && installationReads > 1 ? 'd'.repeat(64) : digest;
+        return `${sha}  /data/app/controlled/base.apk\n`;
+      }
       if (args.includes('dumpsys')) {
         installationReads += 1;
-        return `firstInstallTime=${scenario === 'changed-installation' && installationReads > 1 ? 'changed' : 'original'}\n`;
+        const time = scenario === 'changed-installation' && installationReads > 1 ? 'changed' : 'original';
+        const uid = scenario === 'changed-uid' && installationReads > 1 ? '10043' : '10042';
+        return `firstInstallTime=${time}\nappId=${uid}\nUser 0: installed=true hidden=false\n`;
       }
       if (args.includes('force-stop')) return '';
       if (args.includes('start')) {
@@ -175,11 +182,14 @@ it.each([
                   ? 'Process evidence is missing, mixed or reused'
                   : scenario === 'changed-build'
                     ? 'Build changed during benchmark'
-                    : 'Installation identity changed; freeze device'
+                    : scenario === 'changed-apk'
+                      ? 'Installed APK SHA-256 mismatch'
+                      : 'Installation identity changed'
       );
     }
     const saved = JSON.parse(readFileSync(output, 'utf8'));
     expect(saved.apkSha256).toBe(digest);
+    expect(saved.uid).toBe('10042');
     expect(saved.firstInstallTime).toBe('original');
     if (succeeds) {
       expect(saved.samples).toHaveLength(4);
@@ -202,7 +212,8 @@ it.each([
       expect(logReads).toBe(scenario === 'delayed-terminal' || scenario === 'summary-after-terminal' ? 3 : 1);
     } else {
       const firstRunFailed = scenario === 'warm' || scenario === 'pending-feed' || scenario === 'exited-process';
-      expect(saved.samples).toHaveLength(scenario === 'changed-installation' ? 2 : firstRunFailed ? 0 : 1);
+      const changedInstallation = ['changed-installation', 'changed-uid', 'changed-apk'].includes(scenario);
+      expect(saved.samples).toHaveLength(changedInstallation ? 2 : firstRunFailed ? 0 : 1);
       expect(saved.summaries).toEqual([]);
       expect(launches).toBe(firstRunFailed ? 1 : 2);
       if (scenario === 'pending-feed') expect(clock).toBe(35_500);

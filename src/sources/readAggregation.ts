@@ -84,35 +84,28 @@ export async function readWithinAggregateSourceBudget<T>(
   );
 }
 
-export function mergeSettledSourceErrors(
-  results: PromiseSettledResult<{ errors?: SourceErrors }>[],
+export function collectSourceResults<T extends { errors?: SourceErrors }>(
+  results: PromiseSettledResult<T>[],
   sources: readonly Source[]
 ) {
   const errors: SourceErrors = {};
+  const fulfilled: T[] = [];
+  const facts = { droppedCount: 0, partialErrorCount: 0, missingFloorCount: 0, hasRepeatedCursor: false };
   results.forEach((result, index) => {
-    if (result.status === 'fulfilled') Object.assign(errors, result.value.errors || {});
-    else errors[sources[index]] = sourceErrorFromUnknown(sources[index], result.reason);
-  });
-  return errors;
-}
-
-export function settledDiagnosticFacts(results: PromiseSettledResult<{ errors?: SourceErrors }>[]) {
-  let droppedCount = 0;
-  let partialErrorCount = 0;
-  let missingFloorCount = 0;
-  let hasRepeatedCursor = false;
-  for (const result of results) {
     if (result.status === 'rejected') {
-      partialErrorCount += 1;
-      continue;
+      errors[sources[index]] = sourceErrorFromUnknown(sources[index], result.reason);
+      facts.partialErrorCount += 1;
+      return;
     }
+    fulfilled.push(result.value);
+    Object.assign(errors, result.value.errors);
     const summary = sourceDiagnosticSummary(result.value);
-    droppedCount += summary?.droppedCount || 0;
-    partialErrorCount += (summary?.partialErrorCount || 0) + Object.keys(result.value.errors || {}).length;
-    missingFloorCount += summary?.missingFloorCount || 0;
-    hasRepeatedCursor ||= summary?.hasRepeatedCursor === true;
-  }
-  return { droppedCount, partialErrorCount, missingFloorCount, hasRepeatedCursor };
+    facts.droppedCount += summary?.droppedCount || 0;
+    facts.partialErrorCount += (summary?.partialErrorCount || 0) + Object.keys(result.value.errors || {}).length;
+    facts.missingFloorCount += summary?.missingFloorCount || 0;
+    facts.hasRepeatedCursor ||= summary?.hasRepeatedCursor === true;
+  });
+  return { errors, facts, fulfilled };
 }
 
 export function dispatchSourceRead<T>(source: Source, handlers: Partial<Record<Source, () => Promise<T>>>): Promise<T> {

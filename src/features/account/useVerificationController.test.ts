@@ -269,7 +269,6 @@ describe('linux.do visible verification coordinator', () => {
       if (action === 'close') {
         controller.closeLinuxDoPanel();
         expect(onLinuxDoSurfaceClosed).toHaveBeenCalledWith({
-          authoritativeResult: false,
           reason: 'initialization-incomplete'
         });
       } else {
@@ -293,7 +292,6 @@ describe('linux.do visible verification coordinator', () => {
     await previous;
     controller.closeLinuxDoPanel();
     expect(onLinuxDoSurfaceClosed).toHaveBeenCalledWith({
-      authoritativeResult: false,
       reason: 'initialization-incomplete'
     });
   });
@@ -776,7 +774,6 @@ describe('linux.do visible verification coordinator', () => {
       ]);
       expect(new Set(records.map((event) => event.traceId)).size).toBe(1);
       expect(onLinuxDoSurfaceClosed).toHaveBeenCalledWith({
-        authoritativeResult: true,
         reason: 'authoritative-recovery',
         parentTraceId: records[0].traceId
       });
@@ -1531,7 +1528,6 @@ describe('linux.do visible verification coordinator', () => {
     expect(onLinuxDoSurfaceClosed.mock.invocationCallOrder[0]).toBeLessThan(resume.mock.invocationCallOrder[0]);
     expect(updateLinuxDoSession).not.toHaveBeenCalled();
     expect(onLinuxDoSurfaceClosed).toHaveBeenCalledWith({
-      authoritativeResult: true,
       reason: 'authoritative-recovery',
       parentTraceId: expect.stringMatching(/^trace-\d+$/)
     });
@@ -1606,7 +1602,6 @@ describe('linux.do visible verification coordinator', () => {
     await controller.checkLinuxDoCookie();
 
     expect(onLinuxDoSurfaceClosed).toHaveBeenCalledWith({
-      authoritativeResult: true,
       reason: 'authoritative-recovery',
       parentTraceId: expect.stringMatching(/^trace-\d+$/)
     });
@@ -1715,7 +1710,6 @@ describe('linux.do visible verification coordinator', () => {
       expect(showLinuxDoPanelRef.current).toBe(false);
       expect(onLinuxDoSurfaceClosed).toHaveBeenCalledTimes(1);
       expect(onLinuxDoSurfaceClosed).toHaveBeenCalledWith({
-        authoritativeResult: false,
         reason: ready ? 'close-button' : 'initialization-incomplete'
       });
       if (!ready)
@@ -1750,7 +1744,6 @@ describe('linux.do visible verification coordinator', () => {
       }
       controller.closeLinuxDoPanel();
       expect(onLinuxDoSurfaceClosed).toHaveBeenLastCalledWith({
-        authoritativeResult: false,
         reason: 'initialization-incomplete'
       });
     }
@@ -1849,7 +1842,6 @@ describe('linux.do visible verification coordinator', () => {
     expect(showLinuxDoPanelRef.current).toBe(false);
     expect(linuxDoWebViewRef.current.stopLoading).toHaveBeenCalled();
     expect(onLinuxDoSurfaceClosed).toHaveBeenCalledWith({
-      authoritativeResult: false,
       reason: 'switch-surface'
     });
   });
@@ -1920,7 +1912,6 @@ describe('reading recovery ownership', () => {
       unmounted.resolve();
       await check;
       expect(onLinuxDoSurfaceClosed).toHaveBeenCalledWith({
-        authoritativeResult: false,
         reason: 'initialization-incomplete'
       });
       expect(reading.resume).not.toHaveBeenCalled();

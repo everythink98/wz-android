@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useQueries } from '@tanstack/react-query';
 import * as Notifications from 'expo-notifications';
-import { isNotificationSource, notificationSources, type NotificationSource } from '@/domain/forum/sourceCatalog';
+import { notificationSources, type NotificationSource } from '@/domain/forum/sourceCatalog';
 import type { SiteSessionViewModels } from '@/domain/session/siteSessionState';
 import type { NotificationSessionAccess, RequestAccountRecheck } from '@/domain/session/sessionContracts';
 import type { SourceErrorInfo } from '@/domain/forum/models';
@@ -9,7 +9,7 @@ import type { Fetcher } from '@/platform/network/request';
 import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
 import type { ForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { sourceErrorFromUnknown } from '@/sources/sourceErrors';
-import { createNotificationReadBlocks } from './notificationReadBlocks';
+import { createNotificationReadBlocks, notificationReadAction } from './notificationReadBlocks';
 import { createNotificationGateway, type NotificationAccessReader } from '@/sources/notificationGateway';
 import { readForegroundNotificationAccess } from '@/sources/notificationForegroundAccess';
 import {
@@ -52,8 +52,7 @@ import {
   recordDiagnosticError
 } from '@/platform/diagnostics/diagnostics';
 import { normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
-import { notificationErrorAction } from './notificationPresentation';
-import { createNotificationOpenIntent } from './notificationOpenIntent';
+import { createNotificationOpenIntent, type NotificationOpenRequest } from './notificationOpenIntent';
 import { createNotificationBootstrap } from './notificationBootstrap';
 import { createNotificationForegroundDeliveries, type ForegroundDelivery } from './notificationForegroundDeliveries';
 
@@ -270,7 +269,7 @@ export function useNotificationsRuntime({
       if (
         epoch !== sessionEpochsRef.current[source] ||
         !enabledSourcesRef.current.includes(source) ||
-        notificationErrorAction(error) === '重试' ||
+        notificationReadAction(error) === 'retry' ||
         error.reason === 'private-access-stale'
       )
         return;
@@ -289,7 +288,7 @@ export function useNotificationsRuntime({
     for (const [source, block] of blockedSources) {
       const session = sessions[source];
       const reconciledLogin =
-        notificationErrorAction(block.error) === '去登录' &&
+        notificationReadAction(block.error) === 'login' &&
         session.isLoggedIn &&
         !session.isVerifying &&
         !session.lastError &&
@@ -345,9 +344,8 @@ export function useNotificationsRuntime({
   const stateRef = useRef<NotificationState>(defaultNotificationState());
   const identityWritesRef = useRef(new Map<NotificationSource, Promise<NotificationState>>());
   const [bootstrap] = useState(createNotificationBootstrap);
-  const [bootstrapView, setBootstrapView] = useState(bootstrap.snapshot);
-  const { ready, storageError, permissionError, permission } = bootstrapView;
-  const publishBootstrap = useCallback(() => setBootstrapView(bootstrap.snapshot), [bootstrap]);
+  const { storage, permission } = useSyncExternalStore(bootstrap.subscribe, bootstrap.getSnapshot);
+  const ready = storage === 'restored';
   const backgroundErrorRef = useRef('');
   const joinedAndroidPermissionRequest = useRef<AndroidPermissionRequest | null>(null);
   const [foregroundDeliveries] = useState(createNotificationForegroundDeliveries);
@@ -430,13 +428,12 @@ export function useNotificationsRuntime({
       .catch((error) => {
         if (!canCommit()) return;
         bootstrap.failedStorage();
-        publishBootstrap();
         recordDiagnosticError('app', 'notification-cleanup', error);
       });
     return () => {
       current = false;
     };
-  }, [bootstrap, commitState, loadedLifecycles, ownsRuntime, publishBootstrap, ready, sourceLifecycleSnapshot]);
+  }, [bootstrap, commitState, loadedLifecycles, ownsRuntime, ready, sourceLifecycleSnapshot]);
 
   const dismissDisabledDigest = useCallback(
     (source: NotificationSource, sweep: boolean) =>
@@ -519,15 +516,13 @@ export function useNotificationsRuntime({
         const granted = await notificationPermissionGranted();
         if (!ownsRuntime() || visitIsCurrent?.() === false) return;
         bootstrap.observedPermission(granted);
-        publishBootstrap();
       } catch (error) {
         if (!ownsRuntime() || visitIsCurrent?.() === false) return;
         bootstrap.failedPermission();
-        publishBootstrap();
         recordDiagnosticError('app', 'notification-permission', error);
       }
     },
-    [bootstrap, ownsRuntime, publishBootstrap]
+    [bootstrap, ownsRuntime]
   );
 
   const publishPermissionRequestStarted = useCallback(() => {
@@ -549,23 +544,19 @@ export function useNotificationsRuntime({
           finishDiagnosticTrace(trace, 'canceled', { reason: 'canceled' });
           return;
         }
-        bootstrap.restoredStorage();
         commitState(stored);
         setLoadedLifecycles(lifecycles);
-        publishBootstrap();
+        bootstrap.restoredStorage();
         finishDiagnosticTrace(trace, 'success', { isEnabled: stored.globalEnabled });
       } catch (error) {
-        if (ownsRuntime()) {
-          bootstrap.failedStorage();
-          publishBootstrap();
-        }
+        if (ownsRuntime()) bootstrap.failedStorage();
         finishDiagnosticTrace(trace, 'failure', { state: 'state-load', reason: normalizeDiagnosticReason(error) });
       }
     };
     return bootstrap.run(async () => {
       await Promise.all([restore(), probePermission()]);
     });
-  }, [commitState, bootstrap, ownsRuntime, probePermission, publishBootstrap]);
+  }, [commitState, bootstrap, ownsRuntime, probePermission]);
   useEffect(() => {
     void retryInitialization();
   }, [retryInitialization]);
@@ -877,23 +868,29 @@ export function useNotificationsRuntime({
       };
     })
   });
-  const snapshotQueriesRef = useRef(snapshotQueries);
-  const snapshotSourcesRef = useRef(snapshotSources);
-  const remoteQueryEnabledRef = useRef(remoteQueryEnabled);
-  useCommitRefValue(snapshotQueriesRef, snapshotQueries);
-  useCommitRefValue(snapshotSourcesRef, snapshotSources);
-  useCommitRefValue(remoteQueryEnabledRef, remoteQueryEnabled);
+  const snapshotsRef = useCommittedRef({
+    queries: snapshotQueries,
+    sources: snapshotSources,
+    enabled: remoteQueryEnabled
+  });
+  const ownsSnapshot = useCallback(
+    (source: NotificationSource, identityKey: string, epoch: number) =>
+      sourceIsOperational(source) &&
+      identityKeysRef.current[source] === identityKey &&
+      sessionEpochsRef.current[source] === epoch,
+    [sourceIsOperational, identityKeysRef, sessionEpochsRef]
+  );
   useLayoutEffect(() => {
     foregroundDeliveries.invalidate();
   }, [remoteQueryEnabled, foregroundDeliveries]);
   const refetchSnapshots = useCallback(
     async (target?: NotificationSnapshotTarget, options?: { ifStale?: boolean }) => {
-      if (!mountedRef.current || !remoteQueryEnabledRef.current) return [];
+      if (!mountedRef.current || !snapshotsRef.current.enabled) return [];
       const generation = foregroundDeliveries.generation;
-      const reads = snapshotSourcesRef.current.flatMap((source, index) => {
+      const reads = snapshotsRef.current.sources.flatMap((source, index) => {
         const identityKey = identityKeysRef.current[source];
         const epoch = sessionEpochsRef.current[source];
-        const query = snapshotQueriesRef.current[index];
+        const query = snapshotsRef.current.queries[index];
         if (target && (source !== target.source || identityKey !== target.identityKey || epoch !== target.sessionEpoch))
           return [];
         if (identityKey && options?.ifStale) {
@@ -936,18 +933,15 @@ export function useNotificationsRuntime({
       if (foregroundDeliveries.generation !== generation) return [];
       return Promise.all(
         reads.flatMap(({ source, identityKey, epoch, lifecycle, query }) =>
-          mountedRef.current &&
-          remoteQueryEnabledRef.current &&
-          sourceIsOperational(source) &&
-          notificationSourceLifecycles.getSnapshot()[source] === lifecycle &&
-          identityKeysRef.current[source] === identityKey &&
-          sessionEpochsRef.current[source] === epoch
+          snapshotsRef.current.enabled &&
+          ownsSnapshot(source, identityKey, epoch) &&
+          notificationSourceLifecycles.getSnapshot()[source] === lifecycle
             ? [query.refetch({ cancelRefetch: !options?.ifStale })]
             : []
         )
       );
     },
-    [foregroundDeliveries, identityKeysRef, sessionEpochsRef, sourceIsOperational]
+    [foregroundDeliveries, identityKeysRef, sessionEpochsRef, ownsSnapshot, snapshotsRef]
   );
 
   const runForegroundDelivery = useCallback(
@@ -971,16 +965,13 @@ export function useNotificationsRuntime({
             return false;
         }
         return (
-          mountedRef.current &&
-          remoteQueryEnabledRef.current &&
+          snapshotsRef.current.enabled &&
           foregroundDeliveries.generation === job.generation &&
           bootstrap.granted &&
           notificationDeliveryAllowed(stateRef.current, job.source, job) &&
-          identityKeysRef.current[job.source] === job.identityKey &&
-          sessionEpochsRef.current[job.source] === job.epoch &&
+          ownsSnapshot(job.source, job.identityKey, job.epoch) &&
           notificationSourceLifecycles.getSnapshot()[job.source] === job.lifecycle &&
           !getReadBlock(job.source) &&
-          sourceIsOperational(job.source) &&
           privateAccessAllowedRef.current(job.source, job.identityKey, 'settled-session')
         );
       };
@@ -1032,12 +1023,11 @@ export function useNotificationsRuntime({
       bootstrap,
       foregroundDeliveries,
       getReadBlock,
-      identityKeysRef,
+      ownsSnapshot,
       privateAccessAllowedRef,
       readAccessRef,
       runtimeOwner,
-      sessionEpochsRef,
-      sourceIsOperational
+      snapshotsRef
     ]
   );
 
@@ -1052,15 +1042,12 @@ export function useNotificationsRuntime({
   useEffect(() => {
     const deliveries: ForegroundDelivery[] = [];
     const writes = snapshotSources.flatMap((source, index) => {
-      const result = snapshotQueriesRef.current[index]?.data;
+      const result = snapshotsRef.current.queries[index]?.data;
       // The shared Query cache can outlive this runtime and its request sequence.
       if (result?.owner !== runtimeOwner) return [];
       const { epoch, identityKey, revision, snapshot } = result;
       const canCommit = () =>
-        mountedRef.current &&
-        sourceIsOperational(source) &&
-        identityKeysRef.current[source] === identityKey &&
-        sessionEpochsRef.current[source] === epoch &&
+        ownsSnapshot(source, identityKey, epoch) &&
         privateAccessAllowedRef.current(source, identityKey, 'settled-session');
       if (!canCommit()) return [];
       const handledKey = `${source}\u0000${identityKey}`;
@@ -1100,14 +1087,13 @@ export function useNotificationsRuntime({
     if (writes.length) void Promise.allSettled(writes).then(() => runForegroundDelivery(deliveries));
   }, [
     commitState,
-    identityKeysRef,
+    ownsSnapshot,
     privateAccessAllowedRef,
     runForegroundDelivery,
     runtimeOwner,
-    sessionEpochsRef,
     snapshotCommitKey,
     snapshotSources,
-    sourceIsOperational
+    snapshotsRef
   ]);
 
   const currentSnapshots: Partial<Record<NotificationSource, { checkedAt: string; total: number }>> = {};
@@ -1140,6 +1126,22 @@ export function useNotificationsRuntime({
     };
   }, [appActive, syncBackground, bootstrap, ownsRuntime, probePermission, retryDisabledDigests]);
 
+  const dispatchNotification = useCallback(
+    (request: NotificationOpenRequest) => {
+      const { source, trace } = request;
+      try {
+        if (!openSource(source)) return openIntent.waiting(request);
+        if (openIntent.opened(request)) finishDiagnosticTrace(trace, 'success', { source, state: 'open' });
+        return false;
+      } catch (error) {
+        openIntent.cancel(request);
+        finishDiagnosticTrace(trace, 'failure', { source, reason: normalizeDiagnosticReason(error) });
+        throw error;
+      }
+    },
+    [openIntent, openSource]
+  );
+
   const handleNotificationResponse = useCallback(
     (response: Notifications.NotificationResponse, channel: 'listener' | 'snapshot' = 'listener') => {
       const rawSource = response.notification.request.content.data?.source;
@@ -1151,13 +1153,7 @@ export function useNotificationsRuntime({
         finishDiagnosticTrace(trace, 'noop', { reason: 'superseded' });
         return;
       }
-      if (
-        !contentSourcesReadyRef.current ||
-        !source ||
-        !isNotificationSource(source) ||
-        !enabledSourcesRef.current.includes(source) ||
-        !sourceIsOperational(source)
-      ) {
+      if (!source || !sourceIsOperational(source)) {
         finishDiagnosticTrace(trace, 'blocked', { reason: 'not_ready' });
         clearLastNotificationResponse();
         return;
@@ -1172,20 +1168,10 @@ export function useNotificationsRuntime({
       if (previous) {
         finishDiagnosticTrace(previous.trace, 'canceled', { reason: 'superseded' });
       }
-      try {
-        if (!openSource(source)) {
-          if (openIntent.waiting(request)) markDiagnosticStage(trace, 'apply', { source, state: 'queued' });
-        } else if (openIntent.opened(request)) {
-          finishDiagnosticTrace(trace, 'success', { source, state: 'open' });
-        }
-      } catch (error) {
-        openIntent.cancel(request);
-        finishDiagnosticTrace(trace, 'failure', { source, reason: normalizeDiagnosticReason(error) });
-        throw error;
-      }
+      if (dispatchNotification(request)) markDiagnosticStage(trace, 'apply', { source, state: 'queued' });
       clearLastNotificationResponse();
     },
-    [openSource, sourceIsOperational, openIntent]
+    [dispatchNotification, sourceIsOperational, openIntent]
   );
 
   useEffect(() => {
@@ -1205,110 +1191,93 @@ export function useNotificationsRuntime({
     const pending = openIntent.dispatchPending();
     if (!pending) return;
     const { source, trace } = pending;
-    if (!contentSourcesReadyRef.current || !sourceIsOperational(source)) {
+    if (!sourceIsOperational(source)) {
       finishDiagnosticTrace(trace, 'canceled', { source, reason: 'not_ready' });
       openIntent.cancel(pending);
       return;
     }
-    try {
-      if (openSource(source)) {
-        if (openIntent.opened(pending)) finishDiagnosticTrace(trace, 'success', { source, state: 'open' });
-      } else openIntent.waiting(pending);
-    } catch (error) {
-      openIntent.cancel(pending);
-      finishDiagnosticTrace(trace, 'failure', { source, reason: normalizeDiagnosticReason(error) });
-      throw error;
-    }
-  }, [openSource, sourceIsOperational, openIntent]);
+    dispatchNotification(pending);
+  }, [dispatchNotification, sourceIsOperational, openIntent]);
 
   const runAndroidPermissionRequest = useCallback(async (): Promise<'completed' | 'failed' | 'invalidated'> => {
+    const active = () => ownsRuntime() && stateRef.current.globalEnabled;
     while (bootstrap.pending) {
       await bootstrap.pending.catch(() => undefined);
-      if (!ownsRuntime() || !stateRef.current.globalEnabled) return 'invalidated';
+      if (!active()) return 'invalidated';
     }
-    if (!ownsRuntime() || !stateRef.current.globalEnabled) return 'invalidated';
+    if (!active()) return 'invalidated';
     if (!activeAndroidPermissionRequest && (bootstrap.granted || stateRef.current.androidPermissionRequestStarted)) {
       return 'completed';
     }
-    let result: 'completed' | 'failed' | 'invalidated' = 'completed';
-    await bootstrap.run(async () => {
-      let request = activeAndroidPermissionRequest;
-      if (!request) {
-        try {
+    const requestNative = async (): Promise<'completed' | 'failed' | 'invalidated'> => {
+      try {
+        if (!activeAndroidPermissionRequest) {
           await ensureMessageNotificationChannel();
-          if (!ownsRuntime() || !stateRef.current.globalEnabled) {
-            result = 'invalidated';
-            return;
-          }
-          request = activeAndroidPermissionRequest;
-          if (!request) {
-            // A replacement may have loaded its snapshot before the previous request marked storage.
-            const latest = await loadNotificationState();
-            if (!ownsRuntime() || !stateRef.current.globalEnabled) {
-              result = 'invalidated';
-              return;
-            }
-            request = activeAndroidPermissionRequest;
-            if (!request && latest.androidPermissionRequestStarted) {
-              publishPermissionRequestStarted();
-              await probePermission();
-              return;
-            }
-            if (!request && !bootstrap.granted) request = startAndroidPermissionRequest();
-          }
-        } catch (error) {
-          if (!ownsRuntime() || !stateRef.current.globalEnabled) {
-            result = 'invalidated';
-            return;
-          }
-          bootstrap.failedPermission();
-          publishBootstrap();
-          recordDiagnosticError('app', 'notification-permission', error);
-          result = 'failed';
-          return;
+          if (!active()) return 'invalidated';
         }
+        if (!activeAndroidPermissionRequest) {
+          // A replacement may have loaded its snapshot before the previous request marked storage.
+          const latest = await loadNotificationState();
+          if (!active()) return 'invalidated';
+          if (!activeAndroidPermissionRequest && latest.androidPermissionRequestStarted) {
+            publishPermissionRequestStarted();
+            await probePermission();
+            return 'completed';
+          }
+          if (!activeAndroidPermissionRequest && !bootstrap.granted) startAndroidPermissionRequest();
+        }
+      } catch (error) {
+        if (!active()) return 'invalidated';
+        bootstrap.failedPermission();
+        recordDiagnosticError('app', 'notification-permission', error);
+        return 'failed';
       }
-      if (!request) return;
-      if (!ownsRuntime() || !stateRef.current.globalEnabled) {
-        result = 'invalidated';
-        return;
-      }
+      const request = activeAndroidPermissionRequest;
+      if (!request) return 'completed';
+      if (!active()) return 'invalidated';
       joinedAndroidPermissionRequest.current = request;
       const marker = persistAndroidPermissionRequest(request);
       void marker.then((saved) => {
         if (saved) publishPermissionRequestStarted();
       });
       const system = await settleAndroidPermissionRequest(request, marker);
-      if (!ownsRuntime() || !stateRef.current.globalEnabled) {
-        result = 'invalidated';
-        return;
-      }
+      if (!active()) return 'invalidated';
       if (system.status === 'fulfilled') {
         bootstrap.observedPermission(system.value);
-      } else {
-        bootstrap.failedPermission();
-        recordDiagnosticError('app', 'notification-permission', system.reason);
-        result = 'failed';
+        return 'completed';
       }
-      publishBootstrap();
+      bootstrap.failedPermission();
+      recordDiagnosticError('app', 'notification-permission', system.reason);
+      return 'failed';
+    };
+    let result: Awaited<ReturnType<typeof requestNative>> = 'completed';
+    await bootstrap.run(async () => {
+      result = await requestNative();
     });
-    return ownsRuntime() && stateRef.current.globalEnabled ? result : 'invalidated';
-  }, [bootstrap, ownsRuntime, probePermission, publishBootstrap, publishPermissionRequestStarted]);
+    return active() ? result : 'invalidated';
+  }, [bootstrap, ownsRuntime, probePermission, publishPermissionRequestStarted]);
+
+  const syncEnabledNotifications = useCallback(
+    async (requestAndroid: boolean): Promise<NotificationOperationOutcome> => {
+      const result = requestAndroid ? await runAndroidPermissionRequest() : 'completed';
+      if (!ownsRuntime() || (requestAndroid && (result === 'invalidated' || !stateRef.current.globalEnabled))) {
+        return { status: 'invalidated' };
+      }
+      await syncBackground();
+      if (!ownsRuntime() || !stateRef.current.globalEnabled) return { status: 'invalidated' };
+      void refetchSnapshots();
+      return result === 'failed' || bootstrap.getSnapshot().permission === 'unavailable'
+        ? { status: 'permission-read-failed' }
+        : { status: 'completed', granted: bootstrap.granted };
+    },
+    [bootstrap, ownsRuntime, refetchSnapshots, runAndroidPermissionRequest, syncBackground]
+  );
 
   const requestPermission = useCallback(async (): Promise<NotificationOperationOutcome> => {
     if (!runtimeReadyRef.current) throw new Error('通知存储尚未恢复，请先重试初始化');
     if (!ownsRuntime() || !stateRef.current.globalEnabled) return { status: 'invalidated' };
-    const permissionResult = await runAndroidPermissionRequest();
-    if (permissionResult === 'invalidated' || !ownsRuntime() || !stateRef.current.globalEnabled) {
-      return { status: 'invalidated' };
-    }
-    await syncBackground();
-    if (!ownsRuntime() || !stateRef.current.globalEnabled) return { status: 'invalidated' };
-    void refetchSnapshots();
-    return permissionResult === 'failed' || bootstrap.snapshot.permission === 'unavailable'
-      ? { status: 'permission-read-failed' }
-      : { status: 'completed', granted: bootstrap.granted };
-  }, [bootstrap, ownsRuntime, refetchSnapshots, runAndroidPermissionRequest, syncBackground]);
+    return syncEnabledNotifications(true);
+  }, [ownsRuntime, syncEnabledNotifications]);
 
   const setGlobalEnabled = useCallback(
     async (enabled: boolean): Promise<NotificationOperationOutcome> => {
@@ -1317,41 +1286,17 @@ export function useNotificationsRuntime({
       const next = await setGlobalNotificationIntent(enabled);
       if (!ownsRuntime()) return { status: 'invalidated' };
       commitState(next);
-      let permissionFailed = false;
-      if (enabled && !next.androidPermissionRequestStarted && !bootstrap.granted) {
-        const permissionResult = await runAndroidPermissionRequest();
-        if (permissionResult === 'invalidated' || !ownsRuntime() || !stateRef.current.globalEnabled) {
-          return { status: 'invalidated' };
-        }
-        permissionFailed = permissionResult === 'failed';
-      }
-      if (!ownsRuntime()) return { status: 'invalidated' };
+      if (enabled) return syncEnabledNotifications(!next.androidPermissionRequestStarted && !bootstrap.granted);
       await syncBackground();
       if (!ownsRuntime()) return { status: 'invalidated' };
-      if (!enabled) {
-        const settled = await Promise.allSettled(
-          notificationSources.map((source) => dismissDisabledDigest(source, true))
-        );
-        const failed = settled.find((result) => result.status === 'rejected');
-        if (failed) throw failed.reason;
-        if (!ownsRuntime()) return { status: 'invalidated' };
-        return { status: 'completed', granted: bootstrap.granted };
-      }
-      if (!stateRef.current.globalEnabled) return { status: 'invalidated' };
-      void refetchSnapshots();
-      return permissionFailed || bootstrap.snapshot.permission === 'unavailable'
-        ? { status: 'permission-read-failed' }
-        : { status: 'completed', granted: bootstrap.granted };
+      const settled = await Promise.allSettled(
+        notificationSources.map((source) => dismissDisabledDigest(source, true))
+      );
+      const failed = settled.find((result) => result.status === 'rejected');
+      if (failed) throw failed.reason;
+      return ownsRuntime() ? { status: 'completed', granted: bootstrap.granted } : { status: 'invalidated' };
     },
-    [
-      commitState,
-      ownsRuntime,
-      refetchSnapshots,
-      runAndroidPermissionRequest,
-      syncBackground,
-      bootstrap,
-      dismissDisabledDigest
-    ]
+    [bootstrap, commitState, dismissDisabledDigest, ownsRuntime, syncBackground, syncEnabledNotifications]
   );
 
   const setSourceEnabled = useCallback(
@@ -1382,7 +1327,12 @@ export function useNotificationsRuntime({
     activeSources,
     backgroundEnabled,
     backgroundError,
-    initializationError: storageError || permissionError,
+    initializationError:
+      storage === 'failed'
+        ? '通知存储读取失败，请重试；原设置和通知记录已保留。'
+        : permission === 'unavailable'
+          ? '系统通知权限读取失败，请重试；站内消息仍可使用。'
+          : '',
     retryInitialization,
     gateway,
     identityKeys,

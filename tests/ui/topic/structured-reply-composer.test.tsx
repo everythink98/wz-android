@@ -93,9 +93,8 @@ describe('StructuredReplyComposer', () => {
   });
 
   it('syncs a Yaohuo classic face change made during a retained replacement INIT-to-READY window', async () => {
-    const onReady = jest.fn();
-    const firstReplacement = { onReady };
-    const secondReplacement = { onReady };
+    const firstReplacement = { onReady: jest.fn() };
+    const secondReplacement = { onReady: jest.fn() };
     const tree = (face: string, replacementDocument: { onReady(): void }) => (
       <StructuredReplyComposer
         actionBusy={false}
@@ -123,6 +122,9 @@ describe('StructuredReplyComposer', () => {
     expect(composerHostMessages(view).filter((entry) => entry.type === 'SET_YAOHUO_FACE')).toEqual([]);
 
     await fireEvent(web, 'message', message('READY', { documentEpoch: 1, revision: 0 }));
+    await fireEvent(web, 'message', message('READY', { documentEpoch: 1, revision: 0 }));
+    expect(firstReplacement.onReady).toHaveBeenCalledTimes(1);
+    expect(secondReplacement.onReady).toHaveBeenCalledTimes(1);
     expect(composerHostMessages(view).filter((entry) => entry.type === 'SET_YAOHUO_FACE')).toEqual([
       { type: 'SET_YAOHUO_FACE', payload: { documentEpoch: 1, face: '淡定.gif' } }
     ]);

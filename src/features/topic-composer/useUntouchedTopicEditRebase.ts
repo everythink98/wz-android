@@ -1,6 +1,8 @@
+import { topicDraftInputSnapshot } from '@/domain/forum/topicDraftSchema';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   topicDraftTarget,
+  draftFromTopicEdit,
   topicEditConflict,
   type TopicDraft,
   type TopicCreationSource,
@@ -9,7 +11,8 @@ import {
 } from '@/domain/forum/topicComposer';
 import { errorMessage } from '@/platform/network/errors';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
-import { readTopicDraftAndAttempt, serializeTopicDraftInputSnapshot } from './useTopicDraftHydration';
+import { readTopicDraftAndAttempt } from '@/platform/persistence/topicDrafts';
+import { RequestCanceledError } from '@/platform/network/request';
 import { TopicDraftConflictError } from './useTopicDraftPersistence';
 
 type RemoteEditReplacement = {
@@ -34,7 +37,6 @@ export function useUntouchedTopicEditRebase(input: {
   epoch(source: TopicCreationSource): number;
   ownsDraft(draft: TopicDraft): boolean;
   getDraft(): TopicDraft | null;
-  clearBaseline(): void;
   installAttempt(attempt: TopicSubmissionAttempt): void;
   installRebasedDraft(draft: TopicDraft, stored: TopicDraft): void;
   showReconciledAttempt(attempt: TopicSubmissionAttempt): void;
@@ -44,6 +46,51 @@ export function useUntouchedTopicEditRebase(input: {
   setError(message: string): void;
 }) {
   const owner = useCommittedRef(input);
+  const baselineRef = useRef<{ draft: TopicDraft; snapshot: string } | null>(null);
+  const retainBaseline = useCallback((draft: TopicDraft | null) => {
+    baselineRef.current = draft ? { draft, snapshot: topicDraftInputSnapshot(draft) } : null;
+  }, []);
+  const hasBaseline = useCallback(
+    (draft: TopicDraft | null) => Boolean(draft && baselineRef.current?.draft.id === draft.id),
+    []
+  );
+  const localEditWins = useCallback(
+    (current: TopicDraft | null, editing: TopicDraft['edit']) => {
+      retainBaseline(null);
+      if (current?.edit && editing && topicEditConflict(current.edit.original, editing.original))
+        owner.current.setError('原站内容已更新，请先核对后再保存');
+    },
+    [owner, retainBaseline]
+  );
+  const storedForReplacement = useCallback(
+    (
+      previous: TopicDraft,
+      snapshot: string,
+      observed: Awaited<ReturnType<typeof readTopicDraftAndAttempt>>,
+      phase: 'before-editor' | 'editor-ready'
+    ) => {
+      const { stored, attempt } = observed;
+      if (attempt?.status === 'sending' || attempt?.status === 'unknown') {
+        owner.current.installAttempt(attempt);
+        return null;
+      }
+      const matches = Boolean(stored && topicDraftInputSnapshot(stored) === snapshot);
+      const receipt = attempt?.draftId === previous.id ? attempt : null;
+      if (
+        (matches || phase === 'before-editor') &&
+        receipt &&
+        (receipt.status !== 'saved' || receipt.revision === previous.revision)
+      )
+        owner.current.showReconciledAttempt(receipt);
+      if (!matches) {
+        owner.current.onStorageConflict(previous.id);
+        owner.current.setError(new TopicDraftConflictError().message);
+      }
+      if (!matches || receipt) retainBaseline(null);
+      return matches && !receipt ? stored : null;
+    },
+    [owner, retainBaseline]
+  );
   const [remoteLift, setRemoteLift] = useState<RemoteEditReplacementState | null>(null);
   const currentRemoteLift = useRef<RemoteEditReplacementState | null>(null);
   const publishRemoteLift = useCallback(
@@ -79,13 +126,11 @@ export function useUntouchedTopicEditRebase(input: {
       }
       const current = owner.current.getDraft();
       if (current === previous) return true;
-      owner.current.clearBaseline();
-      if (current?.edit && request.draft.edit && topicEditConflict(current.edit.original, request.draft.edit.original))
-        owner.current.setError('原站内容已更新，请先核对后再保存');
+      localEditWins(current, request.draft.edit);
       finishRemoteLift(request, { kind: 'accepted' });
       return false;
     },
-    [finishRemoteLift, owner]
+    [finishRemoteLift, owner, localEditWins]
   );
   const completeRemoteLift = useCallback(
     async (request: RemoteEditReplacement) => {
@@ -93,35 +138,28 @@ export function useUntouchedTopicEditRebase(input: {
       publishRemoteLift({ phase: 'checking-storage', request });
       const { previous } = request;
       try {
-        const { stored, attempt } = await readTopicDraftAndAttempt(
+        const observed = await readTopicDraftAndAttempt(
           previous.source,
           previous.identityKey,
           topicDraftTarget(previous)
         );
         if (!validateRemoteLift(request)) return;
-        if (attempt?.status === 'sending' || attempt?.status === 'unknown') {
-          owner.current.installAttempt(attempt);
-        } else {
-          owner.current.clearBaseline();
-          if (
-            !stored ||
-            serializeTopicDraftInputSnapshot(stored) !== serializeTopicDraftInputSnapshot(request.stored)
-          ) {
-            owner.current.onStorageConflict(previous.id);
-            owner.current.setError(new TopicDraftConflictError().message);
-          } else if (attempt?.draftId === previous.id) {
-            if (attempt.status !== 'saved' || attempt.revision === previous.revision)
-              owner.current.showReconciledAttempt(attempt);
-          } else {
-            owner.current.installRebasedDraft(request.draft, stored);
-          }
+        const stored = storedForReplacement(
+          previous,
+          topicDraftInputSnapshot(request.stored),
+          observed,
+          'editor-ready'
+        );
+        if (stored) {
+          retainBaseline(null);
+          owner.current.installRebasedDraft(request.draft, stored);
         }
         finishRemoteLift(request, { kind: 'accepted' });
       } catch (cause) {
         if (validateRemoteLift(request)) finishRemoteLift(request, { kind: 'failed', cause });
       }
     },
-    [finishRemoteLift, publishRemoteLift, validateRemoteLift, owner]
+    [storedForReplacement, finishRemoteLift, publishRemoteLift, validateRemoteLift, owner, retainBaseline]
   );
   const stageRemoteLift = useCallback(
     (input: Pick<RemoteEditReplacement, 'previous' | 'draft' | 'stored' | 'origin'>) => {
@@ -160,6 +198,53 @@ export function useUntouchedTopicEditRebase(input: {
     },
     [cancelRemoteLift, completeRemoteLift, finishRemoteLift, publishRemoteLift, owner]
   );
+  const reconcileRules = useCallback(
+    async (value: TopicDraft, editing: TopicEditContext, signal: AbortSignal) => {
+      const baseline = baselineRef.current;
+      if (
+        !baseline ||
+        baseline.draft.id !== value.id ||
+        baseline.draft.source !== editing.source ||
+        baseline.draft.identityKey !== editing.identityKey ||
+        baseline.draft.edit?.topicId !== editing.topicId
+      )
+        return;
+      const currentUnchanged = () => {
+        const current = owner.current.getDraft();
+        if (
+          current &&
+          current.id === baseline.draft.id &&
+          current.revision === baseline.draft.revision &&
+          topicDraftInputSnapshot(current) === baseline.snapshot
+        )
+          return current;
+        localEditWins(current, editing);
+        return null;
+      };
+      if (!currentUnchanged()) return;
+      const observed = await readTopicDraftAndAttempt(value.source, value.identityKey, topicDraftTarget(value));
+      if (signal.aborted) throw new Error('编辑读取已失效');
+      if (!owner.current.ownsDraft(value)) throw new Error('站点或账号已变化，请重新确认后重试');
+      if (baselineRef.current !== baseline) return;
+      const previous = currentUnchanged();
+      if (!previous) return;
+      const stored = storedForReplacement(previous, baseline.snapshot, observed, 'before-editor');
+      if (!stored) return;
+      const draft = draftFromTopicEdit(editing, stored);
+      if (!(await stageRemoteLift({ previous, draft, stored, origin: { kind: 'rules', signal } })))
+        throw new RequestCanceledError();
+    },
+    [owner, localEditWins, storedForReplacement, stageRemoteLift]
+  );
   useEffect(() => () => cancelRemoteLift(), [cancelRemoteLift]);
-  return { remoteLift, currentRemoteLift, validateRemoteLift, stageRemoteLift, cancelRemoteLift };
+  return {
+    remoteLift,
+    currentRemoteLift,
+    validateRemoteLift,
+    stageRemoteLift,
+    cancelRemoteLift,
+    retainBaseline,
+    hasBaseline,
+    reconcileRules
+  };
 }

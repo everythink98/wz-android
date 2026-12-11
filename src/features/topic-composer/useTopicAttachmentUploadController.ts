@@ -1,5 +1,14 @@
-import { useCallback, useEffect, useState, type Dispatch, type RefObject, type SetStateAction } from 'react';
-import { Image } from 'react-native';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type Dispatch,
+  type RefObject,
+  type SetStateAction
+} from 'react';
+import { Alert, Image } from 'react-native';
 import { focusManager } from '@tanstack/react-query';
 import {
   topicDraftTarget,
@@ -45,13 +54,15 @@ import type { StructuredReplyComposerHandle } from '@/ui/composer/StructuredRepl
 import type { TopicComposerRouteRuntimeValue } from './TopicComposerRouteRuntime';
 import { uploadTopicAttachment, validateTopicAttachment } from './topicCreationActions';
 
-export type AttachmentWork = {
+type AttachmentWork = {
   picker?: { abort: AbortController; phase: 'preparing' | 'selecting'; hostInsert: boolean };
   upload?: { abort: AbortController; phase: 'reviewing' | 'uploading'; promise: Promise<string | undefined> };
 };
 
 export function useTopicAttachmentUploadController({
-  attachmentWorkRef,
+  active,
+  ownerKey,
+  captureConfirmationFocus,
   mounted,
   draftRef,
   editorRef,
@@ -72,7 +83,9 @@ export function useTopicAttachmentUploadController({
   captureLinuxDoVerification,
   confirmOnCurrentRoute
 }: {
-  attachmentWorkRef: RefObject<AttachmentWork>;
+  active: boolean;
+  ownerKey: string;
+  captureConfirmationFocus(): () => boolean;
   mounted: RefObject<boolean>;
   draftRef: RefObject<TopicDraft | null>;
   editorRef: RefObject<StructuredReplyComposerHandle | null>;
@@ -93,30 +106,76 @@ export function useTopicAttachmentUploadController({
   captureLinuxDoVerification(): (value: TopicDraft, message: string, ticket?: WritableSessionTicket) => void;
   confirmOnCurrentRoute(title: string, message: string, label?: string, cancelLabel?: string): Promise<boolean>;
 }) {
-  const cancelPending = useCallback(() => {
-    const { upload, picker } = attachmentWorkRef.current;
+  const work = useRef<AttachmentWork>({});
+  const pendingUpload = useCallback(() => work.current.upload?.promise, []);
+  const hasAttachmentWork = useCallback(() => Boolean(work.current.picker || work.current.upload), []);
+  const cancelInterruptedWork = useCallback((cause: 'owner-changed' | 'route-left' | 'background') => {
+    const { upload, picker } = work.current;
+    if (cause === 'owner-changed') {
+      picker?.abort.abort();
+      if (upload?.phase === 'reviewing') upload.abort.abort();
+      return;
+    }
     upload?.abort.abort();
-    picker?.abort.abort();
-  }, [attachmentWorkRef]);
-  useEffect(() => () => cancelPending(), [cancelPending]);
+    // The Android document picker owns the foreground while the user chooses a file.
+    if (cause !== 'background' || picker?.phase !== 'selecting') picker?.abort.abort();
+  }, []);
+  useLayoutEffect(() => () => cancelInterruptedWork('owner-changed'), [ownerKey, cancelInterruptedWork]);
+  useEffect(() => {
+    if (!active) cancelInterruptedWork('route-left');
+  }, [active, cancelInterruptedWork]);
+  useEffect(() => {
+    const onFocus = (focused: boolean) => {
+      if (!focused) cancelInterruptedWork('background');
+    };
+    onFocus(focusManager.isFocused());
+    const unsubscribe = focusManager.subscribe(onFocus);
+    return () => {
+      unsubscribe();
+      cancelInterruptedWork('route-left');
+    };
+  }, [cancelInterruptedWork]);
+  const waitForUploads = useCallback(async () => {
+    const { picker, upload: pending } = work.current;
+    if (!pending) return !picker;
+    if (pending.phase === 'reviewing') return false;
+    const ownsFocus = captureConfirmationFocus();
+    if (!ownsFocus()) return false;
+    const choice = await new Promise<'wait' | 'cancel' | 'stay'>((resolve) =>
+      Alert.alert(
+        '上传尚未结束',
+        '可以等待上传完成，或取消剩余上传后继续。已完成的上传和本地文件都会保留。',
+        [
+          { text: '留在此页', style: 'cancel', onPress: () => resolve('stay') },
+          { text: '取消剩余上传', onPress: () => resolve('cancel') },
+          { text: '等待上传完成', onPress: () => resolve('wait') }
+        ],
+        { cancelable: true, onDismiss: () => resolve('stay') }
+      )
+    );
+    if (choice === 'stay' || !ownsFocus()) return false;
+    if (choice === 'cancel' && work.current.upload === pending) pending.abort.abort();
+    await pending.promise;
+    return ownsFocus();
+  }, [captureConfirmationFocus]);
   const [attachmentPhase, setAttachmentPhase] = useState<
     'idle' | 'picking' | 'editor-picking' | 'reviewing' | 'uploading'
   >('idle');
   const updateAttachmentWork = useCallback(
-    (work: AttachmentWork) => {
-      attachmentWorkRef.current = work;
+    (next: AttachmentWork) => {
+      work.current = next;
       if (!mounted.current) return;
-      const pickerPhase = work.picker?.hostInsert ? 'editor-picking' : 'picking';
-      setAttachmentPhase(work.upload?.phase ?? (work.picker ? pickerPhase : 'idle'));
+      const pickerPhase = next.picker?.hostInsert ? 'editor-picking' : 'picking';
+      setAttachmentPhase(next.upload?.phase ?? (next.picker ? pickerPhase : 'idle'));
     },
-    [attachmentWorkRef, mounted]
+    [mounted]
   );
   const [attachmentProgress, setAttachmentProgress] = useState<{ uri: string; event: UploadProgressEvent } | null>(
     null
   );
   const uploadFiles = useCallback(
     (files: TopicDraftAttachment[], insert = true) => {
-      if (attachmentWorkRef.current.upload || !operationIdle()) return Promise.resolve(undefined);
+      if (work.current.upload || !operationIdle()) return Promise.resolve(undefined);
       const value = draftRef.current;
       if (!value || !context || context.source !== value.source) return Promise.resolve(undefined);
       if (value.edit && !editContext?.permissions.body) return Promise.resolve(undefined);
@@ -157,9 +216,9 @@ export function useTopicAttachmentUploadController({
               )
             : 'auto';
           if (!bed || abort.signal.aborted || !isLocalOwner(value)) return;
-          const work = attachmentWorkRef.current;
-          if (requiresReview && work.upload)
-            updateAttachmentWork({ ...work, upload: { ...work.upload, phase: 'uploading' } });
+          const currentWork = work.current;
+          if (requiresReview && currentWork.upload)
+            updateAttachmentWork({ ...currentWork, upload: { ...currentWork.upload, phase: 'uploading' } });
           setError('');
           const access = await requestAccess(value);
           if (abort.signal.aborted) return;
@@ -260,7 +319,7 @@ export function useTopicAttachmentUploadController({
           if (!abort.signal.aborted && !(cause instanceof RequestCanceledError) && ownsVisibleDraft())
             setError(errorMessage(cause));
         } finally {
-          updateAttachmentWork({ picker: attachmentWorkRef.current.picker });
+          updateAttachmentWork({ picker: work.current.picker });
           if (mounted.current) setAttachmentProgress(null);
         }
         if (pendingVerification && !abort.signal.aborted)
@@ -268,13 +327,12 @@ export function useTopicAttachmentUploadController({
         return markups.length ? markups.join('\n') : undefined;
       })();
       updateAttachmentWork({
-        ...attachmentWorkRef.current,
+        ...work.current,
         upload: { abort, promise, phase: requiresReview ? 'reviewing' : 'uploading' }
       });
       return promise;
     },
     [
-      attachmentWorkRef,
       mounted,
       draftRef,
       editorRef,
@@ -296,28 +354,21 @@ export function useTopicAttachmentUploadController({
   );
 
   const isAttachmentUploadInProgress = useCallback(() => {
-    const { upload, picker } = attachmentWorkRef.current;
+    const { upload, picker } = work.current;
     return Boolean(upload || (picker && !picker.hostInsert));
-  }, [attachmentWorkRef]);
+  }, []);
   const cancelAttachmentUpload = useCallback(() => {
-    const { upload, picker } = attachmentWorkRef.current;
+    const { upload, picker } = work.current;
     (upload ?? picker)?.abort.abort();
-  }, [attachmentWorkRef]);
+  }, []);
 
   const pickAttachments = useCallback(
     async (kind: TopicDraftAttachment['kind'], hostInsert = false, onPickerOpening?: () => void) => {
       const owner = draftRef.current;
-      if (
-        !owner ||
-        !context ||
-        attachmentWorkRef.current.picker ||
-        !operationIdle() ||
-        attachmentWorkRef.current.upload
-      )
-        return;
+      if (!owner || !context || hasAttachmentWork() || !operationIdle()) return;
       const picker = new AbortController();
       const job: NonNullable<AttachmentWork['picker']> = { abort: picker, phase: 'preparing', hostInsert };
-      updateAttachmentWork({ ...attachmentWorkRef.current, picker: job });
+      updateAttachmentWork({ ...work.current, picker: job });
       setError('');
       const rejected: string[] = [];
       try {
@@ -447,7 +498,7 @@ export function useTopicAttachmentUploadController({
         if (!picker.signal.aborted && !(cause instanceof RequestCanceledError) && isLocalOwner(owner))
           setError(errorMessage(cause));
       } finally {
-        const { upload } = attachmentWorkRef.current;
+        const { upload } = work.current;
         updateAttachmentWork({ upload });
         if (!upload && mounted.current) setAttachmentProgress(null);
         if (rejected.length && !picker.signal.aborted && isLocalOwner(owner))
@@ -455,7 +506,7 @@ export function useTopicAttachmentUploadController({
       }
     },
     [
-      attachmentWorkRef,
+      hasAttachmentWork,
       mounted,
       draftRef,
       setError,
@@ -476,7 +527,7 @@ export function useTopicAttachmentUploadController({
   const removeAttachment = useCallback(
     async (file: TopicDraftAttachment) => {
       const value = draftRef.current;
-      if (!value || attachmentWorkRef.current.picker || attachmentWorkRef.current.upload || !operationIdle()) return;
+      if (!value || hasAttachmentWork() || !operationIdle()) return;
       if (
         file.status === 'unknown' &&
         !(await confirmOnCurrentRoute(
@@ -486,13 +537,7 @@ export function useTopicAttachmentUploadController({
         ))
       )
         return;
-      if (
-        draftRef.current?.id !== value.id ||
-        attachmentWorkRef.current.picker ||
-        attachmentWorkRef.current.upload ||
-        !operationIdle()
-      )
-        return;
+      if (draftRef.current?.id !== value.id || hasAttachmentWork() || !operationIdle()) return;
       if (
         change((current) => ({
           ...current,
@@ -507,10 +552,13 @@ export function useTopicAttachmentUploadController({
         setError(errorMessage(cause));
       }
     },
-    [attachmentWorkRef, draftRef, setError, change, confirmOnCurrentRoute, persist, operationIdle]
+    [draftRef, hasAttachmentWork, setError, change, confirmOnCurrentRoute, persist, operationIdle]
   );
 
   return {
+    hasAttachmentWork,
+    pendingUpload,
+    waitForUploads,
     attachmentPhase,
     attachmentProgress,
     isAttachmentUploadInProgress,

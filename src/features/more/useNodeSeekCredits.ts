@@ -9,6 +9,7 @@ import type { ReadGateway } from '@/sources/readGateway';
 import { forumQueryKeys, keepFirstQueryPage } from '@/platform/query/serverState';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { summarizeCredits } from './nodeSeekCredits';
+import { useAccountQueryLifetime } from './useAccountQueryLifetime';
 
 export type NodeSeekCreditsGateway = Pick<
   ReadGateway,
@@ -39,17 +40,20 @@ export function useNodeSeekCredits({
   const plan = gateway.getReadPlan('nodeseek', 'account-data');
   const enabled = active && plan.state === 'ready';
   const scope = plan.cacheScope;
-  const key = useMemo(
+  const keys = useMemo(
     () =>
-      forumQueryKeys.accountData({
-        source: 'nodeseek',
-        kind: currency === 'coin' ? 'credits' : 'stardust-credits',
-        userId,
-        sessionEpoch,
-        readPlanScope: scope
-      }),
+      [
+        forumQueryKeys.accountData({
+          source: 'nodeseek',
+          kind: currency === 'coin' ? 'credits' : 'stardust-credits',
+          userId,
+          sessionEpoch,
+          readPlanScope: scope
+        })
+      ] as const,
     [currency, scope, sessionEpoch, userId]
   );
+  const [key] = keys;
   const owner = JSON.stringify(key);
   const currentOwner = useCommittedRef({ owner, enabled });
   const refreshStateRef = useRef<CreditRefreshState>({ phase: 'idle' });
@@ -125,16 +129,7 @@ export function useNodeSeekCredits({
     summary.today.complete
   ]);
 
-  useEffect(() => {
-    if (enabled) return;
-    void queryClient.cancelQueries({ queryKey: key, exact: true, predicate: (query) => !query.isActive() });
-  }, [enabled, key, queryClient]);
-  useEffect(
-    () => () => {
-      void queryClient.cancelQueries({ queryKey: key, exact: true, predicate: (query) => !query.isActive() });
-    },
-    [key, queryClient]
-  );
+  useAccountQueryLifetime(queryClient, enabled, keys);
 
   const refresh = useCallback(async () => {
     if (!enabled || refreshStateRef.current.phase === 'refreshing') return;

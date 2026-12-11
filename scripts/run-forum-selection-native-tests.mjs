@@ -1,7 +1,12 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import { readInstalledDeviceApk, readIsolatedDeviceApk } from './device-apk-install.mjs';
+import {
+  assertRetainedInstallation,
+  assertSameInstalledApk,
+  readInstalledDeviceApk,
+  readIsolatedDeviceApk
+} from './device-apk-install.mjs';
 import {
   androidInstrumentationCases,
   beginNativeTestReportRun,
@@ -57,17 +62,8 @@ if (mode === 'instrumented') {
   );
   verifyDevice = (succeeded) => {
     const afterTest = readInstalledDeviceApk(onDevice, testPackage, '后');
-    if (afterTest.uid !== beforeTest.uid || afterTest.firstInstallTime !== beforeTest.firstInstallTime)
-      throw new Error(
-        `Installation identity changed for ${testPackage} (UID / firstInstallTime); device changes frozen`
-      );
-    const afterReader = readIsolatedDeviceApk(onDevice, readerPackage);
-    if (
-      afterReader?.uid !== beforeReader?.uid ||
-      afterReader?.firstInstallTime !== beforeReader?.firstInstallTime ||
-      afterReader?.apkSha256 !== beforeReader?.apkSha256
-    )
-      throw new Error(`Installation identity changed for ${readerPackage}; device changes frozen`);
+    assertRetainedInstallation(afterTest, beforeTest, testPackage);
+    assertSameInstalledApk(readIsolatedDeviceApk(onDevice, readerPackage), beforeReader, readerPackage);
     if (succeeded || afterTest.apkSha256 !== beforeTest.apkSha256) {
       const apk = path.join(moduleBuild, 'outputs/apk/androidTest/debug/forum-content-selection-debug-androidTest.apk');
       const expectedHash = createHash('sha256').update(readFileSync(apk)).digest('hex');

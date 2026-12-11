@@ -22,7 +22,7 @@ import {
   unsignedReleaseChildEnv
 } from './release-environment.mjs';
 
-const { singleApkSignerSha256 } = apkSigning;
+const { normalizeSignerSha256, singleApkSignerSha256 } = apkSigning;
 const { values: releaseOptions } = parseArgs({
   options: {
     'skip-verify': { type: 'boolean', default: false },
@@ -41,7 +41,7 @@ const releaseManifestFileName = 'release-manifest.json';
 const releaseManifestPath = path.join(path.dirname(releaseApkPath), releaseManifestFileName);
 const releaseEnvPath = path.join(rootDir, '.env.release.local');
 const appConfig = JSON.parse(readFileSync(path.join(rootDir, 'app.json'), 'utf8'));
-const expectedReleaseSignerSha256 = cleanSha256(appConfig.expo?.extra?.releaseSignerSha256);
+const expectedReleaseSignerSha256 = normalizeSignerSha256(appConfig.expo?.extra?.releaseSignerSha256);
 const requiredSigningEnv = [...RELEASE_SIGNING_ENV_NAMES];
 const requiredSmokeEnv = ['WZ_ANDROID_SMOKE_DEVICE', 'WZ_ANDROID_SMOKE_ABI'];
 const windowsNodeCliCommands = new Map([
@@ -149,7 +149,7 @@ function verifyReleaseApk(apkPath, apkSignerJar, abi) {
 function verifyReleaseApkSignature(apkPath, apkSignerJar) {
   const output = runCapture('java', ['-jar', apkSignerJar, 'verify', '--verbose', '--print-certs', apkPath]);
   const signerSha256 = singleApkSignerSha256(output);
-  if (!signerSha256 || !/^[a-f0-9]{64}$/.test(signerSha256)) {
+  if (!signerSha256) {
     console.error('无法从 apksigner 输出读取唯一 APK signer 的 SHA-256。');
     process.exit(1);
   }
@@ -177,14 +177,6 @@ function signDevelopmentSmokeApk(inputPath, outputPath, apkSignerJar) {
     outputPath,
     inputPath
   ]);
-}
-
-function cleanSha256(value) {
-  const clean = String(value || '')
-    .replace(/:/g, '')
-    .trim()
-    .toLowerCase();
-  return /^[a-f0-9]{64}$/.test(clean) ? clean : '';
 }
 
 function verifyExpectedReleaseSigner(signerSha256) {

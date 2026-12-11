@@ -7,7 +7,7 @@ import { mockUploadReceipt, mockYaohuoUploadCapability } from '../helpers/upload
 import { widePngWithMetadata } from '../helpers/uploadPng';
 import { buildDiscourseActionRequest } from '@/sources/discourse/actionRequest';
 import { buildNodeSeekReplyRequest } from '@/sources/nodeseek/actionRequest';
-import { appendReplyImageMarkup, normalizeReplyImageAsset, replyImageMarkupForSource } from '@/sources/imageUpload';
+import { normalizeReplyImageAsset, replyImageMarkupForSource } from '@/sources/imageUpload';
 import { prepareLinuxDoUploadImage } from '@/sources/linuxdo/imageUpload';
 import { validateUploadArtifact } from '@/platform/media/boundedUploadImage';
 import {
@@ -349,11 +349,6 @@ describe('reply image upload helpers', () => {
     );
   });
 
-  it('appends uploaded image markup to the current draft', () => {
-    expect(appendReplyImageMarkup('', '![a](upload://a.png)')).toBe('![a](upload://a.png)');
-    expect(appendReplyImageMarkup('hello', '![a](upload://a.png)')).toBe('hello\n![a](upload://a.png)');
-  });
-
   it('reads yaohuo image bed responses', () => {
     expect(
       yaohuoImageUrlFromUploadResponse({
@@ -602,10 +597,9 @@ describe('reply image upload helpers', () => {
       fetcher: async () => nodeReceipt({ success: true, links: { direct: 'https://cdn.nodeimage.com/i/fake.png' } })
     });
     const markup = replyImageMarkupForSource('nodeseek', imageUrl, 'photo.png');
-    const draft = appendReplyImageMarkup('', markup);
     const request = buildNodeSeekReplyRequest({
       postId: '723704',
-      content: draft,
+      content: markup,
       csrfToken: 'fixed-csrf-token',
       replyTarget: {
         floor: 18,

@@ -1,7 +1,9 @@
+import { useReadVisit } from '@/platform/query/useReadVisit';
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createSearchRecoveryOwner } from './searchRecoveryOwner';
 import {
   hashKey,
+  replaceEqualDeep,
   useQueries,
   useQuery,
   useQueryClient,
@@ -36,7 +38,7 @@ import {
 import { authNoticeForSource, authNoticeForSourceError } from '@/domain/session/siteSessionPrompts';
 import type { SiteSessionViewModels } from '@/domain/session/siteSessionState';
 import type { Category, FeedSource, LinuxDoSearchContinuation, Source, SourceErrorInfo } from '@/domain/forum/models';
-import { nextSearchPage, type RemoteSearchSourceResult, type SearchGroup } from './listItems';
+import { nextSearchPage, searchGroupRetryPage, type RemoteSearchSourceResult, type SearchGroup } from './listItems';
 import { linuxDoAiFailureState, mergeLinuxDoAiTopics, type LinuxDoAiSearchState } from './aiSearch';
 import { remoteSearchSort, snapshotSearchFilters, type SearchRunOptions } from './searchRun';
 import {
@@ -118,6 +120,23 @@ function nextSearchPageParam(group: SearchGroup, previous: SearchPageParam): Sea
   return page !== undefined && (group.continuation || group.nextCursor)
     ? { page, continuation: group.continuation, cursor: group.nextCursor ?? undefined }
     : page;
+}
+
+function shareSearchPages(previous: unknown, next: unknown) {
+  const data = next as InfiniteData<RemoteSearchSourceResult, SearchPageParam>;
+  const last = data.pages.length - 1;
+  if (
+    last > 0 &&
+    data.pages[last - 1]?.group.timedOut &&
+    hashKey([data.pageParams[last - 1]]) === hashKey([data.pageParams[last]])
+  ) {
+    // The response already contains the retained matches. Replace the partial page before observers see it.
+    return replaceEqualDeep(previous, {
+      pages: [...data.pages.slice(0, last - 1), data.pages[last]],
+      pageParams: data.pageParams.slice(0, last)
+    });
+  }
+  return replaceEqualDeep(previous, data);
 }
 
 function firstSearchPageData(
@@ -494,14 +513,7 @@ export function useSearchController({
     );
   });
   const searchReadScope = hashKey(submittedSearch?.source === 'all' ? aggregateKeys : singleSearchKey);
-  const activeSearchRead = useRef<string | null>(null);
-  useLayoutEffect(() => {
-    activeSearchRead.current = searchActive ? searchReadScope : null;
-    return () => {
-      activeSearchRead.current = null;
-    };
-  }, [searchActive, searchReadScope]);
-  const searchReadIsCurrent = useCallback(() => activeSearchRead.current === searchReadScope, [searchReadScope]);
+  const { isCurrent: searchReadIsCurrent } = useReadVisit(searchActive ? searchReadScope : null);
   const aggregateQueries = useQueries({
     queries: aggregateQuerySources.map((source, index) => ({
       queryKey: aggregateKeys[index],
@@ -576,6 +588,7 @@ export function useSearchController({
 
   const singleSearchOptions: FirstPageInfiniteQueryOptions<RemoteSearchSourceResult, SearchPageParam> = {
     queryKey: singleSearchKey,
+    structuralSharing: shareSearchPages,
     enabled: Boolean(
       searchActive &&
       submittedSearch?.query &&
@@ -856,11 +869,11 @@ export function useSearchController({
       const last = current.data?.pages.at(-1);
       const group = last?.group ?? null;
       const retryPage =
-        current.status === 'error' &&
-        current.fetchMeta?.fetchMore?.direction === 'forward' &&
-        current.error instanceof SearchPageError
-          ? current.error.page
-          : (group?.retainedResults?.retryPage ?? group?.nextPage);
+        current.status === 'error'
+          ? current.fetchMeta?.fetchMore?.direction === 'forward' && current.error instanceof SearchPageError
+            ? current.error.page
+            : null
+          : group && searchGroupRetryPage(group);
       if (retryPage !== page) return 'stale';
       if (explicitRetry && source === 'yaohuo' && current.status === 'error') {
         searchRecovery.newIntent();
@@ -868,17 +881,6 @@ export function useSearchController({
       }
       const result = await singleSearchQuery.fetchNextPage({ cancelRefetch: false });
       if (!searchReadIsCurrent()) return 'stale';
-      if (!result.isError && group?.timedOut) {
-        queryClient.setQueryData<InfiniteData<RemoteSearchSourceResult, SearchPageParam>>(singleSearchKey, (data) => {
-          if (!data || data.pageParams.length < 2) return data;
-          const last = data.pageParams.length - 1;
-          if (hashKey([data.pageParams[last - 1]]) !== hashKey([data.pageParams[last]])) return data;
-          return {
-            pages: data.pages.filter((_, index) => index !== last - 1),
-            pageParams: data.pageParams.filter((_, index) => index !== last - 1)
-          };
-        });
-      }
       return result.isError ? 'failed' : 'completed';
     },
     [
@@ -913,11 +915,9 @@ export function useSearchController({
         return;
       }
       if (source !== submittedSource) return;
-      const timedOutPage = singleSearchQuery.data?.pages.at(-1)?.group.retainedResults?.retryPage;
-      if (timedOutPage) {
-        void loadMoreSearchSource(source, timedOutPage, true);
-      } else if (singleSearchQuery.isFetchNextPageError) {
-        void singleSearchQuery.fetchNextPage({ cancelRefetch: false });
+      const retryPage = singleGroup?.error ? searchGroupRetryPage(singleGroup) : null;
+      if (retryPage) {
+        void loadMoreSearchSource(source, retryPage);
       } else {
         void refreshSearchFirstPage();
       }
@@ -929,9 +929,7 @@ export function useSearchController({
       reconcileIdentityStatus,
       readGateway,
       searchReadIsCurrent,
-      singleSearchQuery.fetchNextPage,
-      singleSearchQuery.data,
-      singleSearchQuery.isFetchNextPageError,
+      singleGroup,
       refreshSearchFirstPage,
       submittedSearch?.source,
       submittedSource,

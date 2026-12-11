@@ -287,11 +287,19 @@ describe('topic drafts and publication receipts', () => {
     const store = await load();
     await store.saveTopicDraft(draft());
     await store.beginTopicSubmissionAttempt(attempt());
+    expect(await store.readTopicDraftAndAttempt('nodeseek', 'nodeseek:42', 'create')).toMatchObject({
+      stored: draft(),
+      attempt: { status: 'sending' }
+    });
     await expect(store.acknowledgeTopicSubmissionAttempt('nodeseek', 'nodeseek:42', 'attempt-one')).rejects.toThrow(
       '仍在进行'
     );
     vi.resetModules();
     const reopened = await load();
+    expect(await reopened.readTopicDraftAndAttempt('nodeseek', 'nodeseek:42', 'create')).toMatchObject({
+      stored: draft(),
+      attempt: { status: 'unknown', result: { status: 'unknown' } }
+    });
     expect(await reopened.readTopicSubmissionAttempt('nodeseek', 'nodeseek:42')).toMatchObject({ status: 'unknown' });
     await expect(reopened.beginTopicSubmissionAttempt(attempt(draft(), 'attempt-two'))).rejects.toThrow('勿重复发送');
     await reopened.discardTopicDraft('nodeseek', 'nodeseek:42', 'draft-one');

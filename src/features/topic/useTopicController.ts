@@ -1,3 +1,4 @@
+import { useReadVisit } from '@/platform/query/useReadVisit';
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { NodeSeekReplySearchIncomplete, type NodeSeekReplySearchCursor } from '@/domain/forum/replySearchContinuation';
 import {
@@ -107,6 +108,13 @@ type QuoteQueryProjection = Pick<
   UseQueryResult<Reply>,
   'data' | 'error' | 'errorUpdatedAt' | 'isFetching' | 'isPending'
 >;
+type QuoteRead = {
+  key: string;
+  reference: QuotedPostReference;
+  requestedInstances: string[];
+  interactive: boolean;
+  authorOnly: boolean;
+};
 
 type ResumedTopicRead = Readonly<{ isCurrent: () => boolean; signal: AbortSignal | undefined }>;
 type TopicReadRun = ReplyWindowRun | ResumedTopicRead;
@@ -296,13 +304,10 @@ export function useTopicController({
   const entryKey = hashKey(topicQueryKey);
   const admittedVisit = routeKey ? entryPrefetch?.getVisit(routeKey, entryKey) : undefined;
   const [wholeTopicRevision, setWholeTopicRevision] = useState(0);
-  const [entryVisitRef] = useState(() => ({
-    current: admittedVisit ?? createTopicEntryVisit(entryKey, Boolean(queryClient.getQueryData(topicQueryKey)))
-  }));
-  if (entryVisitRef.current.key !== entryKey)
-    entryVisitRef.current =
-      admittedVisit ?? createTopicEntryVisit(entryKey, Boolean(queryClient.getQueryData(topicQueryKey)));
-  const entryVisit = entryVisitRef.current;
+  const newEntryVisit = () =>
+    admittedVisit ?? createTopicEntryVisit(entryKey, Boolean(queryClient.getQueryData(topicQueryKey)));
+  const [entryVisit, setEntryVisit] = useState(newEntryVisit);
+  if (entryVisit.key !== entryKey) setEntryVisit(newEntryVisit());
   const ordinaryLinuxDoTopic =
     selectedSource === 'linuxdo' &&
     !selectedTopic.isPrivateMessage &&
@@ -316,7 +321,7 @@ export function useTopicController({
     return forumQueryKeys.replies(topicQueryKey, order, repliesReadPlan.cacheScope, owner);
   }, [centeredWindowOrders, repliesReadPlan.cacheScope, replyOrder, replyWindowOwner, replyWindowScope, topicQueryKey]);
   const repliesQueryIdentity = hashKey(repliesQueryKey);
-  const activeRepliesQueryIdentityRef = useCommittedRef(enabled && !selectedReadBlocked ? repliesQueryIdentity : '');
+  const { isCurrent: ownsReplyVisit } = useReadVisit(enabled && !selectedReadBlocked ? repliesQueryIdentity : null);
   const {
     lifecycle: replyWindows,
     searchChoice: replySearchChoice,
@@ -326,7 +331,7 @@ export function useTopicController({
     recordFailure: recordReplyWindowFailure,
     clearErrors: clearReplyWindowErrors,
     clearAllErrors: clearAllReplyWindowErrors
-  } = useTopicReplyWindow(replyOrderScope, repliesQueryIdentity, () => activeRepliesQueryIdentityRef.current);
+  } = useTopicReplyWindow(replyOrderScope, repliesQueryIdentity);
   const activateCenteredReplyWindow = useCallback(
     (openingMayBeStale: boolean) => {
       if (openingMayBeStale)
@@ -340,23 +345,18 @@ export function useTopicController({
   );
   const interactionActiveRef = useCommittedRef(active);
   const isReadRecoveryCurrent = useCallback(
-    () => interactionActiveRef.current && activeRepliesQueryIdentityRef.current === repliesQueryIdentity,
-    [activeRepliesQueryIdentityRef, interactionActiveRef, repliesQueryIdentity]
+    () => interactionActiveRef.current && ownsReplyVisit(),
+    [interactionActiveRef, ownsReplyVisit]
   );
   const nodeSeekIntentKey =
     selectedSource === 'nodeseek'
       ? JSON.stringify([selectedTopicKey, sessionEpochs.nodeseek, replyOrder, locationRequestId, location])
       : '';
-  const activeNodeSeekIntentKey = useCommittedRef(active ? nodeSeekIntentKey : '');
+  const { isCurrent: ownsNodeSeekVisit } = useReadVisit(active && nodeSeekIntentKey ? nodeSeekIntentKey : null);
   const requestNodeSeekReadVerification = useCallback(
     (message: string, queryKey: ReadRecovery['queryKey'], intent: TopicReadIntent) => {
       const isCurrent = () => {
-        if (
-          !nodeSeekIntentKey ||
-          activeNodeSeekIntentKey.current !== nodeSeekIntentKey ||
-          (intent.ownsIntent && !intent.ownsIntent())
-        )
-          return false;
+        if (!ownsNodeSeekVisit() || (intent.ownsIntent && !intent.ownsIntent())) return false;
         const plan = readGateway.getReadPlan('nodeseek', 'topic');
         return plan.state !== 'blocked' || plan.reason !== 'source-disabled';
       };
@@ -381,8 +381,7 @@ export function useTopicController({
       });
     },
     [
-      activeNodeSeekIntentKey,
-      nodeSeekIntentKey,
+      ownsNodeSeekVisit,
       onNodeSeekTopicVerificationRequired,
       readGateway,
       repliesReadPlan.cacheScope,
@@ -428,12 +427,10 @@ export function useTopicController({
 
   useEffect(
     () => () => {
-      activeRepliesQueryIdentityRef.current = '';
-      activeNodeSeekIntentKey.current = '';
       replyWindows.abandonPendingRoute();
       replyWindows.releaseRouteQueries((queryKey) => queryClient.removeQueries({ queryKey }));
     },
-    [activeNodeSeekIntentKey, activeRepliesQueryIdentityRef, queryClient, replyWindows]
+    [queryClient, replyWindows]
   );
 
   const readTopic = useMemo(
@@ -1148,8 +1145,8 @@ export function useTopicController({
   useEffect(() => {
     setAuthorRequests((current) => (current.scope === authorScope ? current : { scope: authorScope, requests: {} }));
   }, [authorScope]);
-  const quoteInstances = useMemo(() => {
-    if (replyAccessDenied) return {};
+  const quoteReads = useMemo(() => {
+    if (replyAccessDenied) return [];
     const active = {
       ...(authorScope && authorScope === authorRequests.scope ? authorRequests.requests : {}),
       ...quoteRequests
@@ -1163,52 +1160,42 @@ export function useTopicController({
         }
       });
     });
-    return active;
-  }, [authorRequests, authorScope, expandedQuotes, quoteRequests, replyAccessDenied, selectedTopic, topicReplies]);
-  const { quoteReferences, requestedQuoteReferenceKeys, interactiveQuoteReferenceKeys, authorOnlyQuotedReferences } =
-    useMemo(() => {
-      const unique = new Map<string, QuotedPostReference>();
-      const requested = new Set<string>();
-      const interactive = new Set<string>();
-      const authors = new Set<string>();
-      for (const [instanceKey, { reference, prefetch }] of Object.entries(quoteInstances)) {
-        const key = quotedPostReferenceKey(reference);
-        const expanded = Boolean(expandedQuotes[instanceKey]);
-        if (prefetch || expanded) requested.add(key);
-        if (prefetch === 'author') {
-          if (!unique.has(key)) authors.add(key);
-        } else {
-          authors.delete(key);
-          if (!prefetch && expanded) interactive.add(key);
-        }
-        unique.set(key, reference);
-      }
-      return {
-        quoteReferences: [...unique.values()],
-        requestedQuoteReferenceKeys: requested,
-        interactiveQuoteReferenceKeys: interactive,
-        authorOnlyQuotedReferences: authors.size ? authors : undefined
+    const byReference = new Map<string, QuoteRead>();
+    for (const [instanceKey, { reference, prefetch }] of Object.entries(active)) {
+      const key = quotedPostReferenceKey(reference);
+      const read: QuoteRead = byReference.get(key) ?? {
+        key,
+        reference,
+        requestedInstances: [],
+        interactive: false,
+        authorOnly: true
       };
-    }, [expandedQuotes, quoteInstances]);
-  const currentInteractiveQuoteKeys = useCommittedRef(interactiveQuoteReferenceKeys);
+      const expanded = Boolean(expandedQuotes[instanceKey]);
+      if (prefetch || expanded) read.requestedInstances.push(instanceKey);
+      read.interactive ||= !prefetch && expanded;
+      read.authorOnly &&= prefetch === 'author';
+      byReference.set(key, read);
+    }
+    return [...byReference.values()];
+  }, [authorRequests, authorScope, expandedQuotes, quoteRequests, replyAccessDenied, selectedTopic, topicReplies]);
+  const currentQuoteReads = useCommittedRef(quoteReads);
+  const authorOnlyQuotedReferences = useMemo(() => {
+    const authors = quoteReads.filter((read) => read.authorOnly).map((read) => read.key);
+    return authors.length ? new Set(authors) : undefined;
+  }, [quoteReads]);
   const quoteQueries = useQueries({
     subscribed: focused,
-    queries: quoteReferences.map((reference) => {
+    queries: quoteReads.map(({ reference, requestedInstances, interactive }) => {
       const readPlan = readGateway.getReadPlan(reference.source, 'reply');
-      const referenceKey = quotedPostReferenceKey(reference);
       return {
         queryKey: quotedReplyQueryKey(reference, readPlan),
-        enabled: enabled && isDiscourseSource(reference.source) && requestedQuoteReferenceKeys.has(referenceKey),
+        enabled: enabled && isDiscourseSource(reference.source) && requestedInstances.length > 0,
         queryFn: async ({ signal }: { signal: AbortSignal }) => {
           if (!canReadReplyWindow()) throw new RequestCanceledError();
-          const trace = beginDiagnosticTrace(
-            'reply',
-            interactiveQuoteReferenceKeys.has(referenceKey) ? 'toggle-quote' : 'prefetch-post',
-            {
-              source: reference.source,
-              topicRef: diagnosticRef('topic', `${reference.source}:${reference.topicId}`)
-            }
-          );
+          const trace = beginDiagnosticTrace('reply', interactive ? 'toggle-quote' : 'prefetch-post', {
+            source: reference.source,
+            topicRef: diagnosticRef('topic', `${reference.source}:${reference.topicId}`)
+          });
           try {
             const loaded = await readGateway.getReply(
               {
@@ -1237,39 +1224,31 @@ export function useTopicController({
     combine: combineQuoteQueryResults
   });
 
-  const quoteResults = useMemo(
-    () => new Map(quoteReferences.map((reference, index) => [quotedPostReferenceKey(reference), quoteQueries[index]])),
-    [quoteQueries, quoteReferences]
-  );
-  const loadedQuotedReplies = useMemo<Record<string, Reply>>(() => {
+  const { loadedQuotedReplies, loadingQuotedFloors } = useMemo(() => {
     const loaded: Record<string, Reply> = {};
-    quoteReferences.forEach((reference, index) => {
-      const reply = quoteQueries[index]?.data;
-      if (reply) loaded[quotedPostReferenceKey(reference)] = reply;
-    });
-    return loaded;
-  }, [quoteQueries, quoteReferences]);
-  const loadingQuotedFloors = useMemo<Record<string, boolean>>(() => {
     const loading: Record<string, boolean> = {};
-    Object.entries(quoteInstances).forEach(([instanceKey, { reference, prefetch }]) => {
-      if (!prefetch && !expandedQuotes[instanceKey]) return;
-      const result = quoteResults.get(quotedPostReferenceKey(reference));
-      if (result?.isPending || result?.isFetching) loading[instanceKey] = true;
+    quoteReads.forEach(({ key, requestedInstances }, index) => {
+      const result = quoteQueries[index];
+      if (result?.data) loaded[key] = result.data;
+      if (result?.isPending || result?.isFetching) {
+        for (const instance of requestedInstances) loading[instance] = true;
+      }
     });
-    return loading;
-  }, [expandedQuotes, quoteInstances, quoteResults]);
+    return { loadedQuotedReplies: loaded, loadingQuotedFloors: loading };
+  }, [quoteQueries, quoteReads]);
 
   useEffect(() => {
     if (!active || !isReadRecoveryCurrent()) return;
-    quoteReferences.forEach((reference, index) => {
+    quoteReads.forEach(({ reference, key: referenceKey, interactive }, index) => {
+      if (!interactive) return;
       const result = quoteQueries[index];
-      const referenceKey = quotedPostReferenceKey(reference);
-      if (!interactiveQuoteReferenceKeys.has(referenceKey)) return;
       if (!result?.error || handledQuoteErrorsRef.current[referenceKey] === result.errorUpdatedAt) return;
       handledQuoteErrorsRef.current[referenceKey] = result.errorUpdatedAt;
       const queryKey = quotedReplyQueryKey(reference);
       handleReadError(reference.source, result.error, queryKey, {
-        isCurrent: () => isReadRecoveryCurrent() && currentInteractiveQuoteKeys.current.has(referenceKey),
+        isCurrent: () =>
+          isReadRecoveryCurrent() &&
+          currentQuoteReads.current.some((read) => read.key === referenceKey && read.interactive),
         resume: async (read) => {
           if (!canReadReplyWindow() || topicCommands.getCurrentKey() !== selectedTopicKey) return 'stale';
           await queryClient.refetchQueries({ queryKey, exact: true });
@@ -1284,13 +1263,12 @@ export function useTopicController({
   }, [
     active,
     canReadReplyWindow,
-    currentInteractiveQuoteKeys,
+    currentQuoteReads,
     handleReadError,
-    interactiveQuoteReferenceKeys,
     isReadRecoveryCurrent,
     queryClient,
     quoteQueries,
-    quoteReferences,
+    quoteReads,
     quotedReplyQueryKey,
     selectedTopicKey,
     topicCommands
@@ -1343,7 +1321,7 @@ export function useTopicController({
 
   const runWholeTopicRefresh = useCallback(
     async function refresh(notifySuccess: boolean, resumedRead?: ResumedTopicRead): Promise<LinuxDoReadResumeOutcome> {
-      const windowRun = resumedRead ?? replyWindows.beginRead(repliesQueryIdentity);
+      const windowRun = resumedRead ?? replyWindows.beginRead(ownsReplyVisit);
       const ownsWindow = windowRun.isCurrent;
       try {
         const detail = await reloadTopic(windowRun);
@@ -1366,12 +1344,12 @@ export function useTopicController({
       }
     },
     [
+      ownsReplyVisit,
       handleReadError,
       notify,
       rebuildReplyWindow,
       recordReplyWindowFailure,
       reloadTopic,
-      repliesQueryIdentity,
       repliesQueryKey,
       replyWindows,
       selectedTopic.source
@@ -1400,14 +1378,14 @@ export function useTopicController({
       }
       releaseEntryForManualRefresh();
       if (!signal) return runWholeTopicRefresh(true);
-      const window = replyWindows.beginRead(repliesQueryIdentity);
+      const window = replyWindows.beginRead(ownsReplyVisit);
       return runWholeTopicRefresh(true, { isCurrent: () => !signal.aborted && window.isCurrent(), signal });
     },
     [
+      ownsReplyVisit,
       interactionActiveRef,
       onRetryIdentityStatus,
       releaseEntryForManualRefresh,
-      repliesQueryIdentity,
       repliesReadPlan,
       replyWindows,
       runWholeTopicRefresh,
@@ -1420,7 +1398,7 @@ export function useTopicController({
   );
   const verifyNodeSeek = useCallback(() => {
     if (selectedSource !== 'nodeseek' || !interactionActiveRef.current) return;
-    const run = replyWindows.beginRead(repliesQueryIdentity);
+    const run = replyWindows.beginRead(ownsReplyVisit);
     const message = detailQuery.error
       ? sourceErrorFromUnknown(selectedSource, detailQuery.error).message
       : 'NodeSeek 需要完成 Cloudflare 验证';
@@ -1429,9 +1407,9 @@ export function useTopicController({
       resume: (read) => runWholeTopicRefresh(false, read)
     });
   }, [
+    ownsReplyVisit,
     detailQuery.error,
     interactionActiveRef,
-    repliesQueryIdentity,
     replyWindows,
     requestNodeSeekReadVerification,
     runWholeTopicRefresh,
@@ -1445,18 +1423,14 @@ export function useTopicController({
       diagnosticTrace?: DiagnosticTrace,
       resumedRead?: ResumedTopicRead
     ): Promise<LinuxDoReadResumeOutcome> {
-      if (
-        !topicDetail ||
-        !canReadReplyWindow() ||
-        (resumedRead ? !resumedRead.isCurrent() : !activeRepliesQueryIdentityRef.current)
-      )
+      if (!topicDetail || !canReadReplyWindow() || (resumedRead ? !resumedRead.isCurrent() : !ownsReplyVisit()))
         return 'stale';
       if (selectedTopic.source === 'yaohuo' && command.kind === 'manual' && !command.silent) {
         lastPromptedYaohuoTopicKeyRef.current = null;
         handledRepliesErrorRef.current = null;
       }
 
-      const windowRun = resumedRead ?? replyWindows.beginRead(repliesQueryIdentity);
+      const windowRun = resumedRead ?? replyWindows.beginRead(ownsReplyVisit);
       let createdTarget: ReplyLocationTarget | undefined;
       const targetedCreatedCommand =
         command.kind === 'created' && (selectedTopic.source === 'nodeseek' || isDiscourseSource(selectedTopic.source))
@@ -1748,9 +1722,9 @@ export function useTopicController({
       }
     },
     [
+      ownsReplyVisit,
       activateCenteredReplyWindow,
       replyWindows,
-      activeRepliesQueryIdentityRef,
       handleReadError,
       commitReplySnapshot,
       loadReplyPage,
@@ -1764,7 +1738,6 @@ export function useTopicController({
       rebuildRepliesQueryRoot,
       refreshWholeTopic,
       releaseEntryForManualRefresh,
-      repliesQueryIdentity,
       repliesQueryKey,
       replyOrder,
       setEntrySettled,
@@ -1798,7 +1771,7 @@ export function useTopicController({
       if (expectedCursor && !matchesReplyCursor(cursor, expectedCursor)) return 'stale';
       if (cursor.kind !== 'cursor') return 'completed';
 
-      const run = replyWindows.beginRead(repliesQueryIdentity);
+      const run = replyWindows.beginRead(ownsReplyVisit);
       const ownsRead = resumedRead ? () => resumedRead.isCurrent() && run.ownsIntent() : run.isCurrent;
       if (resumedRead) {
         const outcome = await resumeInfiniteQueryPage<ReplyPage, ReplyPageParam>(
@@ -1839,6 +1812,7 @@ export function useTopicController({
       return 'completed';
     },
     [
+      ownsReplyVisit,
       canReadReplyWindow,
       isReadRecoveryCurrent,
       isReplyWindowFetching,
@@ -1848,7 +1822,6 @@ export function useTopicController({
       recordReplyWindowFailure,
       repliesQuery.fetchNextPage,
       repliesQuery.fetchPreviousPage,
-      repliesQueryIdentity,
       repliesQueryKey,
       replyOrder,
       replyWindows,
@@ -2029,7 +2002,7 @@ export function useTopicController({
         pageHint ?? null,
         expectedAuthorUsername ?? null
       ] as const;
-      const windowRun = replyWindows.beginLocation(repliesQueryIdentity, targetReplyQueryRoot);
+      const windowRun = replyWindows.beginLocation(ownsReplyVisit, targetReplyQueryRoot);
       const ownsTargetWindow = windowRun.isCurrent;
       const loadTargetWindow = async (resumedRead?: ResumedTopicRead, cursor?: NodeSeekReplySearchCursor) => {
         const ownsWindow = resumedRead?.isCurrent ?? ownsTargetWindow;
@@ -2193,6 +2166,7 @@ export function useTopicController({
       }
     },
     [
+      ownsReplyVisit,
       active,
       activateCenteredReplyWindow,
       replyWindows,
@@ -2217,8 +2191,7 @@ export function useTopicController({
       topicDetail,
       topicQueryKey,
       topicReplies,
-      interactionActiveRef,
-      repliesQueryIdentity
+      interactionActiveRef
     ]
   );
 
@@ -2268,15 +2241,16 @@ export function useTopicController({
     [loadReplyEdge]
   );
 
-  const toggleLoadedQuotedPost = useCallback(
+  const toggleTopicBodyQuote = useCallback(
     async ({
       instanceKey,
       prefetch,
       quotedPost,
       reference
     }: ToggleTopicBodyQuoteOptions): Promise<LinuxDoReadResumeOutcome> => {
-      if (!canReadReplyWindow() || readGateway.getReadPlan(reference.source, 'reply').state === 'blocked')
-        return 'stale';
+      if (!canReadReplyWindow()) return 'stale';
+      const readPlan = readGateway.getReadPlan(reference.source, 'reply');
+      if (readPlan.state === 'blocked') return 'stale';
       if (
         prefetch === 'author' &&
         (!authorScope || visibleAuthorScope.current !== authorScope || reference.source !== 'linuxdo')
@@ -2303,7 +2277,7 @@ export function useTopicController({
         }
         return 'failed';
       }
-      const queryKey = quotedReplyQueryKey(reference);
+      const queryKey = quotedReplyQueryKey(reference, readPlan);
       const queryState = queryClient.getQueryState(queryKey);
       if (!reusableQuotedPost && queryState?.status === 'error') {
         handledQuoteErrorsRef.current[quotedPostReferenceKey(reference)] = queryState.errorUpdatedAt;
@@ -2337,24 +2311,19 @@ export function useTopicController({
     ]
   );
 
-  const toggleTopicBodyQuote = useCallback(
-    (options: ToggleTopicBodyQuoteOptions) => toggleLoadedQuotedPost(options),
-    [toggleLoadedQuotedPost]
-  );
-
   const toggleReplyQuote = useCallback(
     ({ replyKey, reference, quotedReply, occurrence }: ToggleReplyQuoteOptions) => {
       if (selectedTopic.source !== reference.source) {
         notify('引用楼层未加载');
         return;
       }
-      return toggleLoadedQuotedPost({
+      return toggleTopicBodyQuote({
         instanceKey: replyQuotedPostInstanceKey(replyKey, reference, occurrence),
         reference,
         quotedPost: quotedReply
       });
     },
-    [notify, selectedTopic, toggleLoadedQuotedPost]
+    [notify, selectedTopic, toggleTopicBodyQuote]
   );
 
   const currentTopic = topicDetail || selectedTopic;

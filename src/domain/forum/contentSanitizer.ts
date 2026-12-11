@@ -33,6 +33,8 @@ import {
   parseSrcsetCandidates
 } from './forumContentMedia';
 
+export const FORUM_TERMINAL_CODE_CLASS = 'forum-terminal-code';
+
 function sanitizedUrlAttribute(name: 'href' | 'src', value: string, baseUrl?: string) {
   return name === 'href' ? resolveSafeLinkUrl(value, baseUrl) : resolveSafeImageUrl(value, baseUrl);
 }
@@ -726,11 +728,11 @@ function ansiTerminalHtml(value: string) {
 }
 
 function terminalCodeBlockHtml(value: string) {
-  return `<div class="forum-terminal-code">${ansiTerminalHtml(value)}</div>`;
+  return `<div class="${FORUM_TERMINAL_CODE_CLASS}">${ansiTerminalHtml(value)}</div>`;
 }
 
 function terminalCodeBlockContentHtml(contentHtml: string) {
-  return `<div class="forum-terminal-code">${contentHtml}</div>`;
+  return `<div class="${FORUM_TERMINAL_CODE_CLASS}">${contentHtml}</div>`;
 }
 
 function terminalTabHtml(title: string, contentHtml: string) {
@@ -990,7 +992,7 @@ function sanitizeNodeSeekAnsiReportSections(root: HTMLElement) {
           !heading.childNodes.every((node) => node instanceof TextNode) ||
           !/^(?:💻|🎬|🌐|📍)[\s\S]{0,40}$/u.test(elementText(heading)) ||
           nodeTagName(code) !== 'div' ||
-          !code.classList.contains('forum-terminal-code')
+          !code.classList.contains(FORUM_TERMINAL_CODE_CLASS)
         )
           break;
         sections.push({ heading, code });

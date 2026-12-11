@@ -1,5 +1,6 @@
+import { useReadVisit } from '@/platform/query/useReadVisit';
 import { claimReadError } from '@/platform/query/claimReadError';
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   CancelledError,
   hashKey,
@@ -211,25 +212,9 @@ export function useUserController({
   const refreshKey = useMemo(() => [...profileKey, 'refresh', refreshOwner] as const, [profileKey, refreshOwner]);
   const readScope = hashKey([profileKey, selectedNeedsResolution ? resolutionKey : null]);
   const recoveryScope = hashKey([selectedSource, selectedUser?.id, selectedUsername, profileSessionEpoch]);
-  const activeRecovery = useRef<object | null>(null);
-  const activeRead = useRef<{ scope: string } | null>(null);
-  const refreshingRead = useRef<{ scope: string } | null>(null);
-  useLayoutEffect(() => {
-    activeRead.current = active ? { scope: readScope } : null;
-    return () => {
-      activeRead.current = null;
-    };
-  }, [active, readScope]);
-  useLayoutEffect(() => {
-    activeRecovery.current = active ? { scope: recoveryScope } : null;
-    return () => {
-      activeRecovery.current = null;
-    };
-  }, [active, recoveryScope]);
-  const currentRead = useCallback(
-    () => (activeRead.current?.scope === readScope ? activeRead.current : null),
-    [readScope]
-  );
+  const activeRecovery = useReadVisit(active ? recoveryScope : null);
+  const activeRead = useReadVisit(active ? readScope : null);
+  const refreshingRead = useRef<typeof activeRead | null>(null);
   const enabled = Boolean(canonicalUser && identity && active);
   const refreshQuery = useQuery<true>({ queryKey: refreshKey, queryFn: skipToken, enabled: false, subscribed: active });
 
@@ -380,16 +365,21 @@ export function useUserController({
 
   const showYaohuoLoginForRead = useCallback(
     (message: string) => {
-      if (!currentRead() || handledYaohuoLoginReadKeyRef.current === loginReadKey) return;
+      if (!activeRead.isCurrent() || handledYaohuoLoginReadKeyRef.current === loginReadKey) return;
       handledYaohuoLoginReadKeyRef.current = loginReadKey;
       showYaohuoLogin(message);
     },
-    [currentRead, loginReadKey, showYaohuoLogin]
+    [activeRead, loginReadKey, showYaohuoLogin]
   );
   const handleError = useCallback(
     (error: unknown, lane: UserErrorLane, resume: ResumeUserRead, transactionError?: UserRefreshError | null) => {
-      const route = activeRecovery.current;
-      if (!currentRead() || !route || !selectedUser || (lane === 'resolution' && !selectedNeedsResolution)) return;
+      if (
+        !activeRead.isCurrent() ||
+        !activeRecovery.isCurrent() ||
+        !selectedUser ||
+        (lane === 'resolution' && !selectedNeedsResolution)
+      )
+        return;
       const queryKey = { resolution: resolutionKey, profile: profileKey, topics: topicKey, replies: replyKey }[lane];
       if (!claimUserError(lane, transactionError ? refreshKey : queryKey, transactionError ?? error)) return;
       const { source } = selectedUser;
@@ -399,7 +389,7 @@ export function useUserController({
         const canonicalMatches = () =>
           !selectedNeedsResolution ||
           queryClient.getQueryData<UserReference>(resolutionKey)?.id === (identity || undefined);
-        const ownsRoute = () => activeRecovery.current === route;
+        const ownsRoute = activeRecovery.isCurrent;
         const isCurrent = () => ownsRoute() && canonicalMatches();
         const plan = lane === 'resolution' ? resolutionReadPlan : profileReadPlan;
         const recovery: ReadRecovery = {
@@ -432,7 +422,8 @@ export function useUserController({
     },
     [
       claimUserError,
-      currentRead,
+      activeRecovery,
+      activeRead,
       identity,
       notify,
       profileKey,
@@ -543,9 +534,8 @@ export function useUserController({
   ]);
 
   const refreshUser = useCallback(async (): Promise<LinuxDoReadResumeOutcome> => {
-    const owner = currentRead();
-    if (!owner || !selectedUser || refreshingRead.current === owner) return 'stale';
-    refreshingRead.current = owner;
+    if (!activeRead.isCurrent() || !selectedUser || refreshingRead.current === activeRead) return 'stale';
+    refreshingRead.current = activeRead;
     try {
       if (selectedUser.source === 'yaohuo') handledYaohuoLoginReadKeyRef.current = null;
       const blockedPlan = selectedNeedsResolution ? resolutionReadPlan : profileReadPlan;
@@ -570,7 +560,7 @@ export function useUserController({
       await Promise.all(
         [profileKey, topicKey, replyKey].map((queryKey) => queryClient.cancelQueries({ queryKey, exact: true }))
       );
-      if (activeRead.current !== owner) return 'stale';
+      if (!activeRead.isCurrent()) return 'stale';
       const previous = queryClient.getQueryState(refreshKey);
       const refreshEntry = queryClient.getQueryCache().find({ queryKey: refreshKey, exact: true });
       let staged: { profile: UserDetails; topics: UserActivityPage; replies: UserActivityPage } | undefined;
@@ -583,17 +573,17 @@ export function useUserController({
             throw new CancelledError({ revert: true });
           };
           const profile = await profileOptions.queryFn({ signal }).catch((error: unknown) => {
-            if (signal.aborted || activeRead.current !== owner || isCanceledRequest(error)) return cancel();
+            if (signal.aborted || !activeRead.isCurrent() || isCanceledRequest(error)) return cancel();
             throw new UserRefreshError({
               profile: { cause: error, queryState: queryClient.getQueryState(profileKey) }
             });
           });
-          if (signal.aborted || activeRead.current !== owner) return cancel();
+          if (signal.aborted || !activeRead.isCurrent()) return cancel();
           const [topics, replies] = await Promise.allSettled([
             readActivity('topics', profile, null, signal),
             readActivity('replies', profile, null, signal)
           ]);
-          if (signal.aborted || activeRead.current !== owner) return cancel();
+          if (signal.aborted || !activeRead.isCurrent()) return cancel();
           if (topics.status === 'rejected' || replies.status === 'rejected') {
             if (
               (topics.status === 'rejected' && isCanceledRequest(topics.reason)) ||
@@ -615,7 +605,7 @@ export function useUserController({
       });
       const committed = queryClient.getQueryState(refreshKey);
       if (
-        activeRead.current !== owner ||
+        !activeRead.isCurrent() ||
         !staged ||
         !committed ||
         committed.dataUpdateCount <= (previous?.dataUpdateCount ?? 0)
@@ -635,12 +625,12 @@ export function useUserController({
       });
       return 'completed';
     } catch (error) {
-      return activeRead.current !== owner || isCancelledError(error) || isCanceledRequest(error) ? 'stale' : 'failed';
+      return !activeRead.isCurrent() || isCancelledError(error) || isCanceledRequest(error) ? 'stale' : 'failed';
     } finally {
-      if (refreshingRead.current === owner) refreshingRead.current = null;
+      if (refreshingRead.current === activeRead) refreshingRead.current = null;
     }
   }, [
-    currentRead,
+    activeRead,
     identity,
     onRetryIdentityStatus,
     profileKey,
@@ -664,8 +654,7 @@ export function useUserController({
   const { fetchNextPage: fetchMoreReplies, isFetchingNextPage: userLoadingMoreReplies } = repliesQuery;
   const loadMoreActivity = useCallback(
     async (tab: UserActivityTab): Promise<LinuxDoReadResumeOutcome> => {
-      const owner = currentRead();
-      if (!owner || refreshingRead.current === owner) return 'stale';
+      if (!activeRead.isCurrent() || refreshingRead.current === activeRead) return 'stale';
       if (!profileQuery.data || queryClient.getQueryState(profileKey)?.fetchStatus === 'fetching') return 'completed';
       const { key, loading, fetchPage } =
         tab === 'topics'
@@ -675,11 +664,11 @@ export function useUserController({
       const cached = queryClient.getQueryData<UserActivityData>(key);
       if (!cached || !nextUserActivityCursor(cached.pages.at(-1), tab, cached.pageParams)) return 'completed';
       const result = await fetchPage({ cancelRefetch: false });
-      if (activeRead.current !== owner) return 'stale';
+      if (!activeRead.isCurrent()) return 'stale';
       return result.isError ? 'failed' : 'completed';
     },
     [
-      currentRead,
+      activeRead,
       fetchMoreReplies,
       fetchMoreTopics,
       profileKey,
@@ -693,8 +682,7 @@ export function useUserController({
   );
 
   function retryUserRead(read: () => Promise<{ error: unknown; isError: boolean }>) {
-    const owner = currentRead();
-    if (!owner || refreshingRead.current === owner) return;
+    if (!activeRead.isCurrent() || refreshingRead.current === activeRead) return;
     if (selectedSource === 'yaohuo') handledYaohuoLoginReadKeyRef.current = null;
     return read();
   }

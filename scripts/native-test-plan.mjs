@@ -114,7 +114,7 @@ export const nativeTestTasks = {
       file === 'src/ui/sheets/FixedComposerPanel.tsx' ||
       file === 'src/ui/sheets/ComposerBottomSheet.tsx' ||
       file === 'src/ui/composer/StructuredReplyComposer.tsx' ||
-      file === 'src/ui/composer/useComposerBridgeSync.ts' ||
+      file === 'src/ui/composer/composerDocumentLifecycle.ts' ||
       file === 'src/ui/composer/useComposerHostActionBridge.ts' ||
       file === 'src/features/account/components/CaptchaOnlyWebView.tsx' ||
       file === 'src/features/account/components/CleanAuthSubmitWebView.tsx' ||

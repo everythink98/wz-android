@@ -20,15 +20,15 @@ import { dispatchFocusedRoute, useTopicListNavigation } from '@/ui/navigation/ap
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import type { LibraryListItem } from './libraryScreenItems';
 import { LibraryScreen } from './LibraryScreen';
-import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
+import { hashKey, useInfiniteQuery, useQuery } from '@tanstack/react-query';
 import { queryReaderCategories, queryReaderPage } from '@/platform/storage/readerDataStore';
 import { readerLibraryQueryKeys } from '@/platform/query/serverState';
+import { useReadVisit } from '@/platform/query/useReadVisit';
 import type { ReaderCommand, ReaderPageRequest } from '@/domain/reader/readerRecordState';
 
 import { useReaderDataActionsController } from './useReaderDataActionsController';
 import { useLibraryRouteRuntime } from './LibraryRouteRuntime';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
-import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 import { allLibraryFilters, resolveLibraryFilters, scopeLibraryFilters } from './model/libraryFilters';
 
 type LibraryRecord = TopicRecord | FollowedUserRecord;
@@ -40,8 +40,9 @@ function useCollectionPages<RecordType extends LibraryRecord>(
   enabled: boolean,
   isRecord: (record: LibraryRecord) => record is RecordType
 ) {
+  const queryKey = readerLibraryQueryKeys.page(request);
   const query = useInfiniteQuery({
-    queryKey: readerLibraryQueryKeys.page(request),
+    queryKey,
     enabled,
     initialPageParam: undefined as ReaderPageRequest['after'],
     queryFn: ({ pageParam }) => queryReaderPage({ ...request, after: pageParam }),
@@ -60,7 +61,7 @@ function useCollectionPages<RecordType extends LibraryRecord>(
     }
     return result;
   }, [isRecord, pages]);
-  return { query, records };
+  return { query, queryKey, records };
 }
 
 export function LibraryRoute() {
@@ -112,7 +113,13 @@ export function LibraryRoute() {
     canRead && collection === 'followedUsers',
     isUserRecord
   );
-  const { query: pages, records } = libraryTab === 'favorites' ? favorites : libraryTab === 'history' ? history : users;
+  const {
+    query: pages,
+    queryKey,
+    records
+  } = libraryTab === 'favorites' ? favorites : libraryTab === 'history' ? history : users;
+  const visit = useReadVisit(canRead ? hashKey(queryKey) : null);
+  const currentPages = useCommittedRef(pages);
   // The full category scan shares the SQLite queue with the visible page.
   // A selected category still needs the catalog to recover when it disappears.
   const canReadCategories = requestedFilters.category !== 'all' || pages.data !== undefined || pages.isError;
@@ -149,8 +156,8 @@ export function LibraryRoute() {
   }, []);
   const { refetch: refetchCategories } = categoryQuery;
   const retryCategories = useCallback(() => {
-    void refetchCategories();
-  }, [refetchCategories]);
+    if (visit.isCurrent()) void refetchCategories();
+  }, [refetchCategories, visit]);
   const { history: historyKeys, counts } = runtime.reader.data;
   const historyPageLoaded = runtime.reader.loaded && history.query.data !== undefined;
   const historyCountToClear = useMemo(() => {
@@ -161,7 +168,6 @@ export function LibraryRoute() {
     }
     return 0;
   }, [historyPageLoaded, counts.history, runtime.enabledSources, historyKeys]);
-  const currentTabRef = useCommittedRef(active ? libraryTab : undefined);
   const readingAttempts = useRef(new Set<string>());
   const readingScope = runtime.readingGateway?.reading?.scope();
   useEffect(() => {
@@ -180,15 +186,21 @@ export function LibraryRoute() {
     // Returning only republishes local records; previously attempted IDs never trigger a return fetch.
     void runtime.readingGateway.getReadingBatch(ids).catch(() => undefined);
   }, [active, collection, readingScope, records, runtime.readingGateway, runtime.reader.data.history]);
-  const loadMore = useLatestCallback((tab: LibraryTab) => {
-    if (tab !== libraryTab || currentTabRef.current !== tab) return;
-    if (pages.hasNextPage && !pages.isFetching && !pages.isError) void pages.fetchNextPage({ cancelRefetch: false });
-  });
-  const retry = useLatestCallback(() => {
-    if (!active || pages.isFetching) return;
-    if (pages.isFetchNextPageError) void pages.fetchNextPage({ cancelRefetch: false });
-    else void pages.refetch({ cancelRefetch: false });
-  });
+  const loadMore = useCallback(
+    (tab: LibraryTab) => {
+      if (tab !== libraryTab || !visit.isCurrent()) return;
+      const query = currentPages.current;
+      if (query.hasNextPage && !query.isFetching && !query.isError) void query.fetchNextPage({ cancelRefetch: false });
+    },
+    [currentPages, libraryTab, visit]
+  );
+  const retry = useCallback(() => {
+    if (!visit.isCurrent()) return;
+    const query = currentPages.current;
+    if (query.isFetching) return;
+    if (query.isFetchNextPageError) void query.fetchNextPage({ cancelRefetch: false });
+    else void query.refetch({ cancelRefetch: false });
+  }, [currentPages, visit]);
   const { openTopic, manageContentSources } = useTopicListNavigation(navigation);
   const notify = runtime.notify;
   const openUser = useCallback(

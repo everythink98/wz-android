@@ -5757,6 +5757,11 @@ describe('notification list route', () => {
       resolveWriteAccess({ identityKey: 'nodeseek:next-account', userId: 'next-account' });
 
       await waitFor(() => expect(view.getByLabelText('将 NodeSeek 全部标记为已读')).toBeTruthy());
+      await waitFor(() =>
+        expect(jest.mocked(runtime.refreshSnapshots).mock.calls.flatMap(([target]) => target ?? [])).toEqual([
+          { source: 'nodeseek', identityKey: 'nodeseek:new-account', sessionEpoch: 0 }
+        ])
+      );
       expect(sourceAdapter.markAllRead).not.toHaveBeenCalled();
       expect(runtime.notify).not.toHaveBeenCalled();
     } finally {

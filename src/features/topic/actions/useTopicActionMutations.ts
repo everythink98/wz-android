@@ -1,6 +1,6 @@
 import { replyKey } from '@/domain/forum/feed';
 import type { TopicDetail, TopicPoll } from '@/domain/forum/models';
-import { isDiscourseSource, isSessionSource } from '@/domain/forum/sourceCatalog';
+import { isSessionSource } from '@/domain/forum/sourceCatalog';
 import { topicActionStateKey } from '@/domain/forum/topicActionState';
 import { topicKey } from '@/domain/reader/readerData';
 import { type WritableSessionTicket, WritableSessionBlockedError } from '@/domain/session/writableSessionGate';
@@ -14,7 +14,7 @@ import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { useMutation, useMutationState, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useMemo, useRef } from 'react';
 import type { TopicSessionController } from '../useTopicSessionController';
-import { currentTopicActionTopic, topicPollVoteActionKey, yaohuoFavoriteActionKey } from './actionHelpers';
+import { siteBookmarkActionKey, siteBookmarkNeedsRead, topicPollVoteActionKey } from './actionHelpers';
 import { type TopicActionDecisionFor, topicActionDecisionMessage } from './topicActionDecision';
 import { HandledMutationError, isRawUnauthorized, mutationFailure } from './topicActionDelivery';
 import type {
@@ -22,6 +22,7 @@ import type {
   MutationInput,
   MutationVariables,
   ReplyCache,
+  TopicActionContext,
   TopicActionsRuntime,
   TopicWriteControls
 } from './topicActionRuntime';
@@ -29,21 +30,26 @@ import { replyEditTargetIsCurrent, STALE_REPLY_EDIT_MESSAGE } from './topicReply
 
 type TopicActionMutationRuntime = Pick<
   TopicActionsRuntime,
-  'topicDetail' | 'notify' | 'ensureWritableSession' | 'showLinuxDoVerification'
+  'notify' | 'ensureWritableSession' | 'showLinuxDoVerification'
 > &
   Pick<
     TopicWriteControls,
-    'currentWritableTicket' | 'needsActionCheck' | 'captureConfirmation' | 'cacheKeys' | 'reportAccountError'
+    | 'assertWritableTicket'
+    | 'currentWritableTicket'
+    | 'needsActionCheck'
+    | 'captureConfirmation'
+    | 'cacheKeys'
+    | 'reportAccountError'
   > & {
-    selectedTopic: TopicSessionController['state']['selectedTopic'];
+    actionTopic: TopicActionContext['actionTopic'];
     baseDecisionFor: TopicActionDecisionFor;
     detachReplyEdit: TopicSessionController['commands']['composer']['detachEdit'];
     currentViewRef: { readonly current: Pick<TopicActionsRuntime, 'topicDetail' | 'topicReplies'> };
   };
 
 export function useTopicActionMutations({
-  topicDetail,
-  selectedTopic,
+  actionTopic,
+  assertWritableTicket,
   baseDecisionFor,
   needsActionCheck,
   captureConfirmation,
@@ -57,12 +63,10 @@ export function useTopicActionMutations({
   notify
 }: TopicActionMutationRuntime) {
   const queryClient = useQueryClient();
-  const detail = currentTopicActionTopic(topicDetail, selectedTopic);
   const pendingActionReservationsRef = useRef(new Set<string>());
 
-  const mutationSource = detail?.source || 'nodeseek';
-
-  const mutationTopicId = detail?.id || 'global';
+  const mutationSource = actionTopic?.source || 'nodeseek';
+  const mutationTopicId = actionTopic?.id || 'global';
 
   const mutationKey = useMemo(
     () => forumMutationKeys.topic(mutationSource, mutationTopicId),
@@ -70,6 +74,17 @@ export function useTopicActionMutations({
   );
 
   const mutationScope = `forum:${mutationSource}:topic:${mutationTopicId}`;
+
+  const assertCurrentReplyEdit = useCallback<TopicActionContext['assertCurrentReplyEdit']>(
+    (target, ticket, source, topicId, repliesKey, serverConfirmed = false) => {
+      if (replyEditTargetIsCurrent(target, ticket, source, topicId, queryClient.getQueryData<ReplyCache>(repliesKey)))
+        return;
+      detachReplyEdit(target);
+      notify(STALE_REPLY_EDIT_MESSAGE);
+      throw new HandledMutationError(STALE_REPLY_EDIT_MESSAGE, 'blocked', 'permission_denied', serverConfirmed);
+    },
+    [detachReplyEdit, notify, queryClient]
+  );
 
   const { mutateAsync } = useMutation<MutationCompletion, unknown, MutationVariables>({
     mutationKey,
@@ -84,31 +99,21 @@ export function useTopicActionMutations({
           decision.reason === 'identity-pending' ? 'identity_pending' : 'permission_denied'
         );
       }
-      if (!currentWritableTicket(variables.ticket)) {
-        throw new HandledMutationError('登录状态已变化，请重试', 'stale', 'stale');
-      }
+      assertWritableTicket(variables.ticket);
       await Promise.all([
         queryClient.cancelQueries({ queryKey: variables.detailKey, exact: true }),
         ...variables.replyKeys.map((queryKey) => queryClient.cancelQueries({ queryKey, exact: true }))
       ]);
       if (variables.isCurrent?.() === false) throw new HandledMutationError('操作已取消', 'canceled', 'canceled');
-      if (!currentWritableTicket(variables.ticket)) {
-        throw new HandledMutationError('登录状态已变化，请重试', 'stale', 'stale');
-      }
-      if (
-        variables.editTarget &&
-        !replyEditTargetIsCurrent(
+      assertWritableTicket(variables.ticket);
+      if (variables.editTarget)
+        assertCurrentReplyEdit(
           variables.editTarget,
           variables.ticket,
           variables.source,
           variables.topicId,
-          queryClient.getQueryData<ReplyCache>(variables.repliesKey)
-        )
-      ) {
-        detachReplyEdit(variables.editTarget);
-        notify(STALE_REPLY_EDIT_MESSAGE);
-        throw new HandledMutationError(STALE_REPLY_EDIT_MESSAGE, 'blocked', 'permission_denied');
-      }
+          variables.repliesKey
+        );
       const rollbackOptimistic = variables.applyOptimistic?.(variables);
       markDiagnosticStage(variables.trace, 'apply', {
         source: variables.source,
@@ -116,9 +121,7 @@ export function useTopicActionMutations({
         localApplied: Boolean(variables.applyOptimistic)
       });
       try {
-        if (!currentWritableTicket(variables.ticket)) {
-          throw new HandledMutationError('登录状态已变化，请重试', 'stale', 'stale');
-        }
+        assertWritableTicket(variables.ticket);
         return await variables.task(variables.ticket);
       } catch (error) {
         const failure = mutationFailure(error);
@@ -126,45 +129,31 @@ export function useTopicActionMutations({
           rollbackOptimistic();
           markDiagnosticStage(variables.trace, 'rollback', { source: variables.source, state: 'local' });
         }
-        if (isRawUnauthorized(error) && currentWritableTicket(variables.ticket) && variables.isCurrent?.() !== false) {
+        const current = currentWritableTicket(variables.ticket) && variables.isCurrent?.() !== false;
+        if (current && isRawUnauthorized(error)) {
           const message = errorMessage(error);
           notify(message);
           reportAccountError(error, variables.ticket, variables.trace);
           throw new HandledMutationError(message, 'failure', 'login_required');
         }
-        if (
-          variables.source === 'linuxdo' &&
-          errorRequiresAccountRecheck(error) &&
-          currentWritableTicket(variables.ticket) &&
-          variables.isCurrent?.() !== false
-        ) {
+        if (variables.source === 'linuxdo' && errorRequiresAccountRecheck(error) && current) {
           reportAccountError(error, variables.ticket, variables.trace);
         }
         throw error;
       }
     },
     onSuccess: async (completion, variables) => {
-      if (!currentWritableTicket(variables.ticket) || variables.isCurrent?.() === false) {
+      const isCurrent = () => currentWritableTicket(variables.ticket) && variables.isCurrent?.() !== false;
+      const finishStale = () =>
         finishDiagnosticTrace(variables.trace, 'stale', {
           source: variables.source,
           reason: 'stale',
           serverConfirmed: true
         });
-        return;
-      }
+      if (!isCurrent()) return finishStale();
       await completion.applyResult?.(variables);
-      const refreshed =
-        currentWritableTicket(variables.ticket) && variables.isCurrent?.() !== false
-          ? await completion.afterSuccess?.(variables)
-          : undefined;
-      if (!currentWritableTicket(variables.ticket) || variables.isCurrent?.() === false) {
-        finishDiagnosticTrace(variables.trace, 'stale', {
-          source: variables.source,
-          reason: 'stale',
-          serverConfirmed: true
-        });
-        return;
-      }
+      const refreshed = isCurrent() ? await completion.afterSuccess?.(variables) : undefined;
+      if (!isCurrent()) return finishStale();
       const message =
         typeof completion.successMessage === 'function'
           ? completion.successMessage(refreshed)
@@ -185,7 +174,6 @@ export function useTopicActionMutations({
 
   const decisionFor = useCallback<TopicActionDecisionFor>(
     (request) => {
-      const actionTopic = currentTopicActionTopic(topicDetail, selectedTopic);
       const target = request.target || request.reply;
       const postInteraction =
         request.interaction || (request.action === 'like' || request.action === 'boost' ? request.action : undefined);
@@ -200,35 +188,20 @@ export function useTopicActionMutations({
           : actionTopic && request.action === 'vote' && request.poll
             ? topicPollVoteActionKey(topicKey(actionTopic), request.poll)
             : actionTopic && request.action === 'bookmark'
-              ? actionTopic.source === 'yaohuo'
-                ? yaohuoFavoriteActionKey(topicKey(actionTopic))
-                : topicActionStateKey({
-                    topicKey: topicKey(actionTopic),
-                    targetId: actionTopic.id,
-                    action: actionTopic.source === 'nodeseek' ? 'collection' : 'bookmark'
-                  })
+              ? siteBookmarkActionKey(actionTopic)
               : undefined);
-      const discourseBookmarkIncomplete =
-        request.action === 'bookmark' &&
-        isDiscourseSource(actionTopic?.source) &&
-        ((actionTopic as TopicDetail).bookmarked === undefined ||
-          ((actionTopic as TopicDetail).bookmarked === true && !(actionTopic as TopicDetail).bookmarkId));
       const verify =
         Boolean(actionKey && needsActionCheck(actionKey)) ||
-        discourseBookmarkIncomplete ||
-        (request.action === 'bookmark' &&
-          actionTopic?.source === 'yaohuo' &&
-          (actionTopic as TopicDetail).bookmarked === undefined);
+        (request.action === 'bookmark' && siteBookmarkNeedsRead(actionTopic));
       const decision = baseDecisionFor({
         ...request,
         ...(verify ? { alreadyComplete: false, objectAllowed: true } : {}),
         pending:
-          request.pending === true ||
-          Boolean(actionKey && pendingVariables.some((variables) => variables?.actionKey === actionKey))
+          request.pending ?? Boolean(actionKey && pendingVariables.some((entry) => entry?.actionKey === actionKey))
       });
       return verify && decision.allowed ? { allowed: true, reason: 'verify' } : decision;
     },
-    [baseDecisionFor, needsActionCheck, pendingVariables, selectedTopic, topicDetail]
+    [actionTopic, baseDecisionFor, needsActionCheck, pendingVariables]
   );
 
   const decisionForRef = useCommittedRef(decisionFor);
@@ -241,18 +214,12 @@ export function useTopicActionMutations({
         return false;
       }
       const reservationKey = `${actionTopic.source}:${actionTopic.id}:${variables.actionKey}`;
-      const duplicate = queryClient
-        .getMutationCache()
-        .getAll()
-        .some((entry) => {
-          const pending = entry.state.variables as MutationVariables | undefined;
-          return (
-            entry.state.status === 'pending' &&
-            pending?.actionKey === variables.actionKey &&
-            pending.source === actionTopic.source &&
-            pending.topicId === actionTopic.id
-          );
-        });
+      const duplicate = queryClient.getMutationCache().find({
+        mutationKey: forumMutationKeys.topic(actionTopic.source, actionTopic.id),
+        status: 'pending',
+        predicate: (entry) =>
+          (entry.state.variables as MutationVariables | undefined)?.actionKey === variables.actionKey
+      });
       let request = variables.decision;
       if (variables.isCurrent) {
         const { topicDetail: currentTopic, topicReplies: currentReplies } = currentViewRef.current;
@@ -272,7 +239,8 @@ export function useTopicActionMutations({
       }
       const decision = decisionForRef.current({
         ...request,
-        pending: duplicate || pendingActionReservationsRef.current.has(reservationKey)
+        pending:
+          request.pending === true || Boolean(duplicate) || pendingActionReservationsRef.current.has(reservationKey)
       });
       if (!decision.allowed) {
         const message = topicActionDecisionMessage(decision);
@@ -295,25 +263,8 @@ export function useTopicActionMutations({
           finishDiagnosticTrace(variables.trace, 'canceled', { source: actionTopic.source, reason: 'canceled' });
           return false;
         }
-        if (variables.editTarget) {
-          if (
-            !replyEditTargetIsCurrent(
-              variables.editTarget,
-              ticket,
-              actionTopic.source,
-              actionTopic.id,
-              queryClient.getQueryData<ReplyCache>(keys.repliesKey)
-            )
-          ) {
-            detachReplyEdit(variables.editTarget);
-            notify(STALE_REPLY_EDIT_MESSAGE);
-            finishDiagnosticTrace(variables.trace, 'blocked', {
-              source: actionTopic.source,
-              reason: 'permission_denied'
-            });
-            return false;
-          }
-        }
+        if (variables.editTarget)
+          assertCurrentReplyEdit(variables.editTarget, ticket, actionTopic.source, actionTopic.id, keys.repliesKey);
         await mutateAsync({
           ...variables,
           ...keys,
@@ -353,7 +304,7 @@ export function useTopicActionMutations({
       cacheKeys,
       captureConfirmation,
       decisionForRef,
-      detachReplyEdit,
+      assertCurrentReplyEdit,
       ensureWritableSession,
       mutateAsync,
       notify,
@@ -367,6 +318,7 @@ export function useTopicActionMutations({
   return {
     decisionFor,
     decisionForRef,
+    assertCurrentReplyEdit,
     executeMutation,
     isActionReserved,
     writeBusy: pendingVariables.some((variables) => variables?.busy !== false),

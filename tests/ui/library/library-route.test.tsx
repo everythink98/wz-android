@@ -499,7 +499,7 @@ describe('Library route database query lifecycle', () => {
       view.client.clear();
     }
   });
-  it('keeps each collection subscribed and rejects a hidden collection pagination callback', async () => {
+  it('keeps each collection subscribed and rejects its old pagination callback after leaving and returning', async () => {
     const cursor = { time: 123, ordinal: 50 };
     query.mockImplementation(async ({ collection }) => page(collection, cursor));
     const view = await mount();
@@ -518,6 +518,14 @@ describe('Library route database query lifecycle', () => {
     const calls = query.mock.calls.length;
     await act(async () => hiddenLoad?.());
     expect(query).toHaveBeenCalledTimes(calls);
+    await act(async () => mockScreen.onTabChange('favorites'));
+    await waitFor(() => expect(mockScreen.libraryTab).toBe('favorites'));
+    const callsAfterReturn = query.mock.calls.length;
+    await act(async () => hiddenLoad?.());
+    expect(query).toHaveBeenCalledTimes(callsAfterReturn);
+    const currentFrame = mockListFrames.filter((frame) => frame.testID === 'library-favorites-ready').at(-1);
+    await act(async () => currentFrame?.onEndReached?.());
+    expect(query.mock.lastCall?.[0]).toMatchObject({ collection: 'favorites', after: cursor });
     await view.unmount();
     view.client.clear();
   });

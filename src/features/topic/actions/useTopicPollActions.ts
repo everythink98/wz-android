@@ -1,7 +1,6 @@
 import { type NodeSeekTopicAction, nodeSeekTopicActions, yaohuoTopicActions } from '@/sources/topicActionGateway';
-import { useQueryClient } from '@tanstack/react-query';
 import { useCallback } from 'react';
-import type { TopicSiteRequests } from './useTopicSiteRequests';
+import type { TopicWriteContext } from './useTopicSiteRequests';
 
 import { isRecord } from '@/domain/forum/html';
 import type { TopicDetail, TopicPoll } from '@/domain/forum/models';
@@ -25,17 +24,10 @@ import {
   fetchNodeSeekVoteInfo,
   isConfirmedNodeSeekAction
 } from '@/sources/topicInteractions';
-import type { TopicSessionController } from '../useTopicSessionController';
-import {
-  canVotePollOnTopic,
-  currentTopicActionTopic,
-  isNodeSeekActionTopic,
-  topicPollVoteActionKey
-} from './actionHelpers';
+import { canVotePollOnTopic, isNodeSeekActionTopic, topicPollVoteActionKey } from './actionHelpers';
 import { confirmTopicAction } from './topicActionConfirmation';
-import { type TopicActionDecisionFor, topicActionDecisionMessage } from './topicActionDecision';
-import { HandledMutationError, isRawUnauthorized } from './topicActionDelivery';
-import type { TopicActionsRuntime, TopicWriteControls } from './topicActionRuntime';
+import { topicActionDecisionMessage } from './topicActionDecision';
+import { HandledMutationError, isRawUnauthorized, writeDeliveryOutcome } from './topicActionDelivery';
 import { updateReplyCache } from './topicReplyWriteCache';
 
 type PollResultApplication = {
@@ -47,24 +39,7 @@ type PollResultApplication = {
 
 type NodeSeekPollWriteReceipt = 'sending' | 'awaiting-read';
 
-type TopicPollActionsInput = Pick<TopicActionsRuntime, 'topicDetail' | 'getNodeSeekUserAgent' | 'notify'> &
-  Pick<TopicSiteRequests, 'runNodeSeekRequest' | 'runLinuxDoRequest' | 'runYaohuoRequest'> &
-  Pick<
-    TopicWriteControls,
-    | 'setUnknownAction'
-    | 'executeMutation'
-    | 'captureConfirmation'
-    | 'assertWritableTicket'
-    | 'authenticatedFetcher'
-    | 'cacheKeys'
-  > & {
-    selectedTopic: TopicSessionController['state']['selectedTopic'];
-    decisionFor: TopicActionDecisionFor;
-  };
-
 export function useTopicPollActions({
-  topicDetail,
-  selectedTopic,
   setUnknownAction,
   getNodeSeekUserAgent,
   notify,
@@ -76,9 +51,10 @@ export function useTopicPollActions({
   cacheKeys,
   runNodeSeekRequest,
   runLinuxDoRequest,
-  runYaohuoRequest
-}: TopicPollActionsInput) {
-  const queryClient = useQueryClient();
+  runYaohuoRequest,
+  queryClient,
+  actionTopic
+}: TopicWriteContext) {
   const applyPollResult = useCallback(
     ({ actionTopic, confirmedPoll, optionIds, poll }: PollResultApplication) => {
       const patch = {
@@ -150,15 +126,12 @@ export function useTopicPollActions({
           });
           confirmedWrite = isConfirmedNodeSeekAction(result);
         } catch (error) {
-          if (error instanceof HandledMutationError && error.serverConfirmed) {
+          const outcome = writeDeliveryOutcome({ dispatchState }, error);
+          if (outcome === 'confirmed') {
             awaitRead();
             throw error;
           }
-          if (
-            !dispatchState.mayHaveSent ||
-            isRawUnauthorized(error) ||
-            (error instanceof HandledMutationError && error.serverRejected)
-          ) {
+          if (outcome === 'failed') {
             queryClient.removeQueries({ queryKey: receiptKey, exact: true });
             if (error instanceof HandledMutationError && error.outcome === 'failure') notify(error.message);
             throw error;
@@ -198,7 +171,6 @@ export function useTopicPollActions({
 
   const votePoll = useCallback(
     async (poll: TopicPoll, optionIds: string[]) => {
-      const actionTopic = currentTopicActionTopic(topicDetail, selectedTopic);
       const trace = beginDiagnosticTrace('topic', 'vote', {
         ...(actionTopic ? { source: actionTopic.source } : {}),
         selectedCount: optionIds.length
@@ -312,15 +284,13 @@ export function useTopicPollActions({
       notify,
       runLinuxDoRequest,
       runYaohuoRequest,
-      selectedTopic,
       setUnknownAction,
-      topicDetail,
-      writeNodeSeekPoll
+      writeNodeSeekPoll,
+      actionTopic
     ]
   );
   const lockNodeSeekPoll = useCallback(
     async (poll: TopicPoll) => {
-      const actionTopic = currentTopicActionTopic(topicDetail, selectedTopic);
       const trace = beginDiagnosticTrace('topic', 'manage-poll', {
         ...(actionTopic ? { source: actionTopic.source } : {})
       });
@@ -381,16 +351,7 @@ export function useTopicPollActions({
         () => finishDiagnosticTrace(trace, 'canceled', { source: 'nodeseek', reason: 'canceled' })
       );
     },
-    [
-      applyPollResult,
-      decisionFor,
-      executeMutation,
-      captureConfirmation,
-      notify,
-      selectedTopic,
-      topicDetail,
-      writeNodeSeekPoll
-    ]
+    [applyPollResult, decisionFor, executeMutation, captureConfirmation, notify, writeNodeSeekPoll, actionTopic]
   );
   return { votePoll, lockNodeSeekPoll };
 }

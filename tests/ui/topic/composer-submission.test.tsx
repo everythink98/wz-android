@@ -19,7 +19,7 @@ import {
 import type { SessionSite } from '@/domain/session/siteSessionState';
 import { MessageSubmissionFixture } from '../composerMessageFixture';
 import { uploadYaohuoReplyImage } from '@/sources/yaohuo/imageUpload';
-import { appendReplyImageMarkup, replyImageMarkupForSource } from '@/sources/imageUpload';
+import { replyImageMarkupForSource } from '@/sources/imageUpload';
 import { MAX_COMPOSER_MARKDOWN_LENGTH, type ComposerSnapshot } from '@/domain/forum/structuredComposer';
 
 jest.mock('react-native-reanimated', () => ({
@@ -195,9 +195,7 @@ describe('composer submission through the production controller and sheet', () =
         fetcher: transport.fetcher
       });
       const markup = replyImageMarkupForSource('yaohuo', imageUrl, 'composer-proof.png');
-      expect(appendReplyImageMarkup(COMPOSER_DRAFT, markup)).toBe(
-        `${COMPOSER_DRAFT}\n[img]https://example.invalid/composer-proof.png[/img]`
-      );
+      expect(markup).toBe('[img]https://example.invalid/composer-proof.png[/img]');
       expect(transport.uploads).toBe(1);
       expect(transport.requests).toHaveLength(0);
       expect(transport.confirmations).toBe(0);

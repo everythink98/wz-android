@@ -33,6 +33,9 @@ export function createDiscoursePolicyOperation({
     owns,
     cancel,
     cancelRun,
+    cancelConfirmation(run: PolicyRun) {
+      if (state?.phase === 'confirming' && owns(run)) cancelRun(run);
+    },
     hasRequest: () => state !== null,
     claim({ scope, busyDuringConfirmation }: Pick<PolicyRun, 'scope' | 'busyDuringConfirmation'>) {
       if (state || !isCurrentScope(scope)) return null;

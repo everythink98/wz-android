@@ -5,10 +5,9 @@ import { RequestCanceledError, withAbortableTimeout } from '@/platform/network/r
 type ReadingBatchJob = {
   keys: readonly string[];
   result: Promise<DiscourseTopicReading[]>;
-  state: { phase: 'running'; controller: AbortController; consumers: Set<symbol> } | { phase: 'settled' };
+  controller: AbortController;
+  waiters: number;
 };
-
-type ReadingBatchWaiter = { phase: 'waiting'; jobs: ReadonlySet<ReadingBatchJob> } | { phase: 'released' };
 
 export function createReadingBatchLoader(
   currentScope: () => string | null | undefined,
@@ -21,12 +20,14 @@ export function createReadingBatchLoader(
   ) => Promise<DiscourseTopicReading[]>
 ) {
   const readingFetches = new Map<string, ReadingBatchJob>();
-  const settleReadingBatch = (job: ReadingBatchJob) => {
-    if (job.state.phase === 'settled') return;
-    job.state = { phase: 'settled' };
+  const releaseJob = (job: ReadingBatchJob) => {
+    let released = false;
     for (const key of job.keys) {
-      if (readingFetches.get(key) === job) readingFetches.delete(key);
+      if (readingFetches.get(key) !== job) continue;
+      readingFetches.delete(key);
+      released = true;
     }
+    return released;
   };
   return async (ids: readonly string[], signal?: AbortSignal) => {
     const scope = currentScope();
@@ -35,22 +36,13 @@ export function createReadingBatchLoader(
     const unique = [...new Set(ids)].filter((id) => /^\d+$/.test(id));
     if (!unique.length) return [];
     if (signal?.aborted) throw new RequestCanceledError();
-    const consumer = Symbol('reading-batch-waiter');
     const jobs = new Set<ReadingBatchJob>();
-    let waiter: ReadingBatchWaiter = { phase: 'waiting', jobs };
     const release = () => {
-      if (waiter.phase === 'released') return;
-      const waiting = waiter;
-      waiter = { phase: 'released' };
-      for (const job of waiting.jobs) {
-        const running = job.state;
-        if (running.phase !== 'running') continue;
-        running.consumers.delete(consumer);
-        if (!running.consumers.size) {
-          settleReadingBatch(job);
-          running.controller.abort();
-        }
+      for (const job of jobs) {
+        job.waiters -= 1;
+        if (!job.waiters && releaseJob(job)) job.controller.abort();
       }
+      jobs.clear();
     };
     try {
       const fresh = unique.filter((id) => !readingFetches.has(`${scope}:${id}`));
@@ -60,26 +52,25 @@ export function createReadingBatchLoader(
         const job: ReadingBatchJob = {
           keys: fresh.map((id) => `${scope}:${id}`),
           result,
-          state: { phase: 'running', controller, consumers: new Set() }
+          controller,
+          waiters: 0
         };
         for (const key of job.keys) readingFetches.set(key, job);
-        jobs.add(job);
         void result.then(
-          () => settleReadingBatch(job),
-          () => settleReadingBatch(job)
+          () => releaseJob(job),
+          () => releaseJob(job)
         );
       }
       for (const id of unique) {
         const job = readingFetches.get(`${scope}:${id}`);
-        if (!job || job.state.phase !== 'running') throw new RequestCanceledError();
-        jobs.add(job);
-        job.state.consumers.add(consumer);
+        if (!job) throw new RequestCanceledError();
+        if (!jobs.has(job)) {
+          jobs.add(job);
+          job.waiters += 1;
+        }
       }
       signal?.addEventListener('abort', release, { once: true });
-      if (signal?.aborted) {
-        release();
-        throw new RequestCanceledError();
-      }
+      if (signal?.aborted) throw new RequestCanceledError();
       const batches = await withAbortableTimeout(Promise.all(Array.from(jobs, (job) => job.result)), {
         signal,
         timeoutMs: 0

@@ -1,3 +1,4 @@
+import { topicDraftInputSnapshot } from '@/domain/forum/topicDraftSchema';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   applyTopicEditReceipt,
@@ -11,7 +12,7 @@ import {
   type TopicSubmissionAttempt
 } from '@/domain/forum/topicComposer';
 import type { ReadRecovery } from '@/platform/query/readRecovery';
-import { loadTopicDraft, readTopicSubmissionAttempt } from '@/platform/persistence/topicDrafts';
+import { readTopicDraftAndAttempt } from '@/platform/persistence/topicDrafts';
 import { verifyTopicDraftAttachments } from '@/platform/media/topicDraftAttachments';
 import { errorMessage } from '@/platform/network/errors';
 import { sourceErrorFromUnknown } from '@/sources/sourceErrors';
@@ -32,23 +33,6 @@ type State = { key: string; request: HydrationRequest } & (
 function editVerificationAttempt(state: State) {
   return state.phase === 'verification-requested' || state.phase === 'verification-reading' ? state : undefined;
 }
-export type UntouchedEditBaseline = {
-  draftId: string;
-  revision: number;
-  source: TopicCreationSource;
-  account: string;
-  target: string;
-  inputSnapshot: string;
-};
-
-export async function readTopicDraftAndAttempt(source: TopicCreationSource, identityKey: string, target: string) {
-  const [stored, attempt] = await Promise.all([
-    loadTopicDraft(source, identityKey, target),
-    readTopicSubmissionAttempt(source, identityKey, target)
-  ]);
-  return { stored, attempt };
-}
-
 function isUntouchedEdit(draft: TopicDraft | null, attempt: TopicSubmissionAttempt | null) {
   return Boolean(
     draft?.edit &&
@@ -58,84 +42,6 @@ function isUntouchedEdit(draft: TopicDraft | null, attempt: TopicSubmissionAttem
     !draft.pendingNodeSeekPolls.length &&
     !hasTopicEditChanges(draft)
   );
-}
-
-export function serializeTopicDraftInputSnapshot(draft: TopicDraft): string {
-  const base = {
-    id: draft.id,
-    source: draft.source,
-    identityKey: draft.identityKey,
-    revision: draft.revision,
-    title: draft.title,
-    body: draft.body,
-    mode: draft.mode,
-    categoryId: draft.categoryId,
-    additionalReward: draft.additionalReward ?? '',
-    pendingNodeSeekPolls: draft.pendingNodeSeekPolls.map((poll) => ({
-      localId: poll.localId,
-      fingerprint: poll.fingerprint,
-      title: poll.title,
-      multiple: poll.multiple,
-      isPublic: poll.isPublic,
-      options: poll.options,
-      remoteId: poll.remoteId ?? null
-    })),
-    attachments: draft.attachments.map((file) => ({
-      id: file.id,
-      uri: file.uri,
-      name: file.name,
-      mimeType: file.mimeType,
-      size: file.size,
-      kind: file.kind,
-      status: file.status,
-      description: file.description,
-      markup: file.markup ?? null,
-      error: file.error ?? null
-    })),
-    edit: draft.edit
-      ? {
-          topicId: draft.edit.topicId,
-          postId: draft.edit.postId ?? null,
-          confirmedAttemptId: draft.edit.confirmedAttemptId ?? null,
-          original: {
-            title: draft.edit.original.title,
-            body: draft.edit.original.body,
-            categoryId: draft.edit.original.categoryId,
-            rank: draft.edit.original.rank ?? null,
-            tags: draft.edit.original.tags?.map((tag) => ({ id: tag.id ?? null, name: tag.name })) ?? null
-          }
-        }
-      : null
-  };
-  if (draft.source === 'nodeseek') return JSON.stringify({ ...base, rank: draft.rank });
-  if (draft.source === 'linuxdo') {
-    return JSON.stringify({
-      ...base,
-      tags: draft.tags.map((tag) => ({ id: tag.id ?? null, name: tag.name })),
-      postVoting: draft.postVoting,
-      onlyPostVoting: draft.onlyPostVoting ?? false,
-      appliedTemplate: draft.appliedTemplate
-    });
-  }
-  return JSON.stringify({
-    ...base,
-    kind: draft.kind,
-    reward: draft.reward,
-    gift: { total: draft.gift.total, perPerson: draft.gift.perPerson },
-    poll: {
-      options: draft.poll.options,
-      giftEnabled: draft.poll.giftEnabled,
-      total: draft.poll.total,
-      perPerson: draft.poll.perPerson
-    },
-    resources: draft.resources.map((item) => ({
-      title: item.title,
-      url: item.url,
-      size: item.size,
-      extension: item.extension,
-      description: item.description
-    }))
-  });
 }
 
 type RestoredTopicDraft =
@@ -153,7 +59,7 @@ type RestoredTopicDraft =
       attempt: TopicSubmissionAttempt | null;
       editing: TopicEditContext | null;
       bodySource: TopicDraftBodySource;
-      untouchedEditBaseline: UntouchedEditBaseline | null;
+      untouchedEditBaseline: TopicDraft | null;
       verifiedNow?: boolean;
     };
 
@@ -302,7 +208,7 @@ export function useTopicDraftHydration(input: {
         if (verifiedContext) {
           editing = verifiedContext;
         } else {
-          const startingInput = stored && serializeTopicDraftInputSnapshot(stored);
+          const startingInput = stored && topicDraftInputSnapshot(stored);
           const startingAttempt = attempt;
           const result = await inputRef.current
             .readEditContext(source, identityKey, editTopicId, run.controller.signal)
@@ -318,7 +224,7 @@ export function useTopicDraftHydration(input: {
           } else if (
             !stored ||
             (isUntouchedEdit(stored, attempt) &&
-              serializeTopicDraftInputSnapshot(stored) === startingInput &&
+              topicDraftInputSnapshot(stored) === startingInput &&
               startingAttempt?.id === attempt?.id &&
               startingAttempt?.status === attempt?.status)
           ) {
@@ -332,7 +238,7 @@ export function useTopicDraftHydration(input: {
       let restored: TopicDraft;
       if (editing) {
         bodySource = 'remote';
-        restored = draftFromTopicEdit(editing);
+        restored = draftFromTopicEdit(editing, stored);
       } else if (stored) {
         bodySource = 'local';
         restored = stored;
@@ -340,7 +246,6 @@ export function useTopicDraftHydration(input: {
         bodySource = 'fresh';
         restored = emptyTopicDraft(source, identityKey);
       }
-      if (editing && stored) restored = { ...restored, id: stored.id, updatedAt: stored.updatedAt };
       restored = await verifyTopicDraftAttachments(restored);
       if (!owns()) return;
       if (draftAttempt) restored = applyTopicEditReceipt(restored, draftAttempt);
@@ -354,17 +259,8 @@ export function useTopicDraftHydration(input: {
           : attempt.draftId === restored.id && (attempt.status !== 'saved' || attempt.revision === restored.revision)
             ? attempt
             : null;
-      const untouchedEditBaseline: UntouchedEditBaseline | null =
-        stored && isUntouchedEdit(stored, attempt) && restored.revision === stored.revision
-          ? {
-              draftId: stored.id,
-              revision: stored.revision,
-              source,
-              account: identityKey,
-              target,
-              inputSnapshot: serializeTopicDraftInputSnapshot(stored)
-            }
-          : null;
+      const untouchedEditBaseline =
+        stored && isUntouchedEdit(stored, attempt) && restored.revision === stored.revision ? stored : null;
       inputRef.current.restored({
         stored,
         draft: restored,

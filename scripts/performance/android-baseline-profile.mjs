@@ -7,7 +7,13 @@ import { parseArgs } from 'node:util';
 import { forumTopicIdentity } from '../../src/domain/forum/topicLinkIdentity.cjs';
 import { resolveNewScratchOutput } from '../scratch-output.mjs';
 import { startupEvents, timingSummary } from '../check-cold-start.mjs';
-import { inspectDeviceApk, readInstalledDeviceApk, readIsolatedDeviceApk } from '../device-apk-install.mjs';
+import {
+  assertRetainedInstallation,
+  assertSameInstalledApk,
+  inspectDeviceApk,
+  readInstalledDeviceApk,
+  readIsolatedDeviceApk
+} from '../device-apk-install.mjs';
 import { aapt2FromApkSigner, findApkSignerJar, parseApkBadging } from '../device-apk-signer.mjs';
 import { unsignedReleaseChildEnv } from '../release-environment.mjs';
 import { sharedApi35Avd } from '../isolated-proof-avd.mjs';
@@ -132,8 +138,7 @@ function generate(adb, serial, output, flags, heavyTopicRun) {
     }
   );
   const after = readInstalledDeviceApk(adb, reader);
-  if (before.uid !== after.uid || before.firstInstallTime !== after.firstInstallTime)
-    throw new Error('Isolated app installation identity changed');
+  assertRetainedInstallation(after, before);
   const generated = path.join(android, 'app/build/outputs/wz-baseline-profile-generate');
   const rules = readFileSync(path.join(generated, 'baseline-prof.txt'), 'utf8');
   const startup = readFileSync(path.join(generated, 'startup-prof.txt'), 'utf8');
@@ -147,17 +152,6 @@ function generate(adb, serial, output, flags, heavyTopicRun) {
     path.join(output, 'generation.json'),
     JSON.stringify({ serial, startedAt, apkSha256: after.apkSha256, heavyTopic: heavyTopicRun.topic }, null, 2)
   );
-}
-
-function assertInstallation(adb, expected) {
-  const current = readInstalledDeviceApk(adb, reader);
-  if (
-    current.uid !== expected.uid ||
-    current.firstInstallTime !== expected.firstInstallTime ||
-    current.apkSha256 !== expected.apkSha256
-  ) {
-    throw new Error('Reader APK or installation identity changed during measurement');
-  }
 }
 
 export function assertBenchmarkMetrics(directory, scenario, iterations) {
@@ -222,7 +216,7 @@ export function measureAndroidBenchmark(adb, serial, output, flags, heavyTopicRu
     if (readInstalledDeviceApk(adb, testPackage).apkSha256 !== testSha)
       throw new Error('Instrumentation APK did not match after installation');
   }
-  assertInstallation(adb, identity);
+  assertSameInstalledApk(readInstalledDeviceApk(adb, reader), identity);
 
   const remote = `/sdcard/Android/media/${testPackage}/wz-measure-${Date.now()}`;
   const args = [
@@ -254,7 +248,7 @@ export function measureAndroidBenchmark(adb, serial, output, flags, heavyTopicRu
   } catch (error) {
     if (typeof error.stdout === 'string') writeFileSync(path.join(output, 'instrumentation.txt'), error.stdout);
     if (error.code === 'ETIMEDOUT') {
-      assertInstallation(adb, identity);
+      assertSameInstalledApk(readInstalledDeviceApk(adb, reader), identity);
       adb('shell', 'am', 'force-stop', testPackage);
       throw new Error('Benchmark timed out. Stopped the test package and retained the partial transcript.', {
         cause: error
@@ -263,7 +257,7 @@ export function measureAndroidBenchmark(adb, serial, output, flags, heavyTopicRu
     throw error;
   }
   writeFileSync(path.join(output, 'instrumentation.txt'), transcript);
-  assertInstallation(adb, identity);
+  assertSameInstalledApk(readInstalledDeviceApk(adb, reader), identity);
   const dexopt = adb('shell', 'pm', 'art', 'dump', reader);
   const observedFilter = /\[status=([a-z-]+)\] \[reason=[^\r\n]+?\] \[primary-abi\]/u.exec(dexopt)?.[1];
   const startup = [

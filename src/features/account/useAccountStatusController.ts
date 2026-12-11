@@ -94,12 +94,10 @@ function eventConfirmsTerminalIdentity(event: ScopedSiteSessionEvent) {
   );
 }
 
-function observationConfirmsTerminalIdentity(source: StatusSource, observation: AccountStatusObservation) {
-  const session = observation.session;
-  if (session.site !== source) return false;
-  if (session.status === 'logged-in') return accountSessionIdentityKey(session) !== `${source}:anonymous`;
-  if (source === 'linuxdo' && observation.failed) return false;
-  return session.status === 'anonymous' || session.status === 'verified' || session.status === 'expired';
+function hasAuthoritativeObservedIdentity(source: StatusSource, observed: AccountSessionSnapshot, failed?: boolean) {
+  if (observed.site !== source || observed.identityTrust === 'unknown') return false;
+  if (observed.identityTrust === 'none') return observed.site !== 'linuxdo' || !failed;
+  return accountSessionIdentityKey(observed) !== `${observed.site}:anonymous`;
 }
 
 function snapshotQueryDefinition(source: StatusSource) {
@@ -477,7 +475,7 @@ export function useAccountStatusController({
             appQueryClient.getQueryData<AccountSessionSnapshot>(accountQueryKeys.snapshot(source)) ||
             createAccountSessionSnapshot(source);
           const observed = accountSessionSnapshotFromObservation(previous, observation);
-          if (!observationConfirmsTerminalIdentity(source, observation) || observed.identityTrust === 'unknown') {
+          if (!hasAuthoritativeObservedIdentity(source, observed, observation.failed)) {
             const message = observed.lastError || `${sourceCatalog[source].label} 账号状态暂时无法确认。`;
             commitAccountSnapshot(source, (current) => ({ ...current, isVerifying: false, lastError: message }));
             return settle(

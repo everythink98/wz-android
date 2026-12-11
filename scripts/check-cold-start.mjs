@@ -1,4 +1,5 @@
 import { resolveNewScratchOutput } from './scratch-output.mjs';
+import { assertSameInstalledApk, readInstalledDeviceApk } from './device-apk-install.mjs';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -90,18 +91,11 @@ export async function checkColdStart() {
       maxBuffer: 8 * 1024 * 1024
     });
   const packageName = 'com.wz.reader';
-  const installedPath = adb('shell', 'pm', 'path', packageName)
-    .trim()
-    .split(/\r?\n/u)[0]
-    ?.replace(/^package:/u, '');
-  if (!installedPath?.startsWith('/data/app/')) throw new Error('No installed APK');
+  const installation = readInstalledDeviceApk(adb, packageName);
   const apkSha256 = createHash('sha256').update(readFileSync(values.apk)).digest('hex');
-  if (adb('shell', 'sha256sum', installedPath).trim().split(/\s/u)[0] !== apkSha256)
-    throw new Error('Installed APK does not match');
-  const firstInstall = () => adb('shell', 'dumpsys', 'package', packageName).match(/firstInstallTime=([^\r\n]+)/u)?.[1];
-  const firstInstallTime = firstInstall();
-  if (!firstInstallTime) throw new Error('Missing installation identity');
-  const result = { serial: values.serial, apkSha256, firstInstallTime, samples: [], summaries: [] };
+  if (installation.apkSha256 !== apkSha256) throw new Error('Installed APK does not match');
+  const { uid, firstInstallTime } = installation;
+  const result = { serial: values.serial, apkSha256, uid, firstInstallTime, samples: [], summaries: [] };
   const processes = new Set();
   const pids = new Set();
   let buildId;
@@ -179,7 +173,7 @@ export async function checkColdStart() {
       feedContentMs: timingSummary(samples.map((s) => s.phases['feed-content'])),
       feedTerminalMs: timingSummary(samples.map((s) => s.phases['feed-terminal']))
     });
-    if (firstInstall() !== firstInstallTime) throw new Error('Installation identity changed; freeze device');
+    assertSameInstalledApk(readInstalledDeviceApk(adb, packageName), installation);
     writeFileSync(output, JSON.stringify(result, null, 2));
   }
   console.log(JSON.stringify(result.summaries));

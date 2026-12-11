@@ -7,7 +7,7 @@ import {
   type ForumTextTape
 } from '@/domain/forum/html';
 import type { TopicPoll, TopicPollOption } from '@/domain/forum/models';
-import { NODESEEK_POLL_PLACEHOLDER_TAG } from '@/domain/forum/topicContentSplit';
+import { FORUM_NODESEEK_POLL_TAG } from '@/domain/forum/contentTags';
 import type { HTMLElement, Node } from 'node-html-parser';
 import { optionalBoolean, optionalInteger, optionalNonNegativeInteger } from './protocol';
 import { NODESEEK_STARDUST_PLACEHOLDER_TAG } from './stardustMarkup';
@@ -33,7 +33,7 @@ const NODESEEK_NON_POLL_CONTENT_TAGS = new Set([
   NODESEEK_STARDUST_PLACEHOLDER_TAG
 ]);
 export function nodeSeekPollPlaceholderHtml(id: string) {
-  return `<${NODESEEK_POLL_PLACEHOLDER_TAG} id="${encodeURIComponent(id)}"></${NODESEEK_POLL_PLACEHOLDER_TAG}>`;
+  return `<${FORUM_NODESEEK_POLL_TAG} id="${encodeURIComponent(id)}"></${FORUM_NODESEEK_POLL_TAG}>`;
 }
 
 type PollShellText = { length: number; prefix: string };
@@ -123,9 +123,9 @@ function pollMarkupSnapshot(root: HTMLElement) {
       tag,
       paragraph: tag === 'p' ? node : paragraph,
       div: tag === 'div' ? node : div,
-      polls: Number(tag === NODESEEK_POLL_PLACEHOLDER_TAG),
+      polls: Number(tag === FORUM_NODESEEK_POLL_TAG),
       protected:
-        NODESEEK_NON_POLL_CONTENT_TAGS.has(tag) || (tag.startsWith('forum-') && tag !== NODESEEK_POLL_PLACEHOLDER_TAG),
+        NODESEEK_NON_POLL_CONTENT_TAGS.has(tag) || (tag.startsWith('forum-') && tag !== FORUM_NODESEEK_POLL_TAG),
       protectedChildren: false
     };
     nodes.set(node, record);
@@ -191,7 +191,7 @@ function collapsePollMarkerContainers(
   const replacements = new Map<Node, HTMLElement>();
   const parents = new Set<HTMLElement>();
   for (const [element, record] of nodes) {
-    if (record.tag !== NODESEEK_POLL_PLACEHOLDER_TAG) continue;
+    if (record.tag !== FORUM_NODESEEK_POLL_TAG) continue;
     const id = String(element.getAttribute('id') || '');
     if (!ids.has(id)) continue;
     const container = record.paragraph || record.div;
@@ -229,7 +229,7 @@ export function normalizeNodeSeekPollPlaceholderNodes(root: HTMLElement, pollIds
     if (element === root || (record.tag !== 'p' && record.tag !== 'div')) continue;
     const link = snapshot.siblings.get(element)!;
     const adjacentPoll = [link.previousElement, link.nextElement].find(
-      (sibling) => sibling && snapshot.nodes.get(sibling)?.tag === NODESEEK_POLL_PLACEHOLDER_TAG
+      (sibling) => sibling && snapshot.nodes.get(sibling)?.tag === FORUM_NODESEEK_POLL_TAG
     );
     if (
       adjacentPoll &&
@@ -247,7 +247,7 @@ export function normalizeNodeSeekPollPlaceholderNodes(root: HTMLElement, pollIds
   const seen = new Set<string>();
   const deduplicatedContainers = new Set<HTMLElement>();
   for (const [element, record] of snapshot.nodes) {
-    if (record.tag !== NODESEEK_POLL_PLACEHOLDER_TAG) continue;
+    if (record.tag !== FORUM_NODESEEK_POLL_TAG) continue;
     const id = String(element.getAttribute('id') || '');
     if (!placeholderIds.has(id)) {
       continue;
@@ -255,7 +255,7 @@ export function normalizeNodeSeekPollPlaceholderNodes(root: HTMLElement, pollIds
     const adjacentPrefix = snapshot.siblings.get(element)?.previous;
     if (
       adjacentPrefix &&
-      snapshot.nodes.get(adjacentPrefix as HTMLElement)?.tag !== NODESEEK_POLL_PLACEHOLDER_TAG &&
+      snapshot.nodes.get(adjacentPrefix as HTMLElement)?.tag !== FORUM_NODESEEK_POLL_TAG &&
       !snapshot.nodes.get(adjacentPrefix as HTMLElement)?.protected &&
       markerShell(adjacentPrefix)
     ) {
@@ -271,7 +271,7 @@ export function normalizeNodeSeekPollPlaceholderNodes(root: HTMLElement, pollIds
         : previousElement;
     if (
       previous &&
-      snapshot.nodes.get(previous)?.tag !== NODESEEK_POLL_PLACEHOLDER_TAG &&
+      snapshot.nodes.get(previous)?.tag !== FORUM_NODESEEK_POLL_TAG &&
       !snapshot.nodes.get(previous)?.protected &&
       markerShell(previous)
     ) {

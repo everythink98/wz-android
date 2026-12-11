@@ -12,7 +12,6 @@ type Operation =
       phase: 'uploading';
       controller: AbortController;
       scope: Scope;
-      dispatchState: RequestDispatchState;
       progress?: UploadProgressEvent;
     }
   | {
@@ -81,9 +80,8 @@ export function useNotificationReplyOperation(getScope: () => Scope & { canAcces
     (scope: Scope) => {
       if (operation.current.phase !== 'idle' || !scopeCurrent(scope)) return null;
       const controller = new AbortController();
-      const dispatchState: RequestDispatchState = { mayHaveSent: false };
-      publish({ phase: 'uploading', controller, scope, dispatchState });
-      return { controller, dispatchState };
+      publish({ phase: 'uploading', controller, scope });
+      return controller;
     },
     [publish, scopeCurrent]
   );

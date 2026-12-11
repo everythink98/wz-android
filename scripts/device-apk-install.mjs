@@ -53,17 +53,23 @@ export function readInstalledDeviceApk(adb, pkg, phase = '') {
   return { uid, firstInstallTime, apkPath, apkSha256 };
 }
 
-function checkInstallation(actual, expected) {
-  if (actual.firstInstallTime !== expected.firstInstallTime || actual.uid !== expected.uid)
-    throw new Error('BLOCKED_BY_ENV：Installation identity changed (UID / firstInstallTime); device changes frozen');
-  if (actual.apkSha256 !== expected.apkSha256) throw new Error('Installed APK SHA-256 mismatch; device changes frozen');
+function installationChange(reason, pkg) {
+  return new Error(`${reason}${pkg ? ` (${pkg})` : ''}; device changes frozen`);
 }
 
-function checkExpectedInstallation(actual, expected) {
-  if (expected === null && actual) throw new Error('A new installation appeared; device changes frozen');
-  if (!expected) return;
-  if (!actual) throw new Error('Expected installation disappeared; device changes frozen');
-  checkInstallation(actual, expected);
+export function assertRetainedInstallation(actual, expected, pkg = '') {
+  if (actual.firstInstallTime !== expected.firstInstallTime || actual.uid !== expected.uid)
+    throw installationChange('BLOCKED_BY_ENV：Installation identity changed (UID / firstInstallTime)', pkg);
+}
+
+export function assertSameInstalledApk(actual, expected, pkg = '') {
+  if (!expected) {
+    if (actual) throw installationChange('A new installation appeared', pkg);
+    return;
+  }
+  if (!actual) throw installationChange('Expected installation disappeared', pkg);
+  assertRetainedInstallation(actual, expected, pkg);
+  if (actual.apkSha256 !== expected.apkSha256) throw installationChange('Installed APK SHA-256 mismatch', pkg);
 }
 
 export function readIsolatedDeviceApk(adb, pkg) {
@@ -96,7 +102,7 @@ export function installDeviceApk({
 }) {
   const readBeforeInstall = () => (allowNew ? readIsolatedDeviceApk(adb, pkg) : readInstalledDeviceApk(adb, pkg, '前'));
   const before = readBeforeInstall();
-  checkExpectedInstallation(before, expected);
+  if (expected !== undefined) assertSameInstalledApk(before, expected);
   const candidate = inspectApk(apk);
   if (candidate.package !== pkg) throw new Error('APK package mismatch; installation frozen');
   if (before) {
@@ -113,19 +119,19 @@ export function installDeviceApk({
       if (scratch) rmSync(scratch, { recursive: true, force: true });
     }
   }
-  checkExpectedInstallation(readBeforeInstall(), before);
+  assertSameInstalledApk(readBeforeInstall(), before);
   try {
     install();
   } catch (error) {
     if (before) {
       const after = readInstalledDeviceApk(adb, pkg, '后');
-      checkInstallation(after, before);
+      assertSameInstalledApk(after, before);
     }
     throw new Error(`BLOCKED_BY_ENV：覆盖安装失败。${error instanceof Error ? ` ${error.message}` : ''}`, {
       cause: error
     });
   }
   const after = readInstalledDeviceApk(adb, pkg, '后');
-  checkInstallation(after, { ...(before ?? after), apkSha256: candidate.apkSha256 });
+  assertSameInstalledApk(after, { ...(before ?? after), apkSha256: candidate.apkSha256 });
   return { ...after, certificate: candidate.certificate };
 }

@@ -1,6 +1,7 @@
 import { decodeHTMLAttribute } from 'entities';
 import { HTMLElement, TextNode, type Node } from 'node-html-parser';
-import { sanitizeContentHtmlWithRoot } from './contentSanitizer';
+import { FORUM_TERMINAL_CODE_CLASS, sanitizeContentHtmlWithRoot } from './contentSanitizer';
+import { FORUM_DISCOURSE_POLL_TAG, FORUM_NODESEEK_POLL_TAG } from './contentTags';
 import {
   nodeTagName,
   FORUM_AUDIO_TAG,
@@ -69,13 +70,11 @@ const TARGET_TEXT_CHARS_PER_PLANNED_ROW = 2200;
 const CONTENT_TOO_COMPLEX_NOTICE_HTML = '<p>内容过于复杂，请在原站查看。</p>';
 const CONTENT_TOO_COMPLEX_SUMMARY_HTML = '<summary>内容过于复杂，请在原站查看。</summary>';
 const CONTENT_TOO_COMPLEX_CALLOUT_TITLE_HTML = `<div class="${DISCOURSE_CALLOUT_TITLE_CLASS}">内容过于复杂，请在原站查看。</div>`;
-const DISCOURSE_POLL_PLACEHOLDER_TAG = 'forum-discourse-poll';
-export const NODESEEK_POLL_PLACEHOLDER_TAG = 'forum-nodeseek-poll';
 const FORUM_INLINE_IMAGE_TAG = INLINE_FORUM_IMAGE_TAG;
 const FORUM_COMPACT_CONTENT_CLASS = 'forum-reply-content';
 
 export function discoursePollPlaceholder(name: string) {
-  return `<${DISCOURSE_POLL_PLACEHOLDER_TAG} name="${escapeHtmlAttribute(name)}"></${DISCOURSE_POLL_PLACEHOLDER_TAG}>`;
+  return `<${FORUM_DISCOURSE_POLL_TAG} name="${escapeHtmlAttribute(name)}"></${FORUM_DISCOURSE_POLL_TAG}>`;
 }
 
 type ForumContentPlanRow = {
@@ -1535,9 +1534,9 @@ function compileFallbackSegments({
     });
   };
   const marker = isDiscourseSource(source)
-    ? { attribute: 'name', polls: pollsByName, tag: DISCOURSE_POLL_PLACEHOLDER_TAG }
+    ? { attribute: 'name', polls: pollsByName, tag: FORUM_DISCOURSE_POLL_TAG }
     : source === 'nodeseek'
-      ? { attribute: 'id', polls: pollsById, tag: NODESEEK_POLL_PLACEHOLDER_TAG }
+      ? { attribute: 'id', polls: pollsById, tag: FORUM_NODESEEK_POLL_TAG }
       : null;
   if (!marker) {
     appendHtml(clean);
@@ -1688,8 +1687,8 @@ function boundedSemanticContentNodes(nodes: PlanningNode[]) {
       isBlockCodeNode(node) ||
       isTerminalCodeNode(node) ||
       PLANNED_ISLAND_TAGS.has(tagName) ||
-      tagName === DISCOURSE_POLL_PLACEHOLDER_TAG ||
-      tagName === NODESEEK_POLL_PLACEHOLDER_TAG;
+      tagName === FORUM_DISCOURSE_POLL_TAG ||
+      tagName === FORUM_NODESEEK_POLL_TAG;
     if (visited) {
       if (ownsAncestor || semanticLeaf || children.some((child) => containsSemantic.has(child)))
         containsSemantic.add(node);
@@ -1724,8 +1723,8 @@ function boundedSemanticContentNodes(nodes: PlanningNode[]) {
       tagName === 'table' ||
       tagName === 'aside' ||
       PLANNED_ISLAND_TAGS.has(tagName) ||
-      tagName === DISCOURSE_POLL_PLACEHOLDER_TAG ||
-      tagName === NODESEEK_POLL_PLACEHOLDER_TAG
+      tagName === FORUM_DISCOURSE_POLL_TAG ||
+      tagName === FORUM_NODESEEK_POLL_TAG
     ) {
       if (containsSemantic.has(node) && node instanceof HTMLElement) flattenSemanticLeaf(node);
       flattened.push(node);
@@ -2101,7 +2100,7 @@ function nodeHasClass(node: PlanningNode, className: string) {
 }
 
 function isTerminalCodeNode(node: PlanningNode) {
-  return nodeTagName(node) === 'div' && nodeHasClass(node, 'forum-terminal-code');
+  return nodeTagName(node) === 'div' && nodeHasClass(node, FORUM_TERMINAL_CODE_CLASS);
 }
 
 function isBlockCodeNode(node: PlanningNode) {
@@ -2654,12 +2653,12 @@ function compileParsedForumContent({
     if (raw.trim() && !bounded.nodes.length) throw new Error('Parser returned no renderable content.');
     const analysis = analyzeNodes(bounded.nodes, (node) => {
       const tagName = nodeTagName(node);
-      if (isDiscourseSource(source) && tagName === DISCOURSE_POLL_PLACEHOLDER_TAG) {
+      if (isDiscourseSource(source) && tagName === FORUM_DISCOURSE_POLL_TAG) {
         const poll = pollsByName.get(nodeAttribute(node, 'name'));
         if (poll) matchedPolls.add(poll);
         return { poll, type: 'poll' };
       }
-      if (source === 'nodeseek' && tagName === NODESEEK_POLL_PLACEHOLDER_TAG) {
+      if (source === 'nodeseek' && tagName === FORUM_NODESEEK_POLL_TAG) {
         const poll = pollsById.get(nodeAttribute(node, 'id'));
         if (poll) matchedPolls.add(poll);
         return { poll, type: 'poll' };

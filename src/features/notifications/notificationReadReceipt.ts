@@ -15,15 +15,14 @@ type Mark =
 export function createNotificationReadReceipt() {
   let state: Mark = { phase: 'idle' };
   let visit: 'unattempted' | 'attempted' = 'unattempted';
-  const attemptedIds = new Set<string>();
-  const confirmedIds = new Set<string>();
+  const messageMarks = new Map<string, 'attempted' | 'confirmed'>();
   let viewport: { floors: readonly number[]; at: number } | undefined;
   let topicTime = 0;
   let timings: Record<number, number> = {};
   let confirmedPrivateFloor = 0;
   let reportedReading: ViewportReading | undefined;
   let privateWake: ReturnType<typeof setTimeout> | undefined;
-  let privateObservation: { lastRead: number | undefined; onReady: () => void } | undefined;
+  let privateObservation: { lastRead: number | undefined; onReady: (reading: PrivateTopicTimings) => void } | undefined;
   const cancelPrivateWake = () => {
     if (privateWake !== undefined) clearTimeout(privateWake);
     privateWake = undefined;
@@ -49,7 +48,8 @@ export function createNotificationReadReceipt() {
   };
   const owns = (attempt: Attempt) =>
     state.phase === 'pending' && state.attempt === attempt && !attempt.controller.signal.aborted;
-  const unconfirmed = (ids: readonly string[] | undefined) => Boolean(ids?.some((id) => !confirmedIds.has(id)));
+  const unconfirmed = (ids: readonly string[] | undefined) =>
+    Boolean(ids?.some((id) => messageMarks.get(id) !== 'confirmed'));
   const privateTopicTimings = (lastRead: number | undefined): PrivateTopicTimings | undefined => {
     const readThrough = Math.max(lastRead ?? 0, confirmedPrivateFloor);
     const duration = topicTime - (reportedReading?.topicTime ?? 0);
@@ -64,8 +64,9 @@ export function createNotificationReadReceipt() {
     if (!viewport?.floors.length || !privateObservation || visit === 'attempted') return;
     const { lastRead, onReady } = privateObservation;
     advanceViewport(performance.now());
-    if (privateTopicTimings(lastRead)) {
-      onReady();
+    const reading = privateTopicTimings(lastRead);
+    if (reading) {
+      onReady(reading);
       return;
     }
     const readThrough = Math.max(lastRead ?? 0, confirmedPrivateFloor);
@@ -78,7 +79,7 @@ export function createNotificationReadReceipt() {
   return {
     owns,
     stopPrivateReading,
-    schedulePrivateRead(lastRead: number | undefined, onReady: () => void) {
+    schedulePrivateRead(lastRead: number | undefined, onReady: (reading: PrivateTopicTimings) => void) {
       privateObservation = { lastRead, onReady };
       recheckPrivateRead();
     },
@@ -99,7 +100,7 @@ export function createNotificationReadReceipt() {
       if (!floors.length) cancelPrivateWake();
     },
     hasNewMessages(ids: readonly string[] | undefined) {
-      return Boolean(ids?.some((id) => !attemptedIds.has(id) && !confirmedIds.has(id)));
+      return Boolean(ids?.some((id) => !messageMarks.has(id)));
     },
     begin(privateTimings?: PrivateTopicTimings) {
       if (state.phase === 'pending') return null;
@@ -116,7 +117,9 @@ export function createNotificationReadReceipt() {
     },
     select(attempt: Attempt, ids: readonly string[] | undefined, explicitRetry: boolean) {
       if (state.phase !== 'pending' || !owns(attempt)) return [];
-      const selected = (ids || []).filter((id) => !confirmedIds.has(id) && (explicitRetry || !attemptedIds.has(id)));
+      const selected = (ids || []).filter((id) =>
+        explicitRetry ? messageMarks.get(id) !== 'confirmed' : !messageMarks.has(id)
+      );
       state = { ...state, messageIds: selected };
       return selected;
     },
@@ -125,11 +128,12 @@ export function createNotificationReadReceipt() {
       return state.phase;
     },
     willSend(attempt: Attempt) {
-      if (state.phase === 'pending' && owns(attempt)) state.messageIds.forEach((id) => attemptedIds.add(id));
+      if (state.phase === 'pending' && owns(attempt))
+        state.messageIds.forEach((id) => messageMarks.set(id, 'attempted'));
     },
     completed(attempt: Attempt, confirmed: boolean, remainingIds: readonly string[] | undefined, serverUnread = false) {
       if (state.phase !== 'pending' || !owns(attempt)) return false;
-      if (confirmed) state.messageIds.forEach((id) => confirmedIds.add(id));
+      if (confirmed) state.messageIds.forEach((id) => messageMarks.set(id, 'confirmed'));
       const remaining = serverUnread || unconfirmed(remainingIds);
       const acceptedReading = confirmed && state.privateReading;
       if (acceptedReading) {
@@ -148,7 +152,7 @@ export function createNotificationReadReceipt() {
       if (state.phase === 'pending') {
         state.attempt.controller.abort();
         state.messageIds.forEach((id) => {
-          if (!confirmedIds.has(id)) attemptedIds.delete(id);
+          if (messageMarks.get(id) === 'attempted') messageMarks.delete(id);
         });
         state = { phase: 'retryable' };
       }

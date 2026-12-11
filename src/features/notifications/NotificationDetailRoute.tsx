@@ -1,6 +1,6 @@
 import { NodeSeekNotificationSearchIncomplete } from '@/domain/forum/replySearchContinuation';
 import { useDiscoursePolicyOperation } from '@/ui/hooks/useDiscoursePolicyOperation';
-import { createNotificationRecoveryOwner } from './notificationRecoveryOwner';
+import { createNotificationRecoveryOwner, retryNotificationRead } from './notificationRecoveryOwner';
 import { createNotificationReadReceipt } from './notificationReadReceipt';
 import { createNotificationConversationHistory } from './notificationConversationHistory';
 import { topicLocationForReply } from '@/domain/forum/topicLocation';
@@ -12,6 +12,7 @@ import { focusManager, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { dispatchTopicRoute } from '@/ui/navigation/appRouteActions';
 import type { Topic, TopicLocationTarget, UserReference } from '@/domain/forum/models';
+import type { PrivateTopicTimings } from '@/domain/notifications/models';
 import type { ReadRecovery } from '@/platform/query/readRecovery';
 import { parseForumTopicLink } from '@/domain/forum/links';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
@@ -37,7 +38,11 @@ import { notificationErrorAction } from './notificationPresentation';
 import { notificationActorUser } from './notificationActor';
 import { NotificationContactTitle } from './NotificationContactTitle';
 import { NotificationDetailScreen } from './NotificationDetailScreen';
-import { useNotificationRouteRuntime, type NotificationRouteRuntimeValue } from './NotificationRouteRuntime';
+import {
+  refreshAfterNotificationWrite,
+  useNotificationRouteRuntime,
+  type NotificationRouteRuntimeValue
+} from './NotificationRouteRuntime';
 import { useNotificationConversationReply } from './useNotificationConversationReply';
 
 type NotificationDetailRouteProps = NativeStackScreenProps<RootStackParamList, 'NotificationDetail'>;
@@ -272,9 +277,7 @@ function EnabledNotificationDetailRoute({
       queryKey: detailQueryKey,
       explicit: true,
       isCurrent: exactCurrent,
-      cancel: () => {
-        if (detailRecoveries.current(intent)) detailRecoveries.cancel();
-      },
+      cancel: () => detailRecoveries.cancel(intent),
       resume: async (signal) => {
         const resumeTrace = beginDiagnosticTrace('source', 'notification-detail-resume', {
           source: item.source,
@@ -351,47 +354,26 @@ function EnabledNotificationDetailRoute({
         );
         return;
       }
-      let info = detailReadError;
-      if (notificationErrorAction(info) === '重试') {
-        markDiagnosticStage(trace, 'credential', { source: item.source, state: 'session-check' });
-        const result = await runtime.reconcileAccountStatus(item.source);
-        markDiagnosticStage(trace, 'credential', {
-          source: item.source,
-          isAccountConfirmed: result.status === 'same',
-          isAnonymous: result.status === 'anonymous'
-        });
-        if (result.status === 'anonymous' && surfaceCurrent()) {
-          await runtime.openAccountSurface(item.source, '登录已失效，请重新登录。');
-          finishDiagnosticTrace(trace, 'blocked', { source: item.source, state: 'open', reason: 'login_required' });
-          return;
+      await retryNotificationRead({
+        source: item.source,
+        runtime,
+        error: detailReadError,
+        current,
+        surfaceCurrent,
+        recovery,
+        trace,
+        read: async () => {
+          const outcome = await recovery.resume();
+          finishDiagnosticTrace(
+            trace,
+            outcome === 'completed' ? 'success' : outcome === 'stale' ? 'stale' : 'failure',
+            {
+              source: item.source,
+              ...(outcome === 'completed' ? {} : { reason: outcome === 'stale' ? 'stale' : 'refresh_failed' })
+            }
+          );
         }
-        if (!current()) return;
-        if (result.status === 'unknown') {
-          if (result.errorInfo.kind !== 'verification-required') {
-            runtime.notify(`账号状态暂不可确认：${result.error}`);
-            finishDiagnosticTrace(trace, 'blocked', { source: item.source, reason: 'identity_unavailable' });
-            return;
-          }
-          info = result.errorInfo;
-        } else if (result.status !== 'same') return;
-      }
-      if (!current()) return;
-      if (info && notificationErrorAction(info) !== '重试') {
-        const reason = info.kind === 'verification-required' ? 'verification_required' : 'login_required';
-        markDiagnosticStage(trace, 'guard', { source: item.source, state: 'open', reason });
-        await runtime.openAccountSurface(
-          item.source,
-          info.message,
-          info.kind === 'verification-required' ? recovery : undefined
-        );
-        finishDiagnosticTrace(trace, 'blocked', { source: item.source, state: 'open', reason });
-      } else {
-        const outcome = await recovery.resume();
-        finishDiagnosticTrace(trace, outcome === 'completed' ? 'success' : outcome === 'stale' ? 'stale' : 'failure', {
-          source: item.source,
-          ...(outcome === 'completed' ? {} : { reason: outcome === 'stale' ? 'stale' : 'refresh_failed' })
-        });
-      }
+      });
     } catch (error) {
       const reason = normalizeDiagnosticReason(error);
       finishDiagnosticTrace(trace, intent.controller.signal.aborted || reason === 'canceled' ? 'canceled' : 'failure', {
@@ -611,7 +593,7 @@ function EnabledNotificationDetailRoute({
       cancelMark();
     };
   }, [appFocused, canAccessSource, publishMark, readReceipt, replySessionEpoch, routeFocused]);
-  const markRead = useLatestCallback(async (refreshDetail: boolean): Promise<void> => {
+  const markRead = useLatestCallback(async (refreshDetail: boolean, observed?: PrivateTopicTimings): Promise<void> => {
     if (
       !canMarkRead ||
       !routeFocused ||
@@ -623,7 +605,7 @@ function EnabledNotificationDetailRoute({
     )
       return;
     const privateTimings = privateTopicReceipt
-      ? readReceipt.privateTopicTimings(detailQuery.data?.privateLastReadPostNumber)
+      ? (observed ?? readReceipt.privateTopicTimings(detailQuery.data?.privateLastReadPostNumber))
       : undefined;
     if (privateTopicReceipt && !privateTimings) {
       if (refreshDetail) setMarkMessage('请先阅读需要标记的私信');
@@ -685,11 +667,11 @@ function EnabledNotificationDetailRoute({
       // A canceled response cannot undo a server write. Reconciliation failure
       // must not turn a confirmed write back into a retryable attempt.
       if (attemptedWrite) {
-        await Promise.allSettled([
-          queryClient.invalidateQueries({ queryKey: [...forumQueryKeys.notifications(item.source), 'list'] }),
-          queryClient.invalidateQueries({ queryKey: [...forumQueryKeys.notifications('all'), 'list'] }),
-          refreshSnapshots({ source: item.source, identityKey, sessionEpoch: replySessionEpoch })
-        ]);
+        await refreshAfterNotificationWrite(queryClient, refreshSnapshots, {
+          source: item.source,
+          identityKey,
+          sessionEpoch: replySessionEpoch
+        });
       }
     }
   });
@@ -703,22 +685,15 @@ function EnabledNotificationDetailRoute({
     detailQuery.data &&
     (item.unread || lastPrivateRead !== undefined)
   );
-  const recheckPrivateRead = useLatestCallback((): void => {
-    if (canObservePrivateRead && focusManager.isFocused()) {
-      readReceipt.schedulePrivateRead(lastPrivateRead, () => void markRead(false));
-    } else {
-      readReceipt.stopPrivateReading();
-    }
-  });
-  const observePrivatePosts = useLatestCallback((floors: readonly number[]) => {
+  const observePrivatePosts = useLatestCallback((floors?: readonly number[]) => {
     if (!canObservePrivateRead || !focusManager.isFocused()) {
       readReceipt.stopPrivateReading();
       return;
     }
-    readReceipt.observePrivatePosts(floors, performance.now());
-    recheckPrivateRead();
+    if (floors) readReceipt.observePrivatePosts(floors, performance.now());
+    readReceipt.schedulePrivateRead(lastPrivateRead, (reading) => void markRead(false, reading));
   });
-  useEffect(recheckPrivateRead, [canObservePrivateRead, lastPrivateRead, recheckPrivateRead]);
+  useEffect(observePrivatePosts, [canObservePrivateRead, lastPrivateRead, observePrivatePosts]);
   useEffect(() => {
     if (
       !privateTopicReceipt &&
@@ -789,7 +764,6 @@ function EnabledNotificationDetailRoute({
       !canAccessSource ||
       detailQuery.isError ||
       readDiscoursePolicyWriteBlock(queryClient, policyAccount, policy) ||
-      policies.hasRequest() ||
       (accepted ? !policy.canAccept : !policy.canRevoke)
     )
       return;
@@ -799,7 +773,7 @@ function EnabledNotificationDetailRoute({
     const current = () => policies.owns(run);
     const submit = async () => {
       if (readDiscoursePolicyWriteBlock(queryClient, policyAccount, policy)) {
-        policies.cancelRun(run);
+        policies.cancelConfirmation(run);
         return;
       }
       if (!policies.beginSend(run)) return;
@@ -839,14 +813,7 @@ function EnabledNotificationDetailRoute({
     };
     if (accepted) void submit();
     else {
-      let awaitingConfirmation = true;
-      const cancelConfirmation = () => {
-        if (!awaitingConfirmation) return;
-        awaitingConfirmation = false;
-        if (current()) {
-          policies.cancelRun(run);
-        }
-      };
+      const cancelConfirmation = () => policies.cancelConfirmation(run);
       Alert.alert(
         '撤销阅读确认',
         '撤销后，原站可能再次提醒你阅读这条公告。',
@@ -859,11 +826,7 @@ function EnabledNotificationDetailRoute({
           {
             text: '撤销确认',
             style: 'destructive',
-            onPress: () => {
-              if (!awaitingConfirmation) return;
-              awaitingConfirmation = false;
-              void submit();
-            }
+            onPress: () => void submit()
           }
         ],
         { cancelable: true, onDismiss: cancelConfirmation }

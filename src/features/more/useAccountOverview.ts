@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo } from 'react';
+import { useCallback, useMemo } from 'react';
 import { useQuery, useQueryClient, type QueryKey } from '@tanstack/react-query';
 import type { SessionSite, SiteSessionViewModel } from '@/domain/session/siteSessionState';
 import type { AccountOverview, NodeSeekAccountOverview } from '@/domain/forum/accountData';
@@ -6,6 +6,7 @@ import type { ReadGateway } from '@/sources/readGateway';
 import type { ForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { forumQueryKeys } from '@/platform/query/serverState';
 import { nodeSeekAttendanceKey, nodeSeekAttendanceQuery } from '@/sources/accountAttendance';
+import { useAccountQueryLifetime } from './useAccountQueryLifetime';
 
 export type AccountOverviewGateway = Pick<
   ReadGateway,
@@ -115,20 +116,7 @@ export function useAccountOverview({
     [overviewQuery.error, privateKey, profileKey, profileQuery.error, refreshKeys]
   );
   const retryAttendance = useCallback(() => refreshKeys([boardKey]), [boardKey, refreshKeys]);
-  useEffect(
-    () => () => {
-      for (const key of keys) {
-        void queryClient.cancelQueries({ queryKey: key, exact: true, predicate: (query) => !query.isActive() });
-      }
-    },
-    [keys, queryClient]
-  );
-  useEffect(() => {
-    if (enabled) return;
-    for (const key of keys) {
-      void queryClient.cancelQueries({ queryKey: key, exact: true, predicate: (query) => !query.isActive() });
-    }
-  }, [enabled, keys, queryClient]);
+  useAccountQueryLifetime(queryClient, enabled, keys);
 
   return {
     profile: (showPrivate ? overviewQuery.data?.profile : undefined) || (showProfile ? profileQuery.data : undefined),

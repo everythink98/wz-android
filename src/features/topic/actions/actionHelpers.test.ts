@@ -8,7 +8,7 @@ import {
   topicEditReplyActionKey,
   topicPollVoteActionKey,
   topicReplyActionKey,
-  yaohuoFavoriteActionKey
+  siteBookmarkActionKey
 } from './actionHelpers';
 import type { Reply, UserProfile } from '@/domain/forum/models';
 import { requirePreparedForumContent } from '@/domain/forum/topicContentSplit';
@@ -21,7 +21,7 @@ describe('topic action controller helpers', () => {
       new Set([
         topicReplyActionKey(topicKey),
         topicEditReplyActionKey(topicKey, 9),
-        yaohuoFavoriteActionKey(topicKey),
+        siteBookmarkActionKey({ source: 'yaohuo', id: '123' }),
         topicPollVoteActionKey(topicKey, { id: 'poll-1' })
       ]).size
     ).toBe(4);

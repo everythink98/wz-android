@@ -2,9 +2,8 @@ import { isRecord } from '@/domain/forum/html';
 import type { Topic } from '@/domain/forum/models';
 import type { PendingNodeSeekPoll } from '@/domain/forum/structuredComposer';
 import type { WritableSessionTicket } from '@/domain/session/writableSessionGate';
-import { type DiagnosticTrace, normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
+import { type DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 import { markDiagnosticStage, withDiagnosticFetcher } from '@/platform/diagnostics/diagnostics';
-import { errorMessage } from '@/platform/network/errors';
 import { readManagedCookieHeader } from '@/platform/network/managedCookies';
 import type { RequestDispatchState, UploadProgressEvent } from '@/platform/network/request';
 import { RequestCanceledError, withRequestBeforeSend } from '@/platform/network/request';
@@ -36,29 +35,31 @@ import {
   HandledMutationError,
   isLoginRequiredError,
   isRawUnauthorized,
-  observeReplyDelivery,
-  replyDeliveryIsUnconfirmed
+  observeWriteDelivery,
+  type TopicWriteDelivery,
+  siteActionFailure,
+  writeDeliveryOutcome
 } from './topicActionDelivery';
-import type { ReplyDelivery, TopicActionsRuntime, TopicWriteControls } from './topicActionRuntime';
+import type { TopicActionContext, TopicActionsRuntime, TopicWriteControls } from './topicActionRuntime';
 
 type YaohuoWriteOperation =
   | { kind: 'vote' }
-  | { kind: 'favorite'; delivery: ReplyDelivery }
-  | { kind: 'reply' | 'delete-reply'; delivery: ReplyDelivery; beforeSend: () => void };
+  | { kind: 'favorite'; delivery: TopicWriteDelivery }
+  | { kind: 'reply' | 'delete-reply'; delivery: TopicWriteDelivery; beforeSend: () => void };
 
 type NodeSeekRequestOptions = {
   beforeSend?: () => void;
   dispatchState?: RequestDispatchState;
   notifyFailure?: boolean;
   pollCreation?: PendingNodeSeekPollCreation;
-  replyDelivery?: ReplyDelivery;
+  replyDelivery?: TopicWriteDelivery;
 };
 
 type LinuxDoRequestOptions = {
   interactionReceipt?: { key: string; accepts: (body: unknown, status?: number) => boolean };
   beforeSend?: () => void;
   dispatchState?: RequestDispatchState;
-  replyDelivery?: ReplyDelivery;
+  replyDelivery?: TopicWriteDelivery;
   replyChangeTopicId?: string;
   replyTopic?: Topic;
   editedReply?: ReplyEditTarget;
@@ -98,10 +99,9 @@ export function useTopicSiteRequests(
         credentialSource: 'managed-cookie-jar'
       });
       try {
-        assertWritableTicket(ticket);
         const result = await request({
           fetcher: withRequestBeforeSend(
-            observeReplyDelivery(withDiagnosticFetcher(trace, authenticatedFetcher), replyDelivery),
+            observeWriteDelivery(withDiagnosticFetcher(trace, authenticatedFetcher), replyDelivery),
             () => {
               assertWritableTicket(ticket);
               beforeSend?.();
@@ -123,22 +123,10 @@ export function useTopicSiteRequests(
       } catch (error) {
         if (error instanceof HandledMutationError) throw error;
         if (isRawUnauthorized(error)) throw error;
-        if (!(
-          pollCreation &&
-          error &&
-          typeof error === 'object' &&
-          (error as { serverRejected?: unknown }).serverRejected
-        ))
-          assertWritableTicket(ticket);
-        const message = errorMessage(error);
-        if (notifyFailure && !replyDelivery) notify(message);
-        throw new HandledMutationError(
-          message,
-          'failure',
-          normalizeDiagnosticReason(error),
-          false,
-          Boolean(error && typeof error === 'object' && (error as { serverRejected?: unknown }).serverRejected)
-        );
+        const failure = siteActionFailure(error);
+        if (!pollCreation || !failure.serverRejected) assertWritableTicket(ticket);
+        if (notifyFailure && !replyDelivery) notify(failure.message);
+        throw failure;
       }
     },
     [assertWritableTicket, authenticatedFetcher, getNodeSeekUserAgent, notify]
@@ -221,14 +209,14 @@ export function useTopicSiteRequests(
               ? (favoriteDelivery ?? replyDelivery)
               : undefined;
             return withRequestBeforeSend(
-              observeReplyDelivery(actionFetcher, delivery, init?.method === 'GET' ? 'GET' : 'POST'),
+              observeWriteDelivery(actionFetcher, delivery, init?.method === 'GET' ? 'GET' : 'POST'),
               assertBeforeSend,
               delivery?.dispatchState
             )(input, init);
           },
           deleteReplyCommitFetcher: (input, init) =>
             withRequestBeforeSend(
-              observeReplyDelivery(actionFetcher, replyDelivery, init?.method === 'POST' ? 'POST' : 'GET'),
+              observeWriteDelivery(actionFetcher, replyDelivery, init?.method === 'POST' ? 'POST' : 'GET'),
               assertBeforeSend,
               replyDelivery?.dispatchState
             )(input, init)
@@ -245,15 +233,9 @@ export function useTopicSiteRequests(
         if (error instanceof HandledMutationError || canceledRequest(error)) throw error;
         if (isRawUnauthorized(error)) throw error;
         assertWritableTicket(ticket);
-        const message = errorMessage(error);
-        if (!replyDelivery && !favoriteDelivery) notify(message);
-        throw new HandledMutationError(
-          message,
-          'failure',
-          normalizeDiagnosticReason(error),
-          false,
-          Boolean(error && typeof error === 'object' && 'serverRejected' in error && error.serverRejected)
-        );
+        const failure = siteActionFailure(error);
+        if (!replyDelivery && !favoriteDelivery) notify(failure.message);
+        throw failure;
       }
     },
     [assertReplyNotEnded, assertWritableTicket, authenticatedFetcher, notify]
@@ -277,7 +259,7 @@ export function useTopicSiteRequests(
     ) => {
       assertWritableTicket(ticket);
       beforeSend?.();
-      const delivery: ReplyDelivery | undefined =
+      const delivery: TopicWriteDelivery | undefined =
         replyDelivery ?? (interactionReceipt ? { dispatchState: { mayHaveSent: false } } : undefined);
       let missingReceipt = false;
       try {
@@ -320,7 +302,7 @@ export function useTopicSiteRequests(
         const result = await runDiscourseTopicAction(action, {
           fetcher: (input, init) =>
             withRequestBeforeSend(
-              observeReplyDelivery(withDiagnosticFetcher(trace, authenticatedFetcher), delivery),
+              observeWriteDelivery(withDiagnosticFetcher(trace, authenticatedFetcher), delivery),
               assertBeforeSend,
               init?.method && init.method !== 'GET' ? (dispatchState ?? delivery?.dispatchState) : undefined
             )(input, init),
@@ -370,7 +352,7 @@ export function useTopicSiteRequests(
           interactionReceipt &&
           delivery &&
           !(isRecord(error) && error.serverRejected === true) &&
-          (missingReceipt || replyDeliveryIsUnconfirmed(delivery, error))
+          (missingReceipt || writeDeliveryOutcome(delivery, error) === 'uncertain')
         ) {
           assertWritableTicket(ticket);
           setUnknownAction(interactionReceipt.key, true);
@@ -381,19 +363,14 @@ export function useTopicSiteRequests(
         }
         if (isRawUnauthorized(error) || errorRequiresAccountRecheck(error) || isLinuxDoCloudflareError(error))
           throw error;
-        const message = errorMessage(error);
+        const failure = siteActionFailure(error);
         if (isLoginRequiredError(error)) {
+          const message = failure.message;
           showLinuxDoVerification(message);
           throw new HandledMutationError(message, 'blocked', 'login_required');
         }
-        if (!replyDelivery) notify(message);
-        throw new HandledMutationError(
-          message,
-          'failure',
-          normalizeDiagnosticReason(error),
-          false,
-          Boolean(error && typeof error === 'object' && 'serverRejected' in error && error.serverRejected)
-        );
+        if (!replyDelivery) notify(failure.message);
+        throw failure;
       }
     },
     [assertWritableTicket, authenticatedFetcher, linuxDoUserAgent, notify, setUnknownAction, showLinuxDoVerification]
@@ -402,3 +379,5 @@ export function useTopicSiteRequests(
 }
 
 export type TopicSiteRequests = ReturnType<typeof useTopicSiteRequests>;
+
+export type TopicWriteContext = TopicActionContext & TopicSiteRequests;

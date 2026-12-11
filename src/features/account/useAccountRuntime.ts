@@ -39,11 +39,14 @@ import {
 import { sessionSources, sourceCatalog, sourceValues, type Source } from '@/domain/forum/sourceCatalog';
 import {
   beginAuthSurface,
+  claimAuthSurfaceReconciliation,
   closeOtherAuthSurfaces,
   createAuthSurfaceRegistry,
   discardLinuxDoHandoffs,
   finishAuthSurface,
   hasAuthSurfaceBarrierForSource,
+  hasOpenAuthDocument,
+  hasOpenAuthSurfaceTicket,
   isAuthSurfaceVisible,
   prepareLinuxDoSurfaceOpen,
   releaseAuthSurface,
@@ -132,6 +135,10 @@ type LinuxDoRecoveryNavigation = {
 
 const subscribeToNoRecoveryRoute = () => () => undefined;
 let mediaRecheckSequence = 0;
+
+function canRecheckReadSession(snapshot: SessionRuntimeSnapshot, epoch: number) {
+  return snapshot.sessionEpoch === epoch && snapshot.sourceEnabled !== false && !snapshot.authSurfaceOpen;
+}
 
 export function useAccountRuntime({
   appActive,
@@ -534,13 +541,18 @@ export function useAccountRuntime({
     },
     [getWebViewPreparation, linuxDoCookies, readSessionRuntimeSnapshot, watchAuthSurfacePreparation]
   );
-  const hasOpenLinuxDoSurface = useCallback(() => {
-    const registry = authSurfaceRegistryRef.current;
-    return (
+  const hasOpenLinuxDoSurface = useCallback(
+    () =>
       siteLogoutRef.current?.request.site === 'linuxdo' ||
-      isAuthSurfaceVisible(registry, 'linuxdo-login') ||
-      Object.values(registry.active).some((ticket) => ticket?.source === 'linuxdo' && ticket.phase === 'open')
-    );
+      hasOpenAuthDocument(authSurfaceRegistryRef.current, 'linuxdo'),
+    []
+  );
+  const releaseAuthSurfaceTickets = useCallback((tickets: readonly AuthSurfaceTicket[]) => {
+    let released = false;
+    for (const ticket of tickets) {
+      if (releaseAuthSurface(authSurfaceRegistryRef.current, ticket.surface, ticket.generation)) released = true;
+    }
+    if (released) refreshAuthSurfaces((revision) => revision + 1);
   }, []);
   const setLinuxDoBarrier = useCallback(
     (
@@ -613,10 +625,7 @@ export function useAccountRuntime({
       const reconciliation = Promise.resolve()
         .then(() =>
           authSurfaceRegistryRef.current.active[surface]?.generation === ticket.generation &&
-          !(ticket.source === 'linuxdo' && isAuthSurfaceVisible(authSurfaceRegistryRef.current, 'linuxdo-login')) &&
-          !Object.values(authSurfaceRegistryRef.current.active).some(
-            (active) => active?.source === ticket.source && active.phase === 'open'
-          )
+          !hasOpenAuthDocument(authSurfaceRegistryRef.current, ticket.source)
             ? reconcileAccountStatusRef.current(ticket.source, {
                 surfaceGeneration: ticket.generation,
                 untouchedLogin: options?.untouchedLogin
@@ -666,27 +675,22 @@ export function useAccountRuntime({
       if (
         (source !== 'linuxdo' && source !== 'nodeseek') ||
         !current.authenticated ||
-        current.authSurfaceOpen ||
+        !canRecheckReadSession(current, requestSessionEpoch) ||
         (current.identityTrust !== 'confirmed' &&
-          !appQueryClient.getQueryData<AccountSessionSnapshot>(accountQueryKeys.snapshot(source))?.logoutPending) ||
-        current.sessionEpoch !== requestSessionEpoch ||
-        current.sourceEnabled === false
+          !appQueryClient.getQueryData<AccountSessionSnapshot>(accountQueryKeys.snapshot(source))?.logoutPending)
       )
         return false;
+      const stillOwnsReadSession = () => {
+        const snapshot = readSessionRuntimeSnapshot(source);
+        return canRecheckReadSession(snapshot, requestSessionEpoch) && snapshot.identityKey === current.identityKey;
+      };
       try {
         const result = await reconcileAccountStatusRef.current(source, {
           parentTraceId,
           ...(source === 'linuxdo'
             ? {
                 prepareReadRecheck: () => {
-                  const snapshot = readSessionRuntimeSnapshot(source);
-                  if (
-                    snapshot.sessionEpoch !== requestSessionEpoch ||
-                    snapshot.identityKey !== current.identityKey ||
-                    snapshot.authSurfaceOpen ||
-                    snapshot.sourceEnabled === false
-                  )
-                    throw new CancelledError();
+                  if (!stillOwnsReadSession()) throw new CancelledError();
                   const owner = requestSessionEpoch + ':' + ++mediaRecheckSequence;
                   const finished = Promise.withResolvers<void>();
                   const recheck = { epoch: requestSessionEpoch, identityKey: current.identityKey, finished };
@@ -703,14 +707,7 @@ export function useAccountRuntime({
               }
             : {})
         });
-        const confirmed = readSessionRuntimeSnapshot(source);
-        return (
-          result.status === 'same' &&
-          confirmed.sessionEpoch === requestSessionEpoch &&
-          confirmed.identityKey === current.identityKey &&
-          !confirmed.authSurfaceOpen &&
-          confirmed.sourceEnabled !== false
-        );
+        return result.status === 'same' && stillOwnsReadSession();
       } catch {
         notify(`${sourceCatalog[source].label} 登录状态暂时无法确认，请稍后重试账号核对`);
         return false;
@@ -728,13 +725,10 @@ export function useAccountRuntime({
       const current = readSessionRuntimeSnapshot(source);
       if (
         !current.authenticated ||
-        current.authSurfaceOpen ||
         current.identityTrust !== 'confirmed' ||
-        current.sessionEpoch !== requestSessionEpoch ||
-        current.sourceEnabled === false
-      ) {
+        !canRecheckReadSession(current, requestSessionEpoch)
+      )
         return;
-      }
       applyAccountSessionEventRef.current({ site: source, type: 'login-expired', message: '登录状态已失效' });
     },
     [readSessionRuntimeSnapshot, requestAccountRecheck]
@@ -876,58 +870,29 @@ export function useAccountRuntime({
         const error = new Error('本地登录身份尚未就绪，请稍后重试');
         return { status: 'unknown', error: error.message, errorInfo: sourceErrorFromUnknown(source, error) };
       }
-      const onlyTickets = options?.onlyTickets;
-      const tickets = Object.values(authSurfaceRegistryRef.current.active).filter(
-        (ticket) =>
-          ticket?.source === source &&
-          ticket.phase === 'reconciling' &&
-          (!onlyTickets ||
-            onlyTickets.some(
-              (claimed) => claimed.surface === ticket.surface && claimed.generation === ticket.generation
-            ))
-      );
       const completion = options?.completeOpenHandoff;
       const acceptLogin = typeof completion === 'function' ? completion : undefined;
       const ownsOpenHandoff = () => Boolean(acceptLogin) === (customLoginActiveSiteRef.current === source);
-      const surfaceGeneration = options?.surfaceGeneration;
-      const openHandoff =
-        completion && ownsOpenHandoff()
-          ? Object.values(authSurfaceRegistryRef.current.active).find(
-              (ticket) =>
-                ticket?.source === source &&
-                ticket.phase === 'open' &&
-                (!acceptLogin || ticket.surface === `${source}-login`) &&
-                (surfaceGeneration === undefined || ticket.generation === surfaceGeneration)
-            )
-          : undefined;
+      const claim = claimAuthSurfaceReconciliation(authSurfaceRegistryRef.current, source, {
+        onlyTickets: options?.onlyTickets,
+        open:
+          completion && ownsOpenHandoff()
+            ? { surface: acceptLogin ? `${source}-login` : undefined, generation: options?.surfaceGeneration }
+            : undefined
+      });
+      const { tickets, openHandoff, canComplete: canCompleteHandoff } = claim;
       if (acceptLogin && !openHandoff) return { status: 'stale' };
       const needsHandoff = source === 'linuxdo' && (tickets.length > 0 || Boolean(openHandoff));
       const needsLoginUnmount = source !== 'linuxdo' && tickets.some((ticket) => ticket.surface === source + '-login');
       const cookieGeneration = linuxDoCookies.barrierGeneration;
       const preparation = authSurfacePreparationsRef.current[source];
       const owner = authSurfaceLifetimeRef.current.signal;
-      const hasOpenSurface = () =>
-        Object.values(authSurfaceRegistryRef.current.active).some(
-          (ticket) => ticket?.source === source && ticket.phase === 'open' && ticket !== openHandoff
-        );
-      const hasUnclaimedReconcilingTicket = () =>
-        Object.values(authSurfaceRegistryRef.current.active).some(
-          (ticket) =>
-            ticket?.source === source &&
-            ticket.phase === 'reconciling' &&
-            !tickets.some((claimed) => claimed.surface === ticket.surface && claimed.generation === ticket.generation)
-        );
-      const canCompleteHandoff = () => !hasOpenSurface() && !hasUnclaimedReconcilingTicket();
       const isCurrent = () =>
         !owner.aborted &&
         enabledSourcesRef.current.includes(source) &&
         authSurfacePreparationsRef.current[source] === preparation &&
-        (!openHandoff ||
-          (ownsOpenHandoff() && authSurfaceRegistryRef.current.active[openHandoff.surface] === openHandoff)) &&
-        tickets.every((ticket) => {
-          const current = authSurfaceRegistryRef.current.active[ticket.surface];
-          return !current || current.generation === ticket.generation;
-        });
+        (!openHandoff || ownsOpenHandoff()) &&
+        claim.isCurrent();
       const canRetryCookieRelease = () =>
         source === 'linuxdo' &&
         isCurrent() &&
@@ -1002,68 +967,59 @@ export function useAccountRuntime({
                 }
               : {})
           });
-        if (needsHandoff && (result.status === 'same' || result.status === 'changed' || result.status === 'anonymous'))
-          await handoffLinuxDoCookies();
+        if (!('session' in result)) return isCurrent() ? result : { status: 'stale' };
+        if (needsHandoff) await handoffLinuxDoCookies();
         if (!isCurrent()) return { status: 'stale' };
       } catch (error) {
         return isCancelledError(error) || !isCurrent()
           ? { status: 'stale' }
           : { status: 'unknown', error: errorMessage(error), errorInfo: sourceErrorFromUnknown(source, error) };
       }
-      if (result.status === 'same' || result.status === 'changed' || result.status === 'anonymous') {
-        if (acceptLogin && !acceptLogin(result)) return result;
-        const snapshot = appQueryClient.getQueryData<AccountSessionSnapshot>(accountQueryKeys.snapshot(source));
-        if (
-          acceptLogin &&
-          (!canCompleteHandoff() ||
-            !snapshot ||
-            accountSessionIdentityKey(snapshot) !== accountSessionIdentityKey(result.session))
-        ) {
-          return { status: 'stale' };
-        }
-        if (
-          canCompleteHandoff() &&
-          !(result.status === 'anonymous' && options?.publishAnonymous === false) &&
-          (preparation?.pending || snapshot?.handoffPending)
-        ) {
-          const ownsSnapshot = () =>
-            isCurrent() &&
-            canCompleteHandoff() &&
-            (!acceptLogin || acceptLogin(result)) &&
-            appQueryClient.getQueryData(accountQueryKeys.snapshot(source)) === snapshot;
-          // A replacement surface needs its own marker once this save can clear the current one.
-          preparation?.settling();
-          const persisted = snapshot && (await saveAccountSessionSnapshot(snapshot, ownsSnapshot).catch(() => false));
-          if (!isCurrent() || !canCompleteHandoff() || (acceptLogin && !acceptLogin(result)))
-            return { status: 'stale' };
-          const committed = appQueryClient.getQueryData<AccountSessionSnapshot>(accountQueryKeys.snapshot(source));
-          const alreadyCommitted =
-            !!snapshot &&
-            !!committed &&
-            !committed.handoffPending &&
-            !preparation?.pending &&
-            accountSessionAccess(snapshot).identityKey === accountSessionAccess(committed).identityKey;
-          if (committed !== snapshot && !alreadyCommitted) return { status: 'stale' };
-          if (!persisted && !alreadyCommitted) {
-            const error = new Error('登录会话交接未能保存，请刷新账号页面重试');
-            settleAccountSessionHandoff(source, error.message);
-            return {
-              status: 'unknown',
-              error: error.message,
-              errorInfo: { ...sourceErrorFromUnknown(source, error), reason: 'account_handoff_storage' }
-            };
-          }
-          if (!alreadyCommitted) {
-            if (preparation) preparation.persisted();
-            settleAccountSessionHandoff(source);
-          }
-        }
-        let released = false;
-        for (const ticket of tickets) {
-          released = releaseAuthSurface(authSurfaceRegistryRef.current, ticket.surface, ticket.generation) || released;
-        }
-        if (released) refreshAuthSurfaces((revision) => revision + 1);
+      if (acceptLogin && !acceptLogin(result)) return result;
+      const snapshot = appQueryClient.getQueryData<AccountSessionSnapshot>(accountQueryKeys.snapshot(source));
+      if (
+        acceptLogin &&
+        (!canCompleteHandoff() ||
+          !snapshot ||
+          accountSessionIdentityKey(snapshot) !== accountSessionIdentityKey(result.session))
+      ) {
+        return { status: 'stale' };
       }
+      if (
+        canCompleteHandoff() &&
+        !(result.status === 'anonymous' && options?.publishAnonymous === false) &&
+        (preparation?.pending || snapshot?.handoffPending)
+      ) {
+        const ownsHandoff = () => isCurrent() && canCompleteHandoff() && (!acceptLogin || acceptLogin(result));
+        const ownsSnapshot = () =>
+          ownsHandoff() && appQueryClient.getQueryData(accountQueryKeys.snapshot(source)) === snapshot;
+        // A replacement surface needs its own marker once this save can clear the current one.
+        preparation?.settling();
+        const persisted = snapshot && (await saveAccountSessionSnapshot(snapshot, ownsSnapshot).catch(() => false));
+        if (!ownsHandoff()) return { status: 'stale' };
+        const committed = appQueryClient.getQueryData<AccountSessionSnapshot>(accountQueryKeys.snapshot(source));
+        const alreadyCommitted =
+          !!snapshot &&
+          !!committed &&
+          !committed.handoffPending &&
+          !preparation?.pending &&
+          accountSessionAccess(snapshot).identityKey === accountSessionAccess(committed).identityKey;
+        if (committed !== snapshot && !alreadyCommitted) return { status: 'stale' };
+        if (!persisted && !alreadyCommitted) {
+          const error = new Error('登录会话交接未能保存，请刷新账号页面重试');
+          settleAccountSessionHandoff(source, error.message);
+          return {
+            status: 'unknown',
+            error: error.message,
+            errorInfo: { ...sourceErrorFromUnknown(source, error), reason: 'account_handoff_storage' }
+          };
+        }
+        if (!alreadyCommitted) {
+          if (preparation) preparation.persisted();
+          settleAccountSessionHandoff(source);
+        }
+      }
+      releaseAuthSurfaceTickets(tickets);
       return result;
     },
     [
@@ -1076,6 +1032,7 @@ export function useAccountRuntime({
       isSourceIdentityReady,
       linuxDoCookies,
       reconcileAccountStatusBase,
+      releaseAuthSurfaceTickets,
       settleAccountSessionHandoff,
       status.hydrated
     ]
@@ -1134,9 +1091,7 @@ export function useAccountRuntime({
       if (!appActive || !isSourceIdentityReady(source) || handledInterruptedSourcesRef.current.has(source)) continue;
       if (
         !appQueryClient.getQueryData<AccountSessionSnapshot>(accountQueryKeys.snapshot(source))?.handoffPending ||
-        Object.values(authSurfaceRegistryRef.current.active).some(
-          (ticket) => ticket?.source === source && ticket.phase === 'open'
-        )
+        hasOpenAuthSurfaceTicket(authSurfaceRegistryRef.current, source)
       )
         continue;
       handledInterruptedSourcesRef.current.add(source);
@@ -1339,6 +1294,76 @@ export function useAccountRuntime({
     () => readSessionRuntimeSnapshot('linuxdo'),
     [readSessionRuntimeSnapshot]
   );
+  const finishLoginSurfaceTicket = useCallback(
+    (
+      surface: AuthSurface,
+      reason: AuthSurfaceCloseReason,
+      options?: AuthSurfaceHandoff & {
+        parentTraceId?: string;
+        untouchedLogin?: boolean;
+        fromVerificationPage?: boolean;
+      }
+    ) => {
+      if (surface !== 'linuxdo-login') return finishAuthSurfaceTicket(surface, reason, options);
+      const initializationIncomplete = reason === 'initialization-incomplete';
+      const registry = authSurfaceRegistryRef.current;
+      const login = registry.active['linuxdo-login'];
+      const companions =
+        initializationIncomplete || options?.fromVerificationPage ? takeLinuxDoCompanionHandoffs(registry) : [];
+      if (initializationIncomplete && (login?.phase === 'open' || companions.length)) {
+        beginAccountIdentityCheckRef.current('linuxdo', ++registry.generation);
+        applyAccountSessionEventRef.current({
+          site: 'linuxdo',
+          type: 'check-failed',
+          message: '网站登录初始化尚未完成，请重新打开登录页后检测登录。'
+        });
+      }
+      const reconciliation = finishAuthSurfaceTicket(surface, reason, options);
+      if (initializationIncomplete) {
+        if (companions.length)
+          void handoffLinuxDoCookies(options?.parentTraceId).then(
+            () => releaseAuthSurfaceTickets(companions),
+            () => undefined
+          );
+        return reconciliation;
+      }
+      if (!reconciliation && companions.length && enabledSourcesRef.current.includes('linuxdo')) {
+        // Dedicated reading verification has no account ticket. Settle the companion surfaces it replaced.
+        linuxDoCookies.reconcileCompanions(async () => {
+          const registry = authSurfaceRegistryRef.current;
+          if (
+            !companions.every(
+              (ticket) =>
+                registry.active[ticket.surface]?.generation === ticket.generation &&
+                registry.active[ticket.surface]?.phase === 'reconciling'
+            ) ||
+            hasOpenAuthDocument(registry, 'linuxdo')
+          )
+            throw new CancelledError();
+          const result = await reconcileAccountStatusRef.current('linuxdo', {
+            surfaceGeneration: Math.max(...companions.map((ticket) => ticket.generation)),
+            onlyTickets: companions
+          });
+          if (result.status === 'unknown') throw new Error(result.error);
+          if (result.status === 'stale') throw new CancelledError();
+        });
+      }
+      if (reason === 'authoritative-recovery')
+        void linuxDoCookies.settled().then(
+          () => reading.verified(),
+          () => undefined
+        );
+      return reconciliation;
+    },
+    [
+      enabledSourcesRef,
+      finishAuthSurfaceTicket,
+      handoffLinuxDoCookies,
+      linuxDoCookies,
+      reading,
+      releaseAuthSurfaceTickets
+    ]
+  );
   const getRecoveryRoute = recoveryNavigation?.getRoute;
   const hasRecoveryRoute = recoveryNavigation?.hasRoute;
   const isRecoveryRouteFocused = useCallback((key: string) => getRecoveryRoute?.()?.key === key, [getRecoveryRoute]);
@@ -1370,65 +1395,10 @@ export function useAccountRuntime({
       prepareAuthSurfaceOpenRef.current('linuxdo-login');
     },
     onLoginWebViewFailure: handleCredentialLoginWebViewFailure,
-    onLinuxDoSurfaceClosed: ({ authoritativeResult, reason, parentTraceId, handoff }) => {
+    onLinuxDoSurfaceClosed: ({ reason, parentTraceId, handoff }) => {
       if (!handoff) handleClearCredentialLoginIntent('linuxdo');
-      if (handoff?.keepTicket) return;
-      const initializationIncomplete = !authoritativeResult && reason === 'initialization-incomplete';
-      const registry = authSurfaceRegistryRef.current;
-      const login = registry.active['linuxdo-login'];
-      const companions = takeLinuxDoCompanionHandoffs(registry);
-      if (initializationIncomplete && (login?.phase === 'open' || companions.length)) {
-        beginAccountIdentityCheckRef.current('linuxdo', ++registry.generation);
-        applyAccountSessionEventRef.current({
-          site: 'linuxdo',
-          type: 'check-failed',
-          message: '网站登录初始化尚未完成，请重新打开登录页后检测登录。'
-        });
-      }
-      const reconciliation = finishAuthSurfaceTicket(
-        'linuxdo-login',
-        authoritativeResult ? 'authoritative-recovery' : reason,
-        { parentTraceId }
-      );
-      if (initializationIncomplete) {
-        if (companions.length)
-          void handoffLinuxDoCookies(parentTraceId).then(
-            () => {
-              for (const ticket of companions)
-                releaseAuthSurface(authSurfaceRegistryRef.current, ticket.surface, ticket.generation);
-              refreshAuthSurfaces((revision) => revision + 1);
-            },
-            () => undefined
-          );
-        return;
-      }
-      if (!reconciliation && companions.length && enabledSourcesRef.current.includes('linuxdo')) {
-        // Dedicated reading verification has no account ticket. Settle the companion surfaces it replaced.
-        linuxDoCookies.reconcileCompanions(async () => {
-          const registry = authSurfaceRegistryRef.current;
-          if (
-            !companions.every(
-              (ticket) =>
-                registry.active[ticket.surface]?.generation === ticket.generation &&
-                registry.active[ticket.surface]?.phase === 'reconciling'
-            ) ||
-            isAuthSurfaceVisible(registry, 'linuxdo-login') ||
-            Object.values(registry.active).some((active) => active?.source === 'linuxdo' && active.phase === 'open')
-          )
-            throw new CancelledError();
-          const result = await reconcileAccountStatusRef.current('linuxdo', {
-            surfaceGeneration: Math.max(...companions.map((ticket) => ticket.generation)),
-            onlyTickets: companions
-          });
-          if (result.status === 'unknown') throw new Error(result.error);
-          if (result.status === 'stale') throw new CancelledError();
-        });
-      }
-      if (authoritativeResult)
-        void linuxDoCookies.settled().then(
-          () => reading.verified(),
-          () => undefined
-        );
+      if (!handoff?.keepTicket)
+        finishLoginSurfaceTicket('linuxdo-login', reason, { parentTraceId, fromVerificationPage: true });
     },
     onLinuxDoSurfaceOpened: handleLinuxDoSurfaceOpened,
     prepareLinuxDoCookieResponseBarrier,
@@ -1743,7 +1713,7 @@ export function useAccountRuntime({
       if (surface === 'linuxdo-login') {
         const handOverOpenTicket =
           isLinuxDoPanelVisible() && authSurfaceRegistryRef.current.active['linuxdo-login']?.phase === 'open';
-        closeLinuxDoPanel(true, 'switch-surface', false, { keepTicket: handOverOpenTicket });
+        closeLinuxDoPanel(true, 'switch-surface', { keepTicket: handOverOpenTicket });
       } else if (surface === 'nodeseek-login') {
         if (authSurfaceVisible('nodeseek-login') && customLoginActiveSiteRef.current !== 'nodeseek') {
           changeNodeSeekLoginPanel(false, 'switch-surface');
@@ -1751,52 +1721,6 @@ export function useAccountRuntime({
       }
     },
     [authSurfaceVisible, changeNodeSeekLoginPanel, closeLinuxDoPanel, isLinuxDoPanelVisible, prepareAuthSurfaceOpen]
-  );
-  const finishCustomLoginSurfaceTicket = useCallback(
-    (
-      surface: AuthSurface,
-      reason: AuthSurfaceCloseReason,
-      options?: AuthSurfaceHandoff & { parentTraceId?: string; untouchedLogin?: boolean }
-    ) => {
-      if (surface !== 'linuxdo-login') {
-        return finishAuthSurfaceTicket(surface, reason, options);
-      }
-      if (reason !== 'initialization-incomplete') {
-        const result = finishAuthSurfaceTicket('linuxdo-login', reason, options);
-        if (reason === 'authoritative-recovery') {
-          void linuxDoCookies.settled().then(
-            () => reading.verified(),
-            () => undefined
-          );
-        }
-        return result;
-      }
-      const registry = authSurfaceRegistryRef.current;
-      const login = registry.active['linuxdo-login'];
-      const companions = takeLinuxDoCompanionHandoffs(registry);
-      if (login?.phase === 'open' || companions.length) {
-        beginAccountIdentityCheckRef.current('linuxdo', ++registry.generation);
-        applyAccountSessionEventRef.current({
-          site: 'linuxdo',
-          type: 'check-failed',
-          message: '网站登录初始化尚未完成，请重新打开登录页后检测登录。'
-        });
-      }
-      finishAuthSurfaceTicket('linuxdo-login', 'initialization-incomplete', options);
-      if (companions.length) {
-        void handoffLinuxDoCookies(options?.parentTraceId).then(
-          () => {
-            for (const ticket of companions) {
-              releaseAuthSurface(authSurfaceRegistryRef.current, ticket.surface, ticket.generation);
-            }
-            refreshAuthSurfaces((revision) => revision + 1);
-          },
-          () => undefined
-        );
-      }
-      return null;
-    },
-    [finishAuthSurfaceTicket, handoffLinuxDoCookies, linuxDoCookies, reading]
   );
   const customLogin = useCustomLoginController({
     appActive,
@@ -1813,7 +1737,7 @@ export function useAccountRuntime({
     ensureNetworkProxyReady: ensureNetworkProxyReadyForAuth,
     fetcher,
     fillNativeForm: credentials.fillNativeForm,
-    finishAuthSurfaceTicket: finishCustomLoginSurfaceTicket,
+    finishAuthSurfaceTicket: finishLoginSurfaceTicket,
     getWebViewPreparation,
     handoffLinuxDoCookies,
     loginNavigation,
@@ -2257,10 +2181,8 @@ export function useAccountRuntime({
   const reconcileWritableSession = useCallback((source: SessionSite) => reconcileAccountStatusRef.current(source), []);
   const ensureWritableSession = useCallback(
     async (source: SessionSite) => {
-      const surfaces = Object.values(authSurfaceRegistryRef.current.active).filter(
-        (surface) => surface?.source === source
-      );
-      if (surfaces.length && surfaces.every((surface) => surface.phase === 'reconciling')) {
+      const registry = authSurfaceRegistryRef.current;
+      if (hasAuthSurfaceBarrierForSource(registry, source) && !hasOpenAuthSurfaceTicket(registry, source)) {
         assertWritableSessionReconciled(await reconcileWritableSession(source));
       }
       return ensureWritableSessionTicket(

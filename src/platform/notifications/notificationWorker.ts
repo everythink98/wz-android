@@ -347,17 +347,7 @@ export async function runNotificationBackgroundWorker<Access extends Notificatio
     try {
       markDiagnosticStage(roundTrace, 'guard', { state: roundState });
       await beforeDeadline(dependencies.network.restoreProxy());
-    } catch (error) {
-      roundReason = normalizeDiagnosticReason(error);
-      if (error === deadlineError) {
-        return finishRound({ status: 'failed' as const, reason: 'deadline' as const, delivered: 0, failedSources: 0 });
-      }
-      return finishRound({ status: 'failed' as const, reason: 'proxy' as const, delivered: 0, failedSources: 0 });
-    }
-    if (deadline.signal.aborted) {
-      return finishRound({ status: 'failed' as const, reason: 'deadline' as const, delivered: 0, failedSources: 0 });
-    }
-    try {
+      if (deadline.signal.aborted) throw deadlineError;
       roundState = 'permission-check';
       markDiagnosticStage(roundTrace, 'guard', { state: roundState });
       if (!(await beforeDeadline(dependencies.system.permissionGranted()))) {
@@ -365,12 +355,14 @@ export async function runNotificationBackgroundWorker<Access extends Notificatio
         return finishRound({ status: 'success' as const, delivered: 0, failedSources: 0, timedOut: false });
       }
     } catch (error) {
+      if (error === deadlineError) throw error;
       roundReason = normalizeDiagnosticReason(error);
-      return finishRound(
-        error === deadlineError
-          ? { status: 'failed' as const, reason: 'deadline' as const, delivered: 0, failedSources: 0 }
-          : { status: 'failed' as const, reason: 'permission' as const, delivered: 0, failedSources: 0 }
-      );
+      return finishRound({
+        status: 'failed' as const,
+        reason: roundState === 'proxy-restore' ? ('proxy' as const) : ('permission' as const),
+        delivered: 0,
+        failedSources: 0
+      });
     }
     roundState = 'state-load';
     markDiagnosticStage(roundTrace, 'persist', { state: roundState });
@@ -624,14 +616,7 @@ export async function runNotificationBackgroundWorker<Access extends Notificatio
                 isCommitted: attempt.committed
               });
               const compensation = attempt.compensation(error === deadlineError);
-              if (error === deadlineError) {
-                if (compensation.kind === 'dismiss') {
-                  await step('rollback', 'dismiss-staged', () =>
-                    dependencies.system.dismissDigest(attempt.identifier)
-                  ).catch(() => undefined);
-                }
-                throw error;
-              }
+              if (compensation.kind === 'retain') throw error;
               if (compensation.kind === 'rollback') {
                 await step('rollback', 'rollback-delivery', compensation.rollback).catch(() => undefined);
                 // A failed replacement cleanup may leave this digest as the only durable receipt for the new rows.
@@ -685,23 +670,13 @@ export async function runNotificationBackgroundWorker<Access extends Notificatio
       )
     );
     dependencies.captureDeliverySettlement?.(settlement.then(() => undefined));
-    let settled: Awaited<typeof settlement>;
-    try {
-      settled = await beforeDeadline(settlement);
-    } catch (error) {
-      if (error === deadlineError) {
-        return finishRound({ status: 'failed' as const, reason: 'deadline' as const, delivered: 0, failedSources: 0 });
-      }
-      throw error;
-    }
-    if (deadline.signal.aborted) {
-      return finishRound({ status: 'failed' as const, reason: 'deadline' as const, delivered: 0, failedSources: 0 });
-    }
+    const settled = await beforeDeadline(settlement);
+    if (deadline.signal.aborted) throw deadlineError;
     return finishRound({
       status: 'success' as const,
       delivered,
       failedSources: settled.filter((result) => result.status === 'rejected').length,
-      timedOut: deadline.signal.aborted
+      timedOut: false
     });
   } catch (error) {
     if (error === deadlineError) {

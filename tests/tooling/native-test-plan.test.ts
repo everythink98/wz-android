@@ -205,7 +205,7 @@ describe('Native behavior test selection', () => {
       ':app:testReleaseUnitTest'
     ],
     ['src/ui/composer/StructuredReplyComposer.tsx', ':app:testReleaseUnitTest'],
-    ['src/ui/composer/useComposerBridgeSync.ts', ':app:testReleaseUnitTest'],
+    ['src/ui/composer/composerDocumentLifecycle.ts', ':app:testReleaseUnitTest'],
     ['src/ui/composer/useComposerHostActionBridge.ts', ':app:testReleaseUnitTest'],
     ['patches/expo-file-system+58.0.16.patch', ':expo-file-system:testDebugUnitTest'],
     ['src/platform/update/download.ts', ':expo-file-system:testDebugUnitTest'],

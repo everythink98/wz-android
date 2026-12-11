@@ -1,14 +1,14 @@
 import type { NotificationSource } from '@/domain/forum/sourceCatalog';
 import type { DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 
-type Request = Readonly<{ source: NotificationSource; trace: DiagnosticTrace }>;
-type Opening = { kind: 'none' } | { kind: 'dispatching' | 'waiting'; request: Request };
+export type NotificationOpenRequest = Readonly<{ source: NotificationSource; trace: DiagnosticTrace }>;
+type Opening = { kind: 'none' } | { kind: 'dispatching' | 'waiting'; request: NotificationOpenRequest };
 
 export function createNotificationOpenIntent() {
   let state: Opening = { kind: 'none' };
   let lastResponse = '';
   let coldResponse: { key: string; awaitingEvents: boolean } | undefined;
-  const owns = (request: Request) => state.kind !== 'none' && state.request === request;
+  const owns = (request: NotificationOpenRequest) => state.kind !== 'none' && state.request === request;
   return {
     observedSnapshot(key: string) {
       coldResponse = { key, awaitingEvents: true };
@@ -24,7 +24,7 @@ export function createNotificationOpenIntent() {
       coldResponse.awaitingEvents = false;
       return true;
     },
-    receive(key: string, request: Request) {
+    receive(key: string, request: NotificationOpenRequest) {
       if (key === lastResponse) return { kind: 'duplicate' as const };
       lastResponse = key;
       const previous = state.kind === 'none' ? undefined : state.request;
@@ -37,17 +37,17 @@ export function createNotificationOpenIntent() {
       state = { kind: 'dispatching', request };
       return request;
     },
-    waiting(request: Request) {
+    waiting(request: NotificationOpenRequest) {
       if (!owns(request)) return false;
       state = { kind: 'waiting', request };
       return true;
     },
-    opened(request: Request) {
+    opened(request: NotificationOpenRequest) {
       if (!owns(request)) return false;
       state = { kind: 'none' };
       return true;
     },
-    cancel(request?: Request) {
+    cancel(request?: NotificationOpenRequest) {
       if (state.kind === 'none' || (request && state.request !== request)) return undefined;
       const previous = state.request;
       state = { kind: 'none' };

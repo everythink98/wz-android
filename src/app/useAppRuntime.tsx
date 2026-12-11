@@ -319,13 +319,28 @@ export function useAppRuntime() {
 
   useAppBackHandler({ closeTopmostAccountSurface, getCurrentScreen });
 
+  const readingAccount = useMemo(
+    () => ({
+      readGateway,
+      sessionEpochs: forumSessionEpochs,
+      requestNodeSeekVerification,
+      showLinuxDoVerification,
+      showYaohuoLogin
+    }),
+    [readGateway, forumSessionEpochs, requestNodeSeekVerification, showLinuxDoVerification, showYaohuoLogin]
+  );
+  const readerContext = useMemo(
+    () => ({ commit: commitReaderData, data: readerView, dataRef: readerDataRef }),
+    [commitReaderData, readerView, readerDataRef]
+  );
+
   const topicRouteRuntime = useMemo<TopicRouteRuntimeValue>(
     () => ({
       enabledSources,
       entryPrefetch,
       account: {
+        ...readingAccount,
         beginLinuxDoPacketAuthorization,
-        sessionEpochs: forumSessionEpochs,
         sessionViewModels: accountSessionViewModels,
         ensureNodeImageApiKey,
         ensureWritableSession,
@@ -335,11 +350,7 @@ export function useAppRuntime() {
         nodeSeekUserId: effectiveNodeSeekUserId,
         onSessionExpired,
         requestAccountRecheck,
-        readGateway,
-        reconcileAccountStatus,
-        requestNodeSeekVerification,
-        showLinuxDoVerification,
-        showYaohuoLogin
+        reconcileAccountStatus
       },
       appActive,
       contentWidth,
@@ -348,26 +359,22 @@ export function useAppRuntime() {
       networkProxyWebViewBlockMessage,
       nodeSeekMediaUserAgent,
       notify,
-      reader: {
-        commit: commitReaderData,
-        data: readerView,
-        dataRef: readerDataRef
-      },
+      reader: readerContext,
       readerStyle: readerStyleContext
     }),
     [
+      readingAccount,
+      readerContext,
       enabledSources,
       accountSessionViewModels,
       appActive,
       beginLinuxDoPacketAuthorization,
-      commitReaderData,
       contentWidth,
       effectiveNodeSeekUserId,
       entryPrefetch,
       ensureNetworkProxyReady,
       ensureNodeImageApiKey,
       ensureWritableSession,
-      forumSessionEpochs,
       isWritableSessionTicketCurrent,
       getLinuxDoUserAgent,
       networkProxyFetcher,
@@ -376,15 +383,9 @@ export function useAppRuntime() {
       getNodeSeekUserAgent,
       notify,
       onSessionExpired,
-      readGateway,
       requestAccountRecheck,
-      readerView,
-      readerDataRef,
       readerStyleContext,
-      reconcileAccountStatus,
-      requestNodeSeekVerification,
-      showLinuxDoVerification,
-      showYaohuoLogin
+      reconcileAccountStatus
     ]
   );
 
@@ -444,39 +445,25 @@ export function useAppRuntime() {
     () => ({
       enabledSources,
       account: {
-        readGateway,
-        reconcileAccountStatus,
-        requestNodeSeekVerification,
-        sessionEpochs: forumSessionEpochs,
-        showLinuxDoVerification,
-        showYaohuoLogin
+        ...readingAccount,
+        reconcileAccountStatus
       },
       nodeSeekMessaging: {
         identityKey: notificationsRuntime.identityKeys.nodeseek,
         available: notificationsRuntime.activeSources.includes('nodeseek')
       },
       notify,
-      reader: {
-        commit: commitReaderData,
-        data: readerView,
-        dataRef: readerDataRef
-      },
+      reader: readerContext,
       topicStateIndex
     }),
     [
+      readingAccount,
+      readerContext,
       enabledSources,
-      commitReaderData,
-      forumSessionEpochs,
       notificationsRuntime.identityKeys.nodeseek,
       notificationsRuntime.activeSources,
       notify,
-      readGateway,
-      readerView,
-      readerDataRef,
       reconcileAccountStatus,
-      requestNodeSeekVerification,
-      showLinuxDoVerification,
-      showYaohuoLogin,
       topicStateIndex
     ]
   );
@@ -487,13 +474,9 @@ export function useAppRuntime() {
       enabledSources,
       enabledSourcesKey,
       account: {
+        ...readingAccount,
         linuxDoVerificationVisible: showLinuxDoPanel,
-        nodeSeekVerificationVisible: showNodeSeekPanel,
-        readGateway,
-        requestNodeSeekVerification,
-        sessionEpochs: forumSessionEpochs,
-        showLinuxDoVerification,
-        showYaohuoLogin
+        nodeSeekVerificationVisible: showNodeSeekPanel
       },
       notify,
       reader: {
@@ -504,19 +487,15 @@ export function useAppRuntime() {
       topicStateIndex
     }),
     [
+      readingAccount,
       enabledSources,
       enabledSourcesKey,
-      forumSessionEpochs,
       onFeedInitialContentReady,
       notify,
-      readGateway,
       readerView,
       readerDataLoaded,
-      requestNodeSeekVerification,
       showLinuxDoPanel,
       showNodeSeekPanel,
-      showLinuxDoVerification,
-      showYaohuoLogin,
       topicStateIndex
     ]
   );
@@ -525,29 +504,21 @@ export function useAppRuntime() {
     () => ({
       enabledSources,
       account: {
+        ...readingAccount,
         linuxDoVerificationVisible: showLinuxDoPanel,
-        readGateway,
         reconcileAccountStatus,
-        requestNodeSeekVerification,
-        sessionEpochs: forumSessionEpochs,
-        sessionViewModels: accountSessionViewModels,
-        showLinuxDoVerification,
-        showYaohuoLogin
+        sessionViewModels: accountSessionViewModels
       },
       notify,
       topicStateIndex
     }),
     [
+      readingAccount,
       enabledSources,
       accountSessionViewModels,
-      forumSessionEpochs,
       notify,
-      readGateway,
       reconcileAccountStatus,
-      requestNodeSeekVerification,
       showLinuxDoPanel,
-      showLinuxDoVerification,
-      showYaohuoLogin,
       topicStateIndex
     ]
   );

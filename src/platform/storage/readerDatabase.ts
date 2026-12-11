@@ -94,6 +94,14 @@ function decodeRecordRows(rows: Pick<RecordRow, 'key' | 'value'>[]): Record<stri
   return Object.fromEntries(rows.map(({ key, value }) => [key, JSON.parse(value)]));
 }
 
+function readerRecordIndex(record: StoredReaderRecord) {
+  const source = 'topic' in record ? record.topic.source : record.user.source;
+  const category = 'topic' in record ? record.topic.categoryId || record.topic.category || '' : '';
+  const label = 'topic' in record ? record.topic.category || '' : '';
+  const time = Date.parse('savedAt' in record ? record.savedAt : record.followedAt);
+  return [source, `${source}:${category}`, label, time] as const;
+}
+
 function readerRowBytes(key: string, value: string) {
   return utf8ByteLength(JSON.stringify(key)) + 1 + utf8ByteLength(value);
 }
@@ -377,71 +385,41 @@ export class ReaderTransaction {
     this.membership.set(`${kind}/${key}`, { collection: kind, key, present });
   }
 
-  private async row(kind: ReaderCollection, key: string, deleted = false) {
-    return this.sql.getFirstAsync<RecordRow>(
-      `SELECT * FROM ${deleted ? 'reader_deleted' : 'reader_records'} WHERE kind = ? AND key = ?`,
-      kind,
-      key
-    );
+  private async row(kind: ReaderCollection, key: string) {
+    return this.sql.getFirstAsync<RecordRow>('SELECT * FROM reader_records WHERE kind = ? AND key = ?', kind, key);
   }
 
-  private async put(
-    kind: ReaderCollection,
-    key: string,
-    value: StoredReaderRecord | string,
-    old: RecordRow | null,
-    deleted = false
-  ) {
+  private async put(kind: ReaderCollection, key: string, value: StoredReaderRecord, old: RecordRow | null) {
     const json = JSON.stringify(value);
     if (old?.value === json) return;
     const bytes = readerRowBytes(key, json);
-    const column = deleted ? 'deleted' : 'records';
-    this.meta.bytes += bytes - (old?.bytes || 0) + (!old && this.counts[kind][column] > 0 ? 1 : 0);
+    this.meta.bytes += bytes - (old?.bytes || 0) + (!old && this.counts[kind].records > 0 ? 1 : 0);
     if (!old) {
-      this.counts[kind][column]++;
+      this.counts[kind].records++;
       this.dirtyCounts.add(kind);
     }
     const ordinal = old?.ordinal ?? this.meta.nextOrdinal++;
-    if (deleted) {
-      await this.sql.runAsync(
-        `INSERT INTO reader_deleted(kind,key,value,time,ordinal,bytes) VALUES(?,?,?,?,?,?)
-        ON CONFLICT(kind,key) DO UPDATE SET value=excluded.value,time=excluded.time,bytes=excluded.bytes`,
-        kind,
-        key,
-        json,
-        Date.parse(value as string),
-        ordinal,
-        bytes
-      );
-    } else {
-      const record = value as StoredReaderRecord;
-      const item = 'topic' in record ? record.topic : record.user;
-      const time = Date.parse('savedAt' in record ? record.savedAt : record.followedAt);
-      const category = 'topic' in record ? record.topic.categoryId || record.topic.category || '' : '';
-      const label = 'topic' in record ? record.topic.category || '' : '';
-      await this.sql.runAsync(
-        `INSERT INTO reader_records(kind,key,value,source,categoryKey,categoryLabel,time,ordinal,bytes)
-        VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(kind,key) DO UPDATE SET
-        value=excluded.value,source=excluded.source,categoryKey=excluded.categoryKey,categoryLabel=excluded.categoryLabel,time=excluded.time,bytes=excluded.bytes`,
-        kind,
-        key,
-        json,
-        item.source,
-        `${item.source}:${category}`,
-        label,
-        time,
-        ordinal,
-        bytes
-      );
-      this.mark(kind, key, true);
-    }
+    await this.sql.runAsync(
+      `INSERT INTO reader_records(kind,key,value,source,categoryKey,categoryLabel,time,ordinal,bytes)
+      VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(kind,key) DO UPDATE SET
+      value=excluded.value,source=excluded.source,categoryKey=excluded.categoryKey,categoryLabel=excluded.categoryLabel,time=excluded.time,bytes=excluded.bytes`,
+      kind,
+      key,
+      json,
+      ...readerRecordIndex(value),
+      ordinal,
+      bytes
+    );
+    this.mark(kind, key, true);
   }
 
-  private async remove(kind: ReaderCollection, key: string, deleted = false) {
-    const row = await this.row(kind, key, deleted);
-    if (!row) return false;
-    await this.removeRows(kind, [row], deleted);
-    return true;
+  private async removeDeletionMarker(kind: ReaderCollection, key: string) {
+    const row = await this.sql.getFirstAsync<Pick<RecordRow, 'key' | 'bytes'>>(
+      'SELECT key, bytes FROM reader_deleted WHERE kind = ? AND key = ?',
+      kind,
+      key
+    );
+    if (row) await this.removeRows(kind, [row], true);
   }
 
   private async removeRows(kind: ReaderCollection, rows: Pick<RecordRow, 'key' | 'bytes'>[], deleted = false) {
@@ -564,7 +542,7 @@ export class ReaderTransaction {
         },
         existing
       );
-      await this.remove('history', key, true);
+      await this.removeDeletionMarker('history', key);
       if (favorite && savedFavorite && !topic.isSummaryPlaceholder) {
         const favoriteTopic = topicSummaryForStorage(command.topic, savedFavorite.topic, previousTopic);
         await this.put('favorites', key, { ...savedFavorite, topic: favoriteTopic }, favorite);
@@ -575,25 +553,18 @@ export class ReaderTransaction {
     if (command.type === 'favorite' || command.type === 'follow') {
       const kind = command.type === 'favorite' ? 'favorites' : 'followedUsers';
       const key = command.type === 'favorite' ? topicKey(command.topic) : userKey(command.user);
-      const existing = await this.row(kind, key);
-      if (command.enabled) {
-        if (!existing) {
-          if (command.type === 'favorite') {
-            const history = await this.row('history', key);
-            const previous: TopicRecord | undefined = history ? JSON.parse(history.value) : undefined;
-            const topic = topicSummaryForStorage(command.topic, previous?.topic);
-            await this.put(kind, key, { topic, savedAt: command.at }, existing);
-          } else {
-            await this.put(kind, key, { user: userSummary(command.user), followedAt: command.at }, existing);
-          }
+      if (!command.enabled) return this.deleteRecords(kind, [key], command.at);
+      if (!(await this.row(kind, key))) {
+        if (command.type === 'favorite') {
+          const history = await this.row('history', key);
+          const previous: TopicRecord | undefined = history ? JSON.parse(history.value) : undefined;
+          const topic = topicSummaryForStorage(command.topic, previous?.topic);
+          await this.put(kind, key, { topic, savedAt: command.at }, null);
+        } else {
+          await this.put(kind, key, { user: userSummary(command.user), followedAt: command.at }, null);
         }
-        await this.remove(kind, key, true);
-      } else if (existing) {
-        await this.removeRows(kind, [existing]);
-        await this.put(kind, key, command.at, await this.row(kind, key, true), true);
-        await this.trim(kind, MAX_DELETED_RECORDS, true);
       }
-      return;
+      return this.removeDeletionMarker(kind, key);
     }
     const kind = command.type === 'clear-history' ? 'history' : command.collection;
     const keys =
@@ -688,17 +659,7 @@ export class ReaderTransaction {
         if (typeof value === 'string') {
           params.push(Date.parse(value), ordinal, bytes);
         } else {
-          const item = 'topic' in value ? value.topic : value.user;
-          const category = 'topic' in value ? value.topic.categoryId || value.topic.category || '' : '';
-          const label = 'topic' in value ? value.topic.category || '' : '';
-          params.push(
-            item.source,
-            `${item.source}:${category}`,
-            label,
-            Date.parse('savedAt' in value ? value.savedAt : value.followedAt),
-            ordinal,
-            bytes
-          );
+          params.push(...readerRecordIndex(value), ordinal, bytes);
         }
       }
       const batchSize = params.length / (columns.length + 2);

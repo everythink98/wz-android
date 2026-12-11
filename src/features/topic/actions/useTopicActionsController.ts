@@ -14,7 +14,7 @@ import { useDiscoursePostActions } from './useDiscoursePostActions';
 import { useTopicEditorTools } from './useTopicEditorTools';
 import { useTopicInteractions } from './useTopicInteractions';
 import { useTopicReplyMedia } from './useTopicReplyMedia';
-import { useTopicSiteRequests } from './useTopicSiteRequests';
+import { useTopicSiteRequests, type TopicWriteContext } from './useTopicSiteRequests';
 import { useTopicStardust } from './useTopicStardust';
 
 import type { DiscoursePostPolicy } from '@/domain/forum/discoursePolicy';
@@ -262,7 +262,7 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
 
   const baseDecisionFor = useCallback<TopicActionDecisionFor>(
     (request) => {
-      const actionTopic = currentTopicActionTopic(topicDetail, selectedTopic) as TopicDetail | null;
+      const actionTopic = detail as TopicDetail | null;
       const account =
         actionTopic && isSessionSource(actionTopic.source) ? siteSessionViewModels[actionTopic.source] : undefined;
       let objectAllowed = request.objectAllowed;
@@ -323,7 +323,7 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
         topic: actionTopic
       });
     },
-    [nodeSeekUserId, pollRules, selectedTopic, siteSessionViewModels, topicDetail]
+    [detail, nodeSeekUserId, pollRules, siteSessionViewModels]
   );
 
   const cacheKeys = useCallback(
@@ -365,22 +365,38 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
     },
     [queryClient, readGateway, replyOrderRef, replyWindowOwner, selectedTopic?.isPrivateMessage, sessionEpochsRef]
   );
-  const { decisionFor, decisionForRef, executeMutation, isActionReserved, writeBusy, replyImageUploading } =
-    useTopicActionMutations({
-      topicDetail,
-      selectedTopic,
-      baseDecisionFor,
-      needsActionCheck,
-      captureConfirmation,
-      cacheKeys,
-      currentViewRef,
-      detachReplyEdit: topicSession.commands.composer.detachEdit,
-      currentWritableTicket,
-      ensureWritableSession,
-      reportAccountError,
-      showLinuxDoVerification,
-      notify
-    });
+  const assertWritableTicket = useCallback(
+    (ticket: WritableSessionTicket, serverConfirmed = false) => {
+      if (!currentWritableTicket(ticket)) {
+        throw new HandledMutationError('登录状态已变化，请重试', 'stale', 'stale', serverConfirmed);
+      }
+    },
+    [currentWritableTicket]
+  );
+
+  const {
+    decisionFor,
+    decisionForRef,
+    assertCurrentReplyEdit,
+    executeMutation,
+    isActionReserved,
+    writeBusy,
+    replyImageUploading
+  } = useTopicActionMutations({
+    actionTopic: detail,
+    assertWritableTicket,
+    baseDecisionFor,
+    needsActionCheck,
+    captureConfirmation,
+    cacheKeys,
+    currentViewRef,
+    detachReplyEdit: topicSession.commands.composer.detachEdit,
+    currentWritableTicket,
+    ensureWritableSession,
+    reportAccountError,
+    showLinuxDoVerification,
+    notify
+  });
 
   const actionBusy = policyBusy || writeBusy;
   const assertReplyNotEnded = useCallback(() => {
@@ -416,15 +432,6 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
     [currentViewRef, cacheKeys, queryClient, refreshTopicRepliesRef, topicCommands]
   );
 
-  const assertWritableTicket = useCallback(
-    (ticket: WritableSessionTicket, serverConfirmed = false) => {
-      if (!currentWritableTicket(ticket)) {
-        throw new HandledMutationError('登录状态已变化，请重试', 'stale', 'stale', serverConfirmed);
-      }
-    },
-    [currentWritableTicket]
-  );
-
   const controls: TopicWriteControls = {
     assertWritableTicket,
     authenticatedFetcher,
@@ -439,24 +446,30 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
     setUnknownAction
   };
   const requests = useTopicSiteRequests(runtime, controls);
-  const writes = { ...controls, ...requests };
-
-  const discoursePosts = useDiscoursePostActions(runtime, {
-    ...writes,
+  const context: TopicWriteContext = {
+    ...runtime,
+    ...controls,
+    ...requests,
+    actionTopic: detail,
+    assertCurrentReplyEdit,
     scope: policyScope,
     currentViewRef,
-    isActionReserved
-  });
-  const replyMedia = useTopicReplyMedia(runtime, { ...writes, actionBusy });
-  const interactions = useTopicInteractions(runtime, writes);
-  const stardust = useTopicStardust(runtime, writes);
-  const editorTools = useTopicEditorTools(runtime, { ...controls, currentViewRef });
+    isActionReserved,
+    queryClient,
+    decisionFor,
+    refreshRepliesAfterWrite
+  };
+  const discoursePosts = useDiscoursePostActions(context);
+  const replyMedia = useTopicReplyMedia(runtime, { ...context, actionBusy });
+  const interactions = useTopicInteractions(context);
+  const stardust = useTopicStardust(context);
+  const editorTools = useTopicEditorTools(context);
 
   const loadLinuxDoPollCapabilities = () => queryClient.fetchQuery(pollRulesQuery);
 
   const setPolicyAcceptance = useCallback(
     async (policy: DiscoursePostPolicy, accepted: boolean) => {
-      const actionTopic = currentTopicActionTopic(topicDetail, selectedTopic);
+      const actionTopic = detail;
       if (!currentViewRef.current.active || actionTopic?.source !== 'linuxdo' || policies.hasRequest()) return;
       const scope = policyScope;
       if (scope !== policyScopeRef.current) return;
@@ -591,6 +604,7 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
       assertWritableTicket,
       authenticatedFetcher,
       decisionForRef,
+      detail,
       executeMutation,
       linuxDoUserAgent,
       notify,
@@ -599,27 +613,13 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
       policyScopeRef,
       queryClient,
       refreshWholeTopicRef,
-      selectedTopic,
       showLinuxDoVerification,
-      topicDetail,
       policies
     ]
   );
 
-  const { editReply, submitReply, deleteReply } = useTopicReplyActions({
-    ...runtime,
-    ...writes,
-    isWritableSessionTicketCurrent: currentWritableTicket,
-    decisionFor,
-    queryClient,
-    refreshRepliesAfterWrite
-  });
-  const { votePoll, lockNodeSeekPoll } = useTopicPollActions({
-    ...runtime,
-    ...writes,
-    selectedTopic,
-    decisionFor
-  });
+  const { editReply, submitReply, deleteReply } = useTopicReplyActions(context);
+  const { votePoll, lockNodeSeekPoll } = useTopicPollActions(context);
   return {
     ...discoursePosts,
     ...editorTools,

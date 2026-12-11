@@ -157,7 +157,6 @@ type RecoverySession = {
 
 function interruptedRecoveryClose(session: RecoverySession) {
   return {
-    authoritativeResult: session.dedicated,
     reason: session.dedicated ? 'authoritative-recovery' : 'initialization-incomplete'
   } as const;
 }
@@ -361,7 +360,6 @@ export function useVerificationController({
   onLoginWebViewFailure: (site: 'linuxdo', attempt: number, reason: LoginWebViewFailureReason) => void;
   onLinuxDoSurfaceClosed?: (options: {
     handoff?: { keepTicket: boolean };
-    authoritativeResult: boolean;
     reason: AuthSurfaceCloseReason;
     parentTraceId?: string;
   }) => void;
@@ -835,21 +833,19 @@ export function useVerificationController({
     [cancelLinuxDoEgressProbe, linuxDoWebViewSessionRef, setLinuxDoWebViewKey]
   );
 
-  const retireLinuxDoWebViewForClear = useCallback(() => {
-    const documentKey = nextLinuxDoWebViewSession('refresh');
+  const unmountLinuxDoWebView = useCallback(() => {
     if (linuxDoWebViewMountTimerRef.current) clearTimeout(linuxDoWebViewMountTimerRef.current);
     linuxDoWebViewMountTimerRef.current = null;
     linuxDoWebViewRef.current?.stopLoading();
-    setLoadingLinuxDoPage(false);
     setMountLinuxDoWebView(false);
+    setLoadingLinuxDoPage(false);
+  }, [linuxDoWebViewMountTimerRef, linuxDoWebViewRef, setMountLinuxDoWebView, setLoadingLinuxDoPage]);
+
+  const retireLinuxDoWebViewForClear = useCallback(() => {
+    const documentKey = nextLinuxDoWebViewSession('refresh');
+    unmountLinuxDoWebView();
     return documentKey;
-  }, [
-    linuxDoWebViewMountTimerRef,
-    linuxDoWebViewRef,
-    nextLinuxDoWebViewSession,
-    setLoadingLinuxDoPage,
-    setMountLinuxDoWebView
-  ]);
+  }, [nextLinuxDoWebViewSession, unmountLinuxDoWebView]);
 
   const setLoadingLinuxDoPageForSession = useCallback(
     (value: boolean, webViewKey?: number) => {
@@ -1026,7 +1022,6 @@ export function useVerificationController({
     (
       cancelCurrentRecovery = true,
       reason: AuthSurfaceCloseReason = 'close-button',
-      authoritativeResult = false,
       handoff?: { keepTicket: boolean }
     ) => {
       const session = recoverySessionRef.current;
@@ -1046,7 +1041,6 @@ export function useVerificationController({
       const initializedDocument =
         page?.pageStatus === 'logged-in' && page.hasSessionInitialization === true && page.hasChallengeMarker === false;
       if (
-        !authoritativeResult &&
         reason !== 'authoritative-recovery' &&
         reason !== 'source-disabled' &&
         (!standaloneVerification.current || linuxDoDocumentRef.current.mainSiteEntered) &&
@@ -1088,7 +1082,7 @@ export function useVerificationController({
           source: 'linuxdo',
           state: 'linuxdo-panel-closed'
         });
-        if (!authoritativeResult) {
+        if (reason !== 'authoritative-recovery') {
           finishLinuxDoVerificationTrace(trace, 'canceled', { reason: 'canceled', closeReason: reason });
         }
       }
@@ -1178,7 +1172,7 @@ export function useVerificationController({
         setMountLinuxDoWebView(false);
         setLoadingLinuxDoPageForSession(false, nextSession);
         setLinuxDoWebViewErrorForSession('', nextSession);
-        if (wasVisible) onLinuxDoSurfaceClosed({ authoritativeResult, reason, ...(handoff && { handoff }) });
+        if (wasVisible) onLinuxDoSurfaceClosed({ reason, ...(handoff && { handoff }) });
         if (wasVisible && !session?.routeKey) {
           linuxDoCloseRef.current.timer = setTimeout(() => {
             linuxDoCloseRef.current.timer = null;
@@ -1632,74 +1626,66 @@ export function useVerificationController({
     validateRecoveryTargets
   ]);
 
-  const checkRecovery = useCallback(
-    async (session: RecoverySession) => {
+  const ownsLinuxDoCheck = useCallback(
+    (check: LinuxDoCheckOwner) =>
+      linuxDoActiveCheckRef.current === check &&
+      checkingRequestIdRef.current === check.requestId &&
+      linuxDoWebViewSessionRef.current === check.webViewSession &&
+      linuxDoVerificationGenerationRef.current === check.generation &&
+      (check.kind === 'account' || recoverySessionRef.current === check.session),
+    [checkingRequestIdRef, linuxDoWebViewSessionRef]
+  );
+
+  const unmountDocumentForCheck = useCallback(
+    async (check: LinuxDoCheckOwner, current: () => boolean, websiteOnly = false) => {
+      const needsInitialization = !websiteOnly || linuxDoDocumentRef.current.mainSiteEntered;
       if (
-        session.phase !== 'web' ||
-        !canOpenLinuxDoPanel() ||
-        !recoveryRouteFocused() ||
-        linuxDoActiveCheckRef.current !== null
+        needsInitialization &&
+        !(await waitForLinuxDoLoginInitialization(
+          () => observedLinuxDoPage(linuxDoDocumentRef.current.observation),
+          current
+        ))
       )
-        return;
-      const check: LinuxDoCheckOwner = {
-        kind: 'recovery',
-        session,
-        controller: new AbortController(),
-        requestId: ++checkingRequestIdRef.current,
-        generation: linuxDoVerificationGenerationRef.current,
-        webViewSession: linuxDoWebViewSessionRef.current
-      };
-      linuxDoActiveCheckRef.current = check;
+        return false;
+      if (!current()) return false;
+      if (needsInitialization) linuxDoInitializationConfirmedRef.current = true;
+      if (check.kind === 'recovery') {
+        check.session.phase = 'checking';
+        publishRecovery();
+      }
+      check.webViewSession = nextLinuxDoWebViewSession('check');
+      unmountLinuxDoWebView();
+      if (check.kind === 'recovery') validateRecoveryTargets(check.session);
+      await awaitLinuxDoWebViewUnmount();
+      return true;
+    },
+    [
+      awaitLinuxDoWebViewUnmount,
+      nextLinuxDoWebViewSession,
+      publishRecovery,
+      unmountLinuxDoWebView,
+      validateRecoveryTargets
+    ]
+  );
+
+  const checkRecovery = useCallback(
+    async (check: Extract<LinuxDoCheckOwner, { kind: 'recovery' }>, trace: DiagnosticTrace) => {
+      const { session } = check;
       const current = () =>
-        recoverySessionRef.current === check.session &&
+        ownsLinuxDoCheck(check) &&
         (session.phase === 'web' || session.phase === 'checking') &&
-        linuxDoActiveCheckRef.current === check &&
-        checkingRequestIdRef.current === check.requestId &&
-        linuxDoWebViewSessionRef.current === check.webViewSession &&
-        check.generation === linuxDoVerificationGenerationRef.current &&
         session.scope === getRecoveryScope() &&
         (session.phase === 'checking' || isLinuxDoSurfaceVisible()) &&
         canOpenLinuxDoPanel();
-      const trace = currentLinuxDoVerificationTrace('manual');
       session.lastCheckTraceId = trace.traceId;
-      setChecking(true);
-      setLinuxDoWebViewError('');
       try {
-        if (
-          !(await waitForLinuxDoLoginInitialization(
-            () => observedLinuxDoPage(linuxDoDocumentRef.current.observation),
-            current
-          )) ||
-          !current()
-        )
-          return;
-        linuxDoInitializationConfirmedRef.current = true;
-        session.phase = 'checking';
-        publishRecovery();
-        check.webViewSession = nextLinuxDoWebViewSession('check');
-        if (linuxDoWebViewMountTimerRef.current) {
-          clearTimeout(linuxDoWebViewMountTimerRef.current);
-          linuxDoWebViewMountTimerRef.current = null;
-        }
-        linuxDoWebViewRef.current?.stopLoading();
-        setMountLinuxDoWebView(false);
-        setLoadingLinuxDoPage(false);
-        validateRecoveryTargets(session);
-        await awaitLinuxDoWebViewUnmount();
-        if (!current()) return;
+        if (!(await unmountDocumentForCheck(check, current)) || !current()) return;
         let anonymousOnly = false;
         if (!session.dedicated) {
           await handoffLinuxDoCookies(trace.traceId);
           if (!current()) return;
           const result = await reconcileAccountStatus('linuxdo', { publishAnonymous: true });
-          if (
-            recoverySessionRef.current !== session ||
-            linuxDoActiveCheckRef.current !== check ||
-            checkingRequestIdRef.current !== check.requestId ||
-            linuxDoWebViewSessionRef.current !== check.webViewSession ||
-            check.generation !== linuxDoVerificationGenerationRef.current
-          )
-            return;
+          if (!ownsLinuxDoCheck(check)) return;
           if (result.status === 'stale') return;
           if (result.status === 'unknown') {
             if (result.errorInfo?.reason !== 'account_handoff_storage') throw new Error(result.error);
@@ -1724,7 +1710,7 @@ export function useVerificationController({
             unknownIdentity ||
             (result.status === 'anonymous' && !stablyAnonymous)
           ) {
-            closeLinuxDoPanel(true, 'authoritative-recovery', true);
+            closeLinuxDoPanel(true, 'authoritative-recovery');
             finishLinuxDoVerificationTrace(trace, 'stale', { reason: 'stale' });
             return;
           }
@@ -1732,7 +1718,6 @@ export function useVerificationController({
           anonymousOnly = stablyAnonymous;
         }
         onLinuxDoSurfaceClosed({
-          authoritativeResult: true,
           reason: 'authoritative-recovery',
           parentTraceId: trace.traceId
         });
@@ -1776,7 +1761,7 @@ export function useVerificationController({
         if (session.targets.every((target) => target.outcome === 'completed')) {
           const hasPage = session.targets.some((target) => !('kind' in target.recovery));
           const hasReading = session.targets.some((target) => 'kind' in target.recovery);
-          closeLinuxDoPanel(false, 'authoritative-recovery', true);
+          closeLinuxDoPanel(false, 'authoritative-recovery');
           notify(
             hasPage && hasReading
               ? 'linux.do 页面已恢复，阅读记录已同步。'
@@ -1818,112 +1803,64 @@ export function useVerificationController({
     },
     [
       awaitLinuxDoCookieHandoff,
-      awaitLinuxDoWebViewUnmount,
       canOpenLinuxDoPanel,
-      checkingRequestIdRef,
       cancelRecoveryTarget,
       closeLinuxDoPanel,
-      currentLinuxDoVerificationTrace,
       finishLinuxDoVerificationTrace,
-      invalidateLinuxDoCheck,
       getRecoveryScope,
       handoffLinuxDoCookies,
+      invalidateLinuxDoCheck,
       isLinuxDoSurfaceVisible,
-      linuxDoWebViewSessionRef,
-      linuxDoWebViewMountTimerRef,
-      linuxDoWebViewRef,
-      nextLinuxDoWebViewSession,
       notify,
       onLinuxDoSurfaceClosed,
+      ownsLinuxDoCheck,
       publishRecovery,
       reconcileAccountStatus,
-      setChecking,
       setLinuxDoWebViewError,
-      setLoadingLinuxDoPage,
-      setMountLinuxDoWebView,
-      validateRecoveryTargets,
-      recoveryRouteFocused
+      unmountDocumentForCheck,
+      validateRecoveryTargets
     ]
   );
 
   const checkLinuxDoCookie = useCallback(async () => {
     revokeAutomatic('revoked-manual');
     const session = recoverySessionRef.current;
-    if (session) return checkRecovery(session);
-    if (!canOpenLinuxDoPanel() || !isLinuxDoSurfaceVisible()) return;
-    if (linuxDoActiveCheckRef.current !== null) {
-      return;
-    }
-    const check: LinuxDoCheckOwner = {
-      kind: 'account',
+    if (linuxDoActiveCheckRef.current || !canOpenLinuxDoPanel()) return;
+    if (session ? session.phase !== 'web' || !recoveryRouteFocused() : !isLinuxDoSurfaceVisible()) return;
+    const scope = {
       requestId: ++checkingRequestIdRef.current,
       generation: linuxDoVerificationGenerationRef.current,
       webViewSession: linuxDoWebViewSessionRef.current
     };
+    const check: LinuxDoCheckOwner = session
+      ? { ...scope, kind: 'recovery', session, controller: new AbortController() }
+      : { ...scope, kind: 'account' };
     linuxDoActiveCheckRef.current = check;
     const trace = currentLinuxDoVerificationTrace('manual');
+    setChecking(true);
+    setLinuxDoWebViewError('');
+    if (check.kind === 'recovery') return checkRecovery(check, trace);
     markDiagnosticStage(trace, 'credential', {
       source: 'linuxdo',
       state: 'started'
     });
-    const isCurrentLinuxDoCheck = () => {
-      if (!canOpenLinuxDoPanel()) return false;
-      if (linuxDoActiveCheckRef.current !== check) {
-        return false;
-      }
-      if (check.requestId !== checkingRequestIdRef.current) {
-        return false;
-      }
-      if (check.webViewSession !== linuxDoWebViewSessionRef.current) {
-        return false;
-      }
-      if (!isLinuxDoSurfaceVisible()) {
-        return false;
-      }
-      if (check.generation !== linuxDoVerificationGenerationRef.current) {
-        return false;
-      }
-      if (linuxDoCloseRef.current.closing.phase === 'closing' || linuxDoVerificationPhaseRef.current === 'idle') {
-        return false;
-      }
-      return true;
-    };
-    setChecking(true);
+    const isCurrentLinuxDoCheck = () =>
+      ownsLinuxDoCheck(check) &&
+      canOpenLinuxDoPanel() &&
+      isLinuxDoSurfaceVisible() &&
+      linuxDoCloseRef.current.closing.phase !== 'closing' &&
+      linuxDoVerificationPhaseRef.current !== 'idle';
     linuxDoVerificationPhaseRef.current = 'checking-clearance';
-    setLinuxDoWebViewError('');
     try {
       const websiteOnly = standaloneVerification.current;
-      const needsInitialization = !websiteOnly || linuxDoDocumentRef.current.mainSiteEntered;
-      if (
-        needsInitialization &&
-        !(await waitForLinuxDoLoginInitialization(
-          () => observedLinuxDoPage(linuxDoDocumentRef.current.observation),
-          isCurrentLinuxDoCheck
-        ))
-      )
+      if (!(await unmountDocumentForCheck(check, isCurrentLinuxDoCheck, websiteOnly)) || !isCurrentLinuxDoCheck())
         return;
-      if (!isCurrentLinuxDoCheck()) return;
-      if (needsInitialization) linuxDoInitializationConfirmedRef.current = true;
-      check.webViewSession = nextLinuxDoWebViewSession('check');
-      if (linuxDoWebViewMountTimerRef.current) {
-        clearTimeout(linuxDoWebViewMountTimerRef.current);
-        linuxDoWebViewMountTimerRef.current = null;
-      }
-      linuxDoWebViewRef.current?.stopLoading();
-      setMountLinuxDoWebView(false);
-      setLoadingLinuxDoPage(false);
-      await awaitLinuxDoWebViewUnmount();
-      if (!isCurrentLinuxDoCheck()) return;
       await handoffLinuxDoCookies(trace.traceId);
       if (!isCurrentLinuxDoCheck()) return;
       const result = websiteOnly
         ? await reconcileAccountStatus('linuxdo', { publishAnonymous: true })
         : await reconcileAccountStatus('linuxdo');
-      if (!isCurrentLinuxDoCheck()) {
-        finishLinuxDoVerificationTrace(trace, 'stale', { reason: 'stale' });
-        return;
-      }
-      if (result.status === 'stale') {
+      if (!isCurrentLinuxDoCheck() || result.status === 'stale') {
         finishLinuxDoVerificationTrace(trace, 'stale', { reason: 'stale' });
         return;
       }
@@ -1951,7 +1888,7 @@ export function useVerificationController({
           !result.partial &&
           (result.session.status === 'verified' || result.session.status === 'anonymous')
         ) {
-          closeLinuxDoPanel(false, 'authoritative-recovery', true);
+          closeLinuxDoPanel(false, 'authoritative-recovery');
           notify('linux.do 主站可访问，当前未登录。');
           finishLinuxDoVerificationTrace(trace, 'success', { isLoggedIn: false });
           return;
@@ -1964,7 +1901,7 @@ export function useVerificationController({
         return;
       }
       setLinuxDoWebViewError('');
-      closeLinuxDoPanel(false, 'authoritative-recovery', true);
+      closeLinuxDoPanel(false, 'authoritative-recovery');
       notify('linux.do 登录身份已确认。');
       finishLinuxDoVerificationTrace(trace, 'success', {
         hasCredential: true,
@@ -1995,7 +1932,6 @@ export function useVerificationController({
   }, [
     canOpenLinuxDoPanel,
     checkRecovery,
-    awaitLinuxDoWebViewUnmount,
     handoffLinuxDoCookies,
     checkingRequestIdRef,
     closeLinuxDoPanel,
@@ -2003,18 +1939,14 @@ export function useVerificationController({
     finishLinuxDoVerificationTrace,
     isLinuxDoSurfaceVisible,
     linuxDoWebViewSessionRef,
-    nextLinuxDoWebViewSession,
-    linuxDoWebViewMountTimerRef,
-    linuxDoWebViewRef,
-    setMountLinuxDoWebView,
-    setLoadingLinuxDoPage,
     notify,
+    ownsLinuxDoCheck,
     reconcileAccountStatus,
+    recoveryRouteFocused,
     revokeAutomatic,
     setChecking,
     setLinuxDoWebViewError,
-    showLinuxDoVerification,
-    updateLinuxDoSession
+    unmountDocumentForCheck
   ]);
   useCommitRefValue(checkLinuxDoCookieRef, checkLinuxDoCookie);
 

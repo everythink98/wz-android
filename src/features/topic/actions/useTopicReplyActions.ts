@@ -1,7 +1,6 @@
 import { nodeSeekTopicActions, yaohuoTopicActions } from '@/sources/topicActionGateway';
-import { type QueryClient, useQueryClient } from '@tanstack/react-query';
+import { type QueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useLayoutEffect, useRef } from 'react';
-import type { TopicSiteRequests } from './useTopicSiteRequests';
 
 import { yaohuoOriginalFloorUrl } from '@/domain/forum/links';
 import type { Reply, Topic, TopicDetail } from '@/domain/forum/models';
@@ -30,12 +29,11 @@ import {
 } from '@/sources/replyContent';
 import { type ReplyWriteReceipt, discourseReplyReceipt, nodeSeekReplyReceipt } from '@/sources/replyReceipt';
 import { errorRequiresAccountRecheck } from '@/sources/sourceErrors';
-import type { ReplyRefreshCommand, ReplyRefreshTarget } from '../model/types';
+import type { ReplyRefreshTarget } from '../model/types';
 import { assertReplyAttachmentFiles } from '../replyAttachmentFiles';
 import {
   canEditNodeSeekReply,
   canSubmitReplyToTopic,
-  currentTopicActionTopic,
   isNodeSeekActionTopic,
   isYaohuoActionTopic,
   removeRepliesForRefresh,
@@ -44,23 +42,19 @@ import {
   topicReplyActionKey,
   updateConfirmedReplyCaches
 } from './actionHelpers';
-import { confirmNodeSeekPollReplacement, confirmTopicAction } from './topicActionConfirmation';
-import { type TopicActionDecisionFor, topicActionDecisionMessage } from './topicActionDecision';
+import { askTopicAction, confirmNodeSeekPollReplacement, confirmTopicAction } from './topicActionConfirmation';
+import { topicActionDecisionMessage } from './topicActionDecision';
 import {
   assertReplyChangeReceipt,
+  type TopicWriteDelivery,
   HandledMutationError,
   isLoginRequiredError,
   isRawUnauthorized,
   mutationFailure,
-  replyDeliveryIsUnconfirmed
+  writeDeliveryOutcome
 } from './topicActionDelivery';
-import type {
-  MutationCompletion,
-  ReplyCache,
-  ReplyDelivery,
-  TopicActionsRuntime,
-  TopicWriteControls
-} from './topicActionRuntime';
+import type { TopicWriteContext } from './useTopicSiteRequests';
+import type { MutationCompletion, ReplyCache } from './topicActionRuntime';
 import {
   canDeleteTopicReply,
   replyCursorFor,
@@ -85,7 +79,7 @@ async function runReplyChange({
   isCurrent: () => boolean;
   canRetry?: () => boolean;
   notify: (message: string) => void;
-  send: (delivery: ReplyDelivery, assertCurrent: () => void) => Promise<unknown>;
+  send: (delivery: TopicWriteDelivery, assertCurrent: () => void) => Promise<unknown>;
 }) {
   const { source, identityKey, sessionEpoch } = ticket;
   const receiptKey = forumWriteReceiptKeys.replyChange(source, { identityKey, sessionEpoch, actionKey });
@@ -96,24 +90,20 @@ async function runReplyChange({
   };
   assertCurrent();
   if (awaitingReceipt) {
-    const retry = await new Promise<boolean>((resolve) =>
-      confirmTopicAction(
-        '上次回复操作结果未知',
-        '请先刷新原帖核对。确认仍需提交时再继续。',
-        '核对后重试',
-        () => resolve(true),
-        () => resolve(false)
-      )
+    const retry = await askTopicAction(
+      '上次回复操作结果未知',
+      '请先刷新原帖核对。确认仍需提交时再继续。',
+      '核对后重试'
     );
     if (!retry) throw new HandledMutationError('已取消重试', 'canceled', 'canceled');
     assertCurrent();
   }
-  const delivery: ReplyDelivery = { dispatchState: { mayHaveSent: false } };
+  const delivery: TopicWriteDelivery = { dispatchState: { mayHaveSent: false } };
   try {
     await send(delivery, assertCurrent);
     queryClient.removeQueries({ queryKey: receiptKey, exact: true });
   } catch (error) {
-    if (replyDeliveryIsUnconfirmed(delivery, error)) {
+    if (writeDeliveryOutcome(delivery, error) === 'uncertain') {
       queryClient.setQueryData(receiptKey, 'unconfirmed');
       const message = '回复操作结果未知，请刷新原帖核对。';
       if (isCurrent()) notify(message);
@@ -138,42 +128,8 @@ function topicDeleteReplyActionKey(topic: Topic, target: ReplyRefreshTarget) {
   }
 }
 
-type TopicReplyActionsInput = Pick<
-  TopicActionsRuntime,
-  | 'active'
-  | 'openOriginalPage'
-  | 'linuxDoUserAgent'
-  | 'requestAccountRecheck'
-  | 'showLinuxDoVerification'
-  | 'sessionEpochs'
-  | 'ensureWritableSession'
-  | 'isWritableSessionTicketCurrent'
-  | 'notify'
-  | 'siteSessionViewModels'
-  | 'topicDetail'
-  | 'topicReplies'
-  | 'topicSession'
-> &
-  TopicSiteRequests &
-  Pick<
-    TopicWriteControls,
-    | 'authenticatedFetcher'
-    | 'executeMutation'
-    | 'captureConfirmation'
-    | 'getReplyComposerIntent'
-    | 'assertReplyNotEnded'
-    | 'cacheKeys'
-  > & {
-    decisionFor: TopicActionDecisionFor;
-    queryClient: ReturnType<typeof useQueryClient>;
-    refreshRepliesAfterWrite(
-      topic: TopicDetail,
-      trace: DiagnosticTrace,
-      command: ReplyRefreshCommand
-    ): Promise<boolean>;
-  };
-
 export function useTopicReplyActions({
+  assertCurrentReplyEdit,
   active,
   openOriginalPage,
   authenticatedFetcher,
@@ -182,10 +138,9 @@ export function useTopicReplyActions({
   showLinuxDoVerification,
   sessionEpochs,
   ensureWritableSession,
-  isWritableSessionTicketCurrent,
+  currentWritableTicket: isWritableSessionTicketCurrent,
   notify,
   siteSessionViewModels,
-  topicDetail,
   topicReplies,
   topicSession,
   executeMutation,
@@ -199,15 +154,18 @@ export function useTopicReplyActions({
   materializeNodeSeekPolls,
   runNodeSeekRequest,
   runLinuxDoRequest,
-  runYaohuoRequest
-}: TopicReplyActionsInput) {
+  runYaohuoRequest,
+  actionTopic
+}: TopicWriteContext) {
   const {
     state: { replyComposerIntent, replyContent, replyFace, replyFiles, replyNotifyAuthor, selectedTopic },
     commands: { composer: topicComposer, topic: topicCommands }
   } = topicSession;
-  const detail = currentTopicActionTopic(topicDetail, selectedTopic);
+
   const editOpenScope =
-    detail && isSessionSource(detail.source) ? `${topicKey(detail)}:${sessionEpochs[detail.source]}` : '';
+    actionTopic && isSessionSource(actionTopic.source)
+      ? `${topicKey(actionTopic)}:${sessionEpochs[actionTopic.source]}`
+      : '';
   const pendingEditOpen = useRef<{ controller: AbortController; commentId: number } | null>(null);
   useLayoutEffect(
     () => () => {
@@ -221,7 +179,6 @@ export function useTopicReplyActions({
   const editReply = useCallback(
     async (reply: Reply) => {
       if (!active) return;
-      const actionTopic = currentTopicActionTopic(topicDetail, selectedTopic);
       if (!actionTopic) {
         notify('主题尚未加载');
         return;
@@ -341,16 +298,14 @@ export function useTopicReplyActions({
       isWritableSessionTicketCurrent,
       notify,
       queryClient,
-      selectedTopic,
       openReplyEditor,
       siteSessionViewModels,
       topicComposer,
-      topicDetail
+      actionTopic
     ]
   );
   const submitReply = useCallback(
     async (snapshot?: ComposerSnapshot, settleSubmission?: ComposerSubmissionSettlement) => {
-      const actionTopic = currentTopicActionTopic(topicDetail, selectedTopic);
       const submittedContent = snapshot?.markdown ?? replyContent;
       const submittedDraftRevision = topicComposer.getDraftRevision();
       const submittedNodeSeekPolls = snapshot?.pendingNodeSeekPolls || [];
@@ -407,23 +362,15 @@ export function useTopicReplyActions({
       const confirmReplacement = async (poll: PendingNodeSeekPoll) =>
         canConfirm() && (await confirmNodeSeekPollReplacement(poll)) && acceptConfirmation();
       const settleReply = async (ticket: WritableSessionTicket) => {
-        const complete = () => {
-          if (
-            !isWritableSessionTicketCurrent(ticket) ||
-            topicCommands.getCurrentKey() !== actionTopicKey ||
-            getReplyComposerIntent() !== replyComposerIntent
-          )
-            return false;
-          return topicComposer.completeSubmission(settleSubmission ? undefined : submittedDraftRevision);
-        };
-        if (
-          !isWritableSessionTicketCurrent(ticket) ||
-          topicCommands.getCurrentKey() !== actionTopicKey ||
-          getReplyComposerIntent() !== replyComposerIntent
-        )
-          return;
-        if (settleSubmission) await settleSubmission(complete);
-        else complete();
+        const ownsDraft = () =>
+          isWritableSessionTicketCurrent(ticket) &&
+          topicCommands.getCurrentKey() === actionTopicKey &&
+          getReplyComposerIntent() === replyComposerIntent;
+        const complete = () =>
+          ownsDraft() && topicComposer.completeSubmission(settleSubmission ? undefined : submittedDraftRevision);
+        if (settleSubmission) {
+          if (ownsDraft()) await settleSubmission(complete);
+        } else complete();
       };
       if (replyComposerIntent.kind === 'edit') {
         const editTarget = replyComposerIntent.target;
@@ -551,20 +498,7 @@ export function useTopicReplyActions({
                     editedReply: editTarget,
                     beforeSend: () => {
                       assertCurrent();
-                      if (
-                        replyEditTargetIsCurrent(
-                          editTarget,
-                          ticket,
-                          actionTopic.source,
-                          actionTopic.id,
-                          queryClient.getQueryData<ReplyCache>(editRepliesKey)
-                        )
-                      ) {
-                        return;
-                      }
-                      detachReplyEdit(editTarget);
-                      notify(STALE_REPLY_EDIT_MESSAGE);
-                      throw new HandledMutationError(STALE_REPLY_EDIT_MESSAGE, 'blocked', 'permission_denied');
+                      assertCurrentReplyEdit(editTarget, ticket, actionTopic.source, actionTopic.id, editRepliesKey);
                     }
                   }
                 );
@@ -620,22 +554,14 @@ export function useTopicReplyActions({
           if (submission.phase === 'uncertain') {
             const confirmed =
               canConfirm() &&
-              (await new Promise<boolean>((resolve) =>
-                confirmTopicAction(
-                  '上次回复可能已发送',
-                  '请先刷新原帖核对。仍要重发可能造成重复回复。',
-                  '仍要重发',
-                  () => resolve(true),
-                  () => resolve(false)
-                )
-              ));
+              (await askTopicAction('上次回复可能已发送', '请先刷新原帖核对。仍要重发可能造成重复回复。', '仍要重发'));
             if (!confirmed || !acceptConfirmation())
               throw new HandledMutationError('已取消重新发送回复', 'canceled', 'canceled');
           }
           const settleReceipt = submission.begin();
           if (!settleReceipt)
             throw new HandledMutationError('回复提交状态已变化，请先核对原帖。', 'blocked', 'not_ready');
-          const replyDelivery: ReplyDelivery = { dispatchState: { mayHaveSent: false } };
+          const replyDelivery: TopicWriteDelivery = { dispatchState: { mayHaveSent: false } };
           let sentContent = content;
           const send = async () => {
             if (isYaohuoActionTopic(actionTopic)) {
@@ -720,10 +646,9 @@ export function useTopicReplyActions({
             if (receipt.kind === 'unconfirmed') throw new Error(receipt.message);
             settleReceipt('confirmed');
           } catch (error) {
-            const uncertain = replyDeliveryIsUnconfirmed(replyDelivery, error);
-            if (error instanceof HandledMutationError && error.serverConfirmed) settleReceipt('confirmed');
-            else settleReceipt(uncertain ? 'uncertain' : 'failed');
-            if (uncertain) {
+            const outcome = writeDeliveryOutcome(replyDelivery, error);
+            settleReceipt(outcome);
+            if (outcome === 'uncertain') {
               const failure = mutationFailure(error);
               if (failure.outcome === 'canceled') throw error;
               const message =
@@ -777,9 +702,9 @@ export function useTopicReplyActions({
     },
     [
       assertReplyNotEnded,
+      assertCurrentReplyEdit,
       cacheKeys,
       captureConfirmation,
-      detachReplyEdit,
       executeMutation,
       materializeNodeSeekPolls,
       notify,
@@ -794,12 +719,11 @@ export function useTopicReplyActions({
       runLinuxDoRequest,
       runNodeSeekRequest,
       runYaohuoRequest,
-      selectedTopic,
       siteSessionViewModels.nodeseek.currentUser?.id,
       topicCommands,
       topicComposer,
-      topicDetail,
-      isWritableSessionTicketCurrent
+      isWritableSessionTicketCurrent,
+      actionTopic
     ]
   );
   const deleteReplyConfirmed = useCallback(
@@ -808,7 +732,6 @@ export function useTopicReplyActions({
         finishDiagnosticTrace(trace, 'canceled', { reason: 'canceled' });
         return;
       }
-      const actionTopic = currentTopicActionTopic(topicDetail, selectedTopic);
       if (!actionTopic || !canDeleteTopicReply(actionTopic.source, reply, siteSessionViewModels.yaohuo)) {
         notify(actionTopic ? '当前回复不能删除' : '主题尚未加载');
         finishDiagnosticTrace(trace, 'blocked', { reason: actionTopic ? 'permission_denied' : 'not_ready' });
@@ -917,24 +840,23 @@ export function useTopicReplyActions({
       runLinuxDoRequest,
       runYaohuoRequest,
       siteSessionViewModels.yaohuo,
-      selectedTopic,
-      topicDetail
+      actionTopic
     ]
   );
   const deleteReply = useCallback(
     (reply: Reply) => {
-      const trace = beginDiagnosticTrace('reply', 'delete', detail ? { source: detail.source } : {});
-      if (!canDeleteTopicReply(detail?.source, reply, siteSessionViewModels.yaohuo)) {
+      const trace = beginDiagnosticTrace('reply', 'delete', actionTopic ? { source: actionTopic.source } : {});
+      if (!canDeleteTopicReply(actionTopic?.source, reply, siteSessionViewModels.yaohuo)) {
         notify('当前回复不能删除');
         finishDiagnosticTrace(trace, 'blocked', { reason: 'permission_denied' });
         return;
       }
-      const quote = detail?.source === 'yaohuo' ? reply.yaohuoDeleteQuote : undefined;
+      const quote = actionTopic?.source === 'yaohuo' ? reply.yaohuoDeleteQuote : undefined;
       if (
-        detail?.source === 'yaohuo' &&
+        actionTopic?.source === 'yaohuo' &&
         (!quote || !reply.deletePath || quote.userId !== siteSessionViewModels.yaohuo.currentUser?.id)
       ) {
-        if (openOriginalPage) openOriginalPage(yaohuoOriginalFloorUrl(detail, reply.floor));
+        if (openOriginalPage) openOriginalPage(yaohuoOriginalFloorUrl(actionTopic, reply.floor));
         else notify('请在原站查看删除费用并确认。');
         finishDiagnosticTrace(trace, 'blocked', { reason: 'not_ready' });
         return;
@@ -957,13 +879,13 @@ export function useTopicReplyActions({
         () => finishDiagnosticTrace(trace, 'canceled', { reason: 'canceled' })
       );
     },
-    [captureConfirmation, deleteReplyConfirmed, detail, notify, openOriginalPage, siteSessionViewModels.yaohuo]
+    [captureConfirmation, deleteReplyConfirmed, actionTopic, notify, openOriginalPage, siteSessionViewModels.yaohuo]
   );
   useEffect(() => {
     if (
       active &&
-      detail?.closed &&
-      (detail.source !== 'linuxdo' || detail.canCreatePost !== true) &&
+      actionTopic?.closed &&
+      (actionTopic.source !== 'linuxdo' || actionTopic.canCreatePost !== true) &&
       replyComposerIntent.kind !== 'closed' &&
       replyComposerIntent.kind !== 'edit'
     ) {
@@ -972,9 +894,9 @@ export function useTopicReplyActions({
     }
   }, [
     active,
-    detail?.canCreatePost,
-    detail?.closed,
-    detail?.source,
+    actionTopic?.canCreatePost,
+    actionTopic?.closed,
+    actionTopic?.source,
     decisionFor,
     detachReplyEdit,
     notify,

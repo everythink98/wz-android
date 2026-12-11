@@ -70,8 +70,9 @@ export function useReaderRuntime({ notify }: { notify: (message: string) => void
 
   const commitReaderData = useCallback(
     (command: ReaderCommand) => {
-      if (!commands.active) return;
-      if (commands.status !== 'ready') {
+      const operation = commands.enqueue(command);
+      if (!operation) {
+        if (!commands.active) return;
         switch (commands.status) {
           case 'restart-required':
             notifyRef.current(readerStorageRestartMessage);
@@ -86,8 +87,6 @@ export function useReaderRuntime({ notify }: { notify: (message: string) => void
         return;
       }
       const trace = beginDiagnosticTrace('reader-data', 'mutate', { state: 'queued' });
-      const operation = commands.enqueue(command);
-      if (!operation) return;
       publish();
       // Storage is the single ordering owner. UI completion handlers preserve the
       // same order and rebase pending absolute intents after success or rollback.

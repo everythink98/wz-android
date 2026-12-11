@@ -21,17 +21,12 @@ import { type NodeSeekTopicAction, nodeSeekTopicActions, yaohuoTopicActions } fr
 import { discourseLikeReceipt, discoursePostFields, nodeSeekInteractionReceipt } from '@/sources/topicInteractions';
 import { type QueryKey, useQueryClient } from '@tanstack/react-query';
 import { useCallback } from 'react';
-import {
-  currentTopicActionTopic,
-  isNodeSeekActionTopic,
-  isYaohuoActionTopic,
-  yaohuoFavoriteActionKey
-} from './actionHelpers';
+import { isNodeSeekActionTopic, siteBookmarkActionKey, siteBookmarkNeedsRead } from './actionHelpers';
 import { nodeSeekInteractionCheckKey, nodeSeekInteractionChecks } from './nodeSeekInteractionChecks';
-import { HandledMutationError, replyDeliveryIsUnconfirmed } from './topicActionDelivery';
-import type { ReplyDelivery, TopicActionsRuntime, TopicWriteControls } from './topicActionRuntime';
+import { type TopicWriteDelivery, HandledMutationError, writeDeliveryOutcome } from './topicActionDelivery';
+import type { TopicWriteContext } from './useTopicSiteRequests';
+
 import { updateReplyCache } from './topicReplyWriteCache';
-import type { TopicSiteRequests } from './useTopicSiteRequests';
 
 function toggleBookmarkOptimistically(
   queryClient: ReturnType<typeof useQueryClient>,
@@ -55,38 +50,23 @@ function updateBookmarkCache(
   );
 }
 
-export function useTopicInteractions(
-  {
-    readGateway,
-
-    notify,
-    topicDetail,
-    topicSession,
-    topicReplies
-  }: Pick<TopicActionsRuntime, 'readGateway' | 'notify' | 'topicDetail' | 'topicSession' | 'topicReplies'>,
-  {
-    cacheKeys,
-    currentWritableTicket,
-    assertWritableTicket,
-    executeMutation,
-    needsActionCheck,
-    setUnknownAction,
-    runNodeSeekRequest,
-    runLinuxDoRequest,
-    runYaohuoRequest
-  }: Pick<
-    TopicWriteControls,
-    | 'currentWritableTicket'
-    | 'cacheKeys'
-    | 'assertWritableTicket'
-    | 'executeMutation'
-    | 'needsActionCheck'
-    | 'setUnknownAction'
-  > &
-    Pick<TopicSiteRequests, 'runNodeSeekRequest' | 'runLinuxDoRequest' | 'runYaohuoRequest'>
-) {
-  const queryClient = useQueryClient();
-  const selectedTopic = topicSession.state.selectedTopic;
+export function useTopicInteractions({
+  readGateway,
+  notify,
+  topicDetail,
+  topicReplies,
+  cacheKeys,
+  currentWritableTicket,
+  assertWritableTicket,
+  executeMutation,
+  needsActionCheck,
+  setUnknownAction,
+  runNodeSeekRequest,
+  runLinuxDoRequest,
+  runYaohuoRequest,
+  queryClient,
+  actionTopic
+}: TopicWriteContext) {
   const updateInteraction = useCallback(
     (actionTopic: TopicDetail, patch: Parameters<typeof applyInteractionToTopic>[1]) => {
       const { detailKey, replyKeys } = cacheKeys(actionTopic);
@@ -144,7 +124,7 @@ export function useTopicInteractions(
         if (!confirmed) throw new Error('NodeSeek 未确认本次操作');
         return { confirmed, checked: false };
       } catch (error) {
-        if (replyDeliveryIsUnconfirmed({ dispatchState }, error)) {
+        if (writeDeliveryOutcome({ dispatchState }, error) === 'uncertain') {
           nodeSeekInteractionChecks.set(checkKey, true);
           if (currentWritableTicket(ticket)) notify('结果待核对。再次点击此操作可读取原站状态。');
           throw new HandledMutationError('结果待核对', 'failure', 'unconfirmed');
@@ -157,7 +137,6 @@ export function useTopicInteractions(
   );
   const interact = useCallback(
     async (type: InteractionType, commentId?: number) => {
-      const actionTopic = currentTopicActionTopic(topicDetail, selectedTopic);
       const trace = beginDiagnosticTrace('topic', 'interaction', {
         ...(actionTopic ? { source: actionTopic.source } : {}),
         action: type
@@ -336,101 +315,16 @@ export function useTopicInteractions(
       notify,
       runLinuxDoRequest,
       readGateway,
-      selectedTopic,
       settleNodeSeekInteraction,
       topicDetail,
       topicReplies,
       needsActionCheck,
       setUnknownAction,
-      updateInteraction
+      updateInteraction,
+      actionTopic
     ]
   );
-  const favoriteOnYaohuoSite = useCallback(async () => {
-    const actionTopic = currentTopicActionTopic(topicDetail, selectedTopic);
-    const trace = beginDiagnosticTrace('topic', 'favorite', actionTopic ? { source: actionTopic.source } : {});
-    if (!isYaohuoActionTopic(actionTopic)) {
-      finishDiagnosticTrace(trace, 'blocked', { reason: 'unsupported' });
-      return;
-    }
-    const actionDetail = actionTopic as TopicDetail;
-    const actionKey = yaohuoFavoriteActionKey(topicKey(actionTopic));
-    const checking = actionDetail.bookmarked === undefined || needsActionCheck(actionKey);
-    const bookmarked = Boolean(actionDetail.bookmarked);
-    if (bookmarked && !actionDetail.bookmarkId) {
-      notify('当前收藏记录不完整，请刷新主题后再试。');
-      finishDiagnosticTrace(trace, 'blocked', { source: actionTopic.source, reason: 'not_ready' });
-      return;
-    }
-    await executeMutation(actionDetail, {
-      actionKey,
-      busy: false,
-      decision: { action: 'bookmark', targetPresent: !bookmarked || Boolean(actionDetail.bookmarkId) },
-      trace,
-      applyOptimistic: checking
-        ? undefined
-        : ({ detailKey }) => toggleBookmarkOptimistically(queryClient, detailKey, bookmarked, actionDetail),
-      task: async (ticket) => {
-        if (checking) {
-          const current = await readGateway.getTopic({ source: 'yaohuo', id: actionTopic.id, topic: actionTopic });
-          if (
-            current.id !== actionTopic.id ||
-            current.bookmarked === undefined ||
-            (current.bookmarked && current.bookmarkId === undefined)
-          )
-            throw new Error('妖火仍未确认原站收藏状态');
-          return {
-            applyResult: ({ detailKey }) => {
-              setUnknownAction(actionKey, false);
-              updateBookmarkCache(queryClient, detailKey, current.bookmarked === true, current.bookmarkId);
-            },
-            successMessage: '已核对原站收藏状态'
-          };
-        }
-        const categoryId = actionTopic.categoryId;
-        if (!bookmarked && !categoryId) throw new Error('原站未确认妖火主题版块，请刷新后重试');
-        const delivery: ReplyDelivery = { dispatchState: { mayHaveSent: false } };
-        const result = await runYaohuoRequest(
-          bookmarked && actionDetail.bookmarkId
-            ? yaohuoTopicActions.removeFavorite({ favoriteId: actionDetail.bookmarkId })
-            : yaohuoTopicActions.favorite({ topicId: actionTopic.id, classId: categoryId ?? '' }),
-          trace,
-          ticket,
-          { kind: 'favorite', delivery }
-        )
-          .then((receipt) => {
-            if (!bookmarked && !receipt.favoriteId) throw new Error('妖火未确认收藏记录');
-            return receipt;
-          })
-          .catch((error: unknown) => {
-            if (replyDeliveryIsUnconfirmed(delivery, error)) {
-              setUnknownAction(actionKey, true);
-              if (currentWritableTicket(ticket)) notify('收藏结果待核对。再次点击可读取原站状态。');
-              throw new HandledMutationError('收藏结果待核对', 'failure', 'unconfirmed');
-            }
-            if (error instanceof HandledMutationError && currentWritableTicket(ticket)) notify(error.message);
-            throw error;
-          });
-        return {
-          applyResult: ({ detailKey }) =>
-            updateBookmarkCache(queryClient, detailKey, !bookmarked, bookmarked ? undefined : result.favoriteId),
-          successMessage: bookmarked ? '已取消收藏' : '收藏已提交'
-        };
-      }
-    });
-  }, [
-    executeMutation,
-    currentWritableTicket,
-    notify,
-    queryClient,
-    readGateway,
-    runYaohuoRequest,
-    selectedTopic,
-    setUnknownAction,
-    topicDetail,
-    needsActionCheck
-  ]);
   const collectOnNodeSeekSite = useCallback(async () => {
-    const actionTopic = currentTopicActionTopic(topicDetail, selectedTopic);
     const trace = beginDiagnosticTrace('topic', 'collection', actionTopic ? { source: actionTopic.source } : {});
     if (!isNodeSeekActionTopic(actionTopic)) {
       finishDiagnosticTrace(trace, 'blocked', { reason: 'unsupported' });
@@ -444,11 +338,7 @@ export function useTopicInteractions(
         (current) => applyNodeSeekCollectionToTopic(current || null, update) || current
       );
     };
-    const actionKey = topicActionStateKey({
-      topicKey: topicKey(actionTopic),
-      targetId: actionTopic.id,
-      action: 'collection'
-    });
+    const actionKey = siteBookmarkActionKey(actionTopic);
     const checking = needsActionCheck(actionKey);
     await executeMutation(actionDetail, {
       actionKey,
@@ -486,106 +376,130 @@ export function useTopicInteractions(
         };
       }
     });
-  }, [
-    executeMutation,
-    queryClient,
-    readGateway,
-    selectedTopic,
-    settleNodeSeekInteraction,
-    topicDetail,
-    needsActionCheck
-  ]);
-  const bookmarkOnDiscourseSite = useCallback(async () => {
-    const actionTopic = currentTopicActionTopic(topicDetail, selectedTopic);
-    const trace = beginDiagnosticTrace('topic', 'bookmark', actionTopic ? { source: actionTopic.source } : {});
-    if (!actionTopic || !isDiscourseSource(actionTopic.source)) {
-      finishDiagnosticTrace(trace, 'blocked', { reason: 'unsupported' });
-      return;
-    }
-    const actionDetail = actionTopic as TopicDetail;
-    const bookmarked = Boolean(actionDetail.bookmarked);
-    const actionKey = topicActionStateKey({
-      topicKey: topicKey(actionTopic),
-      targetId: actionTopic.id,
-      action: 'bookmark'
-    });
-    const checking =
-      needsActionCheck(actionKey) || actionDetail.bookmarked === undefined || (bookmarked && !actionDetail.bookmarkId);
-    await executeMutation(actionDetail, {
-      actionKey,
-      busy: false,
-      decision: { action: 'bookmark', targetPresent: checking || !bookmarked || Boolean(actionDetail.bookmarkId) },
-      trace,
-      applyOptimistic: checking
-        ? undefined
-        : ({ detailKey }) => toggleBookmarkOptimistically(queryClient, detailKey, bookmarked, actionDetail),
-      task: async (ticket) => {
-        if (checking) {
-          const plan = readGateway.getReadPlan(actionTopic.source, 'topic');
-          if (plan.state !== 'ready' || plan.lane !== 'authenticated')
-            throw new Error('登录状态暂时无法确认，请稍后核对');
-          const current = await readGateway.getTopic({
-            source: actionTopic.source,
-            id: actionTopic.id,
-            topic: actionTopic
-          });
-          if (
-            current.source !== actionTopic.source ||
-            current.id !== actionTopic.id ||
-            current.bookmarked === undefined ||
-            (current.bookmarked && current.bookmarkId === undefined)
-          ) {
-            throw new Error('当前收藏记录不完整，请稍后刷新主题后再试。');
+  }, [executeMutation, queryClient, readGateway, settleNodeSeekInteraction, needsActionCheck, actionTopic]);
+  const setSiteBookmark = useCallback(
+    async (source: 'yaohuo' | 'linuxdo') => {
+      const trace = beginDiagnosticTrace(
+        'topic',
+        source === 'yaohuo' ? 'favorite' : 'bookmark',
+        actionTopic ? { source: actionTopic.source } : {}
+      );
+      if (actionTopic?.source !== source) {
+        finishDiagnosticTrace(trace, 'blocked', { reason: 'unsupported' });
+        return;
+      }
+      const actionDetail = actionTopic as TopicDetail;
+      const bookmarked = Boolean(actionDetail.bookmarked);
+      const actionKey = siteBookmarkActionKey(actionTopic);
+      const checking = siteBookmarkNeedsRead(actionDetail) || needsActionCheck(actionKey);
+      if (source === 'yaohuo' && bookmarked && !actionDetail.bookmarkId) {
+        notify('当前收藏记录不完整，请刷新主题后再试。');
+        finishDiagnosticTrace(trace, 'blocked', { source, reason: 'not_ready' });
+        return;
+      }
+      await executeMutation(actionDetail, {
+        actionKey,
+        busy: false,
+        decision: { action: 'bookmark', targetPresent: checking || !bookmarked || Boolean(actionDetail.bookmarkId) },
+        trace,
+        applyOptimistic: checking
+          ? undefined
+          : ({ detailKey }) => toggleBookmarkOptimistically(queryClient, detailKey, bookmarked, actionDetail),
+        task: async (ticket) => {
+          if (checking) {
+            if (source === 'linuxdo') {
+              const plan = readGateway.getReadPlan(source, 'topic');
+              if (plan.state !== 'ready' || plan.lane !== 'authenticated')
+                throw new Error('登录状态暂时无法确认，请稍后核对');
+            }
+            const current = await readGateway.getTopic({ source, id: actionTopic.id, topic: actionTopic });
+            if (
+              current.source !== source ||
+              current.id !== actionTopic.id ||
+              current.bookmarked === undefined ||
+              (current.bookmarked && current.bookmarkId === undefined)
+            )
+              throw new Error(
+                source === 'yaohuo' ? '妖火仍未确认原站收藏状态' : '当前收藏记录不完整，请稍后刷新主题后再试。'
+              );
+            return {
+              applyResult: ({ detailKey }) => {
+                updateBookmarkCache(queryClient, detailKey, current.bookmarked === true, current.bookmarkId);
+                setUnknownAction(actionKey, false);
+              },
+              successMessage: '已核对原站收藏状态'
+            };
+          }
+          let bookmarkId: number | undefined;
+          if (source === 'yaohuo') {
+            const categoryId = actionTopic.categoryId;
+            if (!bookmarked && !categoryId) throw new Error('原站未确认妖火主题版块，请刷新后重试');
+            const delivery: TopicWriteDelivery = { dispatchState: { mayHaveSent: false } };
+            try {
+              const receipt = await runYaohuoRequest(
+                bookmarked && actionDetail.bookmarkId
+                  ? yaohuoTopicActions.removeFavorite({ favoriteId: actionDetail.bookmarkId })
+                  : yaohuoTopicActions.favorite({ topicId: actionTopic.id, classId: categoryId ?? '' }),
+                trace,
+                ticket,
+                { kind: 'favorite', delivery }
+              );
+              if (!bookmarked && !receipt.favoriteId) throw new Error('妖火未确认收藏记录');
+              bookmarkId = receipt.favoriteId;
+            } catch (error) {
+              if (writeDeliveryOutcome(delivery, error) === 'uncertain') {
+                setUnknownAction(actionKey, true);
+                if (currentWritableTicket(ticket)) notify('收藏结果待核对。再次点击可读取原站状态。');
+                throw new HandledMutationError('收藏结果待核对', 'failure', 'unconfirmed');
+              }
+              if (error instanceof HandledMutationError && currentWritableTicket(ticket)) notify(error.message);
+              throw error;
+            }
+          } else {
+            const result = await runLinuxDoRequest(
+              {
+                type: 'set-bookmark',
+                targetId: actionTopic.id,
+                targetType: 'Topic',
+                active: !bookmarked,
+                bookmarkId: actionDetail.bookmarkId
+              },
+              trace,
+              ticket,
+              {
+                interactionReceipt: {
+                  key: actionKey,
+                  accepts: (body) =>
+                    bookmarked
+                      ? isRecord(body) && (body.success === 'OK' || body.success === true)
+                      : discourseBookmarkIdFromActionResult(body) !== undefined
+                }
+              }
+            );
+            bookmarkId = discourseBookmarkIdFromActionResult(result);
           }
           return {
-            applyResult: ({ detailKey }) => {
-              updateBookmarkCache(queryClient, detailKey, current.bookmarked === true, current.bookmarkId);
-              setUnknownAction(actionKey, false);
-            },
-            successMessage: '已核对原站收藏状态'
+            applyResult: ({ detailKey }) =>
+              updateBookmarkCache(queryClient, detailKey, !bookmarked, bookmarked ? undefined : bookmarkId),
+            successMessage: bookmarked ? '已取消收藏' : '收藏已提交'
           };
         }
-        const result = await runLinuxDoRequest(
-          {
-            type: 'set-bookmark',
-            targetId: actionTopic.id,
-            targetType: 'Topic',
-            active: !bookmarked,
-            bookmarkId: actionDetail.bookmarkId
-          },
-          trace,
-          ticket,
-          {
-            interactionReceipt: {
-              key: actionKey,
-              accepts: (body) =>
-                bookmarked
-                  ? isRecord(body) && (body.success === 'OK' || body.success === true)
-                  : discourseBookmarkIdFromActionResult(body) !== undefined
-            }
-          }
-        );
-        return {
-          applyResult: ({ detailKey }) =>
-            updateBookmarkCache(
-              queryClient,
-              detailKey,
-              !bookmarked,
-              bookmarked ? undefined : discourseBookmarkIdFromActionResult(result)
-            ),
-          successMessage: bookmarked ? '已取消收藏' : '收藏已提交'
-        };
-      }
-    });
-  }, [
-    executeMutation,
-    needsActionCheck,
-    queryClient,
-    readGateway,
-    runLinuxDoRequest,
-    selectedTopic,
-    setUnknownAction,
-    topicDetail
-  ]);
+      });
+    },
+    [
+      actionTopic,
+      executeMutation,
+      queryClient,
+      needsActionCheck,
+      readGateway,
+      setUnknownAction,
+      runLinuxDoRequest,
+      runYaohuoRequest,
+      currentWritableTicket,
+      notify
+    ]
+  );
+  const favoriteOnYaohuoSite = useCallback(() => setSiteBookmark('yaohuo'), [setSiteBookmark]);
+  const bookmarkOnDiscourseSite = useCallback(() => setSiteBookmark('linuxdo'), [setSiteBookmark]);
   return { bookmarkOnDiscourseSite, collectOnNodeSeekSite, favoriteOnYaohuoSite, interact };
 }

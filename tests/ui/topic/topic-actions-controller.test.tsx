@@ -705,6 +705,8 @@ describe('topic action query mutations', () => {
       return new Response(JSON.stringify(String(input).endsWith('/session/csrf') ? { csrf: 'token' } : created));
     });
     const hook = await renderActions({ topicDetail: opening, topicReplies: [reply], fetcher });
+    await act(async () => hook.result.current.actions.openBoostComposer(opening.commentId!));
+    await act(async () => hook.result.current.actions.changeBoostContent('主楼草稿'));
     await act(async () => hook.result.current.actions.openBoostComposer(101));
     await act(async () => hook.result.current.actions.changeBoostContent('合影 :bili_057:'));
     await act(async () => {
@@ -720,6 +722,8 @@ describe('topic action query mutations', () => {
     });
     expect(appQueryClient.getQueryData<TopicDetail>(detailKey)?.replyCount).toBe(1);
     expect(hook.result.current.actions.boostComposer).toBeNull();
+    await act(async () => hook.result.current.actions.openBoostComposer(opening.commentId!));
+    expect(hook.result.current.actions.boostComposer?.content).toBe('主楼草稿');
     const writes = fetcher.mock.calls.filter(([, init]) => init?.method === 'POST');
     expect(writes).toHaveLength(1);
     expect(String(writes[0][0])).toBe('https://linux.do/discourse-boosts/posts/101/boosts.json');
@@ -4372,6 +4376,7 @@ describe('topic action query mutations', () => {
   });
 
   it('rechecks an unconfirmed Yaohuo favorite without sending another write', async () => {
+    const receipt = Promise.withResolvers<YaohuoActionResult>();
     const fetcher = jest.fn<typeof fetch>(async (_input, init) => {
       prepareRequestToSend(init);
       return new Response('{}');
@@ -4381,7 +4386,7 @@ describe('topic action query mutations', () => {
         method: 'POST',
         body: 'action=fav&siteid=1000&classid=177&id=42'
       });
-      return { status: 'unknown', message: '操作结果无法确认，请刷新原帖核对' };
+      return receipt.promise;
     });
     const yaohuoDetail = detailFor('yaohuo', {
       bookmarked: false,
@@ -4392,20 +4397,31 @@ describe('topic action query mutations', () => {
     const notify = jest.fn();
     const getTopic = jest
       .fn<ReadGateway['getTopic']>()
+      .mockResolvedValueOnce(
+        prepareTopicContent({ ...yaohuoDetail, source: 'linuxdo', bookmarked: true, bookmarkId: 88 })
+      )
       .mockResolvedValue(prepareTopicContent({ ...yaohuoDetail, bookmarked: true, bookmarkId: 987 }));
     const hook = await renderActions({ fetcher, notify, topicDetail: yaohuoDetail, interactionReads: { getTopic } });
-
+    let first!: Promise<void>;
     await act(async () => {
+      first = hook.result.current.actions.favoriteOnYaohuoSite();
+    });
+    await waitFor(() => expect(hook.result.current.actions.decisionFor({ action: 'bookmark' }).reason).toBe('pending'));
+    await act(async () => {
+      receipt.resolve({ status: 'unknown', message: '操作结果无法确认，请刷新原帖核对' });
+      await first;
+      expect(notify).toHaveBeenCalledWith('收藏结果待核对。再次点击可读取原站状态。');
+      expect(appQueryClient.getQueryData<TopicDetail>(detailKey)?.bookmarked).toBe(false);
       await hook.result.current.actions.favoriteOnYaohuoSite();
     });
 
     expect(fetcher).toHaveBeenCalledTimes(1);
-    expect(notify).toHaveBeenCalledWith('收藏结果待核对。再次点击可读取原站状态。');
-    expect(appQueryClient.getQueryData<TopicDetail>(detailKey)?.bookmarked).toBe(false);
-
-    await act(() => hook.result.current.actions.favoriteOnYaohuoSite());
     expect(getTopic).toHaveBeenCalledTimes(1);
     expect(getTopic).toHaveBeenCalledWith({ source: 'yaohuo', id: yaohuoDetail.id, topic: yaohuoDetail });
+    expect(notify).toHaveBeenCalledWith('妖火仍未确认原站收藏状态');
+    expect(appQueryClient.getQueryData<TopicDetail>(detailKey)?.bookmarked).toBe(false);
+    await act(() => hook.result.current.actions.favoriteOnYaohuoSite());
+    expect(getTopic).toHaveBeenCalledTimes(2);
     expect(fetcher).toHaveBeenCalledTimes(1);
     expect(mockRunYaohuoAction).toHaveBeenCalledTimes(1);
     expect(appQueryClient.getQueryData<TopicDetail>(detailKey)).toMatchObject({ bookmarked: true, bookmarkId: 987 });

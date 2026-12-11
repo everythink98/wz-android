@@ -27,7 +27,7 @@ import {
   linuxDoPrivateConversationTarget
 } from '@/platform/query/serverState';
 import { prepareForumReplySubmission } from '@/platform/query/forumReplySubmission';
-import { UNKNOWN_UPLOAD_MESSAGE, uploadOutcomeIsUnknown } from '@/platform/network/uploadOutcome';
+import { UNKNOWN_UPLOAD_MESSAGE } from '@/platform/network/uploadOutcome';
 import { confirmUploadRetry } from '@/ui/composer/UploadFeedback';
 import type { DiscourseEmojiUrlMap } from '@/domain/forum/discourseReactions';
 import { retryEmojiCatalog } from '@/sources/emojiCatalog';
@@ -37,7 +37,7 @@ import { NODEIMAGE_API_KEY_UNAVAILABLE_MESSAGE } from '@/sources/nodeImageUpload
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import type { ComposerCloseRequest } from '@/ui/sheets/useComposerDismissal';
 import type { NotificationDetailScreen } from './NotificationDetailScreen';
-import type { NotificationRouteRuntimeValue } from './NotificationRouteRuntime';
+import { refreshAfterNotificationWrite, type NotificationRouteRuntimeValue } from './NotificationRouteRuntime';
 
 function MessageReplyRemovalGuard({ onRemove }: { onRemove: (action: NavigationAction) => void }) {
   usePreventRemove(true, ({ data }) => onRemove(data.action));
@@ -326,12 +326,12 @@ export function useNotificationConversationReply({
             else complete();
             if (!isCurrent()) return;
             runtime.notify('回复已发送');
-            await Promise.allSettled([
-              queryClient.invalidateQueries({ queryKey: detailQueryKey }),
-              queryClient.invalidateQueries({ queryKey: [...forumQueryKeys.notifications(item.source), 'list'] }),
-              queryClient.invalidateQueries({ queryKey: [...forumQueryKeys.notifications('all'), 'list'] }),
-              refreshSnapshots({ source: item.source, identityKey, sessionEpoch: replySessionEpoch })
-            ]);
+            await refreshAfterNotificationWrite(
+              queryClient,
+              refreshSnapshots,
+              { source: item.source, identityKey, sessionEpoch: replySessionEpoch },
+              detailQueryKey
+            );
           })
           .catch((error) => {
             const rejected =
@@ -470,18 +470,12 @@ export function useNotificationConversationReply({
         return undefined;
       }
       const startedRevision = replyDraftRevisionRef.current;
-      const run = beginReplyUpload({ identityKey, itemId: item.id, replySessionEpoch });
-      if (!run) return undefined;
-      const { controller, dispatchState } = run;
+      const controller = beginReplyUpload({ identityKey, itemId: item.id, replySessionEpoch });
+      if (!controller) return undefined;
       const receipt = createUploadReceiptAttempt(queryClient, uploadReceiptKey);
-      const markUncertain = (error: unknown) => {
+      const ownsReceipt = () => {
         const scope = replyScopeRef.current;
-        if (
-          scope.identityKey === identityKey &&
-          scope.replySessionEpoch === replySessionEpoch &&
-          uploadOutcomeIsUnknown(dispatchState, error)
-        )
-          receipt.markUncertain();
+        return scope.identityKey === identityKey && scope.replySessionEpoch === replySessionEpoch;
       };
       const stopRoute = navigation.addListener?.('blur', () => controller.abort());
       const stopPreparing = focusManager.subscribe((focused) => {
@@ -538,40 +532,35 @@ export function useNotificationConversationReply({
             const stopSending = focusManager.subscribe((focused) => {
               if (!focused) controller.abort();
             });
-            controller.signal.addEventListener('abort', markUncertain, { once: true });
-            try {
-              const result = await gateway.uploadReplyImage(item.source, {
-                expectedIdentityKey: identityKey,
-                ...(item.source === 'linuxdo' && item.target.type === 'private-conversation'
-                  ? { privateConversationId: item.target.conversationId, expectedSessionEpoch: ticket.sessionEpoch }
-                  : {}),
-                file,
-                nodeImageApiKey,
-                ...(item.source === 'yaohuo' ? { yaohuoBed: bed } : {}),
-                beforeSend: assertCurrent,
-                dispatchState,
-                onProgress: (progress) => reportReplyUploadProgress(controller, progress),
-                signal: controller.signal
-              });
-              assertCurrent();
-              receipt.confirm();
-              if (item.source === 'yaohuo') {
-                if (replyDraftRevisionRef.current !== startedRevision) {
-                  setPendingUploadedImage(result.markup);
-                  setReplyStatus('图片已上传，正文已变化暂未插入');
-                  return undefined;
+            return receipt
+              .transfer(controller.signal, ownsReceipt, async (dispatchState) => {
+                const result = await gateway.uploadReplyImage(item.source, {
+                  expectedIdentityKey: identityKey,
+                  ...(item.source === 'linuxdo' && item.target.type === 'private-conversation'
+                    ? { privateConversationId: item.target.conversationId, expectedSessionEpoch: ticket.sessionEpoch }
+                    : {}),
+                  file,
+                  nodeImageApiKey,
+                  ...(item.source === 'yaohuo' ? { yaohuoBed: bed } : {}),
+                  beforeSend: assertCurrent,
+                  dispatchState,
+                  onProgress: (progress) => reportReplyUploadProgress(controller, progress),
+                  signal: controller.signal
+                });
+                assertCurrent();
+                receipt.confirm();
+                if (item.source === 'yaohuo') {
+                  if (replyDraftRevisionRef.current !== startedRevision) {
+                    setPendingUploadedImage(result.markup);
+                    setReplyStatus('图片已上传，正文已变化暂未插入');
+                    return undefined;
+                  }
+                  return applyYaohuoUploadedImage(result.markup, selection);
                 }
-                return applyYaohuoUploadedImage(result.markup, selection);
-              }
-              setReplyStatus('图片已插入草稿');
-              return result.markup;
-            } catch (error) {
-              if (!controller.signal.aborted) markUncertain(error);
-              throw error;
-            } finally {
-              controller.signal.removeEventListener('abort', markUncertain);
-              stopSending();
-            }
+                setReplyStatus('图片已插入草稿');
+                return result.markup;
+              })
+              .finally(stopSending);
           }
         );
       } catch (error) {

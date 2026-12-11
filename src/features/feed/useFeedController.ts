@@ -1,3 +1,5 @@
+import { useReadVisit } from '@/platform/query/useReadVisit';
+import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { claimReadError } from '@/platform/query/claimReadError';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { hashKey, useQuery, useQueryClient, type InfiniteData, type Query, type QueryKey } from '@tanstack/react-query';
@@ -406,29 +408,17 @@ export function useFeedController({
 
   const [feedSnapshot, setFeedSnapshot] = useState<FeedSnapshot>();
   const feedQueryHash = hashKey(feedQueryKey);
-  const mountedFeedRead = useRef<{ hash: string; layout: string } | null>(null);
-  useLayoutEffect(() => {
-    mountedFeedRead.current = feedSourceRequestEnabled ? { hash: feedQueryHash, layout: feedLayoutKey } : null;
-    return () => {
-      mountedFeedRead.current = null;
-    };
-  }, [feedLayoutKey, feedQueryHash, feedSourceRequestEnabled]);
-  const activeFeedRead = useRef<{ hash: string; layout: string } | null>(null);
-  useLayoutEffect(() => {
-    activeFeedRead.current =
-      feedActive && feedSourceRequestEnabled ? { hash: feedQueryHash, layout: feedLayoutKey } : null;
-    return () => {
-      activeFeedRead.current = null;
-    };
-  }, [feedActive, feedLayoutKey, feedQueryHash, feedSourceRequestEnabled]);
-  const currentFeedRead = useCallback(() => {
-    const current = activeFeedRead.current;
-    return current?.hash === feedQueryHash && current.layout === feedLayoutKey ? current : null;
-  }, [feedLayoutKey, feedQueryHash]);
   const feedScope = hashKey([feedQueryHash, feedLayoutKey]);
+  const mountedFeedRead = useReadVisit(feedSourceRequestEnabled ? feedScope : null);
+  const activeFeedRead = useReadVisit(feedActive && feedSourceRequestEnabled ? feedScope : null);
+  const feedForeground = useCommittedRef(feedActive && feedSourceRequestEnabled);
+  const canPublishFeed = useCallback(
+    () => mountedFeedRead.isCurrent() && feedForeground.current,
+    [feedForeground, mountedFeedRead]
+  );
   useLayoutEffect(() => verification.selectRead(feedScope), [feedScope, verification]);
   const settleAggregateLinuxDo = (p: FeedPageParam, response: FeedResponse, rejected?: unknown) => {
-    if (feedSource !== 'all' || !currentFeedRead()) return;
+    if (feedSource !== 'all' || !canPublishFeed()) return;
     const scoped = verification.receiptFor(feedScope);
     const qs = queryClient.getQueryState<InfiniteData<FeedPage>>(feedQueryKey);
     const cached = qs?.data?.pages ?? emptyFeedPages;
@@ -446,14 +436,9 @@ export function useFeedController({
       verification.retainBlocked(prior, p.page === 1 && !rejected);
   };
   const nodeSeekReadScope = hashKey([feedLayoutKey, categoryFilter, feedFilter, sessionEpochs.nodeseek]);
-  const nodeSeekReadOwner = useRef<object | null>(null);
-  const nodeSeekReadActive = feedActive && feedSourceRequestEnabled && feedSource === 'nodeseek';
-  useLayoutEffect(() => {
-    nodeSeekReadOwner.current = nodeSeekReadActive ? { scope: nodeSeekReadScope } : null;
-    return () => {
-      nodeSeekReadOwner.current = null;
-    };
-  }, [nodeSeekReadActive, nodeSeekReadScope]);
+  const nodeSeekRead = useReadVisit(
+    feedActive && feedSourceRequestEnabled && feedSource === 'nodeseek' ? nodeSeekReadScope : null
+  );
   const feedOptions: FirstPageInfiniteQueryOptions<FeedPage, FeedPageParam> = {
     queryKey: feedQueryKey,
     enabled: feedEnabled,
@@ -503,7 +488,7 @@ export function useFeedController({
                     if (
                       pageParam.page !== 1 ||
                       signal.aborted ||
-                      !currentFeedRead() ||
+                      !canPublishFeed() ||
                       queryClient.getQueryData(feedQueryKey) ||
                       !response.items.length
                     )
@@ -520,7 +505,7 @@ export function useFeedController({
                 feedSource !== 'all' ||
                 pageParam.page !== 1 ||
                 signal.aborted ||
-                !currentFeedRead() ||
+                !canPublishFeed() ||
                 response.items.length === 0 ||
                 !Object.keys(response.errors || {}).length
               )
@@ -704,20 +689,13 @@ export function useFeedController({
   }, [feedActive, verification, linuxDoClearedAt]);
   const requestLinuxDoFeedRecovery = useLatestCallback(
     (message: string, pageParam: FeedPageParam | undefined, at: number, explicit?: true) => {
-      const owner = currentFeedRead();
-      const mountedOwner = mountedFeedRead.current;
-      if (!owner || !mountedOwner) return;
+      if (!canPublishFeed()) return;
       const expectedScope = getLinuxDoFeedScope();
       const prompt = verification.openPrompt(feedScope, at);
       const key = feedOptions.queryKey;
       let completed = false;
       const isCurrent = () =>
-        Boolean(
-          activeFeedRead.current &&
-          mountedFeedRead.current === mountedOwner &&
-          prompt.isCurrentRound() &&
-          getLinuxDoFeedScope() === expectedScope
-        );
+        Boolean(canPublishFeed() && prompt.isCurrentRound() && getLinuxDoFeedScope() === expectedScope);
       const ownsRead = () => !completed && isCurrent();
       const hasValidReceipt = () => {
         const cur = verification.receiptFor(feedScope);
@@ -802,9 +780,8 @@ export function useFeedController({
       plan: ForumReadPlan,
       resume: (ownsRead: () => boolean, signal?: AbortSignal) => Promise<LinuxDoReadResumeOutcome>
     ) => {
-      const owner = nodeSeekReadOwner.current;
-      if (!owner || nodeSeekVerificationActive) return;
-      const isCurrent = () => nodeSeekReadOwner.current === owner;
+      const { isCurrent } = nodeSeekRead;
+      if (!isCurrent() || nodeSeekVerificationActive) return;
       showNodeSeekVerification(message, {
         queryKey,
         isCurrent,
@@ -815,7 +792,7 @@ export function useFeedController({
           )
       });
     },
-    [nodeSeekVerificationActive, readGateway, showNodeSeekVerification]
+    [nodeSeekRead, nodeSeekVerificationActive, readGateway, showNodeSeekVerification]
   );
 
   useEffect(() => {
@@ -963,21 +940,19 @@ export function useFeedController({
   ]);
 
   const loadFeed = useCallback(async (): Promise<LinuxDoReadResumeOutcome> => {
-    const owner = currentFeedRead();
-    if (!owner || !nextPage) return 'stale';
+    if (!activeFeedRead.isCurrent() || !nextPage) return 'stale';
     const current = queryClient.getQueryState<InfiniteData<FeedPage, FeedPageParam>>(feedQueryKey);
     if (!current || current.fetchStatus !== 'idle') return 'stale';
     const last = current.data?.pages.at(-1);
     const currentNextPage = last ? nextFeedPage(last) : undefined;
     if (currentNextPage?.page !== nextPage.page || currentNextPage.cursor !== nextPage.cursor) return 'stale';
     const result = await feedQuery.fetchNextPage({ cancelRefetch: false });
-    if (activeFeedRead.current !== owner) return 'stale';
+    if (!activeFeedRead.isCurrent()) return 'stale';
     return result.isError ? 'failed' : 'completed';
-  }, [currentFeedRead, feedQuery.fetchNextPage, feedQueryKey, nextPage, queryClient]);
+  }, [activeFeedRead, feedQuery.fetchNextPage, feedQueryKey, nextPage, queryClient]);
 
   const refreshFeed = useCallback(async () => {
-    const owner = currentFeedRead();
-    if (!owner) return;
+    if (!activeFeedRead.isCurrent()) return;
     if (feedSource === 'yaohuo') yaohuoLoginPromptedRef.current = false;
     if (feedSource === 'all' || feedSource === 'linuxdo') {
       verification.refresh();
@@ -986,7 +961,7 @@ export function useFeedController({
     publishRefresh();
     try {
       await queryClient.cancelQueries({ queryKey: feedQueryKey, exact: true });
-      if (activeFeedRead.current !== owner || !refreshIntent.owns(refresh)) return;
+      if (!activeFeedRead.isCurrent() || !refreshIntent.owns(refresh)) return;
       const catalog = readGateway.getReadPlan('yaohuo', 'categories');
       const readCatalog =
         (feedSource === 'all' || feedSource === 'yaohuo') &&
@@ -1006,7 +981,7 @@ export function useFeedController({
       publishRefresh();
     }
   }, [
-    currentFeedRead,
+    activeFeedRead,
     enabledFeedSources,
     refreshFeedFirstPage,
     feedQueryKey,

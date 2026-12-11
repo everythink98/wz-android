@@ -1,5 +1,5 @@
 import { mergeRefreshedNotificationPages, refreshPage, type NotificationRefreshPage } from './notificationRefreshMerge';
-import { createNotificationRecoveryOwner } from './notificationRecoveryOwner';
+import { createNotificationRecoveryOwner, retryNotificationRead } from './notificationRecoveryOwner';
 import {
   createNotificationListReads,
   type NotificationListReadFilter,
@@ -19,7 +19,7 @@ import type { SourceErrorInfo } from '@/domain/forum/models';
 import type { LinuxDoReadResumeOutcome } from '@/domain/session/sessionContracts';
 import type { ReadRecovery } from '@/platform/query/readRecovery';
 import { notificationSources, sourceCatalog } from '@/domain/forum/sourceCatalog';
-import type { ForumNotification, NotificationCategory } from '@/domain/notifications/models';
+import type { ForumNotification, NotificationCategory, NotificationPage } from '@/domain/notifications/models';
 import { notificationPageError } from '@/domain/notifications/notificationQuality';
 import type { MainTabParamList, RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import { errorMessage } from '@/platform/network/errors';
@@ -29,7 +29,7 @@ import { resumeExactQuery } from '@/platform/query/useFirstPageInfiniteQuery';
 import { sourceErrorFromUnknown } from '@/sources/sourceErrors';
 import { isLinuxDoCloudflareError } from '@/sources/errors';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
-import { notificationErrorAction, sortNotifications } from './notificationPresentation';
+import { sortNotifications } from './notificationPresentation';
 import {
   commitNotificationSourceRetry,
   findNotificationSourceRetryTarget,
@@ -38,7 +38,7 @@ import {
   type NotificationPageParam
 } from './notificationPagination';
 import { NotificationsScreen, type NotificationFilterSource } from './NotificationScreens';
-import { useNotificationRouteRuntime } from './NotificationRouteRuntime';
+import { refreshAfterNotificationWrite, useNotificationRouteRuntime } from './NotificationRouteRuntime';
 
 type NotificationMarkAllRun = {
   phase: 'confirming' | 'submitting';
@@ -318,6 +318,13 @@ export function NotificationsRoute({
       const isInitialPage = source === 'all' ? !pageParam.allCursors : !pageParam.sourceCursor;
       const fetchDirection = queryClient.getQueryState(listQueryKey)?.fetchMeta?.fetchMore?.direction;
       const mode = isInitialPage || fetchDirection !== 'forward' ? 'full-chain' : 'pagination';
+      const assertCurrentPage = (ticket: NotificationListReadTicket) => {
+        if (signal.aborted) throw new RequestCanceledError();
+        if (!listReads.isScopeCurrent(ticket, readScopeAccess())) {
+          void queryClient.cancelQueries({ queryKey: listQueryKey, exact: true });
+          throw new RequestCanceledError();
+        }
+      };
       if (source === 'all') {
         const paginationCursors = pageParam.allCursors;
         const blockedSources = launchRuntime.activeSources.filter((candidate) =>
@@ -352,11 +359,7 @@ export function NotificationsRoute({
           sources: querySources,
           unreadOnly
         });
-        if (signal.aborted) throw new RequestCanceledError();
-        if (!listReads.isScopeCurrent(ticket, readScopeAccess())) {
-          void queryClient.cancelQueries({ queryKey: listQueryKey, exact: true });
-          throw new RequestCanceledError();
-        }
+        assertCurrentPage(ticket);
         const commitRuntime = latestRuntimeRef.current;
         const previous =
           queryClient.getQueryData<InfiniteData<NotificationListPage, NotificationPageParam>>(listQueryKey);
@@ -383,92 +386,60 @@ export function NotificationsRoute({
         const retaining = new Set<NotificationSource>();
         const failures: NotificationListPage['errors'] = {};
         for (const candidate of commitRuntime.activeSources) {
-          const prevPage = previousPageFor(candidate);
-          const sourceOwnsRead =
-            querySources.includes(candidate) &&
-            listReads.ownsSourceRead(ticket, candidate, readSourceAccess(candidate));
-          if (mode === 'full-chain') {
-            if (!sourceOwnsRead) {
-              if (isInitialPage || paginationCursors?.[candidate] != null) retaining.add(candidate);
-              if (paginationCursors?.[candidate] === null) nextCursors[candidate] = null;
-              if (blockedSources.includes(candidate)) {
-                const block = commitRuntime.getReadBlock(candidate);
-                if (block) {
-                  mergedErrors[candidate] = block;
-                  if (isInitialPage) failures[candidate] = block;
-                }
+          const requestedCursor = paginationCursors?.[candidate];
+          if (!listReads.ownsSourceRead(ticket, candidate, readSourceAccess(candidate))) {
+            const blocked = blockedSources.includes(candidate) && commitRuntime.getReadBlock(candidate);
+            if (mode === 'full-chain') {
+              if (isInitialPage || requestedCursor != null) retaining.add(candidate);
+              if (requestedCursor === null) nextCursors[candidate] = null;
+              if (blocked) {
+                mergedErrors[candidate] = blocked;
+                if (isInitialPage) failures[candidate] = blocked;
               }
               continue;
             }
-            const quality = page.qualities[candidate];
-            if (quality === 'invalid' || quality === 'partial') {
-              retaining.add(candidate);
-              const error = page.errors[candidate];
-              if (error && !listReads.newerSourceRetry(ticket, candidate)) {
-                commitRuntime.reportReadError(candidate, error, ticket.sourceAuthorities[candidate]!.sessionEpoch);
-                mergedErrors[candidate] = error;
-                failures[candidate] = error;
-                if (quality === 'partial') mergedItems.push(...page.items.filter((item) => item.source === candidate));
-              }
-              continue;
-            }
-          }
-          if (sourceOwnsRead) {
-            const error = page.errors[candidate];
-            if (error) {
-              if (mode !== 'full-chain' || !listReads.newerSourceRetry(ticket, candidate)) {
-                commitRuntime.reportReadError(candidate, error, ticket.sourceAuthorities[candidate]!.sessionEpoch);
-              }
-              mergedErrors[candidate] = error;
-            }
-            if (page.qualities[candidate] === 'invalid') {
-              if (prevPage) {
-                mergedItems.push(...prevPage.items.filter((item) => item.source === candidate));
-                if (prevPage.historyNotices?.[candidate]) {
-                  mergedHistoryNotices[candidate] = prevPage.historyNotices[candidate]!;
-                }
-              }
-              nextCursors[candidate] = page.nextCursors[candidate] ?? null;
-            } else {
-              mergedItems.push(...page.items.filter((item) => item.source === candidate));
-              nextCursors[candidate] = page.nextCursors[candidate] ?? null;
-            }
-          } else {
-            if (!isInitialPage && paginationCursors?.[candidate] === null) {
+            if (requestedCursor === null) {
               nextCursors[candidate] = null;
               continue;
             }
-            if (!isInitialPage && paginationCursors?.[candidate] === undefined) {
-              if (prevPage) {
-                mergedItems.push(...prevPage.items.filter((item) => item.source === candidate));
-                if (prevPage.errors[candidate]) mergedErrors[candidate] = prevPage.errors[candidate]!;
-                if (prevPage.historyNotices?.[candidate]) {
-                  mergedHistoryNotices[candidate] = prevPage.historyNotices[candidate]!;
-                }
-                if (prevPage.nextPage.allCursors && candidate in prevPage.nextPage.allCursors) {
-                  nextCursors[candidate] = prevPage.nextPage.allCursors[candidate];
-                }
-              } else if (mode === 'pagination') {
-                const prevTailCursor = previous?.pages.at(-1)?.nextPage.allCursors?.[candidate];
-                if (prevTailCursor !== undefined) nextCursors[candidate] = prevTailCursor;
+            const previousPage = previousPageFor(candidate);
+            if (previousPage) {
+              mergedItems.push(...previousPage.items.filter((item) => item.source === candidate));
+              const error = previousPage.errors[candidate];
+              const notice = previousPage.historyNotices?.[candidate];
+              if (error) mergedErrors[candidate] = error;
+              if (notice) mergedHistoryNotices[candidate] = notice;
+              if (previousPage.nextPage.allCursors && candidate in previousPage.nextPage.allCursors) {
+                nextCursors[candidate] = previousPage.nextPage.allCursors[candidate];
               }
-              continue;
+            } else if (requestedCursor === undefined) {
+              const tail = previous?.pages.at(-1)?.nextPage.allCursors?.[candidate];
+              if (tail !== undefined) nextCursors[candidate] = tail;
             }
-            if (prevPage) {
-              mergedItems.push(...prevPage.items.filter((item) => item.source === candidate));
-              if (prevPage.errors[candidate]) mergedErrors[candidate] = prevPage.errors[candidate]!;
-              if (prevPage.historyNotices?.[candidate]) {
-                mergedHistoryNotices[candidate] = prevPage.historyNotices[candidate]!;
-              }
-              if (prevPage.nextPage.allCursors && candidate in prevPage.nextPage.allCursors) {
-                nextCursors[candidate] = prevPage.nextPage.allCursors[candidate];
-              }
-            }
-            if (!mergedErrors[candidate] && blockedSources.includes(candidate)) {
-              const currentBlock = commitRuntime.getReadBlock(candidate);
-              if (currentBlock) mergedErrors[candidate] = currentBlock;
-            }
+            if (requestedCursor !== undefined && !mergedErrors[candidate] && blocked) mergedErrors[candidate] = blocked;
+            continue;
           }
+          const quality = page.qualities[candidate];
+          const retainingFault = mode === 'full-chain' && (quality === 'invalid' || quality === 'partial');
+          const error = page.errors[candidate];
+          const reportError = error && (mode !== 'full-chain' || !listReads.newerSourceRetry(ticket, candidate));
+          if (reportError) {
+            commitRuntime.reportReadError(candidate, error, ticket.sourceAuthorities[candidate]!.sessionEpoch);
+          }
+          if (error && (!retainingFault || reportError)) mergedErrors[candidate] = error;
+          if (retainingFault) {
+            retaining.add(candidate);
+            if (reportError) failures[candidate] = error;
+            if (quality === 'partial' && reportError)
+              mergedItems.push(...page.items.filter((item) => item.source === candidate));
+            continue;
+          }
+          const previousPage = quality === 'invalid' ? previousPageFor(candidate) : undefined;
+          const rows = quality === 'invalid' ? (previousPage?.items ?? []) : page.items;
+          mergedItems.push(...rows.filter((item) => item.source === candidate));
+          const notice = previousPage?.historyNotices?.[candidate];
+          if (notice) mergedHistoryNotices[candidate] = notice;
+          nextCursors[candidate] = page.nextCursors[candidate] ?? null;
         }
         return {
           items: mergedItems,
@@ -480,10 +451,8 @@ export function NotificationsRoute({
         };
       }
       let ticket: NotificationListReadTicket | null = null;
-      const trackRefresh = (data: NotificationListPage): NotificationRefreshPage =>
-        ticket && mode === 'full-chain'
-          ? { ...data, [refreshPage]: { ticket, retaining: new Set(), failures: {} } }
-          : data;
+      let page: NotificationPage | undefined;
+      let readError: SourceErrorInfo | undefined;
       try {
         const blocked = launchRuntime.getReadBlock(source);
         if (blocked) throw blocked;
@@ -501,7 +470,7 @@ export function NotificationsRoute({
           },
           cursor: pageParam.sourceCursor
         });
-        const page = await launchRuntime.gateway.listPage(source, {
+        page = await launchRuntime.gateway.listPage(source, {
           categoryId,
           cursor: pageParam.sourceCursor,
           expectedIdentityKey: identityKey,
@@ -509,86 +478,63 @@ export function NotificationsRoute({
           signal,
           unreadOnly
         });
-        if (signal.aborted) throw new RequestCanceledError();
-        if (!listReads.isScopeCurrent(ticket, readScopeAccess())) {
-          void queryClient.cancelQueries({ queryKey: listQueryKey, exact: true });
-          throw new RequestCanceledError();
-        }
         const qualityError = notificationPageError(page.quality);
-        if (page.quality === 'invalid') throw qualityError;
-        const commitRuntime = latestRuntimeRef.current;
-        if (!listReads.ownsSourceRead(ticket, source, readSourceAccess(source))) {
-          const previous =
-            queryClient.getQueryData<InfiniteData<NotificationListPage, NotificationPageParam>>(listQueryKey);
-          const previousPage =
-            previous?.pages[
-              isInitialPage
-                ? 0
-                : previous.pageParams.findIndex((param) => param.sourceCursor === pageParam.sourceCursor)
-            ];
-          return trackRefresh(
-            previousPage || {
-              items: [],
-              errors: {},
-              hasMore: false,
-              nextPage: {} satisfies NotificationPageParam
-            }
-          );
-        }
-        const errors: Partial<Record<NotificationSource, SourceErrorInfo>> = {};
-        if (qualityError && (mode !== 'full-chain' || !listReads.newerSourceRetry(ticket, source))) {
-          errors[source] = sourceErrorFromUnknown(source, qualityError);
-          commitRuntime.reportReadError(source, errors[source], ticket.sourceAuthorities[source]!.sessionEpoch);
-        }
-        return trackRefresh({
-          items: page.items,
-          errors,
-          hasMore: page.hasMore && !qualityError,
-          nextPage: { sourceCursor: page.cursor } satisfies NotificationPageParam,
-          historyNotices: page.historyNotice ? { [source]: page.historyNotice } : {}
-        });
+        if (qualityError) readError = sourceErrorFromUnknown(source, qualityError);
+        if (page.quality === 'invalid') page = undefined;
       } catch (error) {
         if (signal.aborted || error instanceof RequestCanceledError) throw error;
-        if (ticket && !listReads.isScopeCurrent(ticket, readScopeAccess())) {
-          void queryClient.cancelQueries({ queryKey: listQueryKey, exact: true });
-          throw new RequestCanceledError();
-        }
-        const previous =
-          queryClient.getQueryData<InfiniteData<NotificationListPage, NotificationPageParam>>(listQueryKey);
-        const previousPage =
-          previous?.pages[
-            isInitialPage ? 0 : previous.pageParams.findIndex((param) => param.sourceCursor === pageParam.sourceCursor)
-          ];
-        if (ticket && !listReads.ownsSourceRead(ticket, source, readSourceAccess(source))) {
-          return trackRefresh(
-            previousPage || {
-              items: [],
-              errors: {},
-              hasMore: false,
-              nextPage: {} satisfies NotificationPageParam
-            }
-          );
-        }
-        const info = sourceErrorFromUnknown(source, error);
-        const commitRuntime = latestRuntimeRef.current;
-        if (ticket && (mode !== 'full-chain' || !listReads.newerSourceRetry(ticket, source))) {
-          commitRuntime.reportReadError(source, info, ticket.sourceAuthorities[source]!.sessionEpoch);
-        } else if (
-          !ticket &&
-          activeListRef.current?.queryKey === listQueryKey &&
-          focusManager.isFocused() &&
-          commitRuntime.enabledNotificationSources.includes(source)
-        ) {
-          commitRuntime.reportReadError(source, info, commitRuntime.sessionEpochs[source]);
-        }
-        return trackRefresh({
-          items: previousPage?.items || [],
-          errors: { [source]: info },
-          hasMore: false,
-          nextPage: {} satisfies NotificationPageParam,
-          historyNotices: previousPage?.historyNotices
-        });
+        readError = sourceErrorFromUnknown(source, error);
       }
+
+      if (ticket) assertCurrentPage(ticket);
+      const commitRuntime = latestRuntimeRef.current;
+      const owned = !ticket || listReads.ownsSourceRead(ticket, source, readSourceAccess(source));
+      const previous =
+        !page || !owned
+          ? queryClient.getQueryData<InfiniteData<NotificationListPage, NotificationPageParam>>(listQueryKey)
+          : undefined;
+      const previousPage =
+        previous?.pages[
+          isInitialPage ? 0 : previous.pageParams.findIndex((param) => param.sourceCursor === pageParam.sourceCursor)
+        ];
+      let result: NotificationListPage;
+      if (!owned) {
+        result = previousPage ?? { items: [], errors: {}, hasMore: false, nextPage: {} };
+      } else {
+        const errors: NotificationListPage['errors'] = {};
+        if (readError) {
+          const report = ticket
+            ? mode !== 'full-chain' || !listReads.newerSourceRetry(ticket, source)
+            : activeListRef.current?.queryKey === listQueryKey &&
+              focusManager.isFocused() &&
+              commitRuntime.enabledNotificationSources.includes(source);
+          if (report)
+            commitRuntime.reportReadError(
+              source,
+              readError,
+              ticket?.sourceAuthorities[source]?.sessionEpoch ?? commitRuntime.sessionEpochs[source]
+            );
+          if (report || !page) errors[source] = readError;
+        }
+        result = page
+          ? {
+              items: page.items,
+              errors,
+              hasMore: page.hasMore && !readError,
+              nextPage: { sourceCursor: page.cursor },
+              historyNotices: page.historyNotice ? { [source]: page.historyNotice } : {}
+            }
+          : {
+              items: previousPage?.items ?? [],
+              errors,
+              hasMore: false,
+              nextPage: {},
+              historyNotices: previousPage?.historyNotices
+            };
+      }
+      return ticket && mode === 'full-chain'
+        ? { ...result, [refreshPage]: { ticket, retaining: new Set(), failures: {} } }
+        : result;
     },
     getNextPageParam: (lastPage, pages, _pageParam, allPageParams) =>
       resolveNotificationNextPage({ source, ...lastPage, consumedPages: allPageParams, retainedFailures: pages })
@@ -965,54 +911,36 @@ export function NotificationsRoute({
         queryKey: retryCategories ? categoriesQueryKey : listQueryKey,
         explicit: true,
         isCurrent: current,
-        cancel: () => {
-          if (listRecoveries.current(intent)) listRecoveries.cancel();
-        },
+        cancel: () => listRecoveries.cancel(intent),
         resume: (signal) => (current() ? retryReadSourceRef.current(candidate, signal) : Promise.resolve('stale'))
       };
-      return (async () => {
-        let info = errors[candidate];
-        if (notificationErrorAction(info) === '重试') {
-          const result = await runtime.reconcileAccountStatus(candidate);
-          if (result.status === 'anonymous' && surfaceCurrent()) {
-            await runtime.openAccountSurface(candidate, '登录已失效，请重新登录。');
-            return;
-          }
-          if (!current()) return;
-          if (result.status === 'unknown') {
-            if (result.errorInfo.kind !== 'verification-required') {
-              runtime.notify(`${info?.message || '消息读取失败'}；账号状态暂不可确认：${result.error}`);
-              return;
-            }
-            info = result.errorInfo;
-            runtime.reportReadError(candidate, info, epoch);
-          } else if (result.status !== 'same') return;
-          else if (source === 'all' && !wasActive) {
+      return retryNotificationRead({
+        source: candidate,
+        runtime,
+        error: errors[candidate],
+        current,
+        surfaceCurrent,
+        recovery,
+        failureLabel: errors[candidate]?.message || '消息读取失败',
+        reportVerification: (info) => runtime.reportReadError(candidate, info, epoch),
+        read: (reconciled) => {
+          if (reconciled && source === 'all' && !wasActive) {
             const currentKey = activeListRef.current?.queryKey;
-            if (!currentKey) return;
-            await settleConfirmedAggregateSource(candidate, epoch, currentKey === startKey ? baselineSeq : 0);
-            return;
+            if (currentKey)
+              return settleConfirmedAggregateSource(candidate, epoch, currentKey === startKey ? baselineSeq : 0);
+          } else if (
+            !wasActive ||
+            !expectedIdentityKey ||
+            listReads.sourceReadSeq(
+              candidate,
+              { identityKey: expectedIdentityKey, sessionEpoch: epoch },
+              listReadFilter
+            ) === startSourceSeq
+          ) {
+            return retryReadSourceRef.current(candidate);
           }
         }
-        if (!current()) return;
-        if (info && notificationErrorAction(info) !== '重试') {
-          await runtime.openAccountSurface(
-            candidate,
-            info.message,
-            info.kind === 'verification-required' ? recovery : undefined
-          );
-        } else if (
-          !wasActive ||
-          !expectedIdentityKey ||
-          listReads.sourceReadSeq(
-            candidate,
-            { identityKey: expectedIdentityKey, sessionEpoch: epoch },
-            listReadFilter
-          ) === startSourceSeq
-        ) {
-          await retryReadSourceRef.current(candidate);
-        }
-      })()
+      })
         .catch((error) => {
           if (current()) runtime.notify(errorMessage(error));
         })
@@ -1162,15 +1090,11 @@ export function NotificationsRoute({
                   markAllRef.current = { phase: 'idle' };
                   setMarkAllBusy(false);
                 }
-                return Promise.allSettled([
-                  queryClient.invalidateQueries({ queryKey: [...forumQueryKeys.notifications(source), 'list'] }),
-                  queryClient.invalidateQueries({ queryKey: [...forumQueryKeys.notifications('all'), 'list'] }),
-                  runtime.refreshSnapshots({
-                    source,
-                    identityKey: expectedIdentityKey,
-                    sessionEpoch: selectedSourceEpoch
-                  })
-                ]);
+                return refreshAfterNotificationWrite(queryClient, runtime.refreshSnapshots, {
+                  source,
+                  identityKey: expectedIdentityKey,
+                  sessionEpoch: selectedSourceEpoch
+                });
               });
           }
         }

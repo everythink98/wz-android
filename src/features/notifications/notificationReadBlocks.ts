@@ -3,6 +3,12 @@ import type { NotificationSource } from '@/domain/forum/sourceCatalog';
 
 type ReadBlock = { epoch: number; error: SourceErrorInfo; verifiedAt?: string };
 
+export function notificationReadAction(error?: SourceErrorInfo) {
+  if (error?.kind === 'verification-required') return 'verify';
+  if (error?.kind === 'login-required' || error?.kind === 'login-expired') return 'login';
+  return 'retry';
+}
+
 export function createNotificationReadBlocks() {
   let blocks: ReadonlyMap<NotificationSource, ReadBlock> = new Map();
   const listeners = new Set<() => void>();

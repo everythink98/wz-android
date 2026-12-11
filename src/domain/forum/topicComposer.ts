@@ -1,58 +1,20 @@
 import type { Topic } from './models';
-import type { ComposerMode, PendingNodeSeekPoll } from './structuredComposer';
+import type { z } from 'zod';
+import type { topicDraftSchema } from './topicDraftSchema';
 import type { LinuxDoPollCapabilities } from './linuxDoPoll';
 import { MAX_COMPOSER_MARKDOWN_LENGTH, validatePendingNodeSeekPoll } from './structuredComposer';
 
-export type TopicCreationSource = 'nodeseek' | 'linuxdo' | 'yaohuo';
-export type YaohuoTopicKind = 'normal' | 'gift' | 'poll' | 'files' | 'resources';
-export type TopicTag = { id?: number; name: string };
-
+export type TopicDraft = z.output<typeof topicDraftSchema>;
+export type TopicCreationSource = TopicDraft['source'];
+export type YaohuoTopicKind = Extract<TopicDraft, { source: 'yaohuo' }>['kind'];
+export type TopicTag = Extract<TopicDraft, { source: 'linuxdo' }>['tags'][number];
+export type TopicDraftAttachment = TopicDraft['attachments'][number];
 export function sameTopicTag(left: TopicTag, right: TopicTag) {
   return (
     (left.id !== undefined && left.id === right.id) ||
     left.name.trim().toLowerCase() === right.name.trim().toLowerCase()
   );
 }
-export type TopicDraftAttachment = {
-  id: string;
-  uri: string;
-  name: string;
-  mimeType: string;
-  size: number;
-  kind: 'image' | 'video' | 'attachment' | 'yaohuo-file';
-  status: 'queued' | 'uploading' | 'uploaded' | 'failed' | 'unknown';
-  description: string;
-  markup?: string;
-  error?: string;
-};
-type YaohuoTopicResource = { title: string; url: string; size: string; extension: string; description: string };
-type TopicDraftBase = {
-  edit?: TopicEditBaseline;
-  additionalReward?: string;
-  id: string;
-  identityKey: string;
-  revision: number;
-  updatedAt: number;
-  title: string;
-  body: string;
-  mode: ComposerMode;
-  categoryId: string;
-  pendingNodeSeekPolls: PendingNodeSeekPoll[];
-  attachments: TopicDraftAttachment[];
-};
-export type TopicDraft = TopicDraftBase &
-  (
-    | { source: 'nodeseek'; rank: number }
-    | { source: 'linuxdo'; tags: TopicTag[]; postVoting: boolean; appliedTemplate: string; onlyPostVoting?: boolean }
-    | {
-        source: 'yaohuo';
-        kind: YaohuoTopicKind;
-        reward: string;
-        gift: { total: string; perPerson: string };
-        poll: { options: string[]; giftEnabled: boolean; total: string; perPerson: string };
-        resources: YaohuoTopicResource[];
-      }
-  );
 export type TopicCreationCategory = {
   id: string;
   name: string;
@@ -367,21 +329,9 @@ export function applyTopicCategory(draft: TopicDraft, categoryId: string, contex
 export type TopicComposerIntent =
   | { kind: 'create'; initialSource?: TopicCreationSource }
   | { kind: 'edit'; source: TopicCreationSource; topicId: string };
-export type TopicEditableFields = {
-  title: string;
-  body: string;
-  categoryId: string;
-  rank?: number;
-  tags?: TopicTag[];
-};
+export type TopicEditableFields = NonNullable<TopicDraft['edit']>['original'];
 type TopicEditPermissions = Record<keyof TopicEditableFields | 'additionalReward', boolean>;
-type TopicEditBaseline = {
-  topicId: string;
-  postId?: number;
-  original: TopicEditableFields;
-  confirmedAttemptId?: string;
-};
-export type TopicEditContext = TopicEditBaseline & {
+export type TopicEditContext = NonNullable<TopicDraft['edit']> & {
   source: TopicCreationSource;
   identityKey: string;
   permissions: TopicEditPermissions;
@@ -487,12 +437,13 @@ export function hasTopicEditChanges(draft: TopicDraft) {
   return Object.keys(topicEditChanges(draft)).length > 0 || Boolean(draft.edit && draft.additionalReward);
 }
 
-export function draftFromTopicEdit(context: TopicEditContext): TopicDraft {
+export function draftFromTopicEdit(context: TopicEditContext, stored: TopicDraft | null = null): TopicDraft {
   const value = emptyTopicDraft(context.source, context.identityKey);
   const { topicId, postId, original } = context;
   return {
     ...value,
     ...original,
+    ...(stored ? { id: stored.id, updatedAt: stored.updatedAt } : {}),
     mode: 'source',
     edit: { topicId, postId, original },
     additionalReward: ''

@@ -1,6 +1,13 @@
 import { createSqliteExecutor } from '@/platform/storage/sqliteExecutor';
 import { openDatabaseAsync, type SQLiteDatabase } from 'expo-sqlite';
-import { z } from 'zod';
+import {
+  topicDraftSourceSchema,
+  editableTopicFieldsSchema,
+  topicDraftTargetSchema,
+  topicDraftSchema,
+  topicSubmissionResultSchema,
+  topicSubmissionAttemptSchema
+} from '@/domain/forum/topicDraftSchema';
 import {
   applyTopicEditReceipt,
   topicDraftTarget,
@@ -13,117 +20,6 @@ import {
   TopicDraft,
   TopicSubmissionAttempt
 } from '@/domain/forum/topicComposer';
-
-const sourceSchema = z.enum(['nodeseek', 'linuxdo', 'yaohuo']);
-const identifier = z.string().min(1).max(256);
-const counter = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
-const editableFieldsSchema = z.object({
-  title: z.string(),
-  body: z.string(),
-  categoryId: z.string(),
-  rank: counter.optional(),
-  tags: z.array(z.object({ id: counter.optional(), name: z.string() })).optional()
-});
-const targetSchema = z.string().regex(/^(create|edit:\d+)$/);
-const draftBase = {
-  edit: z
-    .object({
-      topicId: z.string().regex(/^\d+$/),
-      postId: counter.optional(),
-      original: editableFieldsSchema,
-      confirmedAttemptId: identifier.optional()
-    })
-    .optional(),
-  additionalReward: z.string().optional(),
-  id: identifier,
-  identityKey: identifier,
-  revision: counter,
-  updatedAt: counter,
-  title: z.string(),
-  body: z.string(),
-  mode: z.enum(['rich', 'source']),
-  categoryId: z.string(),
-  pendingNodeSeekPolls: z.array(
-    z.object({
-      localId: identifier,
-      fingerprint: z.string(),
-      title: z.string(),
-      multiple: z.boolean(),
-      isPublic: z.boolean(),
-      options: z.array(z.string()),
-      remoteId: z.string().optional()
-    })
-  ),
-  attachments: z.array(
-    z.object({
-      id: identifier,
-      uri: z.string(),
-      name: z.string(),
-      mimeType: z.string(),
-      size: counter,
-      kind: z.enum(['image', 'video', 'attachment', 'yaohuo-file']),
-      status: z.enum(['queued', 'uploading', 'uploaded', 'failed', 'unknown']),
-      description: z.string(),
-      markup: z.string().optional(),
-      error: z.string().optional()
-    })
-  )
-};
-const draftSchema = z.discriminatedUnion('source', [
-  z.object({ ...draftBase, source: z.literal('nodeseek'), rank: counter }),
-  z.object({
-    ...draftBase,
-    source: z.literal('linuxdo'),
-    tags: z.array(z.object({ id: counter.optional(), name: z.string() })),
-    postVoting: z.boolean(),
-    onlyPostVoting: z.boolean().optional(),
-    appliedTemplate: z.string()
-  }),
-  z.object({
-    ...draftBase,
-    source: z.literal('yaohuo'),
-    kind: z.enum(['normal', 'gift', 'poll', 'files', 'resources']),
-    reward: z.string(),
-    gift: z.object({ total: z.string(), perPerson: z.string() }),
-    poll: z.object({
-      options: z.array(z.string()),
-      giftEnabled: z.boolean(),
-      total: z.string(),
-      perPerson: z.string()
-    }),
-    resources: z.array(
-      z.object({ title: z.string(), url: z.string(), size: z.string(), extension: z.string(), description: z.string() })
-    )
-  })
-]);
-const resultSchema = z.object({
-  status: z.enum(['posted', 'enqueued', 'rejected', 'unknown', 'saved', 'partial', 'conflict']),
-  confirmed: editableFieldsSchema.partial().optional(),
-  latest: editableFieldsSchema.optional(),
-  message: z.string(),
-  verificationRequired: z.literal(true).optional(),
-  topic: z.object({ id: identifier, source: sourceSchema, title: z.string() }).passthrough().optional()
-});
-const attemptSchema = z
-  .object({
-    canResumeRemovedDraft: z.literal(true).optional(),
-    canResumeRemovedEdit: z.literal(true).optional(),
-    additionalReward: z.string().optional(),
-    target: targetSchema.optional(),
-    confirmed: editableFieldsSchema.partial().optional(),
-    normalizedFrom: editableFieldsSchema.partial().optional(),
-    id: identifier,
-    source: sourceSchema,
-    identityKey: identifier,
-    draftId: identifier,
-    revision: counter,
-    startedAt: counter,
-    status: z.enum(['sending', 'posted', 'enqueued', 'rejected', 'unknown', 'saved', 'partial', 'conflict']),
-    result: resultSchema.optional()
-  })
-  .transform(({ canResumeRemovedEdit, ...value }) =>
-    canResumeRemovedEdit ? { ...value, canResumeRemovedDraft: true as const } : value
-  );
 
 const schema = `
 CREATE TABLE topic_drafts (source TEXT NOT NULL, identity_key TEXT NOT NULL, target TEXT NOT NULL, payload TEXT NOT NULL,
@@ -146,7 +42,7 @@ const attemptKey = (attempt: Pick<TopicSubmissionAttempt, 'source' | 'identityKe
   `${attempt.source}\u0000${attempt.identityKey}\u0000${attempt.target || 'create'}\u0000${attempt.id}`;
 
 function account(source: TopicCreationSource, identityKey: string) {
-  sourceSchema.parse(source);
+  topicDraftSourceSchema.parse(source);
   if (
     !identityKey.startsWith(`${source}:`) ||
     identityKey === `${source}:anonymous` ||
@@ -202,7 +98,7 @@ async function database() {
 
 function decodeStoredDraft(payload: string, source: TopicCreationSource, identityKey: string, target: string) {
   try {
-    const draft = draftSchema.parse(JSON.parse(payload));
+    const draft = topicDraftSchema.parse(JSON.parse(payload));
     if (draft.source !== source || draft.identityKey !== identityKey || topicDraftTarget(draft) !== target)
       throw new Error('draft owner mismatch');
     return draft;
@@ -233,7 +129,7 @@ async function read(
   target = 'create'
 ): Promise<TopicDraft | TopicSubmissionAttempt | null> {
   account(source, identityKey);
-  targetSchema.parse(target);
+  topicDraftTargetSchema.parse(target);
   const row = await db.getFirstAsync<{ payload: string }>(
     `SELECT payload FROM ${table} WHERE source=? AND identity_key=? AND target=?`,
     source,
@@ -243,7 +139,7 @@ async function read(
   if (!row) return null;
   if (table === 'topic_drafts') return decodeStoredDraft(row.payload, source, identityKey, target);
   try {
-    const value = attemptSchema.parse(JSON.parse(row.payload));
+    const value = topicSubmissionAttemptSchema.parse(JSON.parse(row.payload));
     if (value.source !== source || value.identityKey !== identityKey || (value.target || 'create') !== target)
       throw new Error('attempt owner mismatch');
     if (value.status === 'sending') {
@@ -277,6 +173,31 @@ export function loadTopicDraft(source: TopicCreationSource, identityKey: string,
   return enqueue(async () => read(await database(), 'topic_drafts', source, identityKey, target));
 }
 
+async function readCurrentAttempt(
+  db: SQLiteDatabase,
+  source: TopicCreationSource,
+  identityKey: string,
+  target: string
+) {
+  const attempt = await read(db, 'topic_submission_attempts', source, identityKey, target);
+  if (attempt?.status !== 'sending' || activeAttempts.has(attemptKey(attempt))) return attempt;
+  return topicSubmissionWithReceipt(attempt, {
+    status: 'unknown',
+    message: '上次发布结果尚未确认，请先到原站核实。'
+  });
+}
+
+export function readTopicDraftAndAttempt(source: TopicCreationSource, identityKey: string, target: string) {
+  return enqueue(async () => {
+    const db = await database();
+    return transaction(db, false, async () => {
+      const stored = await read(db, 'topic_drafts', source, identityKey, target);
+      const attempt = await readCurrentAttempt(db, source, identityKey, target);
+      return { stored, attempt };
+    });
+  });
+}
+
 export function loadTopicDraftAttachmentUris(source: TopicCreationSource, identityKey: string) {
   return enqueue(async () => {
     account(source, identityKey);
@@ -301,7 +222,7 @@ export function saveTopicDraft(
   completedSubmissionId?: string
 ) {
   // Capture before entering the asynchronous queue; callers may keep editing their in-memory object.
-  const saved = draftSchema.parse(draft);
+  const saved = topicDraftSchema.parse(draft);
   account(saved.source, saved.identityKey);
   return enqueue(async () => {
     const db = await database();
@@ -382,18 +303,11 @@ export function discardTopicDraft(
 }
 
 export function readTopicSubmissionAttempt(source: TopicCreationSource, identityKey: string, target = 'create') {
-  return enqueue(async () => {
-    const attempt = await read(await database(), 'topic_submission_attempts', source, identityKey, target);
-    if (attempt?.status !== 'sending' || activeAttempts.has(attemptKey(attempt))) return attempt;
-    return topicSubmissionWithReceipt(attempt, {
-      status: 'unknown',
-      message: '上次发布结果尚未确认，请先到原站核实。'
-    });
-  });
+  return enqueue(async () => readCurrentAttempt(await database(), source, identityKey, target));
 }
 
 export function beginTopicSubmissionAttempt(attempt: TopicSubmissionAttempt) {
-  const saved = attemptSchema.parse(attempt);
+  const saved = topicSubmissionAttemptSchema.parse(attempt);
   account(saved.source, saved.identityKey);
   if (saved.status !== 'sending' || saved.result) throw new Error('发布必须从待确认状态开始');
   return enqueue(async () => {
@@ -434,7 +348,7 @@ export function settleTopicSubmissionAttempt(
   result: CreateTopicResult | TopicEditResult
 ) {
   return enqueue(async () => {
-    const savedResult: TopicSubmissionReceipt = resultSchema.parse(result);
+    const savedResult: TopicSubmissionReceipt = topicSubmissionResultSchema.parse(result);
     if (savedResult.status === 'posted' && savedResult.topic && savedResult.topic.source !== attempt.source)
       throw new Error('发布结果来源不匹配，未清理草稿。');
     const db = await database();
@@ -521,7 +435,7 @@ export function checkpointTopicEdit(
   confirmed: Partial<TopicEditableFields>,
   normalizedFrom?: Partial<TopicEditableFields>
 ) {
-  const fields = editableFieldsSchema.partial().parse(confirmed);
+  const fields = editableTopicFieldsSchema.partial().parse(confirmed);
   return enqueue(async () => {
     const db = await database();
     await transaction(db, true, async () => {
@@ -545,12 +459,12 @@ export function readLastTopicCreationSource() {
     const row = await db.getFirstAsync<{ value: string }>(
       "SELECT value FROM topic_creation_preferences WHERE name='last-source'"
     );
-    return row ? sourceSchema.parse(row.value) : null;
+    return row ? topicDraftSourceSchema.parse(row.value) : null;
   });
 }
 
 export function saveLastTopicCreationSource(source: TopicCreationSource) {
-  sourceSchema.parse(source);
+  topicDraftSourceSchema.parse(source);
   return enqueue(async () => {
     const db = await database();
     await db.runAsync(

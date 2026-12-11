@@ -23,7 +23,7 @@ type ActiveLocation = { run: ReplyWindowRun; queryKey: readonly unknown[] } & (
   { phase: 'scanning' } | { phase: 'awaiting-choice'; resolve: (proceed: boolean) => void }
 );
 
-function createWindowLifecycle(activeScope: () => string, publishChoice: (choice: ReplySearchChoice | null) => void) {
+function createWindowLifecycle(publishChoice: (choice: ReplySearchChoice | null) => void) {
   let currentRun: ReplyWindowRun | null = null;
   let location: ActiveLocation | null = null;
   let route: RouteTarget = { phase: 'empty' };
@@ -37,10 +37,10 @@ function createWindowLifecycle(activeScope: () => string, publishChoice: (choice
   };
   const isPendingRoute = (request: RouteRequest) =>
     (route.phase === 'pending' || route.phase === 'awaiting-verification') && route.request === request;
-  const beginRead = (scope: string) => {
+  const beginRead = (ownsVisit: () => boolean) => {
     finishChoice(false);
     const run: ReplyWindowRun = {
-      isCurrent: () => run.ownsIntent() && activeScope() === scope,
+      isCurrent: () => run.ownsIntent() && ownsVisit(),
       ownsIntent: () => currentRun === run
     };
     currentRun = run;
@@ -52,8 +52,8 @@ function createWindowLifecycle(activeScope: () => string, publishChoice: (choice
       finishChoice(false);
       currentRun = null;
     },
-    beginLocation(scope: string, queryKey: readonly unknown[]) {
-      const run = beginRead(scope);
+    beginLocation(ownsVisit: () => boolean, queryKey: readonly unknown[]) {
+      const run = beginRead(ownsVisit);
       location = { phase: 'scanning', run, queryKey };
       return run;
     },
@@ -141,9 +141,9 @@ function createWindowLifecycle(activeScope: () => string, publishChoice: (choice
   };
 }
 
-export function useTopicReplyWindow(orderScope: string, queryIdentity: string, activeScope: () => string) {
+export function useTopicReplyWindow(orderScope: string, queryIdentity: string) {
   const [searchChoice, publishChoice] = useState<ReplySearchChoice | null>(null);
-  const [lifecycle] = useState(() => createWindowLifecycle(activeScope, publishChoice));
+  const [lifecycle] = useState(() => createWindowLifecycle(publishChoice));
   const [entry, setEntry] = useState({ identity: queryIdentity, visit: 0, settled: false });
   if (entry.identity !== queryIdentity) setEntry({ identity: queryIdentity, visit: entry.visit + 1, settled: false });
   const visit = entry.visit;

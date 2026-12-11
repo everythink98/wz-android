@@ -2027,7 +2027,8 @@ describe('reader data storage authority', () => {
     for (const { command, reads } of commands) {
       harness.queries = [];
       await store.commitReaderCommand(command);
-      expect(harness.queries.filter((sql) => sql.startsWith('SELECT * FROM reader_'))).toHaveLength(reads);
+      const recordReads = harness.queries.filter((sql) => /^SELECT\b.*\bFROM reader_(?:records|deleted)\b/is.test(sql));
+      expect(recordReads).toHaveLength(reads);
       const snapshot = await store.exportReaderDataBackup();
       expect(inspect<{ bytes: number }>('SELECT bytes FROM reader_meta').bytes).toBe(Buffer.byteLength(snapshot));
     }

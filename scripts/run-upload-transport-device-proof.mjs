@@ -6,7 +6,12 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { uploadProofCases } from '../dev/upload-transport-proof/cases.mjs';
-import { installDeviceApk, readInstalledDeviceApk, readIsolatedDeviceApk } from './device-apk-install.mjs';
+import {
+  assertSameInstalledApk,
+  installDeviceApk,
+  readInstalledDeviceApk,
+  readIsolatedDeviceApk
+} from './device-apk-install.mjs';
 import { buildDeviceProof } from './device-proof-build.mjs';
 import { readProofAvd, selectConnectedProofDevice, sharedApi35Avd } from './isolated-proof-avd.mjs';
 import { resolveNewScratchOutput } from './scratch-output.mjs';
@@ -648,13 +653,7 @@ async function runUploadTransportDeviceProof() {
 
     adb('shell', 'am', 'force-stop', PACKAGE_NAME);
     const finalIdentity = readInstalledDeviceApk(adb, PACKAGE_NAME, '后');
-    if (
-      finalIdentity.uid !== installedIdentity.uid ||
-      finalIdentity.firstInstallTime !== installedIdentity.firstInstallTime ||
-      finalIdentity.apkSha256 !== installedIdentity.apkSha256
-    ) {
-      throw new Error('Isolated proof device installation identity changed during execution');
-    }
+    assertSameInstalledApk(finalIdentity, installedIdentity);
 
     const counts = {
       total: summaries.length,

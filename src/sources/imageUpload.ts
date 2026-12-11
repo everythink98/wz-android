@@ -49,14 +49,6 @@ export function replyImageMarkupForSource(source: Source, url: string, name: str
   return `![${safeImageAlt(name)}](${destination})`;
 }
 
-export function appendReplyImageMarkup(content: string, markup: string) {
-  const cleanMarkup = markup.trim();
-  if (!cleanMarkup) {
-    return content;
-  }
-  return `${content}${content && !content.endsWith('\n') ? '\n' : ''}${cleanMarkup}`;
-}
-
 export function appendFileToFormData(body: FormData, fieldName: string, file: NormalizedReplyImageAsset) {
   const uploadFile = {
     uri: file.uri,

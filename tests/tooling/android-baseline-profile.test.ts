@@ -180,7 +180,8 @@ describe('Android Baseline Profile plugin and CLI', () => {
         throw new Error('Unexpected adb operation');
       };
       vi.resetModules();
-      vi.doMock('../../scripts/device-apk-install.mjs', () => ({
+      vi.doMock('../../scripts/device-apk-install.mjs', async (original) => ({
+        ...(await original<typeof import('../../scripts/device-apk-install.mjs')>()),
         inspectDeviceApk: () => ({ package: 'com.wz.reader', apkSha256: reader.apkSha256 }),
         readInstalledDeviceApk: () => reader,
         readIsolatedDeviceApk: () => ({ apkSha256: createHash('sha256').update(testBytes).digest('hex') })

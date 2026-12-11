@@ -501,13 +501,31 @@ describe('notification reply route', () => {
     ]);
     const confirmation = alert.mock.calls.at(-1)?.[2]?.find((button) => button.text === '仍要重发');
     expect(confirmation).toBeDefined();
-    await act(async () => confirmation?.onPress?.());
-    await waitFor(() => expect(runtime.notify).toHaveBeenCalledWith('回复已发送'));
-    expect(view.queryByLabelText('私信回复内容')).toBeNull();
-    await fireEvent.press(view.getByLabelText('发私信'));
-    expect(view.getByLabelText('私信回复内容').props.value).toBe('');
-    expect(runtime.refreshSnapshots).toHaveBeenCalledTimes(1);
-    alert.mockRestore();
+    const invalidate = jest.spyOn(appQueryClient, 'invalidateQueries');
+    try {
+      await act(async () => confirmation?.onPress?.());
+      await waitFor(() => expect(runtime.notify).toHaveBeenCalledWith('回复已发送'));
+      expect(view.queryByLabelText('私信回复内容')).toBeNull();
+      await fireEvent.press(view.getByLabelText('发私信'));
+      expect(view.getByLabelText('私信回复内容').props.value).toBe('');
+      expect(runtime.refreshSnapshots).toHaveBeenCalledTimes(1);
+      const scope = { source: 'nodeseek' as const, identityKey: 'nodeseek:new-account', sessionEpoch: 0 };
+      const listKey = [...forumQueryKeys.notifications(scope.source), 'list'];
+      const aggregateKey = [...forumQueryKeys.notifications('all'), 'list'];
+      expect(invalidate.mock.calls.map(([filter]) => filter?.queryKey)).toEqual([
+        forumQueryKeys.notificationDetail({ ...scope, notificationId: privateNotification.id }),
+        listKey,
+        aggregateKey
+      ]);
+      const snapshot = jest.mocked(runtime.refreshSnapshots);
+      expect(snapshot).toHaveBeenCalledWith(scope);
+      expect(invalidate.mock.invocationCallOrder.at(-1)).toBeLessThan(snapshot.mock.invocationCallOrder[0]!);
+      expect(appQueryClient.getQueryCache().findAll({ queryKey: listKey })).toHaveLength(0);
+      expect(appQueryClient.getQueryCache().findAll({ queryKey: aggregateKey })).toHaveLength(0);
+    } finally {
+      invalidate.mockRestore();
+      alert.mockRestore();
+    }
   });
 
   it.each(['unsent', 'rejected', 'unknown', 'network', 'aborted', 'stale-access'] as const)(

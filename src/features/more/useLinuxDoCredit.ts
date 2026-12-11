@@ -7,6 +7,7 @@ import { readManagedCookieHeader } from '@/platform/network/managedCookies';
 import { LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
 import { forumQueryKeys, keepFirstQueryPage } from '@/platform/query/serverState';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
+import { useAccountQueryLifetime } from './useAccountQueryLifetime';
 
 export type LinuxDoCreditGateway = Pick<
   ReadGateway,
@@ -85,18 +86,7 @@ export function useLinuxDoCredit({
     () => (transactions ? [keys.account, keys.transactions] : [keys.account]),
     [keys, transactions]
   );
-  useEffect(() => {
-    if (enabled) return;
-    for (const key of ownedKeys)
-      void client.cancelQueries({ queryKey: key, exact: true, predicate: (query) => !query.isActive() });
-  }, [client, enabled, ownedKeys]);
-  useEffect(
-    () => () => {
-      for (const key of ownedKeys)
-        void client.cancelQueries({ queryKey: key, exact: true, predicate: (query) => !query.isActive() });
-    },
-    [client, ownedKeys]
-  );
+  useAccountQueryLifetime(client, enabled, ownedKeys);
 
   const refresh = useCallback(async () => {
     if (!current.current.enabled) return;

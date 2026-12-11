@@ -1,9 +1,11 @@
-import type { ReplyEditTarget, ReplyRefreshTarget } from '../model/types';
-import { sourceSupportsTopicAction } from '@/domain/forum/sourceCatalog';
 import type { Reply, Source, Topic, TopicDetail, TopicPoll, UserIdentity } from '@/domain/forum/models';
 import { findReplyLocation } from '@/domain/forum/replyLocation';
+import { sourceSupportsTopicAction } from '@/domain/forum/sourceCatalog';
+import { topicActionStateKey } from '@/domain/forum/topicActionState';
+import { topicKey } from '@/domain/reader/readerData';
 import type { InfiniteData, QueryClient, QueryKey } from '@tanstack/react-query';
 import type { ReplyPage, ReplyPageParam } from '../model/replyPagination';
+import type { ReplyEditTarget, ReplyRefreshTarget } from '../model/types';
 
 type TopicActionTopic = Topic | TopicDetail;
 
@@ -93,8 +95,25 @@ export function updateConfirmedReplyCaches(
     void queryClient.invalidateQueries({ queryKey: quotedReplyKey, exact: true, refetchType: 'none' });
 }
 
-export function yaohuoFavoriteActionKey(topicKey: string) {
-  return `yaohuo-favorite:${topicKey}`;
+export function siteBookmarkActionKey(topic: Pick<Topic, 'id' | 'source'>) {
+  const key = topicKey(topic);
+  return topic.source === 'yaohuo'
+    ? `yaohuo-favorite:${key}`
+    : topicActionStateKey({
+        topicKey: key,
+        targetId: topic.id,
+        action: topic.source === 'nodeseek' ? 'collection' : 'bookmark'
+      });
+}
+
+export function siteBookmarkNeedsRead(
+  topic: (Pick<Topic, 'source'> & Pick<TopicDetail, 'bookmarked' | 'bookmarkId'>) | null
+) {
+  return Boolean(
+    topic &&
+    (topic.source === 'yaohuo' || topic.source === 'linuxdo') &&
+    (topic.bookmarked === undefined || (topic.source === 'linuxdo' && topic.bookmarked && !topic.bookmarkId))
+  );
 }
 
 export function topicPollVoteActionKey(topicKey: string, poll: Pick<TopicPoll, 'id' | 'name' | 'postId'>) {

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { topicDraftInputSnapshot } from './topicDraftSchema';
 import {
   applyTopicCategory,
   emptyTopicDraft,
@@ -57,6 +58,27 @@ function yaohuoDraft(): Extract<TopicDraft, { source: 'yaohuo' }> {
 }
 
 describe('topic draft validation and category changes', () => {
+  it('compares legacy drafts and restored input without losing user edits', () => {
+    const draft = emptyTopicDraft('linuxdo', 'user:1');
+    if (draft.source !== 'linuxdo') throw new Error('expected LinuxDo');
+    const legacy = {
+      ...draft,
+      additionalReward: undefined,
+      onlyPostVoting: undefined,
+      tags: [{ name: '技术', id: 12 }]
+    };
+    const restored = {
+      ...draft,
+      updatedAt: draft.updatedAt + 50,
+      additionalReward: '',
+      onlyPostVoting: false,
+      tags: [{ id: 12, name: '技术' }]
+    };
+    expect(topicDraftInputSnapshot(legacy)).toBe(topicDraftInputSnapshot(restored));
+    expect(topicDraftInputSnapshot({ ...restored, body: '自己修改的正文' })).not.toBe(topicDraftInputSnapshot(legacy));
+    expect(topicDraftInputSnapshot({ ...restored, onlyPostVoting: true })).not.toBe(topicDraftInputSnapshot(legacy));
+  });
+
   it('compares tag identities across optional ids in edits and conflict checks', () => {
     const context: TopicEditContext = {
       source: 'linuxdo',

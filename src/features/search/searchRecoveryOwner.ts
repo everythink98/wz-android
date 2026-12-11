@@ -1,26 +1,20 @@
-type Ticket = Readonly<{ scope: string; intent: object }>;
-type Admission = { kind: 'inactive' } | { kind: 'active'; scope: string };
+type Ticket = Readonly<{ scope: string }>;
 
 export function createSearchRecoveryOwner() {
-  let admission: Admission = { kind: 'inactive' };
-  let intent = {};
+  let current: Ticket | null = null;
   const seen = new WeakSet<object>();
   return {
     observe(scope: string | null) {
-      const previous = admission.kind === 'active' ? admission.scope : null;
-      if (scope !== previous) intent = {};
-      admission = scope === null ? { kind: 'inactive' } : { kind: 'active', scope };
+      if (scope !== (current?.scope ?? null)) current = scope === null ? null : { scope };
     },
     newIntent() {
-      intent = {};
+      if (current) current = { scope: current.scope };
     },
     capture(): Ticket | null {
-      return admission.kind === 'active' ? { scope: admission.scope, intent } : null;
+      return current;
     },
     current(ticket: Ticket | null) {
-      return Boolean(
-        ticket && admission.kind === 'active' && ticket.scope === admission.scope && ticket.intent === intent
-      );
+      return ticket !== null && ticket === current;
     },
     accept(result: object) {
       if (seen.has(result)) return false;

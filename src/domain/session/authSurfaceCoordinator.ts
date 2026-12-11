@@ -166,6 +166,56 @@ export function releaseAuthSurface(registry: AuthSurfaceRegistry, surface: AuthS
   return true;
 }
 
+export function hasOpenAuthSurfaceTicket(
+  registry: AuthSurfaceRegistry,
+  source: SessionSite,
+  except?: AuthSurfaceTicket
+) {
+  return Object.values(registry.active).some(
+    (ticket) => ticket?.source === source && ticket.phase === 'open' && ticket !== except
+  );
+}
+
+export function hasOpenAuthDocument(registry: AuthSurfaceRegistry, source: SessionSite) {
+  // A dedicated linux.do reading verification can display its login document without an account ticket.
+  return (source === 'linuxdo' && registry.visible === 'linuxdo-login') || hasOpenAuthSurfaceTicket(registry, source);
+}
+
+export function claimAuthSurfaceReconciliation(
+  registry: AuthSurfaceRegistry,
+  source: SessionSite,
+  options: { onlyTickets?: readonly AuthSurfaceTicket[]; open?: { surface?: AuthSurface; generation?: number } }
+) {
+  const contains = (tickets: readonly AuthSurfaceTicket[], ticket: AuthSurfaceTicket) =>
+    tickets.some((candidate) => candidate.surface === ticket.surface && candidate.generation === ticket.generation);
+  const reconciling = () =>
+    Object.values(registry.active).filter((ticket) => ticket?.source === source && ticket.phase === 'reconciling');
+  const { onlyTickets, open } = options;
+  const tickets = onlyTickets ? reconciling().filter((ticket) => contains(onlyTickets, ticket)) : reconciling();
+  const openHandoff =
+    open &&
+    Object.values(registry.active).find(
+      (ticket) =>
+        ticket?.source === source &&
+        ticket.phase === 'open' &&
+        (!open.surface || ticket.surface === open.surface) &&
+        (open.generation === undefined || ticket.generation === open.generation)
+    );
+  return {
+    tickets,
+    openHandoff,
+    isCurrent: () =>
+      (!openHandoff || registry.active[openHandoff.surface] === openHandoff) &&
+      tickets.every((ticket) => {
+        const current = registry.active[ticket.surface];
+        return !current || current.generation === ticket.generation;
+      }),
+    canComplete: () =>
+      !hasOpenAuthSurfaceTicket(registry, source, openHandoff) &&
+      reconciling().every((ticket) => contains(tickets, ticket))
+  };
+}
+
 export function hasAuthSurfaceBarrierForSource(registry: AuthSurfaceRegistry, source: SessionSite) {
   return Object.values(registry.active).some((ticket) => ticket?.source === source);
 }

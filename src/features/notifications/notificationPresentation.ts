@@ -3,11 +3,12 @@ import { sourceCatalog } from '@/domain/forum/sourceCatalog';
 import { formatDateTime } from '@/domain/forum/presentation';
 import type { ForumNotification } from '@/domain/notifications/models';
 import type { SourceErrorInfo } from '@/domain/forum/models';
+import { notificationReadAction } from './notificationReadBlocks';
+
+const actionLabels = { verify: '去验证', login: '去登录', retry: '重试' } as const;
 
 export function notificationErrorAction(error?: SourceErrorInfo) {
-  if (error?.kind === 'verification-required') return '去验证';
-  if (error?.kind === 'login-required' || error?.kind === 'login-expired') return '去登录';
-  return '重试';
+  return actionLabels[notificationReadAction(error)];
 }
 
 export function sortNotifications(items: ForumNotification[]) {

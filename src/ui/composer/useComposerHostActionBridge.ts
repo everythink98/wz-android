@@ -24,7 +24,7 @@ export type ComposerHostServices = {
 export function useComposerHostActionBridge(
   input: ComposerHostServices & {
     site: ComposerIntent['site'];
-    documentEpochRef: RefObject<number>;
+    document: { readonly epoch: number };
     mountedRef: RefObject<boolean>;
     uploadAvailableRef: RefObject<boolean>;
     send: (message: ComposerHostMessage) => void;
@@ -42,7 +42,7 @@ export function useComposerHostActionBridge(
           ? (data as { documentEpoch?: unknown } | undefined)?.documentEpoch
           : undefined;
       const epoch = request.documentEpoch ?? legacyEpoch ?? 0;
-      const current = () => epoch === service.documentEpochRef.current && service.mountedRef.current;
+      const current = () => epoch === service.document.epoch && service.mountedRef.current;
       if (!current()) return;
       const localEmoji = action === 'load-yaohuo-emoji' && data === 'recent';
       const read =

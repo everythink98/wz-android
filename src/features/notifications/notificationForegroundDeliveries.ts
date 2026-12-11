@@ -10,30 +10,27 @@ export type ForegroundDelivery = NotificationDeliveryScope & {
   lifecycle: NotificationSourceLifecycle;
   snapshotWindow?: { revision: number; rows: readonly NotificationDeliveryRow[] };
 };
-type Work = { kind: 'idle' } | { kind: 'running'; identity: object };
 
 export function createNotificationForegroundDeliveries() {
   let generation = 0;
-  let work: Work = { kind: 'idle' };
-  const pending = new Map<NotificationSource, ForegroundDelivery>();
+  let running = false;
+  let pending = new Map<NotificationSource, ForegroundDelivery>();
   const drain = (
     consume: (batch: ReadonlyMap<NotificationSource, ForegroundDelivery>) => Promise<void>,
     failed: (error: unknown) => void
   ): void => {
-    if (work.kind === 'running') return;
-    const identity = {};
-    work = { kind: 'running', identity };
+    if (running) return;
+    running = true;
     void (async () => {
       while (pending.size) {
-        const batch = new Map(pending);
-        pending.clear();
+        const batch = pending;
+        pending = new Map();
         await consume(batch);
       }
     })()
       .catch(failed)
       .finally(() => {
-        if (work.kind !== 'running' || work.identity !== identity) return;
-        work = { kind: 'idle' };
+        running = false;
         if (pending.size) drain(consume, failed);
       });
   };

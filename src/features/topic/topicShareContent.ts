@@ -1,5 +1,13 @@
 import { accessRequirementFromNoticeText } from '@/domain/forum/accessRequirements';
-import { sanitizeContentHtmlWithRoot } from '@/domain/forum/contentSanitizer';
+import { FORUM_TERMINAL_CODE_CLASS, sanitizeContentHtmlWithRoot } from '@/domain/forum/contentSanitizer';
+import {
+  FORUM_AUDIO_TAG,
+  FORUM_DISCOURSE_POLL_TAG,
+  FORUM_NODESEEK_POLL_TAG,
+  FORUM_SHARE_EMBED_TAG,
+  FORUM_VIDEO_STICKER_TAG,
+  FORUM_VIDEO_TAG
+} from '@/domain/forum/contentTags';
 import {
   FORUM_INLINE_MEDIA_LINE_TAG,
   FORUM_STICKER_ROW_TAG,
@@ -72,7 +80,7 @@ export function prepareTopicShareContent(topic: TopicDetail): { html: string; im
     // Keep safe embeds as visible references before the reading sanitizer removes unsupported players.
     for (const frame of content.querySelectorAll('iframe')) {
       frame.replaceWith(
-        `<forum-share-embed href="${escapeHtmlAttribute(htmlElementAttribute(frame, 'src') || '')}"></forum-share-embed>`
+        `<${FORUM_SHARE_EMBED_TAG} href="${escapeHtmlAttribute(htmlElementAttribute(frame, 'src') || '')}"></${FORUM_SHARE_EMBED_TAG}>`
       );
     }
     for (const image of content.querySelectorAll('img, forum-inline-image, forum-sticker')) {
@@ -109,14 +117,14 @@ export function prepareTopicShareContent(topic: TopicDetail): { html: string; im
           '</section>'
       );
     } else if (
-      tag === 'forum-audio' ||
-      tag === 'forum-video' ||
-      tag === 'forum-video-sticker' ||
+      tag === FORUM_AUDIO_TAG ||
+      tag === FORUM_VIDEO_TAG ||
+      tag === FORUM_VIDEO_STICKER_TAG ||
       tag === 'iframe' ||
-      tag === 'forum-share-embed'
+      tag === FORUM_SHARE_EMBED_TAG
     ) {
       const label =
-        tag === 'forum-audio' ? '音频' : tag === 'iframe' || tag === 'forum-share-embed' ? '嵌入内容' : '视频';
+        tag === FORUM_AUDIO_TAG ? '音频' : tag === 'iframe' || tag === FORUM_SHARE_EMBED_TAG ? '嵌入内容' : '视频';
       node.replaceWith(
         imageHtml(
           attribute('poster') || attribute('data-fallback-src'),
@@ -124,12 +132,12 @@ export function prepareTopicShareContent(topic: TopicDetail): { html: string; im
           attribute('referrerpolicy'),
           smallImageDimensions(htmlElementAttributes(node))
         ) +
-          linkedNotice(label, tag === 'forum-share-embed' ? attribute('href') : attribute('src')) +
-          (tag === 'forum-audio' ? node.innerHTML : '')
+          linkedNotice(label, tag === FORUM_SHARE_EMBED_TAG ? attribute('href') : attribute('src')) +
+          (tag === FORUM_AUDIO_TAG ? node.innerHTML : '')
       );
-    } else if (tag === 'forum-discourse-poll' || tag === 'forum-nodeseek-poll') {
+    } else if (tag === FORUM_DISCOURSE_POLL_TAG || tag === FORUM_NODESEEK_POLL_TAG) {
       const poll = topic.polls?.find((candidate) =>
-        tag === 'forum-nodeseek-poll'
+        tag === FORUM_NODESEEK_POLL_TAG
           ? Boolean(attribute('id')) && candidate.id === attribute('id')
           : Boolean(attribute('name')) && candidate.name === attribute('name')
       );
@@ -141,7 +149,7 @@ export function prepareTopicShareContent(topic: TopicDetail): { html: string; im
       node.replaceWith(
         `<section><p><strong>${escapeHtmlText(attribute('title'))}</strong></p>${node.innerHTML}</section>`
       );
-    } else if (node.classList.contains('forum-terminal-code')) {
+    } else if (node.classList.contains(FORUM_TERMINAL_CODE_CLASS)) {
       node.tagName = 'pre';
     } else if (tag === 'forum-reply-reference') {
       node.replaceWith(

@@ -36,10 +36,9 @@ import {
 import { runForumSourceReadAggregateAttempt, runForumSourceReadAttempt } from './forumSourceReadAttempt';
 import {
   dispatchSourceRead,
-  mergeSettledSourceErrors,
+  collectSourceResults,
   READ_PREPARATION_BUDGET_MS,
   readWithinAggregateSourceBudget,
-  settledDiagnosticFacts,
   unavailableSourceRead,
   type ReadPreparation
 } from './readAggregation';
@@ -482,10 +481,9 @@ export async function getFeed({
           })
         );
         if (signal?.aborted) throw new Error(REQUEST_CANCELED_MESSAGE);
-        const incomingItems = results.flatMap((result) => (result.status === 'fulfilled' ? result.value.items : []));
-        const incomingUpdates = results.flatMap((result) =>
-          result.status === 'fulfilled' && result.value.topicUpdates ? result.value.topicUpdates : []
-        );
+        const { errors, facts, fulfilled } = collectSourceResults(results, sources);
+        const incomingItems = fulfilled.flatMap((response) => response.items);
+        const incomingUpdates = fulfilled.flatMap((response) => response.topicUpdates ?? []);
         const updatesByKey = new Map<string, Topic>();
         for (const update of incomingUpdates) {
           const key = topicKey(update);
@@ -505,7 +503,7 @@ export async function getFeed({
         const candidates = [...updatedBufferedItems, ...incomingItems];
         const unpinnedCandidates = excludePinnedTopics(candidates, pinnedKeys);
         const mergedCandidates = mergeTopicsWithLinuxDoMetadata([], unpinnedCandidates).map(applyMatchingUpdate);
-        const items = sortTopicsByTime(excludePinnedTopics(mergedCandidates, pinnedKeys));
+        const items = sortTopicsByTime(mergedCandidates);
         const balanced = balanceTopicsBySource(items).slice(0, limit);
         const balancedKeys = new Set(balanced.map(topicKey));
         const visiblePreferred = visibleItems.filter((item) => balancedKeys.has(topicKey(item)));
@@ -523,7 +521,6 @@ export async function getFeed({
           if (matchedUpdateKeys.has(key)) continue;
           forwardedTopicUpdates.push(update);
         }
-        const hasFulfilledSource = results.some((result) => result.status === 'fulfilled');
         const nextStates = plans.map<AllFeedSourceState>((plan, index) => {
           const result = results[index];
           const buffer = nextBuffers[plan.source] ?? [];
@@ -549,7 +546,7 @@ export async function getFeed({
             buffer,
             manualContinuation: plan.manualContinuation,
             continuation:
-              plan.kind === 'fetch' && (hasRetryableCursor || hasFulfilledSource || aggregateTimedOut)
+              plan.kind === 'fetch' && (hasRetryableCursor || fulfilled.length > 0 || aggregateTimedOut)
                 ? plan.request
                 : undefined
           };
@@ -562,7 +559,7 @@ export async function getFeed({
         const response: FeedResponse = {
           items: selected,
           ...(forwardedTopicUpdates.length ? { topicUpdates: forwardedTopicUpdates } : {}),
-          errors: mergeSettledSourceErrors(results, sources),
+          errors,
           validSources: plans
             .filter((plan, i) => {
               const r = results[i];
@@ -579,25 +576,17 @@ export async function getFeed({
           nextPage: nextCursor ? currentPage + 1 : null,
           nextCursor
         };
-        const facts = settledDiagnosticFacts(results);
-        return mergeSourceDiagnosticSummaries(
-          response,
-          'aggregate-feed',
-          results.flatMap((result) => (result.status === 'fulfilled' ? [result.value] : [])),
-          {
-            candidateCount: selected.length + facts.droppedCount,
-            validCount: selected.length,
-            droppedCount: facts.droppedCount,
-            partialErrorCount: facts.partialErrorCount,
-            missingFloorCount: facts.missingFloorCount,
-            hasRepeatedCursor:
-              facts.hasRepeatedCursor || response.nextPage === currentPage || response.nextCursor === cursor,
-            isExpectedEmpty:
-              selected.length === 0 &&
-              (candidates.length > unpinnedCandidates.length ||
-                (facts.droppedCount === 0 && (currentPage > 1 || Boolean(category) || Boolean(nextCursor))))
-          }
-        );
+        return mergeSourceDiagnosticSummaries(response, 'aggregate-feed', fulfilled, {
+          ...facts,
+          candidateCount: selected.length + facts.droppedCount,
+          validCount: selected.length,
+          hasRepeatedCursor:
+            facts.hasRepeatedCursor || response.nextPage === currentPage || response.nextCursor === cursor,
+          isExpectedEmpty:
+            selected.length === 0 &&
+            (candidates.length > unpinnedCandidates.length ||
+              (facts.droppedCount === 0 && (currentPage > 1 || Boolean(category) || Boolean(nextCursor))))
+        });
       },
       () => signal?.aborted !== true
     );
@@ -697,24 +686,13 @@ export async function getCategories({
           )
         );
         if (signal?.aborted) throw new Error(REQUEST_CANCELED_MESSAGE);
-        const response = {
-          items: results.flatMap((result) => (result.status === 'fulfilled' ? result.value.items : [])),
-          errors: mergeSettledSourceErrors(results, sources)
-        };
-        const facts = settledDiagnosticFacts(results);
-        return mergeSourceDiagnosticSummaries(
-          response,
-          'aggregate-categories',
-          results.flatMap((result) => (result.status === 'fulfilled' ? [result.value] : [])),
-          {
-            candidateCount: response.items.length + facts.droppedCount,
-            validCount: response.items.length,
-            droppedCount: facts.droppedCount,
-            partialErrorCount: facts.partialErrorCount,
-            missingFloorCount: facts.missingFloorCount,
-            hasRepeatedCursor: facts.hasRepeatedCursor
-          }
-        );
+        const { errors, facts, fulfilled } = collectSourceResults(results, sources);
+        const items = fulfilled.flatMap((response) => response.items);
+        return mergeSourceDiagnosticSummaries({ items, errors }, 'aggregate-categories', fulfilled, {
+          ...facts,
+          candidateCount: items.length + facts.droppedCount,
+          validCount: items.length
+        });
       },
       () => signal?.aborted !== true
     );

@@ -22,80 +22,59 @@ import { isLinuxDoCloudflareError } from '@/sources/errors';
 import { sourceReadRecoveryOutcome } from '@/sources/sourceErrors';
 import { type DiscourseAction } from '@/sources/topicActionGateway';
 import { discourseLikeReceipt, discoursePostFields, linuxDoBoostFromData } from '@/sources/topicInteractions';
-import { queryOptions, useQueryClient } from '@tanstack/react-query';
-import type { RefObject } from 'react';
+import { queryOptions } from '@tanstack/react-query';
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { confirmTopicAction } from './topicActionConfirmation';
-import { HandledMutationError, isRawUnauthorized, mutationFailure } from './topicActionDelivery';
-import type {
-  MutationVariables,
-  ReplyCache,
-  ReplyDelivery,
-  TopicActionsRuntime,
-  TopicActionView,
-  TopicWriteControls
-} from './topicActionRuntime';
+import {
+  type TopicWriteDelivery,
+  HandledMutationError,
+  mutationFailure,
+  writeDeliveryOutcome
+} from './topicActionDelivery';
+import type { TopicWriteContext } from './useTopicSiteRequests';
+import type { MutationVariables, ReplyCache } from './topicActionRuntime';
 import { updateReplyCache } from './topicReplyWriteCache';
-import type { TopicSiteRequests } from './useTopicSiteRequests';
 
-export function useDiscoursePostActions(
-  {
-    active,
-    sessionEpochs,
-    readGateway,
-    showLinuxDoVerification,
-    isRouteFocused,
-    ensureWritableSession,
-    notify
-  }: Pick<
-    TopicActionsRuntime,
-    | 'active'
-    | 'sessionEpochs'
-    | 'readGateway'
-    | 'showLinuxDoVerification'
-    | 'isRouteFocused'
-    | 'ensureWritableSession'
-    | 'notify'
-  >,
-  {
-    cacheKeys,
-    captureConfirmation,
-    assertWritableTicket,
-    reportAccountError,
-    executeMutation,
-    currentWritableTicket,
-    scope,
-    currentViewRef,
-    isActionReserved,
-    runLinuxDoRequest
-  }: Pick<
-    TopicWriteControls,
-    | 'cacheKeys'
-    | 'captureConfirmation'
-    | 'assertWritableTicket'
-    | 'reportAccountError'
-    | 'executeMutation'
-    | 'currentWritableTicket'
-  > &
-    Pick<TopicSiteRequests, 'runLinuxDoRequest'> & {
-      scope: string;
-      currentViewRef: RefObject<TopicActionView>;
-      isActionReserved(key: string): boolean;
-    }
-) {
-  const queryClient = useQueryClient();
-  const [boostComposer, setBoostComposer] = useState<{ postId: number; content: string } | null>(null);
-
-  const boostDraftsRef = useRef(new Map<number, string>());
-
+export function useDiscoursePostActions({
+  active,
+  sessionEpochs,
+  readGateway,
+  showLinuxDoVerification,
+  isRouteFocused,
+  ensureWritableSession,
+  notify,
+  cacheKeys,
+  captureConfirmation,
+  assertWritableTicket,
+  reportAccountError,
+  executeMutation,
+  currentWritableTicket,
+  scope,
+  currentViewRef,
+  isActionReserved,
+  runLinuxDoRequest,
+  queryClient
+}: TopicWriteContext) {
+  const [boostEditor, setBoostEditor] = useState<{ openPostId?: number; drafts: Record<number, string> }>({
+    drafts: {}
+  });
+  const boostComposer = useMemo(() => {
+    const postId = boostEditor.openPostId;
+    return postId === undefined ? null : { postId, content: boostEditor.drafts[postId] ?? '' };
+  }, [boostEditor]);
+  const closeBoostComposer = useCallback((postId?: number) => {
+    setBoostEditor((editor) =>
+      editor.openPostId !== undefined && (postId === undefined || editor.openPostId === postId)
+        ? { drafts: editor.drafts }
+        : editor
+    );
+  }, []);
   useLayoutEffect(() => {
-    setBoostComposer(null);
-    boostDraftsRef.current.clear();
+    setBoostEditor({ drafts: {} });
   }, [scope]);
-
   useLayoutEffect(() => {
-    if (!active) setBoostComposer(null);
-  }, [active]);
+    if (!active) closeBoostComposer();
+  }, [active, closeBoostComposer]);
 
   type PostPatch = DiscourseInteractionPatch | ((post: Reply | TopicDetail) => DiscourseInteractionPatch);
 
@@ -312,16 +291,12 @@ export function useDiscoursePostActions(
         return false;
       }
       const isReaction = intent.kind === 'reaction';
-      const boost =
-        intent.kind === 'delete-boost'
-          ? target.siteExtension?.boosts?.find((item) => item.id === intent.boostId)
-          : undefined;
       const action = isReaction ? 'like' : 'boost';
-      const objectAllowed = isReaction
-        ? !opening.archived && canToggleDiscourseLike(target)
-        : intent.kind === 'create-boost'
-          ? target.siteExtension?.canBoost === true
-          : boost?.canDelete === true;
+      const permitsIntent = (post: Reply | TopicDetail) => {
+        if (intent.kind === 'reaction') return canToggleDiscourseLike(post);
+        if (intent.kind === 'create-boost') return post.siteExtension?.canBoost === true;
+        return post.siteExtension?.boosts?.some((item) => item.id === intent.boostId && item.canDelete) === true;
+      };
       const trace = beginDiagnosticTrace('topic', 'interaction', {
         source: 'linuxdo',
         action: isReaction ? 'like' : 'boost',
@@ -332,11 +307,24 @@ export function useDiscoursePostActions(
       const scope = currentViewRef.current.scope;
       const isCurrent = () =>
         currentViewRef.current.active && scope === currentViewRef.current.scope && confirmation?.() !== false;
+      const currentWriteTarget = () => {
+        if (!isCurrent()) throw new HandledMutationError('操作已取消', 'canceled', 'canceled');
+        const current = getLinuxDoPost(postId)?.target;
+        if (
+          !current ||
+          current.siteExtension?.interactionUnconfirmed ||
+          currentViewRef.current.topicDetail?.archived ||
+          ('systemAction' in current && current.systemAction) ||
+          !permitsIntent(current)
+        )
+          throw new HandledMutationError('当前内容不允许此操作', 'blocked', 'permission_denied');
+        return current;
+      };
       const dispatchState: RequestDispatchState = { mayHaveSent: false };
       const success = await executeMutation(opening, {
         actionKey: topicActionStateKey({ topicKey: topicKey(opening), targetId: postId, action }),
         busy: false,
-        decision: { action, objectAllowed, target, targetPresent: true },
+        decision: { action, objectAllowed: !opening.archived && permitsIntent(target), target, targetPresent: true },
         trace,
         isCurrent,
         task: async (ticket) => {
@@ -352,10 +340,7 @@ export function useDiscoursePostActions(
           if (intent.kind === 'reaction') {
             const config = await loadLinuxDoInteractionConfig(ownsConfigRead);
             assertWritableTicket(ticket);
-            if (!isCurrent()) throw new HandledMutationError('操作已取消', 'canceled', 'canceled');
-            const latest = getLinuxDoPost(postId)?.target;
-            if (!latest || latest.siteExtension?.interactionUnconfirmed || !canToggleDiscourseLike(latest))
-              throw new HandledMutationError('当前内容不允许此操作', 'blocked', 'permission_denied');
+            const latest = currentWriteTarget();
             const previous =
               latest.currentUserReaction?.id ??
               (latest.currentUserReaction === undefined && latest.liked ? config.reactionForLike : null);
@@ -403,25 +388,10 @@ export function useDiscoursePostActions(
             state: 'ready',
             ...(intent.kind === 'create-boost' ? { contentLength: intent.content.length } : {})
           });
-          const checkTarget = () => {
-            if (!isCurrent()) throw new HandledMutationError('操作已取消', 'canceled', 'canceled');
-            const current = getLinuxDoPost(postId)?.target;
-            if (
-              !current ||
-              current.siteExtension?.interactionUnconfirmed ||
-              currentViewRef.current.topicDetail?.archived ||
-              ('systemAction' in current && current.systemAction) ||
-              (intent.kind === 'reaction' && !canToggleDiscourseLike(current)) ||
-              (intent.kind === 'delete-boost' &&
-                !current.siteExtension?.boosts?.some((item) => item.id === intent.boostId && item.canDelete)) ||
-              (intent.kind === 'create-boost' && current.siteExtension?.canBoost !== true)
-            )
-              throw new HandledMutationError('当前内容不允许此操作', 'blocked', 'permission_denied');
-          };
+          const delivery: TopicWriteDelivery = { dispatchState };
           try {
-            const delivery: ReplyDelivery = { dispatchState };
             const result = await runLinuxDoRequest(request, trace, ticket, {
-              beforeSend: checkTarget,
+              beforeSend: currentWriteTarget,
               dispatchState,
               ...(request.type === 'set-like' ? { replyDelivery: delivery } : {})
             });
@@ -488,12 +458,13 @@ export function useDiscoursePostActions(
             if (ownsCache()) patchLinuxDoPost(postId, resultPatch, keys);
             return {
               applyResult: () => {
-                if (intent.kind === 'create-boost' && boostDraftsRef.current.get(postId) === intent.content) {
-                  boostDraftsRef.current.delete(postId);
-                  setBoostComposer((current) =>
-                    current?.postId === postId && current.content === intent.content ? null : current
-                  );
-                }
+                if (intent.kind !== 'create-boost') return;
+                setBoostEditor((editor) => {
+                  if (editor.drafts[postId] !== intent.content) return editor;
+                  const drafts = { ...editor.drafts };
+                  delete drafts[postId];
+                  return editor.openPostId === postId ? { drafts } : { ...editor, drafts };
+                });
               },
               afterSuccess:
                 intent.kind === 'reaction'
@@ -509,8 +480,8 @@ export function useDiscoursePostActions(
                       : '加电已删除'
             };
           } catch (error) {
-            const rejected = error instanceof HandledMutationError && error.serverRejected;
-            if (dispatchState.mayHaveSent && !rejected && !isRawUnauthorized(error) && ownsCache()) {
+            const outcome = writeDeliveryOutcome(delivery, error);
+            if (outcome === 'uncertain' && ownsCache()) {
               patchLinuxDoPost(
                 postId,
                 (post) => ({ siteExtension: { ...post.siteExtension, interactionUnconfirmed: true } }),
@@ -525,14 +496,14 @@ export function useDiscoursePostActions(
                 serverConfirmed: false,
                 reason: 'unconfirmed'
               });
-            } else if (rollback && ownsCache()) {
+            } else if (outcome === 'failed' && rollback && ownsCache()) {
               patchLinuxDoPost(postId, rollback, keys);
               markDiagnosticStage(trace, 'rollback', {
                 source: 'linuxdo',
                 requestType: request.type,
                 state: 'local',
                 localApplied: true,
-                isServerRejected: rejected,
+                isServerRejected: error instanceof HandledMutationError && error.serverRejected,
                 reason: normalizeDiagnosticReason(error)
               });
             }
@@ -564,19 +535,15 @@ export function useDiscoursePostActions(
   );
 
   const openBoostComposer = useCallback((postId: number) => {
-    setBoostComposer({ postId, content: boostDraftsRef.current.get(postId) || '' });
+    setBoostEditor((editor) => ({ ...editor, openPostId: postId }));
   }, []);
 
   const changeBoostContent = useCallback((content: string) => {
-    setBoostComposer((current) => {
-      if (!current) return current;
-      boostDraftsRef.current.set(current.postId, content);
-      return { ...current, content };
-    });
-  }, []);
-
-  const closeBoostComposer = useCallback((postId?: number) => {
-    setBoostComposer((current) => (postId === undefined || current?.postId === postId ? null : current));
+    setBoostEditor((editor) =>
+      editor.openPostId === undefined
+        ? editor
+        : { ...editor, drafts: { ...editor.drafts, [editor.openPostId]: content } }
+    );
   }, []);
 
   const submitBoost = useCallback(

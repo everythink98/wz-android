@@ -19,49 +19,32 @@ import { type NodeSeekTopicAction, nodeSeekTopicActions } from '@/sources/topicA
 import { isConfirmedNodeSeekAction } from '@/sources/topicInteractions';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { useCallback, useState } from 'react';
-import { currentTopicActionTopic, isNodeSeekActionTopic } from './actionHelpers';
+import { isNodeSeekActionTopic } from './actionHelpers';
 import { createStardustPayments } from './stardustPayments';
 import { confirmNodeSeekStardustPayment } from './topicActionConfirmation';
-import { HandledMutationError, isRawUnauthorized } from './topicActionDelivery';
-import type { TopicActionsRuntime, TopicWriteControls } from './topicActionRuntime';
-import type { TopicSiteRequests } from './useTopicSiteRequests';
+import { HandledMutationError, isRawUnauthorized, writeDeliveryOutcome } from './topicActionDelivery';
+import type { TopicWriteContext } from './useTopicSiteRequests';
 
-export function useTopicStardust(
-  {
-    siteSessionViewModels,
-    active,
-    sessionEpochs,
-    isRouteFocused,
-    getNodeSeekUserAgent,
-    topicDetail,
-    topicSession,
-    notify
-  }: Pick<
-    TopicActionsRuntime,
-    | 'siteSessionViewModels'
-    | 'active'
-    | 'sessionEpochs'
-    | 'isRouteFocused'
-    | 'getNodeSeekUserAgent'
-    | 'topicDetail'
-    | 'topicSession'
-    | 'notify'
-  >,
-  {
-    authenticatedFetcher,
-    captureConfirmation,
-    executeMutation,
-    runNodeSeekRequest
-  }: Pick<TopicWriteControls, 'authenticatedFetcher' | 'captureConfirmation' | 'executeMutation'> &
-    Pick<TopicSiteRequests, 'runNodeSeekRequest'>
-) {
-  const selectedTopic = topicSession.state.selectedTopic;
-  const detail = currentTopicActionTopic(topicDetail, selectedTopic);
+export function useTopicStardust({
+  siteSessionViewModels,
+  active,
+  sessionEpochs,
+  isRouteFocused,
+  getNodeSeekUserAgent,
+  notify,
+  authenticatedFetcher,
+  captureConfirmation,
+  executeMutation,
+  runNodeSeekRequest,
+  actionTopic
+}: TopicWriteContext) {
   const nodeSeekUserId = nodeSeekUserIdForSession(siteSessionViewModels.nodeseek);
   const [stardustPayments] = useState(createStardustPayments);
   const stardustPayer = siteSessionIdentityKey(siteSessionViewModels.nodeseek);
   const stardustReadScope =
-    active && isNodeSeekActionTopic(detail) ? JSON.stringify([detail.id, stardustPayer, sessionEpochs.nodeseek]) : null;
+    active && isNodeSeekActionTopic(actionTopic)
+      ? JSON.stringify([actionTopic.id, stardustPayer, sessionEpochs.nodeseek])
+      : null;
   const stardustScopeRef = useCommittedRef(stardustReadScope);
   const runStardustRead = useCallback(
     async <Result>(
@@ -135,7 +118,6 @@ export function useTopicStardust(
   );
   const payNodeSeekStardust = useCallback(
     async (receive: NodeSeekStardustReceive): Promise<'submitted' | 'canceled' | 'failed' | 'unknown'> => {
-      const actionTopic = currentTopicActionTopic(topicDetail, selectedTopic);
       const trace = beginDiagnosticTrace('topic', 'stardust-payment', {
         ...(actionTopic ? { source: actionTopic.source } : {})
       });
@@ -199,11 +181,12 @@ export function useTopicStardust(
           } catch (error) {
             if (isRawUnauthorized(error)) throw error;
             if (error instanceof HandledMutationError && error.outcome === 'canceled') throw error;
-            if (error instanceof HandledMutationError && error.serverConfirmed) {
+            const delivery = writeDeliveryOutcome({ dispatchState }, error);
+            if (delivery === 'confirmed') {
               outcome = 'submitted';
               throw error;
             }
-            if (!dispatchState.mayHaveSent || (error instanceof HandledMutationError && error.serverRejected)) {
+            if (delivery === 'failed') {
               if (!(error instanceof HandledMutationError) || error.outcome === 'failure') notify(errorMessage(error));
               throw error;
             }
@@ -218,7 +201,7 @@ export function useTopicStardust(
       });
       return outcome;
     },
-    [captureConfirmation, executeMutation, notify, runNodeSeekRequest, selectedTopic, topicDetail]
+    [captureConfirmation, executeMutation, notify, runNodeSeekRequest, actionTopic]
   );
   return {
     stardustPayments,

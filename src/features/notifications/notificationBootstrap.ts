@@ -1,70 +1,54 @@
 export type NotificationPermissionState = 'checking' | 'granted' | 'denied' | 'unavailable';
-type Storage = { kind: 'unrestored' } | { kind: 'restored' } | { kind: 'failed'; message: string };
-type Feedback = { kind: 'clear' } | { kind: 'failed'; message: string };
-type Work = { kind: 'idle' } | { kind: 'running'; promise: Promise<void> };
+type Storage = 'unrestored' | 'restored' | 'failed';
+type BootstrapSnapshot = Readonly<{ storage: Storage; permission: NotificationPermissionState }>;
 
 export function createNotificationBootstrap() {
-  let storage: Storage = { kind: 'unrestored' };
-  let permission: NotificationPermissionState = 'checking';
-  let feedback: Feedback = { kind: 'clear' };
-  let work: Work = { kind: 'idle' };
-  let snapshot: Readonly<{
-    ready: boolean;
-    storageError: string;
-    permissionError: string;
-    permission: NotificationPermissionState;
-  }> = { ready: false, storageError: '', permissionError: '', permission };
+  let snapshot: BootstrapSnapshot = { storage: 'unrestored', permission: 'checking' };
+  let pending: Promise<void> | undefined;
+  const listeners = new Set<() => void>();
+  const update = (storage: Storage, permission: NotificationPermissionState) => {
+    if (storage === snapshot.storage && permission === snapshot.permission) return;
+    snapshot = { storage, permission };
+    listeners.forEach((listener) => listener());
+  };
   return {
+    getSnapshot: () => snapshot,
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
     get pending() {
-      return work.kind === 'running' ? work.promise : undefined;
+      return pending;
     },
     get restored() {
-      return storage.kind === 'restored';
+      return snapshot.storage === 'restored';
     },
     get granted() {
-      return permission === 'granted';
-    },
-    get snapshot() {
-      const ready = storage.kind === 'restored';
-      const storageError = storage.kind === 'failed' ? storage.message : '';
-      const permissionError = feedback.kind === 'failed' ? feedback.message : '';
-      if (
-        snapshot.ready !== ready ||
-        snapshot.storageError !== storageError ||
-        snapshot.permissionError !== permissionError ||
-        snapshot.permission !== permission
-      )
-        snapshot = { ready, storageError, permissionError, permission };
-      return snapshot;
+      return snapshot.permission === 'granted';
     },
     restoredStorage() {
-      storage = { kind: 'restored' };
+      update('restored', snapshot.permission);
     },
     failedStorage() {
-      storage = { kind: 'failed', message: '通知存储读取失败，请重试；原设置和通知记录已保留。' };
+      update('failed', snapshot.permission);
     },
     observedPermission(granted: boolean) {
-      permission = granted ? 'granted' : 'denied';
-      feedback = { kind: 'clear' };
+      update(snapshot.storage, granted ? 'granted' : 'denied');
     },
     failedPermission() {
-      permission = 'unavailable';
-      feedback = { kind: 'failed', message: '系统通知权限读取失败，请重试；站内消息仍可使用。' };
+      update(snapshot.storage, 'unavailable');
     },
     run(perform: () => Promise<void>) {
-      if (work.kind === 'running') return work.promise;
+      if (pending) return pending;
       const result = Promise.withResolvers<void>();
-      work = { kind: 'running', promise: result.promise };
-      const finish = () => {
-        if (work.kind === 'running' && work.promise === result.promise) work = { kind: 'idle' };
-      };
+      pending = result.promise;
       void perform().then(
         () => {
-          finish();
+          pending = undefined;
           result.resolve();
         },
         (error) => {
-          finish();
+          pending = undefined;
           result.reject(error);
         }
       );

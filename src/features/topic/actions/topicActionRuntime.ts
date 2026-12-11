@@ -1,17 +1,18 @@
-import type { InfiniteData, QueryKey } from '@tanstack/react-query';
+import type { InfiniteData, QueryClient, QueryKey } from '@tanstack/react-query';
+import type { RefObject } from 'react';
 
 import type { Reply, Source, Topic, TopicDetail } from '@/domain/forum/models';
 import type { RequestAccountRecheck } from '@/domain/session/sessionContracts';
 import type { SessionSite, SiteSessionViewModels } from '@/domain/session/siteSessionState';
 import type { WritableSessionTicket } from '@/domain/session/writableSessionGate';
 import type { DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
-import type { Fetcher, RequestDispatchState } from '@/platform/network/request';
+import type { Fetcher } from '@/platform/network/request';
 import type { LinuxDoVerificationRequest } from '@/platform/query/readRecovery';
 import type { ForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import type { ReadGateway } from '@/sources/readGateway';
 import type { ReplyEditTarget, ReplyRefreshCommand } from '../model/types';
 import type { TopicSessionController } from '../useTopicSessionController';
-import type { TopicActionDecisionRequest } from './topicActionDecision';
+import type { TopicActionDecisionFor, TopicActionDecisionRequest } from './topicActionDecision';
 
 export type ReplyCache = InfiniteData<{ items: Reply[]; [key: string]: unknown }, unknown>;
 
@@ -45,8 +46,6 @@ export type MutationVariables = ActionCacheKeys & {
 
 export type MutationInput = Omit<MutationVariables, keyof ActionCacheKeys | 'ticket' | 'source' | 'topicId'>;
 
-export type ReplyDelivery = { dispatchState: RequestDispatchState; status?: number };
-
 export type TopicActionsRuntime = {
   active: boolean;
   openOriginalPage?: (url: string) => void;
@@ -78,6 +77,29 @@ export type TopicActionsRuntime = {
 export type TopicActionExecutor = (topic: TopicDetail, variables: MutationInput) => Promise<boolean>;
 
 export type TopicActionView = Pick<TopicActionsRuntime, 'active' | 'topicDetail' | 'topicReplies'> & { scope: string };
+
+export type TopicActionContext = TopicActionsRuntime &
+  TopicWriteControls & {
+    actionTopic: Topic | null;
+    scope: string;
+    currentViewRef: RefObject<TopicActionView>;
+    queryClient: QueryClient;
+    decisionFor: TopicActionDecisionFor;
+    assertCurrentReplyEdit(
+      target: ReplyEditTarget,
+      ticket: WritableSessionTicket,
+      source: Source,
+      topicId: string,
+      repliesKey: QueryKey,
+      serverConfirmed?: boolean
+    ): void;
+    isActionReserved(key: string): boolean;
+    refreshRepliesAfterWrite(
+      topic: TopicDetail,
+      trace: DiagnosticTrace,
+      command: ReplyRefreshCommand
+    ): Promise<boolean>;
+  };
 
 export type TopicWriteControls = {
   assertWritableTicket(ticket: WritableSessionTicket, serverConfirmed?: boolean): void;

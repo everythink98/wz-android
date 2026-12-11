@@ -45,7 +45,7 @@ import {
   type Fetcher
 } from '@/platform/network/request';
 import { FORUM_READ_COOKIE_POLICY_HEADER } from '@/platform/network/browserFetchIntent';
-import { withManagedReadIntent, type ReadAttempt, type ReadAttemptOutcome } from './readAttempt';
+import { withManagedReadIntent, type ReadAttempt } from './readAttempt';
 import { recoverReadNetworkRuntime } from '@/platform/network/networkProxy';
 import {
   currentReadNetworkRuntimeGeneration,
@@ -338,13 +338,12 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
     return { userId: expected.identityKey.slice('nodeseek:'.length), commentId: expected.commentId };
   }
   const currentEnabledSources = () => normalizeEnabledSources(dependencies.getEnabledSources?.());
+  const captureSite = (source: Source, operation: ForumReadOperation, enabled: readonly Source[]) => {
+    const session = isSessionSource(source) ? dependencies.readSessionRuntimeSnapshot(source) : undefined;
+    return { session, plan: resolveForumReadPlan(source, operation, enabled.includes(source), session) };
+  };
   const getReadPlan = (source: Source, operation: ForumReadOperation) =>
-    resolveForumReadPlan(
-      source,
-      operation,
-      currentEnabledSources().includes(source),
-      isSessionSource(source) ? dependencies.readSessionRuntimeSnapshot(source) : undefined
-    );
+    captureSite(source, operation, currentEnabledSources()).plan;
   const read = async <T>(
     source: FeedSource,
     operationName: DiagnosticOperation,
@@ -395,35 +394,15 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
       }
       throw new Error(REQUEST_CANCELED_MESSAGE);
     }
-    const enabledSourcesAreCurrent = () =>
-      !dependencies.getEnabledSources ||
-      (source === 'all'
-        ? sameEnabledSources(currentEnabledSources(), includedSources)
-        : currentEnabledSources().includes(source));
     const planSources = source === 'all' ? includedSources : [source];
-    const sessionSnapshots = new Map(
-      planSources.flatMap((planSource) =>
-        isSessionSource(planSource)
-          ? ([[planSource, dependencies.readSessionRuntimeSnapshot(planSource)]] as const)
-          : []
-      )
-    );
-    const planSnapshot = new Map(
-      planSources.map((planSource) => [
-        planSource,
-        resolveForumReadPlan(
-          planSource,
-          readOperation,
-          enabledSnapshot.includes(planSource),
-          isSessionSource(planSource) ? sessionSnapshots.get(planSource) : undefined
-        )
-      ])
-    );
-    const directPlan = source === 'all' ? undefined : planSnapshot.get(source);
+    const sites = new Map(planSources.map((site) => [site, captureSite(site, readOperation, enabledSnapshot)]));
+    const planFor = (site: Source) => sites.get(site)?.plan;
+    const sessionFor = (site: Source) => sites.get(site)?.session;
+    const directPlan = source === 'all' ? undefined : planFor(source);
     if (
       expected &&
       forumReadSites(expected).some(
-        (site) => site.operation !== readOperation || planSnapshot.get(site.source)?.cacheScope !== site.cacheScope
+        (site) => site.operation !== readOperation || planFor(site.source)?.cacheScope !== site.cacheScope
       )
     ) {
       if (ownsTrace) finishDiagnosticTrace(trace, 'stale', { reason: 'superseded', source });
@@ -434,21 +413,25 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
       if (ownsTrace) finishDiagnosticTrace(trace, 'blocked', { reason: normalizeDiagnosticReason(error), source });
       throw error;
     }
-    const readPlansAreCurrent = () =>
-      planSources.every(
-        (planSource) => getReadPlan(planSource, readOperation).cacheScope === planSnapshot.get(planSource)?.cacheScope
-      );
     const identityScoped = readOperation === 'account-data' || readOperation === 'level';
-    const readIsCurrent = () =>
-      enabledSourcesAreCurrent() &&
-      readPlansAreCurrent() &&
-      (!identityScoped ||
-        planSources.every(
-          (planSource) =>
-            isSessionSource(planSource) &&
-            dependencies.readSessionRuntimeSnapshot(planSource).identityKey ===
-              sessionSnapshots.get(planSource)?.identityKey
-        ));
+    const readIsCurrent = (onlySite?: Source) => {
+      const enabled = currentEnabledSources();
+      if (source === 'all' && dependencies.getEnabledSources && !sameEnabledSources(enabled, includedSources))
+        return false;
+      if (source !== 'all' && !enabled.includes(source)) return false;
+      const siteIsCurrent = (site: Source) => {
+        const captured = sites.get(site);
+        if (!captured) return false;
+        const current = captureSite(site, readOperation, enabled);
+        return (
+          current.plan.cacheScope === captured.plan.cacheScope &&
+          (!identityScoped ||
+            (current.session !== undefined && current.session.identityKey === captured.session?.identityKey))
+        );
+      };
+      // Account events affect only their source. A sibling may already have changed its plan.
+      return onlySite === undefined ? planSources.every(siteIsCurrent) : siteIsCurrent(onlySite);
+    };
     const recoveryCommitIsEligible = () => readIsCurrent() && activeSignal?.aborted !== true;
     const accountFailures = new Map<Source, AccountFailure>();
     const recordAccountFailure = (planSource: Source, reason: AccountFailureReason) => {
@@ -461,13 +444,12 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
         !isSessionSource(planSource) ||
         accountFailures.get(planSource)?.phase === 'reported' ||
         activeSignal?.aborted ||
-        !enabledSourcesAreCurrent() ||
-        getReadPlan(planSource, readOperation).cacheScope !== planSnapshot.get(planSource)?.cacheScope ||
+        !readIsCurrent(planSource) ||
         (reason !== 'http-401' && !(planSource === 'linuxdo' && reason === 'account-recheck-required'))
       )
         return;
-      const session = sessionSnapshots.get(planSource);
-      const plan = planSnapshot.get(planSource);
+      const session = sessionFor(planSource);
+      const plan = planFor(planSource);
       if (
         !session?.authenticated ||
         session.identityTrust !== 'confirmed' ||
@@ -488,14 +470,13 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
       }
     };
     try {
-      const planFor = (planSource: Source) => planSnapshot.get(planSource);
       const unavailablePlanSources = planSources.filter((planSource) => planFor(planSource)?.state === 'blocked');
       const linuxDoPlan = planFor('linuxdo');
       const nodeSeekPlan = planFor('nodeseek');
       const yaohuoPlan = planFor('yaohuo');
       const linuxDoAuthenticated = linuxDoPlan?.state === 'ready' && linuxDoPlan.lane === 'authenticated';
       const nodeSeekAuthenticated = nodeSeekPlan?.state === 'ready' && nodeSeekPlan.lane === 'authenticated';
-      const linuxDoSession = sessionSnapshots.get('linuxdo');
+      const linuxDoSession = sessionFor('linuxdo');
       const discourseAuth: LinuxDoReadAuth | undefined =
         linuxDoPlan?.state === 'ready'
           ? {
@@ -521,7 +502,7 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
         readOperation === 'feed' || readOperation === 'search'
           ? Object.fromEntries(
               planSources.map((planSource) => {
-                const session = isSessionSource(planSource) ? sessionSnapshots.get(planSource) : undefined;
+                const session = isSessionSource(planSource) ? sessionFor(planSource) : undefined;
                 return [
                   planSource,
                   JSON.stringify([planFor(planSource)?.cacheScope, session?.identityKey, session?.sessionEpoch])
@@ -551,7 +532,7 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
         }
         if (plan.transport === 'native-no-cookie') return anonymousFetcher;
         const managedFetcher: Fetcher = async (input, init) => {
-          const linuxDoSession = planSource === 'linuxdo' ? sessionSnapshots.get('linuxdo') : undefined;
+          const linuxDoSession = planSource === 'linuxdo' ? sessionFor('linuxdo') : undefined;
           if (linuxDoSession) {
             const pending = dependencies.pendingLinuxDoReadRecheck?.(
               linuxDoSession.sessionEpoch,
@@ -612,7 +593,7 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
         isCredentialKnown: unavailablePlanSources.length === 0
       });
       if (!preparation) markDiagnosticStage(trace, 'transport', { source, channel: 'direct', state: 'start' });
-      const ownFetcher = (fetcher: Fetcher, attempt: ReadAttempt) =>
+      const ownFetcher = (fetcher: Fetcher, attempt?: ReadAttempt) =>
         withForumSourceReadEligibility(
           withManagedReadIntent(
             withDiagnosticFetcher(
@@ -628,7 +609,7 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
           ),
           recoveryCommitIsEligible
         );
-      const runOperation = (fetcher: Fetcher, attempt: ReadAttempt) =>
+      const runOperation = (fetcher: Fetcher, attempt?: ReadAttempt) =>
         operation(
           {
             ...(aggregateFeedScopes ? { aggregateFeedScopes } : {}),
@@ -662,39 +643,30 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
               }
             : undefined
         );
-      const runReadAttempt = async (): Promise<ReadAttemptOutcome<T>> => {
-        const attempt: ReadAttempt = { requests: 'none', interruptedRequests: new Set() };
-        try {
-          const result =
-            source === 'linuxdo' || source === 'nodeseek'
-              ? await runForumSourceReadAttempt(
-                  source,
-                  operationFetcher,
-                  (fetcher) => runOperation(fetcher, attempt),
-                  recoveryCommitIsEligible
-                )
-              : await runOperation(operationFetcher, attempt);
-          return { kind: 'succeeded', result };
-        } catch (error) {
-          return {
-            kind: 'failed',
-            error,
-            requests: attempt.requests,
-            interrupted:
-              attempt.interruptedRequests.has(error) ||
-              (error instanceof RequestCanceledError && attempt.interruptedRequests.has(error.cause))
-          };
-        }
-      };
+      const runReadAttempt = (attempt?: ReadAttempt) =>
+        source === 'linuxdo' || source === 'nodeseek'
+          ? runForumSourceReadAttempt(
+              source,
+              operationFetcher,
+              (fetcher) => runOperation(fetcher, attempt),
+              recoveryCommitIsEligible
+            )
+          : runOperation(operationFetcher, attempt);
       const runReadAttempts = async () => {
-        const firstAttempt = await runReadAttempt();
-        if (firstAttempt.kind === 'succeeded') return firstAttempt.result;
-        const { error, requests } = firstAttempt;
+        const first: ReadAttempt = { requests: 'none', interruptedRequests: new Set() };
+        let error: unknown;
+        try {
+          return await runReadAttempt(first);
+        } catch (failure) {
+          error = failure;
+        }
+        const { requests, interruptedRequests } = first;
         const runtimeAfterFailure = getReadNetworkRuntimeSnapshot();
         const recoveryEligible = recoveryCommitIsEligible();
         const retryAfterRotation =
           source !== 'all' &&
-          firstAttempt.interrupted &&
+          (interruptedRequests.has(error) ||
+            (error instanceof RequestCanceledError && interruptedRequests.has(error.cause))) &&
           currentReadNetworkRuntimeGeneration(source) > expectedGeneration &&
           requests === 'foreground-read' &&
           recoveryEligible;
@@ -753,9 +725,7 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
           retryCount: 1,
           generation
         });
-        const replay = await runReadAttempt();
-        if (replay.kind === 'failed') throw replay.error;
-        return replay.result;
+        return runReadAttempt();
       };
       const remoteCatalog =
         readOperation === 'categories' &&

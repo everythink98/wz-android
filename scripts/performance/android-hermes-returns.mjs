@@ -6,7 +6,12 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { originalPositionFor } from '@jridgewell/trace-mapping';
 import { forumTopicIdentity } from '../../src/domain/forum/topicLinkIdentity.cjs';
-import { inspectDeviceApk, installDeviceApk, readIsolatedDeviceApk } from '../device-apk-install.mjs';
+import {
+  assertSameInstalledApk,
+  inspectDeviceApk,
+  installDeviceApk,
+  readIsolatedDeviceApk
+} from '../device-apk-install.mjs';
 import { androidAdbPath } from '../android-sdk.mjs';
 import { readProofAvd, sharedApi35Avd } from '../isolated-proof-avd.mjs';
 import {
@@ -191,13 +196,7 @@ if (values.serial) {
       'Hermes instrumentation did not complete; preserved the local instrumentation transcript in ' + dest
     );
   for (const { pkg, after } of identities) {
-    const current = readIsolatedDeviceApk(adb, pkg);
-    if (
-      current?.uid !== after.uid ||
-      current?.firstInstallTime !== after.firstInstallTime ||
-      current?.apkSha256 !== after.apkSha256
-    )
-      throw new Error('Package identity changed during the diagnostic round');
+    assertSameInstalledApk(readIsolatedDeviceApk(adb, pkg), after);
   }
 } else {
   output = readFileSync(values.transcript, 'utf8');
