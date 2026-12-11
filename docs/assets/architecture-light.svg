@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 256" width="560" height="256" role="img" aria-label="阅坛 Android 本地优先与按站隔离架构图">
-  <title>阅坛 Android 本地优先与按站隔离架构图</title>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 256" width="560" height="256" role="img" aria-label="阅坛 本地优先与按站隔离架构图">
+  <title>阅坛 本地优先与按站隔离架构图</title>
   <rect x="0.5" y="0.5" width="559" height="255" rx="14" fill="#F9F9FB" stroke="#E8E8EC" stroke-width="1"/>
 
   <g font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif'>
@@ -37,7 +37,7 @@
     <!-- Middle row: unified client bar -->
     <g>
       <rect x="16" y="90" width="528" height="58" rx="10" fill="#EFF5FF" stroke="#BFD8FF" stroke-width="1"/>
-      <text x="280" y="109" text-anchor="middle" dominant-baseline="central" fill="#1C2024" font-size="14.5" font-weight="600">阅坛 Android · 按站隔离协议与统一阅读层</text>
+      <text x="280" y="109" text-anchor="middle" dominant-baseline="central" fill="#1C2024" font-size="14.5" font-weight="600">阅坛 · 按站隔离协议与统一阅读层</text>
       <text x="280" y="130" text-anchor="middle" dominant-baseline="central" fill="#60646C" font-size="12" font-weight="400">WebView / CookieManager 按站隔离 · 离线编辑 · 可选代理</text>
     </g>
 

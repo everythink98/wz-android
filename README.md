@@ -1,10 +1,10 @@
 <div align="center">
   <p>
-    <img src="docs/assets/app-icon.png" width="84" alt="阅坛 Android"><br>
+    <img src="docs/assets/app-icon.png" width="84" alt="阅坛"><br>
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-wordmark-dark.svg">
       <source media="(prefers-color-scheme: light)" srcset="docs/assets/hero-wordmark-light.svg">
-      <img src="docs/assets/hero-wordmark-light.svg" height="38" alt="阅坛 Android">
+      <img src="docs/assets/hero-wordmark-light.svg" height="38" alt="阅坛">
     </picture>
   </p>
   <p>本地优先的 Android 多论坛客户端，支持 NodeSeek、linux.do、V2EX 与妖火。</p>
@@ -33,7 +33,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.svg">
-    <img src="docs/assets/architecture-light.svg" width="600" alt="阅坛 Android 按站隔离与本地存储架构">
+    <img src="docs/assets/architecture-light.svg" width="600" alt="阅坛 按站隔离与本地存储架构">
   </picture>
 </div>
 
