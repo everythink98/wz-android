@@ -13,6 +13,7 @@
 
 1. **绑定身份**：Git 回退不还原 ignored 产物或 `node_modules` 补丁；比较前核对补丁、ABI、签名、UID、ART 与 `firstInstallTime`。
    模拟器性能测试先冷启动同一台 AVD，确认登录态与安装身份，等系统稳定后再采样。
+   生成六条路径的 Baseline Profile 前，在隔离 AVD 上导入 `profile:android` 的 `fixture` 生成的浏览历史，再在 App 内执行一次搜索。确认历史列表有多屏内容、搜索页能看到刚才的最近记录，然后运行 `generate`。
 2. **禁重追踪计时**：含 `gfx` Perfetto 因 `read_hpet` 将帧时放大 3×；正式计时用轻量配置或关 Perfetto，详细栈/录屏单采。
 3. **网络/图形伪影**：Emulator 36.5+ Netsim Wi-Fi 增 ~500 ms 等待（`-feature -WiFiPacketStream` 对照），`network delay` 对其常失效；TUN/fake-IP 下 CF 循环用 `/cdn-cgi/trace` 核对双端出口；`scripts/configure-emulator-webview.mjs` native EGL 仅本机校准。
 4. **冷启与后台**：优雅关机（`cmd package wait-for-handler` → `sync` → `svc power shutdown`）后 `-no-snapshot-load -no-snapshot-save` 冷启验新 `boot_id`；`TaskBroadcastReceiver` 预起进程不入冷启；Android 15 `dumpsys jobscheduler` 触发 `TimeController` 重估，自然后台用 `am kill` 非 `force-stop`。

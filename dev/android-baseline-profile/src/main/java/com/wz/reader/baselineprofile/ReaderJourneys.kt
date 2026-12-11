@@ -61,16 +61,14 @@ internal fun MacrobenchmarkScope.openHeavyTopic() {
     val topic = heavyTopic()
     val link = Uri.Builder().scheme("exp+wz-android").authority("open-topic")
         .appendQueryParameter("url", topic.url).build()
-    val shellLink = "'${link.toString().replace("'", "'\\''")}'"
-    // Preserve the populated Feed in the current task during Baseline Profile collection.
-    val result = device.executeShellCommand("am start -W -a android.intent.action.VIEW -d $shellLink $READER_PACKAGE")
+    // Use the same explicit activity as open-live-topic so the existing Feed stays in the task.
+    val result = device.executeShellCommand("am start -W -a android.intent.action.VIEW -n $READER_PACKAGE/.MainActivity -d $link")
     check(result.lineSequence().any { it.trim() == "Status: ok" }) { "Unable to open ${topic.source}:${topic.id}" }
-    val expected = By.res("topic-screen-${topic.source}-${topic.id}")
-        .hasDescendant(By.res("topic-detail-loaded"))
+    device.await(By.res("topic-screen-${topic.source}-${topic.id}"), CONTENT_TIMEOUT_MS)
+    device.await(By.res("topic-detail-loaded"), CONTENT_TIMEOUT_MS)
     if (topic.title.isNotEmpty()) {
-        expected.hasDescendant(By.res("topic-opening-title").textContains(topic.title))
+        device.await(By.res("topic-opening-title").textContains(topic.title), CONTENT_TIMEOUT_MS)
     }
-    device.await(expected, CONTENT_TIMEOUT_MS)
     InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply {
         putString("wzHeavyTopic", "${topic.source} ${topic.id}")
     })
